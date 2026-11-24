@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     import numpy as np
 
 CANOPY_COMPONENT = -2
+AUTO_BUDGET_DEFAULT = True
 
 PARTING_MODE_ITEMS = (
     ("AUTO", "Auto", "Measure the roof valley and choose a center, side, or whorl part"),
@@ -42,7 +43,7 @@ class GroomConfig:
     separate_accessories: bool = True
 
     # Strand budget & geometry
-    auto_budget: bool = False
+    auto_budget: bool = AUTO_BUDGET_DEFAULT
     strand_count: int = 62000
     points_per_strand: int = 32
     seed: int = 519201

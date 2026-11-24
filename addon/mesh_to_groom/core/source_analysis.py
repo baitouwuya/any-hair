@@ -1513,9 +1513,14 @@ def _cranial_canopy(patches, bed, head):
             continue  # projecting crown accent, not a bulk surface sample
         t = patch.triangles
         p = t.mean(axis=1)
-        # The center rear can continue into a covered nape. Do not join the
-        # shoulders with a blanket below the head; the separate curls own them.
+        # The center rear can continue into a covered nape. Extend only where
+        # the measured source is actually behind the head and close to its
+        # sagittal band; the side shoulders remain owned by their own locks.
         rear = quintic((-unit(p)[:, 0] - .34) / .38)
+        center_rear = (quintic((-.16 - p[:, 0]) / .30) *
+                       quintic((.27 - abs(p[:, 1])) / .22) *
+                       quintic((-.16 - p[:, 2]) / .28))
+        rear = np.maximum(rear, center_rear)
         near.append(t[(p[:, 2] > -.44 - .107 * rear) & (np.linalg.norm(p, axis=1) < .80) & (p[:, 2] < apex + .14)])
     tri = np.concatenate(near)
     if not len(tri):
@@ -2505,10 +2510,28 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
     xyz = np.asarray(frame.scale_to_canon * r[:, None] * directions, dtype=np.float32)
     chart = _tree(np.column_stack((uv, np.zeros(len(uv)))), faces)
     scalp = UVScalp(xyz, uv, faces, chart, frame, cranial_canopy)
+    rear_triangles = np.concatenate([p.triangles for p in patches]) if patches else np.empty((0, 3, 3))
+    if len(rear_triangles):
+        rear_centers = rear_triangles.mean(axis=1)
+        rear_area = .5 * np.linalg.norm(
+            np.cross(rear_triangles[:, 1] - rear_triangles[:, 0], rear_triangles[:, 2] - rear_triangles[:, 0]), axis=1)
+        rear_mask = (rear_centers[:, 0] < -.05) & (rear_centers[:, 2] < -.45)
+        center_rear_mask = rear_mask & (rear_centers[:, 1] >= -.20) & (rear_centers[:, 1] <= .10)
+        measured_rear_area = float(rear_area[rear_mask].sum())
+        measured_center_rear_area = float(rear_area[center_rear_mask].sum())
+        measured_rear_components = sorted({p.component for p in patches
+                                            if np.any((p.triangles.mean(axis=1)[:, 0] < -.05) &
+                                                      (p.triangles.mean(axis=1)[:, 2] < -.45))})
+    else:
+        measured_rear_area = measured_center_rear_area = 0.0
+        measured_rear_components = []
     stats = dict(front_scores=scores, scale_to_canon=frame.scale_to_canon,
                  origin_world=frame.origin_world.tolist(), scalp_fit_hair_rays=hair_hits,
                  scalp_fit_head_rays=head_hits, source_bbox_world=[vertices.min(0).tolist(), vertices.max(0).tolist()],
                  accessory_components=[p.component for p in accessories],
+                  measured_rear_area=measured_rear_area,
+                  measured_center_rear_area=measured_center_rear_area,
+                  measured_rear_components=measured_rear_components,
                  excluded_anatomy_faces=rejected if cascade else 0, measured_neck_plug=neck is not None,
                  **material_stats)
     if cascade:

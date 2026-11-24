@@ -60,7 +60,7 @@ def _style_relief(points, relief, tier, *, accent=False, bridge=0, recessed=Fals
     points[..., 2] += crease * emerge * active * strength
 
 
-def _tier_finish(points, tiers, relief, allowance, clump, spread, outward):
+def _tier_finish(points, tiers, relief, allowance, clump, spread, outward, connected=False):
     """Keep a volumetric child cross-section within each foreground band's relief."""
     gain = np.ones(points.shape[:2], dtype=np.float32)
     for start in range(0, len(points), _BATCH):
@@ -71,11 +71,11 @@ def _tier_finish(points, tiers, relief, allowance, clump, spread, outward):
         part = quintic((.23 - abs(y))/.18) * quintic((.72 - abs(x))/.34)
         part *= quintic((z - relief.crest/w + .25)/.23)
         border = np.maximum(fore * np.where(tiers[s, None] == _BODY, .53, 1.), part)
-        gain[s] = 1. - .86 * border
-        allowance[s] *= 1. - .59 * border
-        clump[s] *= (1. - .30 * border)[..., None]
+        gain[s] = 1. - (.72 if connected else .86) * border
+        allowance[s] *= 1. - (.40 if connected else .59) * border
+        clump[s] *= (1. - (.18 if connected else .30) * border)[..., None]
         if spread is not None:
-            spread[s] *= (1. - .58 * border)[..., None]
+            spread[s] *= (1. - (.26 if connected else .58) * border)[..., None]
         if outward is not None:
             outward[s] *= 1. - .82 * border
     return gain
@@ -938,6 +938,7 @@ def _cascade_guides(analysis, seed):
     rear_rng = np.random.default_rng(np.random.SeedSequence((seed, 2)))
     total_area = sum(p.area for p in analysis.patches)
     reach = max(np.linalg.norm(p.vertices, axis=1).max() for p in analysis.patches) + .025
+    measured_rear_components = set(analysis.stats.get("measured_rear_components", ()))
 
     def add(patch, flow, prefix, tree, anterior):
         v = patch.vertices
@@ -950,7 +951,8 @@ def _cascade_guides(analysis, seed):
             n = max(n, 224)
         streams = _streamlines(patch, flow, n, rng)
         mass = np.ones(len(streams))
-        if streams and patch.component == 0 and analysis.cranial_canopy is not None and analysis.flow_mode != "CONNECTED":
+        if (streams and patch.component == 0 and analysis.cranial_canopy is not None and
+                (analysis.flow_mode != "CONNECTED" or patch.component in measured_rear_components)):
             details = _streamlines(patch, flow, 3 * n, rear_rng)
             if details:
                 # Refine the drape without letting extra traces reallocate its
@@ -1060,7 +1062,10 @@ def _cascade_guides(analysis, seed):
             vertices, parents, _ = rooted[i]
             p = vertices[j]
             path = p + np.linspace(0., 1., 9)[:, None]*(contact-p)
-            support_limit = .036 if analysis.flow_mode == "CONNECTED" else .052 if rear and p[0] < -.34 else .028
+            rear_source = (rear and len(v) >= 8 and patch.area >= .012 and
+                           np.ptp(v[:, 1]) > .035 and np.ptp(v[:, 2]) > .12)
+            support_limit = (.052 if rear_source else .036) if analysis.flow_mode == "CONNECTED" else (
+                .052 if rear and p[0] < -.34 else .028)
             if (_clearance_samples(analysis.hair_tree, path).max() > support_limit
                     or analysis.bed.gap(path).min() < .002):
                 continue
@@ -1948,9 +1953,13 @@ def _project_volume(inner, outer, normal, depth, flow, analysis, loft, ribbon):
 
 
 def _keep_outside(points, analysis, margin):
-    analysis.bed.keep_outside(points, margin)
+    flat = points.reshape(-1, 3)
+    target = points if np.shares_memory(flat, points) else np.ascontiguousarray(points)
+    analysis.bed.keep_outside(target, margin)
     if analysis.head is not None:
-        analysis.head.keep_outside(points, margin + .0012)
+        analysis.head.keep_outside(target, margin + .0012)
+    if target is not points:
+        points[...] = target
 
 
 def _aperture_clear(body, analysis):
@@ -4335,7 +4344,7 @@ _SECTION_COLUMNS = np.linspace(-1., 1., 9)
 _SECTION_REACH = (.006, .013, .022, .033, .047, .065, .086, .112, .142)
 
 
-def _connected_section(path, tree, analysis):
+def _connected_section(path, tree, analysis, telemetry=None):
     """Measure a local strip normal to a validated route, not to the head axes.
 
     Follow successive hits on the same layer out to each edge; a ray past
@@ -4348,6 +4357,41 @@ def _connected_section(path, tree, analysis):
     center = path.copy()
     normal = transported.copy()
     found = np.array([hit[0] is not None for hit in hits])
+    initial_found = found.copy()
+    fallback = np.zeros(len(path), dtype=bool)
+    polar, azimuth, radius = spherical(path)
+    if analysis.cranial_canopy is not None:
+        shell, confidence = analysis.cranial_canopy.surface.sample(polar, azimuth)
+        hem, _ = analysis.cranial_canopy.limits(azimuth)
+        support_gate = ((confidence > .30) & (polar < hem - .012) &
+                        (radius > shell - .085) & (radius < shell + .065))
+    else:
+        support_gate = np.ones(len(path), dtype=bool)
+    # A nearest hit can be rejected when its triangle normal runs nearly along
+    # the route. Re-probe the same local layer along the transported frame,
+    # but only where the measured shell says that layer exists.
+    for k in np.flatnonzero(~found & support_gate):
+        p0, d0 = path[k], transported[k]
+        candidates = []
+        for sign in (-1., 1.):
+            hit, n, _, gap = tree.ray_cast(p0 + sign*.032*d0, -sign*d0, .080)
+            if hit is not None and gap is not None and np.dot(n, sign*d0) > .08:
+                candidates.append((gap, np.asarray(hit), np.asarray(n)))
+        if candidates:
+            gap, hit, n = min(candidates, key=lambda item: item[0])
+            center[k] += np.clip(1. - np.linalg.norm(hit - p0) / .080, 0., 1.) * (hit - center[k])
+            normal[k] = unit(n - np.dot(n, along[k]) * along[k])
+            hits[k] = (hit, n, -1, gap)
+            found[k] = True
+            fallback[k] = True
+            continue
+        hit, n, _, gap = tree.find_nearest(p0, .080)
+        if hit is not None and gap is not None and gap <= .080:
+            center[k] += np.clip(1. - gap / .080, 0., 1.) * (np.asarray(hit) - center[k])
+            normal[k] = transported[k]
+            hits[k] = (hit, n, -1, gap)
+            found[k] = True
+            fallback[k] = True
     for k in np.flatnonzero(found):
         hit, outward, _, gap = hits[k]
         n = np.asarray(outward) - np.dot(outward, along[k]) * along[k]
@@ -4359,7 +4403,6 @@ def _connected_section(path, tree, analysis):
     # In the proximal crown the radial field disambiguates opposite sides of
     # thin overlapping shells. Distal curls retain their true facet normals.
     radial = unit(path - (path*along).sum(axis=1)[:, None]*along)
-    polar, azimuth, radius = spherical(path)
     if analysis.cranial_canopy is not None:
         _, confidence = analysis.cranial_canopy.surface.sample(polar, azimuth)
         upper = .76*quintic((.97 - polar)/.49)*quintic((.63 - radius)/.19)*confidence
@@ -4380,6 +4423,7 @@ def _connected_section(path, tree, analysis):
     depths = np.zeros_like(columns)
     face = (path[:, 0] > .18) & (path[:, 0] > abs(path[:, 1])) & (path[:, 2] > -.16)
     has_canopy = analysis.cranial_canopy is not None
+    row_width = np.zeros(len(path), dtype=bool)
     for k in np.flatnonzero(found):
         p, d, a = center[k], normal[k], side[k]
         widths = []
@@ -4396,6 +4440,7 @@ def _connected_section(path, tree, analysis):
                     break
                 width, prev = step, np.asarray(q)
             widths.append(width)
+        row_width[k] = max(widths, default=0.) > 0.
         for j, u in enumerate(_SECTION_COLUMNS):
             q = p + u * widths[int(u > 0.)] * a
             hit, n, _, _ = tree.ray_cast(q + .034*d, -d, .071)
@@ -4406,6 +4451,20 @@ def _connected_section(path, tree, analysis):
             thickness = (gap + .0012 if gap is not None and np.dot(back, d) < -.14 else .012)
             columns[k, j] = q
             depths[k, j] = min(thickness, .054 if is_face else .108) * d
+    # Smoothing across a short scan hole must not leave a zero-width strip in
+    # an otherwise measured lock. Copy only from a nearby same-layer row that
+    # passed the support gate; long unsupported runs remain invalid telemetry.
+    measured_rows = np.flatnonzero(row_width)
+    if len(measured_rows):
+        for k in np.flatnonzero(~row_width & support_gate):
+            local = measured_rows[abs(measured_rows - k) <= 3]
+            if len(local):
+                j = local[np.argmin(abs(local - k))]
+                delta = path[k] - path[j]
+                columns[k] = columns[j] + delta
+                depths[k] = depths[j]
+                row_width[k] = True
+                fallback[k] = True
     # Keep the measured width and broad curvature; do not copy the normal
     # height of each small clay ridge into every strand in the section.
     offset = columns - path[:, None, :]
@@ -4445,6 +4504,11 @@ def _connected_section(path, tree, analysis):
     area = .79 * width * np.linalg.norm(depths, axis=2).mean(axis=1)
     offsets = columns - path[:, None, :]
     offsets[0] = depths[0] = 0.
+    if telemetry is not None:
+        telemetry["rows"] = telemetry.get("rows", 0) + len(path)
+        telemetry["initial_hits"] = telemetry.get("initial_hits", 0) + int(initial_found.sum())
+        telemetry["fallback_rows"] = telemetry.get("fallback_rows", 0) + int(fallback.sum())
+        telemetry["invalid_rows"] = telemetry.get("invalid_rows", 0) + int((~row_width).sum())
     return offsets, depths, side, area
 
 
@@ -4486,6 +4550,26 @@ def _connected_plait_section(path, profile, analysis, bundle=0):
         (1. - entry)*np.maximum(area, .0016*funnel) + entry*np.pi*width*height*.78)
 
 
+def _spatial_bins(points, cell_size):
+    """Build a bounded uniform grid for local neighbor scans."""
+    cells = np.floor(np.asarray(points) / cell_size).astype(np.int64)
+    bins = {}
+    for i, cell in enumerate(cells):
+        key = (int(cell[0]), int(cell[1]), int(cell[2]))
+        bins.setdefault(key, []).append(i)
+    return cells, bins
+
+
+def _spatial_candidates(cells, bins, index, radius_cells=1):
+    cell = cells[index]
+    result = []
+    for dx in range(-radius_cells, radius_cells + 1):
+        for dy in range(-radius_cells, radius_cells + 1):
+            for dz in range(-radius_cells, radius_cells + 1):
+                result.extend(bins.get((int(cell[0] + dx), int(cell[1] + dy), int(cell[2] + dz)), ()))
+    return result
+
+
 def _confluent_parent_trunks(bank, weights, component, plait_bundles, tie_components, analysis):
     """Align compatible upper-and-mid lock shafts into shared parent trunks before branching to tips."""
     m, n, _ = bank.shape
@@ -4506,10 +4590,7 @@ def _confluent_parent_trunks(bank, weights, component, plait_bundles, tie_compon
     part = analysis.parting_profile
     linear = part.detected_mode != "WHORL"
     sides = np.where(part.signed_distance(bank[:, max(2, k0 - 1)]) >= 0., 1, -1) if linear else np.zeros(m, np.int32)
-    tree = KDTree(m)
-    for i in range(m):
-        tree.insert(centroids[i], i)
-    tree.balance()
+    cells, bins = _spatial_bins(centroids, .16)
     assigned = np.zeros(m, dtype=bool)
     order = np.argsort(-np.asarray(weights, dtype=np.float64), kind="stable")
     out = bank.copy()
@@ -4525,8 +4606,11 @@ def _confluent_parent_trunks(bank, weights, component, plait_bundles, tie_compon
         rad_lim = .068 if is_fg else .108
         max_lim = .105 if is_fg else .160
         members = [int(i)]
-        for _, j, dist in tree.find_range(centroids[i], rad_lim * 1.45):
+        for j in _spatial_candidates(cells, bins, int(i), 1):
             if j == i or not eligible[j] or assigned[j]:
+                continue
+            dist = float(np.linalg.norm(centroids[j] - centroids[i]))
+            if dist > rad_lim * 1.45:
                 continue
             if (tier[j] != _BODY) != is_fg:
                 continue
@@ -4564,21 +4648,27 @@ def _confluent_parent_trunks(bank, weights, component, plait_bundles, tie_compon
     return out
 
 
-def _connected_volume_weights(bank, section_area, weights, bundle, analysis):
+def _connected_volume_weights(bank, section_area, weights, bundle, analysis, component=None):
     """Pay for cross-sectional volume, discounted where routes overlap, with balanced rear fullness."""
     k = (bank.shape[1] * np.array((.25, .42, .58, .75))).astype(np.intp)
     xyz = bank[:, k].reshape(-1, 3)
     tangents = unit(np.gradient(bank, axis=1)[:, k]).reshape(-1, 3)
     owners = np.repeat(np.arange(len(bank)), len(k))
-    tree = KDTree(len(xyz))
-    for i, p in enumerate(xyz):
-        tree.insert(p, i)
-    tree.balance()
+    cells, bins = _spatial_bins(xyz, .075)
     overlap = np.ones(len(xyz))
     for i, p in enumerate(xyz):
-        for _, j, distance in tree.find_range(p, .075):
-            if (owners[j] != owners[i] and bundle[owners[i]] == bundle[owners[j]] and
-                    np.dot(tangents[i], tangents[j]) > .59):
+        owner_i = owners[i]
+        for j in _spatial_candidates(cells, bins, i, 1):
+            if j == i or owners[j] == owner_i:
+                continue
+            distance = float(np.linalg.norm(xyz[j] - p))
+            if distance > .075:
+                continue
+            bi, bj = int(bundle[owner_i]), int(bundle[owners[j]])
+            same_braid = bi >= 0 and bi == bj
+            same_regular = (bi < 0 and bj < 0 and component is not None and
+                            int(component[owner_i]) == int(component[owners[j]]))
+            if (same_braid or same_regular) and np.dot(tangents[i], tangents[j]) > .59:
                 overlap[i] += (1. - distance/.075)**2
     length = np.linalg.norm(np.diff(bank, axis=1), axis=-1).sum(axis=1)
     volume = length * np.mean(section_area[:, k] / overlap.reshape(-1, len(k)), axis=1)
@@ -4589,7 +4679,7 @@ def _connected_volume_weights(bank, section_area, weights, bundle, analysis):
     anterior = quintic((x - .55)/.44) * quintic((1.0 - abs(y))/.68) * quintic((z + .53)/.64)
     frontage = weight * anterior.mean(axis=1)
     f_sum = float(frontage.sum())
-    blend = min(.14, max(.065 if f_sum > .005 else 0., 1.45 * f_sum))
+    blend = min(.20, max(.09 if f_sum > .005 else 0., 1.80 * f_sum))
     return (1. - blend)*(.50*weight + .50*volume) + blend*frontage/max(f_sum, 1e-10)
 
 
@@ -4930,11 +5020,12 @@ def _synthesize_connected(analysis, config):
     component = np.asarray(comp, dtype=np.int32)
     bank = _confluent_parent_trunks(bank, weights, component, plait_bundles, tail_components, analysis)
     trees = {g.component: g.local_tree for g in locks}
-    sections = [_connected_section(path, trees.get(c, analysis.hair_tree), analysis)
+    section_telemetry = {}
+    sections = [_connected_section(path, trees.get(c, analysis.hair_tree), analysis, section_telemetry)
                 for path, c in zip(bank[:braid_start], component[:braid_start])]
     sections.extend(_connected_plait_section(route[0], profile, analysis, b) for route, b, profile in braided)
     offsets, depths, across, area = map(np.stack, zip(*sections))
-    weights = _connected_volume_weights(bank, area, weights, plait_bundles, analysis)
+    weights = _connected_volume_weights(bank, area, weights, plait_bundles, analysis, component)
     if not caps:
         cap_skin = None
     turn_rate = _connected_exit_field(bank[:braid_start], analysis) if caps else None
@@ -4961,15 +5052,35 @@ def _synthesize_connected(analysis, config):
     progress = np.linspace(0., 1., n)[None, :]
     launch = quintic(progress/.29)
     margin = config.head_clearance_mm * .001
-    positions, radii, roots, layers, depth, ids, dye, clumps, room, feathers, spread = ([] for _ in range(11))
+    # Keep one final allocation for the requested strand budget. Per-batch
+    # temporaries stay bounded by _BATCH instead of multiplying a 96k x 56
+    # point peak through repeated list concatenation.
+    positions = np.empty((count, n, 3), dtype=np.float32)
+    radii = np.empty((count, n), dtype=np.float32)
+    roots = np.empty((count, 2), dtype=np.float32)
+    layers = np.empty(count, dtype=np.int32)
+    depth = np.empty(count, dtype=np.float32)
+    ids = np.empty(count, dtype=np.intp)
+    dye = np.empty((count, n), dtype=np.float32)
+    clumps = np.empty((count, n, 3), dtype=np.float32)
+    room = np.empty((count, n), dtype=np.float32)
+    feathers = np.empty(count, dtype=bool)
+    spread = np.empty((count, n, 3), dtype=np.float32)
+    finish = np.empty((count, n), dtype=np.float32)
+    cursor = 0
     for i, budget in enumerate(budgets):
         quotas = _allocate(budget - reserve[i], weights)
         a = np.repeat(np.arange(len(accepted)), quotas)
         extra = reserve[i] - len(allocated[i])
         lanes = rng.random((extra, 8)) if extra else None
         if extra:
-            cp, cuv, ca, good, cz, cf, cclump = _connected_canopy(
-                analysis, config, lanes, i, cap_skin, turn_rate, tie_anchors)
+            canopy_parts = []
+            for canopy_start in range(0, extra, _BATCH):
+                canopy_parts.append(_connected_canopy(
+                    analysis, config, lanes[canopy_start:canopy_start + _BATCH],
+                    i, cap_skin, turn_rate, tie_anchors))
+            cp, cuv, ca, good, cz, cf, cclump = tuple(
+                np.concatenate(parts, axis=0) for parts in zip(*canopy_parts))
             valid = np.flatnonzero(good)
             if len(valid):
                 fallback = valid[rng.integers(0, len(valid), size=extra)]
@@ -5045,9 +5156,9 @@ def _synthesize_connected(analysis, config):
             p[:, 0] = root
             feather = rand[:, 4] < config.tip_feather_fraction
             soft_edge = abs(edge_dist)**2 * regular_lock
-            fg_pull = np.where(feather, .006, .018 if i >= 1 else .036)
-            base_pull = np.where(fg_lock, fg_pull, np.where(feather, .011, .084))
-            edge_pull = np.where(fg_lock, .028, .071)
+            fg_pull = np.where(feather, .004, .008 if i >= 1 else .012)
+            base_pull = np.where(fg_lock, fg_pull, np.where(feather, .006, .025))
+            edge_pull = np.where(fg_lock, .010, .035)
             pull = (base_pull + edge_pull*soft_edge)*rand[:, 2]**.72
             t = (progress - pull[:, None]*quintic((progress-.55)/.45)) * (n-1)
             j = np.minimum(t.astype(np.intp), n-2)
@@ -5067,24 +5178,34 @@ def _synthesize_connected(analysis, config):
             length = np.linalg.norm(np.diff(p, axis=1), axis=-1)
             arc = np.column_stack((np.zeros(m), np.cumsum(length, axis=1)))
             arc /= np.maximum(arc[:, -1:], 1e-12)
-            r0 = config.root_radius_mm * fiber * (.80 + .30*rand[:, 2, None])
-            r1 = config.tip_radius_mm * (.76 + .35*rand[:, 3, None])
+            r0 = config.root_radius_mm * fiber * (1.24 + .32*rand[:, 2, None])
+            r1 = config.tip_radius_mm * fiber * (1.04 + .32*rand[:, 3, None])
             taper = np.maximum(1. - arc**2.1, 0.)**1.24
-            radius = (r1 + (r0-r1)*taper) * _cascade_radius_scale(scale, config.auto_scale_radius)
-            tip_thin = np.where(fg_lock, .28, .58)[:, None]
-            edge_thin = np.where(fg_lock, .14, .32)[:, None]
+            radius = (r1 + (r0-r1)*taper) * _cascade_radius_scale(
+                scale, config.auto_scale_radius, p[..., 2])
+            tip_thin = (np.full(m, .18) if i == len(_LAYERS) - 1 else
+                        np.where(fg_lock, .035, .065))[:, None]
+            edge_thin = (np.full(m, .10) if i == len(_LAYERS) - 1 else
+                         np.where(fg_lock, .018, .035))[:, None]
             radius *= 1. - tip_thin*quintic((arc - .73)/.27)
             radius *= 1. - edge_thin*soft_edge[:, None]*quintic((arc - .18)/.51)
             clear = np.clip(_solid_gap(analysis, p) - margin, 0., .016)
             amplitude = np.minimum(clear*.50, .0062) * quintic(arc/.19) * (1. - .86*arc**4)
-            positions.append(p.astype(np.float32))
-            radii.append(radius.astype(np.float32))
-            roots.append(uv_sample.astype(np.float32))
-            layers.append(np.full(m, i, dtype=np.int32))
-            depth.append(z.astype(np.float32))
-            feathers.append(feather)
-            ids.append(use)
-            dye.append(arc.astype(np.float32))
+            finish_profile = np.linalg.norm(offsets[use, :, -1] - offsets[use, :, 0], axis=-1)
+            finish_profile += 1.5 * np.linalg.norm(depths[use, :, len(_SECTION_COLUMNS)//2], axis=-1)
+            measured_finish = np.clip(finish_profile / .060, 0., 1.)
+            measured_finish = np.clip(.02 + .12 * measured_finish, .02, .16)
+            if i == len(_LAYERS) - 1:
+                measured_finish *= .55
+            measured_finish *= np.where(fg_lock[:, None], .72, 1.)
+            positions[cursor:cursor + m] = p.astype(np.float32)
+            radii[cursor:cursor + m] = radius.astype(np.float32)
+            roots[cursor:cursor + m] = uv_sample.astype(np.float32)
+            layers[cursor:cursor + m] = i
+            depth[cursor:cursor + m] = z.astype(np.float32)
+            feathers[cursor:cursor + m] = feather
+            ids[cursor:cursor + m] = use
+            dye[cursor:cursor + m] = arc.astype(np.float32)
             # Plush cohesive bangs (gentle late tip gather), silky wave ripples, and crisp braid sub-strands.
             gather = -edge_dist[:, None] * (.16 * (1. - .45*feather[:, None])) * quintic((arc - .52)/.48)
             braid_rib = .34 * np.sin(14.*sector[:, None]) * np.sin(np.pi*arc)
@@ -5093,14 +5214,26 @@ def _synthesize_connected(analysis, config):
             if canopy_clump is not None:
                 cmask, cwave = canopy_clump
                 clump_wave[cmask] = cwave
-            clumps.append((side * (amplitude*clump_wave)[..., None]).astype(np.float32))
-            room.append(amplitude.astype(np.float32))
-            spread_gain = np.where(fg_lock, .62, np.where(regular_lock, 1., .68))[:, None, None]
-            spread.append((side * amplitude[..., None] * spread_gain).astype(np.float32))
-    p, radius, uv, layer, depth, ids, ombre, clump, allowance, lateral = map(
-        np.concatenate, (positions, radii, roots, layers, depth, ids, dye, clumps, room, spread))
+            clumps[cursor:cursor + m] = (side * (amplitude*clump_wave)[..., None]).astype(np.float32)
+            room[cursor:cursor + m] = amplitude.astype(np.float32)
+            spread_gain = np.where(fg_lock, .76, np.where(regular_lock, 1., .68))[:, None, None]
+            spread[cursor:cursor + m] = (side * amplitude[..., None] * spread_gain).astype(np.float32)
+            finish[cursor:cursor + m] = measured_finish.astype(np.float32)
+            cursor += m
+    if cursor != count:
+        raise RuntimeError(f"Connected strand allocation mismatch: wrote {cursor}, expected {count}")
+    p, radius, uv, layer, ombre, clump, allowance, lateral = positions, radii, roots, layers, dye, clumps, room, spread
     visits = _scalp_coverage(analysis, p)
     measured = areas > 0.
+    component_area = {}
+    for patch in analysis.patches:
+        component_area[patch.component] = component_area.get(patch.component, 0.) + patch.area
+    resolved_components = {int(c) for c in comp}
+    unresolved_components = (set(skipped) |
+                            (set(component_area) - resolved_components))
+    unresolved_area = float(sum(component_area.get(c, 0.) for c in unresolved_components))
+    total_source_area = float(sum(component_area.values()))
+    unresolved_fraction = unresolved_area / max(total_source_area, 1e-12)
     stats = dict(source_ribbons=len(accepted), raw_flow_paths=len(paths), flow_clusters=len(locks),
                  spatial_ribbons=len(accepted), bridge_points=0, cranial_parents=int(reserve.sum()), contact_routes=len(grafts),
                  braid_flow_paths=len(braided), tie_anchors=len(tie_anchors),
@@ -5110,15 +5243,22 @@ def _synthesize_connected(analysis, config):
                                                                   axis=-1))),
                  layer_counts=dict(zip((r[0] for r in _LAYERS), budgets.tolist())), face_trimmed_strands=0,
                  unrouted_detached_components=sorted(skipped), excluded_facial_slivers=sorted(excluded),
-                 undersized_components=sorted(undersized), unresolved_components=sorted({g.component for g in paths} - set(comp)),
+                  undersized_components=sorted(undersized), unresolved_components=sorted(unresolved_components),
+                  unresolved_component_area=unresolved_area,
+                  unresolved_component_area_fraction=unresolved_fraction,
+                  section_initial_hit_rows=int(section_telemetry.get("initial_hits", 0)),
+                  section_fallback_rows=int(section_telemetry.get("fallback_rows", 0)),
+                  section_invalid_rows=int(section_telemetry.get("invalid_rows", 0)),
+                  section_fallback_rate=float(section_telemetry.get("fallback_rows", 0) /
+                                              max(section_telemetry.get("rows", 0), 1)),
                  supported_scalp_cells=int(measured.sum()),
                  uncovered_scalp_area_fraction=float(areas[measured & (visits <= .0005)].sum() / max(areas.sum(), 1e-12)))
     tiers = tier[ids]
-    gain = _tier_finish(p, tiers, analysis.crown_relief, allowance, clump, lateral, None)
-    return StrandData(p*scale, uv, radius, clump*scale, allowance*scale, layer, depth, np.concatenate(feathers),
+    gain = _tier_finish(p, tiers, analysis.crown_relief, allowance, clump, lateral, None, connected=True)
+    return StrandData(p*scale, uv, radius, clump*scale, allowance*scale, layer, depth, feathers,
                       rng.random(count, dtype=np.float32), rng.random(count, dtype=np.float32), component[ids], ombre,
-                      stats, ribbon_spread=lateral*scale, ribbon_finish=np.ones_like(allowance),
-                      flyaway_gain=.44*gain, foreground_tier=tiers,
+                      stats, ribbon_spread=lateral*scale, ribbon_finish=finish,
+                      flyaway_gain=gain, foreground_tier=tiers,
                       braid_bundle=plait_bundles[ids] if braided else None)
 
 
