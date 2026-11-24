@@ -1,0 +1,28 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Build artifacts & release zips
+dist/
+*.zip
+
+# Local Tripo/API/session state & logs
+.tripo/
+*.log
+*.npz
+*.blend
+*.blend1
+*.abc
+*.xpbd_pins.json
+
+# Temporary scratch probe scripts
+tests/_probe_*.py
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
