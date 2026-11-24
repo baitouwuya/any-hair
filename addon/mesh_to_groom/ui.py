@@ -73,21 +73,27 @@ class VIEW3D_PT_mesh_to_groom_volume(bpy.types.Panel):
         layout = self.layout
         s = context.scene.mesh_to_groom
 
+        layout.prop(s, "auto_budget", toggle=True)
         row = layout.row(align=True)
+        row.enabled = not s.auto_budget
         row.label(text="密度预设:")
         for code, title in (("LIGHT", "轻量 20k"), ("STANDARD", "标准 42k"), ("HERO", "影视 62k")):
             op = row.operator("mesh_to_groom.apply_preset", text=title)
             op.preset = code
 
         col = layout.column(align=True)
-        col.prop(s, "strand_count")
-        col.prop(s, "points_per_strand")
+        sub = col.column(align=True)
+        sub.enabled = not s.auto_budget
+        sub.prop(s, "strand_count", text="发丝总数 (自动)" if s.auto_budget else "发丝总数")
+        sub.prop(s, "points_per_strand", text="每根控制点数 (自动)" if s.auto_budget else "每根控制点数")
         col.prop(s, "seed")
 
         layout.separator()
         col = layout.column(align=True)
         col.prop(s, "volume_loft")
-        col.prop(s, "cranial_share")
+        csub = col.column(align=True)
+        csub.enabled = not s.auto_budget
+        csub.prop(s, "cranial_share", text="长发颅区铺发比例 (自动)" if s.auto_budget else "长发颅区铺发比例")
         col.prop(s, "bun_style")
         col.prop(s, "tip_feather_fraction")
         col.prop(s, "halo_layer_fraction")
@@ -203,9 +209,9 @@ class VIEW3D_PT_mesh_to_groom_guides(bpy.types.Panel):
         guide = find_groom_guides(resolve_active_groom(context))
         layout.prop(settings, "generate_guides")
         col = layout.column(align=True)
-        col.enabled = settings.generate_guides
-        col.prop(settings, "guide_count")
-        col.prop(settings, "guide_points")
+        col.enabled = settings.generate_guides and not settings.auto_budget
+        col.prop(settings, "guide_count", text="导向曲线数量 (自动)" if settings.auto_budget else "导向曲线数量")
+        col.prop(settings, "guide_points", text="每根导向控制点数 (自动)" if settings.auto_budget else "每根导向控制点数")
 
         row = layout.row()
         row.enabled = guide is not None

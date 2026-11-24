@@ -103,6 +103,7 @@ class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context):
         s = context.scene.mesh_to_groom
+        s.auto_budget = False
         if self.preset == "LIGHT":
             s.strand_count = 20000
             s.points_per_strand = 24
@@ -179,7 +180,8 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
         parting = result.stats.get("parting_detected_mode")
         parting_note = f" | Part {parting}" if parting else ""
         guide_count = result.stats.get("guide_count", 0)
-        guide_note = f" | 导向曲线 {guide_count} × {config.points_per_guide}" if guide_count else ""
+        guide_pts = result.stats.get("effective_guide_points", config.points_per_guide)
+        guide_note = f" | 导向曲线 {guide_count} × {guide_pts}" if guide_count else ""
         summary = (
             f"{result.curve_count:,} 根 × {result.points_per_curve} 点 | "
             f"发束带 {result.source_ribbons}{canopy_note}{bun_note}{parting_note} | 剔除内壁 {result.cavity_folds_excluded}{acc_note} | "

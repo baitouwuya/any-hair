@@ -57,6 +57,7 @@ def main() -> None:
     parser.add_argument("--size", type=int, default=768)
     parser.add_argument("--samples", type=int, default=36)
     parser.add_argument("--strands", type=int, default=48000)
+    parser.add_argument("--auto-budget", action="store_true")
     parser.add_argument("--views", nargs="+", choices=(*VIEWS, "Roof"), default=(*VIEWS, "Roof"))
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :])
     args.output.mkdir(parents=True, exist_ok=True)
@@ -74,6 +75,7 @@ def main() -> None:
     cfg_kwargs = dict(
         strand_count=args.strands,
         points_per_strand=32,
+        auto_budget=args.auto_budget,
         gn_children=3,
         shader_mode=args.shader,
     )

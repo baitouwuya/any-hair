@@ -7,7 +7,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 from .source_analysis import UV_NAME, analyze_source, polar_limit, quintic, sample_source_colors, spherical
-from .strand_synthesis import _guide_regions, synthesize_strands
+from .strand_synthesis import _guide_regions, resolve_auto_budget, synthesize_strands
 from .types import GroomConfig, GroomResult
 
 
@@ -743,14 +743,15 @@ def run_groom_pipeline(
     if progress_cb is not None:
         progress_cb(0.)
     analysis = analyze_source(context, source_obj, head_obj, config)
+    effective = resolve_auto_budget(analysis, config)
     if progress_cb is not None:
         progress_cb(26.)
-    strands = synthesize_strands(analysis, config)
+    strands = synthesize_strands(analysis, effective)
     stats = {**analysis.stats, **strands.stats}
     source_colors, sampled_slots = sample_source_colors(context, source_obj, analysis.frame, strands.positions,
-                                                        config.root_color, provenance=analysis.face_provenance)
+                                                        effective.root_color, provenance=analysis.face_provenance)
     stats["source_color_sampled_slots"] = list(sampled_slots)
-    reference_color = np.median(source_colors[::max(1, config.strand_count // 2048), :, :3], axis=(0, 1)).tolist()
+    reference_color = np.median(source_colors[::max(1, effective.strand_count // 2048), :, :3], axis=(0, 1)).tolist()
     if progress_cb is not None:
         progress_cb(80.)
 
@@ -798,7 +799,7 @@ def run_groom_pipeline(
         hair = bpy.data.hair_curves.new("Mesh to Groom | Native Fibers")
         created.append((bpy.data.hair_curves, hair))
         hair[_OWNED] = True
-        _write_curves(hair, strands, config, source_colors)
+        _write_curves(hair, strands, effective, source_colors)
         groups, group_names = _guide_regions(strands, analysis)
         n_guides = 0 if strands.guides is None else len(strands.guides.positions)
         _write_groom_tags(hair, False, groups, np.arange(n_guides, n_guides + len(groups), dtype=np.int32),
@@ -896,7 +897,7 @@ def run_groom_pipeline(
         progress_cb(100.)
     return GroomResult(
         groom_object_name=groom.name, scalp_object_name=scalp.name, collection_name=collection.name,
-        detected_front_axis=frame.front_axis, curve_count=config.strand_count, points_per_curve=config.points_per_strand,
+        detected_front_axis=frame.front_axis, curve_count=effective.strand_count, points_per_curve=effective.points_per_strand,
         source_ribbons=stats["source_ribbons"], cavity_folds_excluded=analysis.cavity_folds_excluded,
         accessory_components_separated=len(analysis.accessories), accessory_object_name=accessory.name if accessory else "",
         face_trimmed_strands=stats["face_trimmed_strands"], stats=stats,

@@ -80,6 +80,11 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
         default=True,
     )
 
+    auto_budget: BoolProperty(
+        name="按发型自动适配数量",
+        description="根据源发模表面积、长度、卷曲度与发辫复杂度自动适配发丝数、控制点数、导向曲线数和颅区比例",
+        default=True,
+    )
     strand_count: IntProperty(
         name="发丝总数",
         description="生成的原生可雕刻毛发曲线总根数",
@@ -374,6 +379,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
             hide_source_mesh=self.hide_source_mesh,
             exclude_cavity_lining=self.exclude_cavity_lining,
             separate_accessories=self.separate_accessories,
+            auto_budget=bool(self.auto_budget),
             strand_count=int(self.strand_count),
             points_per_strand=int(self.points_per_strand),
             generate_guides=self.generate_guides,

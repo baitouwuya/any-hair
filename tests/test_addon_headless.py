@@ -39,8 +39,8 @@ def _enable_installed_extension() -> None:
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "2.0.0", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (2, 0, 0), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "2.2.0", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (2, 2, 0), manifest
     print(f"TEST ADDON {manifest.parent}", flush=True)
     assert hasattr(bpy.context.scene, "mesh_to_groom"), "Extension PropertyGroup did not register on Scene"
 
@@ -133,6 +133,7 @@ def test_case_b_human_scale_neg_y_with_head() -> None:
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
 
     s = bpy.context.scene.mesh_to_groom
+    s.auto_budget = False
     s.source_mesh = hair_src
     s.head_mesh = head
     s.front_axis = "AUTO"
@@ -168,6 +169,7 @@ def test_case_c_blue_long_curly_with_accessories() -> None:
 
     assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(BLUE_GLB)) == {"FINISHED"}
     s = bpy.context.scene.mesh_to_groom
+    s.auto_budget = False
     assert s.shader_mode == "SAPPHIRE_BLUE", f"Expected auto SAPPHIRE_BLUE on blue hair, got {s.shader_mode}"
     s.strand_count = 42000
     s.points_per_strand = 32
@@ -320,6 +322,7 @@ def test_cascade_roof_and_finish() -> None:
     _enable_installed_extension()
     assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(FLAGSHIP / "Blue_Hair_No_Headband_P2.glb")) == {"FINISHED"}
     s = bpy.context.scene.mesh_to_groom
+    s.auto_budget = False
     s.strand_count, s.points_per_strand, s.gn_children = 62000, 32, 3
     s.front_axis, s.shader_mode = "AUTO", "SAPPHIRE_BLUE"
     config = s.to_config()
@@ -425,6 +428,7 @@ def test_gathered_twintails() -> None:
     _enable_installed_extension()
     assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(TWIN_GLB)) == {"FINISHED"}
     s = bpy.context.scene.mesh_to_groom
+    s.auto_budget = False
     s.strand_count, s.points_per_strand, s.gn_children = 62000, 32, 3
     s.front_axis, s.shader_mode = "AUTO", "GOLDEN_CHAMPAGNE"
     setup = importlib.import_module(f"{PACKAGE}.core.groom_setup")
@@ -773,6 +777,7 @@ def test_asymmetric_updo() -> None:
     assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(BUN_BRAID_GLB)) == {"FINISHED"}
     scene = bpy.context.scene
     s = scene.mesh_to_groom
+    s.auto_budget = False
     s.strand_count, s.points_per_strand, s.gn_children = 62000, 32, 3
     s.front_axis, s.shader_mode = "AUTO", "SOURCE_TEXTURE"
     assert s.bun_style == "TWISTED_CHIGNON"
@@ -1054,7 +1059,9 @@ def _test_v200_wiring(obj):
     ue = importlib.import_module(f"{PACKAGE}.core.ue_groom_export")
     context = bpy.context
     s = context.scene.mesh_to_groom
+    assert s.auto_budget is True
     assert (s.generate_guides, s.guide_count, s.guide_points, s.show_guides) == (True, 300, 32, False)
+    s.auto_budget = False
     s.source_mesh = obj
     s.strand_count, s.points_per_strand, s.gn_children = 2000, 24, 2
     s.guide_count, s.guide_points = 192, 40
@@ -1292,6 +1299,7 @@ def test_v200_fast(work, selected=()):
     cases.extend((("Bunny-Bob", BUNNY_GLB, "POS_X"), ("Blue Hair", BLUE_GLB, "NEG_Y"),
                   ("Blonde_Twintails_P2", TWIN_GLB, "POS_X"), ("Bun_Braid_P2", BUN_BRAID_GLB, "POS_X")))
     assert set(selected).issubset({name for name, _, _ in cases}), selected
+    auto_resolved = {}
     for name, path, axis in cases:
         if selected and name not in selected:
             continue
@@ -1404,6 +1412,16 @@ def test_v200_fast(work, selected=()):
             assert np.array_equal(first.guides.parent_index, second.guides.parent_index)
         if name == "ex06":
             _test_v200_wiring(obj)
+        if name in {"ex07", "Bunny-Bob"}:
+            manual = synth.resolve_auto_budget(analysis, replace(config, auto_budget=False, strand_count=2000, points_per_strand=32))
+            assert (manual.strand_count, manual.points_per_strand) == (2000, 32)
+            auto_resolved[name] = synth.resolve_auto_budget(analysis, replace(config, auto_budget=True))
+    if {"ex07", "Bunny-Bob"}.issubset(auto_resolved):
+        long_cfg, short_cfg = auto_resolved["ex07"], auto_resolved["Bunny-Bob"]
+        assert long_cfg.strand_count > short_cfg.strand_count, (long_cfg, short_cfg)
+        assert long_cfg.points_per_strand > short_cfg.points_per_strand, (long_cfg, short_cfg)
+        assert long_cfg.guide_count > short_cfg.guide_count, (long_cfg, short_cfg)
+        assert long_cfg.cranial_share < short_cfg.cranial_share, (long_cfg, short_cfg)
 
 
 def _legacy_suite(work=TEST_WORK):

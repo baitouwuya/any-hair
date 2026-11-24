@@ -42,6 +42,7 @@ class GroomConfig:
     separate_accessories: bool = True
 
     # Strand budget & geometry
+    auto_budget: bool = False
     strand_count: int = 62000
     points_per_strand: int = 32
     seed: int = 519201

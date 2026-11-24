@@ -284,6 +284,7 @@ def run_groom_for_item(
     samples: int,
     strands: int,
     force_groom: bool,
+    auto_budget: bool = False,
 ) -> dict[str, Any]:
     groom_dir = item_dir / "groom"
     required = [groom_dir / f"Preview_{v}.png" for v in ("Front", "ThreeQuarter", "Side", "Back")] + [
@@ -313,6 +314,8 @@ def run_groom_for_item(
         cmd += ["--colors-json", str(colors_json)]
     if installed:
         cmd.append("--installed")
+    if auto_budget:
+        cmd.append("--auto-budget")
 
     print(f"[{item_name}] Blender mesh_to_groom solve & render...", flush=True)
     t0 = time.perf_counter()
@@ -409,6 +412,7 @@ def main() -> None:
     ap.add_argument("--size", type=int, default=768)
     ap.add_argument("--samples", type=int, default=36)
     ap.add_argument("--strands", type=int, default=48000)
+    ap.add_argument("--auto-budget", action="store_true", help="Enable geometry-driven Auto Budget scaling")
     ap.add_argument("--skip-tripo", action="store_true")
     ap.add_argument("--skip-groom", action="store_true")
     ap.add_argument("--force-tripo", action="store_true")
@@ -462,7 +466,7 @@ def main() -> None:
                 continue
             try:
                 stats = run_groom_for_item(
-                    name, item_dir, args.installed, args.shader, args.size, args.samples, args.strands, args.force_groom
+                    name, item_dir, args.installed, args.shader, args.size, args.samples, args.strands, args.force_groom, args.auto_budget
                 )
                 report[name]["groom"] = stats
                 report[name]["status"] = "ok"
