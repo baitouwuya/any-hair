@@ -11,7 +11,7 @@ from bpy.props import (
     StringProperty,
 )
 
-from .core.types import GroomConfig, PARTING_MODE_ITEMS, PARTING_MODE_DEFAULT
+from .core.types import AUTO_BUDGET_DEFAULT, GroomConfig, PARTING_MODE_ITEMS, PARTING_MODE_DEFAULT
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
 
 
@@ -83,7 +83,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     auto_budget: BoolProperty(
         name="按发型自动适配数量",
         description="根据源发模表面积、长度、卷曲度与发辫复杂度自动适配发丝数、控制点数、导向曲线数和颅区比例",
-        default=True,
+        default=AUTO_BUDGET_DEFAULT,
     )
     strand_count: IntProperty(
         name="发丝总数",

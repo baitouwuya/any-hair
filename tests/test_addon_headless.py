@@ -39,8 +39,8 @@ def _enable_installed_extension() -> None:
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "2.2.0", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (2, 2, 0), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "2.4.0", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (2, 4, 0), manifest
     print(f"TEST ADDON {manifest.parent}", flush=True)
     assert hasattr(bpy.context.scene, "mesh_to_groom"), "Extension PropertyGroup did not register on Scene"
 
@@ -271,7 +271,8 @@ def test_bunny_part_and_seed() -> None:
     _enable_installed_extension()
     assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(BUNNY_GLB)) == {"FINISHED"}
     setup = importlib.import_module(f"{PACKAGE}.core.groom_setup")
-    config = setup.GroomConfig(strand_count=62000, points_per_strand=32, gn_children=3, shader_mode="SAPPHIRE_BLUE")
+    config = setup.GroomConfig(auto_budget=False, strand_count=62000, points_per_strand=32, gn_children=3,
+                               shader_mode="SAPPHIRE_BLUE")
     a = setup.analyze_source(bpy.context, bpy.context.scene.mesh_to_groom.source_mesh, None, config)
     assert not a.cascade and a.frame.front_axis == "POS_X" and a.cranial_canopy is None and a.updo is None
     s = setup.synthesize_strands(a, config)
@@ -1290,10 +1291,20 @@ def _test_connected_section_geometry(synth):
     assert np.min(area[4:-4]) > .003
 
 
+def test_auto_budget_contract() -> None:
+    types = importlib.import_module(f"{PACKAGE}.core.types")
+    synth = importlib.import_module(f"{PACKAGE}.core.strand_synthesis")
+    assert types.GroomConfig().auto_budget is True
+    manual = types.GroomConfig(auto_budget=False, strand_count=2000, points_per_strand=24)
+    resolved = synth.resolve_auto_budget(None, manual)
+    assert (resolved.auto_budget, resolved.strand_count, resolved.points_per_strand) == (False, 2000, 24)
+
+
 def test_v200_fast(work, selected=()):
     source = importlib.import_module(f"{PACKAGE}.core.source_analysis")
     synth = importlib.import_module(f"{PACKAGE}.core.strand_synthesis")
     types = importlib.import_module(f"{PACKAGE}.core.types")
+    test_auto_budget_contract()
     _test_connected_section_geometry(synth)
     cases = [(f"ex{i:02}", work / f"ex{i:02}" / "model.glb", "POS_X") for i in range(1, 13)]
     cases.extend((("Bunny-Bob", BUNNY_GLB, "POS_X"), ("Blue Hair", BLUE_GLB, "NEG_Y"),
@@ -1307,7 +1318,8 @@ def test_v200_fast(work, selected=()):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         assert bpy.ops.import_scene.gltf(filepath=str(path)) == {"FINISHED"}
         obj = max((o for o in bpy.context.scene.objects if o.type == "MESH"), key=lambda o: len(o.data.vertices))
-        config = types.GroomConfig(strand_count=2000, shader_mode="SOURCE_TEXTURE" if name == "ex06" else "OMBRE")
+        config = types.GroomConfig(auto_budget=False, strand_count=2000,
+                                   shader_mode="SOURCE_TEXTURE" if name == "ex06" else "OMBRE")
         analysis = source.analyze_source(bpy.context, obj, None, config)
         assert analysis.frame.front_axis == axis, (name, analysis.stats["front_scores"])
         scale = analysis.frame.scale_to_canon
@@ -1365,7 +1377,7 @@ def test_v200_fast(work, selected=()):
                     assert {8, 9}.issubset(set(d.guides.group_id))
                 if name == "ex06":
                     assert d.stats["source_ribbons"] < 650 and 2*d.stats["flow_clusters"] < d.stats["raw_flow_paths"], d.stats
-                if name in {"ex03", "ex07"}:
+                if name in {"ex03", "ex07", "ex11"}:
                     mid = .5 * (p[:, 1:] + p[:, :-1])
                     if name == "ex07":
                         near = (mid[..., 0] < -.075) & (abs(mid[..., 1]) < .25) & (mid[..., 2] < -.32)
@@ -1374,15 +1386,33 @@ def test_v200_fast(work, selected=()):
                         tips = p[p[:, -1, 2] < -.72, -1, 1]
                         side_counts = (int(np.sum(tips > .26)), int(np.sum(tips < -.26)))
                         assert min(side_counts) > 60, name
-                    else:
+                    elif name == "ex03":
                         near = (mid[..., 2] > .16) & (np.linalg.norm(mid, axis=2) > .41)
                         first = length[:, :6].sum(axis=1)
                         assert np.mean(first > .20) < .40 and reversals < .01
-                    largest_gap = float(np.max(synth._clearance_samples(analysis.hair_tree, mid[near]), initial=0.))
-                    assert largest_gap < .061, name
-                    print("V200", name, "support_max", round(largest_gap, 4),
-                          "six_span_over_.20" if name == "ex03" else "deep_side_strands",
-                          round(float(np.mean(first > .20)), 4) if name == "ex03" else side_counts, flush=True)
+                    if name in {"ex03", "ex07"}:
+                        largest_gap = float(np.max(synth._clearance_samples(analysis.hair_tree, mid[near]), initial=0.))
+                        assert largest_gap < .061, name
+                        print("V200", name, "support_max", round(largest_gap, 4),
+                              "six_span_over_.20" if name == "ex03" else "deep_side_strands",
+                              round(float(np.mean(first > .20)), 4) if name == "ex03" else side_counts, flush=True)
+                if name == "ex11":
+                    center_back = ((mid[..., 0] < -.05) & (mid[..., 1] >= -.20) &
+                                   (mid[..., 1] <= .10) & (mid[..., 2] < -.45))
+                    assert int(center_back.sum()) > 64, "ex11 center-back occupancy was dropped"
+                    large_cfg = replace(config, strand_count=96000, points_per_strand=56, generate_guides=False)
+                    large = synth.synthesize_strands(analysis, large_cfg)
+                    assert large.positions.shape == (96000, 56, 3)
+                    assert np.isfinite(large.positions).all() and np.isfinite(large.radius).all()
+                    print("V230 96k x 56 SMOKE", name, "fallback_rate",
+                          round(float(large.stats.get("section_fallback_rate", 0.)), 5), flush=True)
+                if name == "ex07":
+                    center_curtain = ((mid[..., 0] < -.075) & (abs(mid[..., 1]) < .25) &
+                                      (mid[..., 2] < -.32))
+                    curtain_gap = synth._clearance_samples(
+                        analysis.hair_tree, mid.reshape(-1, 3)).reshape(mid.shape[:-1])
+                    assert int((center_curtain & (curtain_gap > .052)).sum()) == 0, (
+                        "ex07 unsupported center-back curtain returned")
                 if analysis.flow_mode == "CONNECTED":
                     assert d.stats["supported_scalp_cells"] > 190 and d.stats["uncovered_scalp_area_fraction"] < .075, (name, d.stats)
                     if name == "ex07":
