@@ -2376,6 +2376,7 @@ class SourceAnalysis:
     face_provenance: SourceFaceProvenance | None = None
     guide_color_sampler: Callable | None = None
     side_plaits: tuple[PlaitProfile, ...] = ()
+    volumetric_patches: tuple[Patch, ...] = ()
 
     @property
     def cranial_canopy(self):
@@ -2418,6 +2419,11 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
         ray_end = float(np.linalg.norm(retained.reshape(-1, 3), axis=1).max() + .025)
     else:
         patches, accessories, rejected, canopy, full, ray_end = _source_patches(source_eval, frame, config)
+    volumetric_patches = ()
+    if flow_mode == "CONNECTED":
+        # Keep the connected solve mesh for route ownership, but retain the
+        # native face-group view for smooth volumetric lock envelopes.
+        volumetric_patches = tuple(_source_patches(source_eval, frame, config)[0])
     if dense_geometry is None:
         provenance = _face_provenance(source_eval.data, patches, accessories, anatomy)
     else:
@@ -2564,4 +2570,5 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
                            fused_crown_band=bool(material_stats.get("material_band_triangles")), gathered_crown=gathered,
                            updo=updo, flow_mode="UPDO" if updo is not None else flow_mode,
                            face_provenance=provenance, guide_color_sampler=guide_color_sampler,
-                           side_plaits=_side_plaits(patches) if flow_mode == "CONNECTED" and updo is None else ())
+                           side_plaits=_side_plaits(patches) if flow_mode == "CONNECTED" and updo is None else (),
+                           volumetric_patches=volumetric_patches)
