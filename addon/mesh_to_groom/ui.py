@@ -47,6 +47,7 @@ class VIEW3D_PT_mesh_to_groom_main(bpy.types.Panel):
         box.prop(s, "head_mesh", text="角色头模")
         box.prop(s, "front_axis")
         box.prop(s, "parting_mode")
+        box.prop(s, "smart_uv_mode")
         row = box.row(align=True)
         row.prop(s, "exclude_cavity_lining", toggle=True)
         row.prop(s, "separate_accessories", toggle=True)

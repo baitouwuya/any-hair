@@ -19,6 +19,14 @@ PARTING_MODE_ITEMS = (
 PARTING_MODE_VALUES = tuple(item[0] for item in PARTING_MODE_ITEMS)
 PARTING_MODE_DEFAULT = PARTING_MODE_VALUES[0]
 
+SMART_UV_MODE_ITEMS = (
+    ("AUTO", "Auto", "Use clean source UV islands when available; fall back to geometric semantic blocks for confetti UVs"),
+    ("ON", "On", "Prefer 3D region-adjacency coalescing when the source UV is usable"),
+    ("OFF", "Off", "Skip source UV coalescing and use the geometric multi-branch fallback"),
+)
+SMART_UV_MODE_VALUES = tuple(item[0] for item in SMART_UV_MODE_ITEMS)
+SMART_UV_MODE_DEFAULT = SMART_UV_MODE_VALUES[0]
+
 # Keep the style contract in the core so Blender properties, headless tests, and
 # strand synthesis cannot silently drift apart.
 BUN_STYLE_ITEMS = (
@@ -38,6 +46,7 @@ class GroomConfig:
     # Source & orientation
     front_axis: str = "AUTO"  # 'AUTO', 'POS_X', 'NEG_X', 'POS_Y', 'NEG_Y'
     parting_mode: str = PARTING_MODE_DEFAULT
+    smart_uv_mode: str = SMART_UV_MODE_DEFAULT
     hide_source_mesh: bool = True
     exclude_cavity_lining: bool = True
     separate_accessories: bool = True

@@ -21,7 +21,6 @@ UV_NAME = "UVMap"
 _FRONTS = {"POS_X": 0., "POS_Y": tau / 4, "NEG_X": tau / 2, "NEG_Y": -tau / 4}
 _FOLD_COSINE = cos(radians(32))
 _POWERS = [(i, j, k) for k in range(2) for i in range(5) for j in range(5 - i - k)]
-_FLOW_TRIANGLE_BUDGET = 80_000
 _SOURCE_POLYGON = "mesh_to_groom:source_polygon"
 
 
@@ -213,21 +212,72 @@ def _polygon_ids(bm):
     return np.array([f[layer] for f in bm.faces], dtype=np.int32)
 
 
-@contextmanager
-def _cascade_proxy(context, evaluated, triangles):
-    """Reduce the solve topology without changing the imported mesh or its materials."""
-    mesh = bpy.data.meshes.new_from_object(evaluated)
-    proxy = bpy.data.objects.new("Mesh to Groom | Analysis Proxy", mesh)
-    try:
-        proxy.matrix_world = evaluated.matrix_world.copy()
-        context.scene.collection.objects.link(proxy)
-        collapse = proxy.modifiers.new("Surface reduction", "DECIMATE")
-        collapse.ratio = _FLOW_TRIANGLE_BUDGET / triangles
-        collapse.use_collapse_triangulate = True
-        yield proxy.evaluated_get(context.evaluated_depsgraph_get())
-    finally:
-        bpy.data.objects.remove(proxy, do_unlink=True)
-        bpy.data.meshes.remove(mesh)
+def _uv_island_data(evaluated):
+    """Return polygon UV-island labels without making UV seams geometry seams."""
+    mesh = evaluated.data
+    layer = next((uv for uv in mesh.uv_layers if uv.active_render), mesh.uv_layers.active)
+    if layer is None or not len(mesh.polygons):
+        return None
+    parent = np.arange(len(mesh.polygons), dtype=np.int32)
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(a, b):
+        a, b = find(a), find(b)
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+
+    # Build the face-edge table with Blender's bulk property access. The old
+    # dict-of-sets plus combinations pass was quadratic on high-density GLBs,
+    # even though only sorted shared-edge runs are needed here.
+    face_count = len(mesh.polygons)
+    loop_count = len(mesh.loops)
+    loop_start = np.empty(face_count, dtype=np.int32)
+    loop_total = np.empty(face_count, dtype=np.int32)
+    mesh.polygons.foreach_get("loop_start", loop_start)
+    mesh.polygons.foreach_get("loop_total", loop_total)
+    vertex_index = np.empty(loop_count, dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", vertex_index)
+    uv_flat = np.empty(2 * loop_count, dtype=np.float64)
+    layer.data.foreach_get("uv", uv_flat)
+    uv = uv_flat.reshape(-1, 2)
+
+    polygon_area = np.empty(face_count, dtype=np.float64)
+    mesh.polygons.foreach_get("area", polygon_area)
+    polygon_triangles = np.maximum(loop_total - 2, 1).astype(np.int32)
+
+    edge_face = np.repeat(np.arange(face_count, dtype=np.int32), loop_total)
+    edge_loop = np.arange(loop_count, dtype=np.int32)
+    edge_start = np.repeat(loop_start, loop_total)
+    edge_width = np.repeat(loop_total, loop_total)
+    edge_offset = edge_loop - edge_start
+    next_loop = edge_start + (edge_offset + 1) % np.maximum(edge_width, 1)
+    raw_vertices = np.column_stack((vertex_index, vertex_index[next_loop]))
+    edge_vertices = np.sort(raw_vertices, axis=1)
+    edge_uv = np.stack((uv[edge_loop], uv[next_loop]), axis=1)
+    flip = raw_vertices[:, 0] > raw_vertices[:, 1]
+    edge_uv[flip] = edge_uv[flip][:, ::-1]
+
+    order = np.lexsort((edge_vertices[:, 1], edge_vertices[:, 0]))
+    if len(order) > 1:
+        same_edge = np.all(edge_vertices[order[:-1]] == edge_vertices[order[1:]], axis=1)
+        a = order[:-1][same_edge]
+        b = order[1:][same_edge]
+        different_face = edge_face[a] != edge_face[b]
+        uv_match = np.max(np.linalg.norm(edge_uv[a] - edge_uv[b], axis=-1), axis=-1) <= 2e-5
+        for fa, fb in zip(edge_face[a[different_face & uv_match]], edge_face[b[different_face & uv_match]]):
+            union(int(fa), int(fb))
+
+    roots = np.asarray([find(i) for i in range(len(parent))], dtype=np.int32)
+    compact = {root: i for i, root in enumerate(sorted(set(roots.tolist())))}
+    labels = np.asarray([compact[root] for root in roots], dtype=np.int32)
+    area = np.bincount(labels, weights=polygon_area, minlength=len(compact))
+    triangles = np.bincount(labels, weights=polygon_triangles, minlength=len(compact)).astype(np.int32)
+    return labels, area, triangles, layer.name
 
 
 def _main_points(source, vertices):
@@ -271,13 +321,13 @@ def _refine_crown_frame(vertices, triangles, frame):
                           best[2] * frame.scale_to_canon, frame.front_axis)
 
 
-def _cascade_geometry(source, frame, config, detect_insert=False):
+def _cascade_geometry(source, frame, config, detect_insert=False, solids=None):
     with _canonical_bmesh(source, frame) as bm:
         points = np.array([tuple(v.co) for v in bm.verts])
         tris = np.array([tuple(v.index for v in f.verts) for f in bm.faces], np.int32)
         groups = _components(bm)
         provenance = _polygon_ids(bm)
-        insert = _convex_insert(points, tris, groups) if detect_insert and config.exclude_cavity_lining else None
+        insert = _convex_insert(points, tris, groups, solids) if detect_insert and config.exclude_cavity_lining else None
         patches, accessories, rejected, inner, neck = _cascade_source(
             points, tris, groups, config, anatomy=insert, provenance=provenance)
         excluded = provenance[insert] if insert is not None else np.empty(0, np.int32)
@@ -289,6 +339,7 @@ def _measure_source(source, vertices, triangles, head_points, config):
     if gathered is not None:
         return gathered
     axis = config.front_axis
+    solids = []
     main = _main_points(source, vertices)
     links = list(_base_color_links(source.data)) if config.exclude_cavity_lining or config.separate_accessories else []
     if links:
@@ -330,15 +381,19 @@ def _measure_source(source, vertices, triangles, head_points, config):
                                                pivot.scale_to_canon, front)
                         points = (points - center) @ frame.axes
                         provenance = _polygon_ids(bm)
-                        geometry = _cascade_source(points, tris, _components(bm), config, anatomy, band, provenance)
+                        components = _components(bm)
+                        if config.exclude_cavity_lining:
+                            anatomy |= _convex_insert(points, tris, components, solids)
+                            band &= ~anatomy
+                        geometry = _cascade_source(points, tris, components, config, anatomy, band, provenance)
                         evidence = dict(material_anatomy_axis=facing, material_anatomy_triangles=int(anatomy.sum()),
                                         material_band_triangles=int(band.sum()), flow_mode="DRAPE",
-                                        _anatomy_polygons=provenance[anatomy])
+                                        _anatomy_polygons=provenance[anatomy], _insert_solids=tuple(solids))
                         return frame, scores, True, (*geometry, points, len(tris), None), evidence
     frame, scores, draped = _frame(vertices, triangles, head_points, axis, main)
     if draped and head_points is None:
         frame = _refine_crown_frame(vertices, triangles, frame)
-    geometry, excluded = _cascade_geometry(source, frame, config, detect_insert=True)
+    geometry, excluded = _cascade_geometry(source, frame, config, detect_insert=True, solids=solids)
     patches, accessories = geometry[:2]
     all_area = sum(p.area for p in patches)
     dominance = max(p.area for p in patches) / max(all_area, 1e-12) if patches else 0.
@@ -349,7 +404,7 @@ def _measure_source(source, vertices, triangles, head_points, config):
     inherited_drape = draped and bool(accessories) and not len(excluded)
     return frame, scores, True, geometry, dict(flow_mode="DRAPE" if inherited_drape else "CONNECTED",
                                               excluded_face_insert_triangles=int(len(excluded)),
-                                              _anatomy_polygons=excluded)
+                                               _anatomy_polygons=excluded, _insert_solids=tuple(solids))
 
 
 @dataclass(frozen=True)
@@ -941,7 +996,7 @@ def _components(bm):
     return sorted(result, key=lambda item: (-len(item[0]), item[0][0]))
 
 
-def _convex_insert(points, tris, components):
+def _convex_insert(points, tris, components, solids=None):
     """Exclude a nested solid only after observing its front and rear surfaces."""
     xyz = points[tris]
     p = xyz.mean(axis=1)
@@ -1004,6 +1059,11 @@ def _convex_insert(points, tris, components):
         if np.mean(contact | nested) > .23 and (nested.any() or np.mean(contact) > .47):
             # Preserve any unrelated fringe triangles welded to the solid.
             removed[group[near_fit]] = True
+            if solids is not None:
+                # Use the fit only after paired front/rear and nesting tests.
+                # The extra radius covers the measured shell, not its forelock.
+                radii = np.linalg.norm(points[np.unique(tris[group[near_fit & outward]])] - c, axis=1)
+                solids.append(SphereBarrier(c, float(max(r, np.quantile(radii, .98)))))
     return removed
 
 
@@ -1037,38 +1097,88 @@ def _patch(points, triangles, component, index, accessory_kind=-1, source_polygo
     return Patch(component, index, vertices, indices, float(area), accessory_kind, source_polygons)
 
 
+def _smart_uv_summary(uv_data, patches):
+    if uv_data is None:
+        return None, False
+    labels, area, triangles, layer_name = uv_data
+    used = np.concatenate([p.source_polygons for p in patches
+                           if p.source_polygons is not None and len(p.source_polygons)]) if patches else np.empty(0, np.int32)
+    used = used[(used >= 0) & (used < len(labels))]
+    if not len(used):
+        return dict(layer=layer_name, total_islands=int(len(area)), comp0_islands=0,
+                    micro_islands=0, total_area=float(area.sum()), raw_confetti=False), False
+    exterior = np.unique(labels[np.unique(used)])
+    comp0_ids = np.concatenate([p.source_polygons for p in patches if p.component == 0 and
+                                p.source_polygons is not None and len(p.source_polygons)])
+    comp0_ids = comp0_ids[(comp0_ids >= 0) & (comp0_ids < len(labels))]
+    comp0 = np.unique(labels[np.unique(comp0_ids)]) if len(comp0_ids) else np.empty(0, np.int32)
+    total_area = float(max(area.sum(), 1e-12))
+    micro = (area / total_area < .0025) | (triangles < 40)
+    raw_confetti = len(comp0) > 600 or len(exterior) > 1500
+    stats = dict(layer=layer_name, total_islands=int(len(area)), comp0_islands=int(len(comp0)),
+                 exterior_islands=int(len(exterior)), micro_islands=int(micro.sum()),
+                 total_area=total_area, raw_confetti=bool(raw_confetti))
+    return stats, not raw_confetti
+
+
 def _azimuth_span(points):
     phi = np.sort(np.arctan2(points[:, 1], points[:, 0]))
     return tau - np.diff(phi, append=phi[0] + tau).max()
 
 
-def _cavity_lining(patch, tree, ray_end):
-    tri = patch.triangles
-    a, b, c = np.moveaxis(tri, 1, 0)
-    normals = np.cross(b - a, c - a)
-    area = np.linalg.norm(normals, axis=1)
+def _cavity_face_mask(triangles, tree, ray_end, head_tree=None):
+    """Identify inner lining faces using two independent visibility tests.
+
+    ``outer_gap`` proves that another hair surface is visible beyond the face
+    along the local core-to-surface ray.  ``core_los`` proves that the face is
+    on the cavity side of that shell rather than being an exterior nape fold.
+    The tests are intentionally face-local so a welded component can retain
+    its real exterior locks while only the lining is peeled.
+    """
+    if not len(triangles):
+        return np.zeros(0, dtype=bool)
+    tri = np.asarray(triangles, dtype=np.float64)
     center = tri.mean(axis=1)
-    cumulative = np.cumsum(area)
-    # Area sampling keeps the decision independent of dense local tessellation.
-    ids = (np.searchsorted(cumulative, (np.arange(128) + .5) * cumulative[-1] / 128)
-           if len(tri) > 128 else np.arange(len(tri)))
-    center, normals = center[ids], normals[ids]
-    weights = np.ones(len(ids)) if len(tri) > 128 else area
-    radii = np.linalg.norm(center, axis=1)
-    directions = unit(center)
-    facing = np.sum(unit(normals) * directions, axis=1)
-    shadow = np.zeros(len(ids))
-    for i, (d, r) in enumerate(zip(directions, radii)):
-        _, _, _, distance = tree.ray_cast(tuple(ray_end * d), tuple(-d), ray_end)
-        if distance is not None:
-            shadow[i] = ray_end - distance - r
-    exposed = np.average(shadow < .012, weights=weights)
-    inward = np.average(facing < -.28, weights=weights)
-    enclosing = (_azimuth_span(center) > np.pi and exposed < .54 and np.median(shadow) > .042
-                 and np.quantile(patch.vertices[:, 2], .95) < .215)
-    # A long closed lock can have inward-facing folds unrelated to the cranial cavity.
-    near_bed = np.average((center[:, 2] > -.37) & (radii < .43), weights=weights) > .68
-    return enclosing or (near_bed and inward > .64 and exposed < .31)
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = .5 * np.linalg.norm(cross, axis=1)
+    normal = unit(cross)
+    radius = np.linalg.norm(center, axis=1)
+    radial = unit(center)
+    candidate = ((area > 1e-10) & (center[:, 2] > -1.20) & (center[:, 2] < .30) &
+                 (radius < .72) & ((normal * radial).sum(axis=1) < -.16))
+    mask = np.zeros(len(tri), dtype=bool)
+    ids = np.flatnonzero(candidate)
+    if not len(ids):
+        return mask
+    outer_gap = np.full(len(ids), -np.inf, dtype=np.float64)
+    core_los = np.zeros(len(ids), dtype=bool)
+    for j, i in enumerate(ids):
+        direction = radial[i]
+        hit, _, _, distance = tree.ray_cast(tuple((ray_end + .002) * direction),
+                                             tuple(-direction), ray_end + .004)
+        if hit is not None and distance is not None:
+            outer_gap[j] = ray_end + .002 - distance - radius[i]
+        origin = center[i] - .003 * direction
+        limit = max(.10, min(.66, radius[i] - .035))
+        if head_tree is not None:
+            hit, _, _, distance = head_tree.ray_cast(tuple(origin), tuple(-direction), limit)
+            core_los[j] = hit is not None and distance is not None and distance > .006
+        else:
+            hit, _, _, distance = tree.ray_cast(tuple(origin), tuple(-direction), limit)
+            # A clean line toward the inferred head core may terminate at the
+            # opposite cavity wall; only a near fold invalidates the LOS.
+            core_los[j] = hit is None or distance is None or distance > .085
+    enclosed = outer_gap > .022
+    interior = core_los & (radius[ids] < .61)
+    # Exterior rear/nape folds are allowed when they have an escape ray. This
+    # keeps a long rear-facing lock from being mistaken for a neck lining.
+    rear_escape = ((center[ids, 0] < -.025) & (center[ids, 2] < -.28) & (outer_gap < .062))
+    mask[ids] = enclosed & interior & ~rear_escape
+    return mask
+
+
+def _cavity_lining(patch, tree, ray_end, head_tree=None):
+    return _cavity_face_mask(patch.triangles, tree, ray_end, head_tree)
 
 
 def _source_patches(evaluated, frame, config):
@@ -1088,7 +1198,7 @@ def _source_patches(evaluated, frame, config):
         retained_triangles = tris[[f.index for f in retained_faces]]
         full = _tree(points, retained_triangles)
         ray_end = float(np.linalg.norm(points[np.unique(retained_triangles)], axis=1).max() + .025)
-        patches, rejected = [], 0
+        patches, cavity_triangles, rejected = [], [], 0
         for component, faces in enumerate(components):
             groups = list(_face_groups(faces, smooth=True))
             if component and sum(f.calc_area() for f in faces) < .035:
@@ -1099,11 +1209,19 @@ def _source_patches(evaluated, frame, config):
                     continue
                 if p.area < .00012 or np.ptp(p.vertices, axis=0).max() < .028:
                     continue
-                if config.exclude_cavity_lining and _cavity_lining(p, full, ray_end):
-                    rejected += 1
-                else:
-                    patches.append(p)
-    return patches, accessories, rejected, canopy, full, ray_end
+                if config.exclude_cavity_lining:
+                    peel = _cavity_lining(p, full, ray_end)
+                    if peel.any():
+                        cavity_triangles.append(p.triangles[peel])
+                        rejected += int(peel.sum())
+                        if peel.all():
+                            continue
+                        kept = p.triangles[~peel]
+                        p = _patch(kept.reshape(-1, 3), np.arange(kept.size // 3).reshape(-1, 3),
+                                   p.component, p.index, p.accessory_kind,
+                                   None if p.source_polygons is None else p.source_polygons[~peel])
+                patches.append(p)
+    return patches, accessories, rejected, canopy, full, ray_end, cavity_triangles
 
 
 def _partition_accessories(points, components, enabled):
@@ -1127,6 +1245,13 @@ def _cascade_source(points, tris, components, config, anatomy=None, band=None, p
     rejected = 0
     if anatomy is not None:
         removed = anatomy if band is None else anatomy | band
+        # A welded face/neck plug can share the source component with valid
+        # rear-facing nape locks. Preserve those exterior faces before either
+        # the anatomy pass or the later cavity/plug mask sees them.
+        xyz = points[tris]
+        centers = xyz.mean(axis=1)
+        normal = unit(np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0]))
+        removed &= ~((normal[:, 0] < -.18) & (centers[:, 0] < -.06))
         if band is not None and band.any():
             accessories.append(patch(np.flatnonzero(band), len(components), 0))
         retained = [(i, ids, [f for f in group if not removed[f.index]]) for i, ids, group in retained]
@@ -1142,16 +1267,7 @@ def _cascade_source(points, tris, components, config, anatomy=None, band=None, p
             centers = tri.mean(axis=1)
             x, y, z = centers.T
             normal = unit(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]))
-            r = np.linalg.norm(centers, axis=1)
-            directions = unit(centers)
-            facing = np.einsum("ij,ij->i", directions, normal)
-            mask = np.zeros(len(tri), dtype=bool)
-            # Recessed, inward-facing cranial folds are distinct from the curled lower tubes.
-            likely = (z > -.45) & (z < .22) & (r < .47) & (facing < -.28)
-            for i in np.flatnonzero(likely):
-                ray = directions[i]
-                _, _, _, hit = retained_tris.ray_cast(tuple(reach * ray), tuple(-ray), reach)
-                mask[i] = hit is not None and reach - hit - r[i] > .028
+            mask = _cavity_face_mask(tri, retained_tris, reach)
             # A coplanar downward interior cluster is evidence of a neck plug, not a lock.
             central = (x > -.29) & (x < .37) & (abs(y) < .32)
             floor_candidates = central & (z > -.68) & (z < -.29) & (normal[:, 2] < -.55)
@@ -1167,9 +1283,15 @@ def _cascade_source(points, tris, components, config, anatomy=None, band=None, p
                     lo, hi = np.quantile(footprint, (.035, .965), axis=0)
                     center, half = (lo + hi) * .5, (hi - lo) * .5
                     neck = (float(floor), float(center[0]), float(center[1]), *half.tolist())
-                    # Do not remove independent face-framing locks outside the stump footprint.
-                    oval = np.linalg.norm((centers[:, :2] - center) / (half + .055), axis=1)
-                    mask |= plug | ((z > floor - .025) & (z < .095) & (x > center[0]) & (oval < 1.12))
+                    # Remove only the measured floor itself. A broad oval
+                    # expansion deletes rear-facing nape hair welded to the
+                    # same component, which is not a cavity lining.
+                    mask |= plug
+            # The peeled sheet is open at the face/neck rim. Its rear-facing
+            # exterior nape faces are valid hair, even when the cavity test
+            # classifies their local winding as an interior wall.
+            rear_nape = (normal[:, 0] < -.18) & (centers[:, 0] < -.06)
+            mask &= ~rear_nape
             rejected += int(np.count_nonzero(mask))
             if mask.any():
                 inset_shell = triangles[mask]
@@ -1192,6 +1314,7 @@ class CranialBed:
     inset: float
     neck_fit: tuple[float, float, float, float, float] | None = None
     crown_recess: float = 0.
+    rear_relief: np.ndarray | None = None
 
     def cap_radius(self, directions):
         radii = np.einsum("ij,j->i", _basis(directions), self.coefficients) - self.inset
@@ -1224,7 +1347,16 @@ class CranialBed:
                       (r[cap] - self.cap_radius(polar_vectors(theta[cap], phi[cap]))))
         # End the inferred neck below the shoulders; it is not an infinite cylinder.
         floor = floor - z
-        return field + _positive(floor - field, .045), blend, dx, dy, floor > field + .045
+        field += _positive(floor - field, .045)
+        if self.rear_relief is not None:
+            lateral = np.clip((points[:, 1] + .34)/.68, 0., 1.)*(self.rear_relief.shape[1]-1)
+            height = np.clip((z + .36)/.49, 0., 1.)*(self.rear_relief.shape[0]-1)
+            i, j = np.minimum(height.astype(int), self.rear_relief.shape[0]-2), np.minimum(lateral.astype(int), self.rear_relief.shape[1]-2)
+            f, g = height-i, lateral-j
+            fit = self.rear_relief
+            correction = (1.-f)*((1.-g)*fit[i,j]+g*fit[i,j+1]) + f*((1.-g)*fit[i+1,j]+g*fit[i+1,j+1])
+            field += correction * quintic((-points[:, 0]-.045)/.078)
+        return field, blend, dx, dy, floor > field + .045
 
     def gap(self, points):
         return self._field(points.reshape(-1, 3))[0].reshape(points.shape[:-1])
@@ -1297,6 +1429,78 @@ class HeadBarrier:
                 direction = normal if distance < 1e-7 else delta * ((-1. if inside else 1.) / distance)
                 p = hit + (float(margins[i]) + .00004) * direction
             flat[i] = p
+
+
+@dataclass(frozen=True)
+class SphereBarrier:
+    center: np.ndarray
+    radius: float
+
+    def gap(self, points):
+        return np.linalg.norm(points - self.center, axis=-1) - self.radius
+
+    def exit_ray(self, direction):
+        along = float(np.dot(self.center, direction))
+        delta = self.radius**2 - (self.center @ self.center - along**2)
+        if delta > 0. and along + np.sqrt(delta) > 0.:
+            depth = float(np.sqrt(delta))
+            return along + depth, max(.055, depth / self.radius)
+        return None
+
+    def keep_outside(self, points, margin):
+        delta = points - self.center
+        length = np.linalg.norm(delta, axis=-1)
+        target = self.radius + np.broadcast_to(margin, length.shape)
+        need = length < target
+        normal = unit(delta[need])
+        normal[length[need] < 1e-10] = (0., 0., 1.)
+        points[need] = self.center + (target[need] + .00004)[:, None] * normal
+
+
+@dataclass(frozen=True)
+class SolidUnion:
+    solids: tuple[HeadBarrier | SphereBarrier, ...]
+
+    def gap(self, points):
+        return np.minimum.reduce([solid.gap(points) for solid in self.solids])
+
+    def exit_ray(self, direction):
+        return max((hit for solid in self.solids if (hit := solid.exit_ray(direction)) is not None),
+                   default=None, key=lambda hit: hit[0])
+
+    def keep_outside(self, points, margin):
+        for _ in range(3):
+            for solid in self.solids:
+                solid.keep_outside(points, margin)
+            if np.all(self.gap(points) >= np.asarray(margin) - .00002):
+                break
+
+
+def _mesh_tree(triangles):
+    """Build a raw BVH for segment tests against an open peeled sheet."""
+    if triangles is None or not len(triangles):
+        return None
+    tri = np.asarray(triangles, dtype=np.float64)
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    good = np.linalg.norm(cross, axis=1) > 1e-9
+    tri, cross = tri[good], cross[good]
+    if not len(tri):
+        return None
+    vertices, faces = np.unique(tri.reshape(-1, 3), axis=0, return_inverse=True)
+    return BVHTree.FromPolygons(vertices.tolist(), faces.reshape(-1, 3).tolist(), all_triangles=True)
+
+
+def _source_cavity_triangles(evaluated, frame, head_eval=None):
+    with _canonical_bmesh(evaluated, frame) as bm:
+        points = np.array([tuple(v.co) for v in bm.verts])
+        triangles = np.array([tuple(v.index for v in f.verts) for f in bm.faces], np.int32)
+        if not len(triangles):
+            return np.empty((0, 3, 3), dtype=np.float64)
+        tree = _tree(points, triangles)
+        ray_end = float(np.linalg.norm(points, axis=1).max() + .03)
+        head_tree = None if head_eval is None else _head_barrier(head_eval, frame).tree
+        mask = _cavity_face_mask(points[triangles], tree, ray_end, head_tree)
+        return points[triangles[mask]]
 
 
 def _head_barrier(evaluated, frame):
@@ -1373,6 +1577,32 @@ def _recess_crown(bed, exterior, directions, reach):
     reserve = bed.inset + .0017
     recess = max(2. * bed.inset, float(np.max(fitted[valid] + reserve - surface[valid], initial=0.)))
     return CranialBed(bed.coefficients, bed.inset, bed.neck_fit, recess)
+
+
+def _fit_rear_relief(bed, tree):
+    """Bound the inferred solid by a coherent, observed rear hair layer."""
+    zz, yy = np.meshgrid(np.linspace(-.36,.13,37),np.linspace(-.34,.34,43),indexing='ij')
+    pts, ids = [], []
+    for i,(y,z) in enumerate(zip(yy.ravel(),zz.ravel())):
+        p, n, _, _ = tree.ray_cast((-1.12,y,z),(1.,0.,0.),1.02)
+        if p is not None and n.x < -.32 and -.55 < p.x < -.108:
+            pts.append((p.x+.021,p.y,p.z))
+            ids.append(i)
+    if len(pts) < 90:
+        return bed
+    # Several adjacent observed hits must agree. This cannot recess an
+    # explicit head, and isolated projecting strands do not move the bed.
+    required = np.maximum(.008-bed.gap(np.asarray(pts)),0.)
+    if np.sum(required > .018) < 28:
+        return bed
+    correction = np.zeros_like(zz)
+    correction.ravel()[ids] = np.clip(required,0.,.122)
+    for _ in range(4):
+        p = np.pad(correction,1)
+        correction = (.52*correction + .12*(p[:-2,1:-1]+p[2:,1:-1]+p[1:-1,:-2]+p[1:-1,2:]))
+    gate = quintic((.34-abs(yy))/.11)*quintic((zz+.36)/.086)*quintic((.13-zz)/.076)
+    return CranialBed(bed.coefficients, bed.inset, bed.neck_fit, bed.crown_recess,
+                      correction*gate)
 
 
 @dataclass(frozen=True)
@@ -1613,6 +1843,7 @@ class PlaitProfile:
     phase: np.ndarray       # a full 2*pi rotation visits all three pairs of lobes
     woven: np.ndarray       # blends the plait into its terminal unplaited fibers
     components: tuple[int, ...]
+    tassels: tuple[np.ndarray, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1818,6 +2049,8 @@ def _plait_phase(arc, offsets, weights, min_period, max_period):
 
 def _side_plaits(patches):
     """Fit compact hanging lobes with measured alternating phase on either side."""
+    from .flow_atlas import fair, plait_axis, plait_tassels
+
     shapes = _component_shapes(patches)
     plaits = []
     for sign in (-1., 1.):
@@ -1828,39 +2061,42 @@ def _side_plaits(patches):
             continue
         mid = np.stack([row[3] for row in lobes])
         w = np.sqrt([row[1] for row in lobes])
-        z = mid[:, 2]
-        a = np.column_stack((np.ones(len(mid)), z))
-        axis = np.linalg.lstsq(a*w[:, None], mid[:, :2]*w[:, None], rcond=None)[0]
-        residual = mid[:, :2] - a @ axis
-        arc = z.max() - z
-        period, phase, confidence = _plait_phase(arc, residual[:, 0], w, .058, .165)
-        offsets = residual[:, 0]
-        if confidence < .68 or np.ptp(offsets) < .043 or min((offsets > .004).sum(), (offsets < -.004).sum()) < 2:
+        lobe_z = mid[:, 2]
+        design = np.column_stack((np.ones(len(mid)), lobe_z))
+        coarse = np.linalg.lstsq(design*w[:, None], mid[:, :2]*w[:, None], rcond=None)[0]
+        alternating = mid[:, 0] - design @ coarse[:, 0]
+        _, _, evidence = _plait_phase(lobe_z.max() - lobe_z, alternating, w, .058, .165)
+        if evidence < .68 or np.ptp(alternating) < .043 or min((alternating > .004).sum(), (alternating < -.004).sum()) < 2:
             continue
         cloud = np.concatenate([row[5] for row in lobes])
-        z = np.linspace(np.quantile(cloud[:, 2], .976), np.quantile(cloud[:, 2], .035), 101)
+        z = np.linspace(np.quantile(cloud[:, 2], .977), np.quantile(cloud[:, 2], .089), 81)
         sections = [cloud[abs(cloud[:, 2] - level) < .021, :2] for level in z]
-        if min(map(len, sections)) < 7:  # No interpolation across a missing lobe.
+        if min(map(len, sections)) < 7:
             continue
-        # Keep the outer lobes, not only the densely tessellated inner folds.
         lower, upper = np.moveaxis(np.stack([np.quantile(s, (.045, .955), axis=0) for s in sections]), 1, 0)
-        xy, reach = .5*(lower + upper), .5*(upper - lower)
-        for _ in range(9):
-            for data in (xy, reach):
-                data[1:-1] = .56*data[1:-1] + .22*(data[:-2] + data[2:])
-        center = np.column_stack((xy, z))
-        tangent = unit(np.gradient(center, axis=0))
-        across = unit((1., 0., 0.) - tangent[:, :1]*tangent)
-        outward = sign * unit(np.cross(across, -tangent))
-        wave = (tau * (mid[:, 2].max() - z) / period + phase + np.pi) / 3.
+        initial = fair(np.column_stack((.5*(upper + lower), z)), 125.)
+        measured = plait_axis(cloud, initial, np.array((0., sign, 0.)))
+        if measured is None:
+            continue
+        center, across, outward, reach, arc = measured
+        # Detrend the lobe offsets against the curved axis, not a line in Z.
+        axis = fair(center, 1400.)
+        nearest = np.linalg.norm(mid[:, None] - axis[None], axis=2).argmin(axis=1)
+        aa = unit(np.gradient(axis, axis=0))
+        direction = unit((1., 0., 0.) - aa[:, :1]*aa)
+        offsets = ((mid - axis[nearest])*direction[nearest]).sum(axis=1)
+        period, phase, confidence = _plait_phase(arc[nearest], offsets, w, .058, .176)
+        if confidence < .53 or np.ptp(offsets) < .035:
+            period, phase, _ = _plait_phase(arc[nearest], alternating, w, .058, .176)
+        wave = (tau * arc / period + phase + np.pi) / 3.
+        tassels = plait_tassels(patches, center, float(reach[-1].max() + .025))
         plaits.append(PlaitProfile(center, across, outward, np.clip(reach[:, 0], .017, .095),
-                                  np.clip(reach[:, 1], .016, .083), wave,
-                                  1. - .35*quintic(np.linspace(-5., 1., len(z))),
-                                  tuple(row[0] for row in lobes)))
+                                   np.clip(reach[:, 1], .016, .083), wave, np.ones_like(arc),
+                                   tuple(row[0] for row in lobes), tassels))
     return tuple(plaits)
 
 
-def _hanging_plait(shapes, bun, canopy):
+def _hanging_plait(shapes, bun, canopy, patches=()):
     lateral = unit(np.cross(bun.axes[:, 2], (0., 0., 1.)))
     near = []
     for component, area, lo, mid, hi, points in shapes:
@@ -1929,15 +2165,30 @@ def _hanging_plait(shapes, bun, canopy):
     contact *= quintic((z - woven_end)/.30)
     outward = unit(np.column_stack((xy, np.zeros_like(z))))
     center += (np.clip(shell - r + .031, 0., .113)*contact)[:, None]*outward
-    tangent = unit(np.gradient(center, axis=0))
-    side = unit(lateral - (tangent @ lateral)[:, None]*tangent)
-    normal = unit(out - (tangent @ out)[:, None]*tangent - (side @ out)[:, None]*side)
+    from .flow_atlas import arc_length, plait_tassels, resample, transport
+
     phase = (tau*(start - z) / period + shift + np.pi) / 3.
     woven = quintic((z - woven_end + .040) / .105)
-    width = np.clip(1.12*span[:, 0], .016, .086)
-    depth = np.clip(1.04*span[:, 1], .014, .068)
-    return PlaitProfile(center, side, normal, width, depth, phase, woven,
-                        tuple(p[0] for p in near) + tuple(p[0] for p in tuft))
+    arc = arc_length(center)
+    step = np.linspace(0.,arc[-1],len(z))
+    center = resample(center,len(z))
+    normal, side = transport(center,out)
+    if side[0] @ lateral < 0.:
+        side *= -1.
+    span = np.column_stack([np.interp(step,arc,col) for col in span.T])
+    tangent = unit(np.gradient(center,axis=0))
+    for i,(point,d,u,v) in enumerate(zip(center,tangent,side,normal)):
+        off = cloud-point
+        near_plane = off[(abs(off @ d)<.026)&(np.linalg.norm(off,axis=1)<.087)]
+        if len(near_plane)>13:
+            low, high = np.quantile(near_plane @ np.column_stack((u,v)),(.06,.94),axis=0)
+            span[i] = .67*span[i]+.165*(high-low)
+    width,depth = np.clip(1.12*span[:,0],.016,.086),np.clip(1.04*span[:,1],.014,.068)
+    phase,woven = np.interp(step,arc,phase), np.interp(step,arc,woven)
+    departure = np.flatnonzero(woven>.03)[-1]
+    owners = tuple(p[0] for p in near) + tuple(p[0] for p in tuft)
+    tassels = plait_tassels([p for p in patches if p.component in owners],center[:departure+1],.062)
+    return PlaitProfile(center, side, normal, width, depth, phase, woven, owners, tassels)
 
 
 def _temple_plait(shapes, canopy, bun, hanging):
@@ -2008,7 +2259,7 @@ def _measure_updo(patches, crown_tree, bed, cascade):
         crown_tree = _tree(crown_triangles.reshape(-1, 3),
                            np.arange(crown_triangles.size // 3).reshape(-1, 3))
     canopy = _updo_canopy(crown_tree, bed)
-    hanging = _hanging_plait(shapes, bun, canopy)
+    hanging = _hanging_plait(shapes, bun, canopy, patches)
     temple = _temple_plait(shapes, canopy, bun, hanging)
     bun, seat = _seat_bun(bun, canopy)
     return Updo(bun, canopy, seat, hanging, temple)
@@ -2358,7 +2609,7 @@ class SourceAnalysis:
     scalp: UVScalp
     bed: CranialBed
     envelope: StyleEnvelope
-    head: HeadBarrier | None
+    head: HeadBarrier | SphereBarrier | SolidUnion | None
     cavity_folds_excluded: int
     stats: dict
     cascade: bool
@@ -2376,7 +2627,10 @@ class SourceAnalysis:
     face_provenance: SourceFaceProvenance | None = None
     guide_color_sampler: Callable | None = None
     side_plaits: tuple[PlaitProfile, ...] = ()
-    volumetric_patches: tuple[Patch, ...] = ()
+    cavity_tree: BVHTree | None = None
+    uv_islands: np.ndarray | None = None
+    smart_uv_clean: bool = False
+    smart_uv_stats: dict | None = None
 
     @property
     def cranial_canopy(self):
@@ -2389,22 +2643,16 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
     head_eval = head_obj.evaluated_get(depsgraph) if head_obj is not None else None
     vertices, triangles = _mesh_snapshot(source_eval)
     head_points = _mesh_snapshot(head_eval)[0] if head_eval is not None else None
-    dense_geometry = None
-    material_stats = {}
-    if len(triangles) > _FLOW_TRIANGLE_BUDGET and _frame(vertices, triangles, None, "POS_X", vertices)[2]:
-        with _cascade_proxy(context, source_eval, len(triangles)) as proxy:
-            solve_vertices, solve_triangles = _mesh_snapshot(proxy)
-            frame, scores, cascade, dense_geometry, material_stats = _measure_source(
-                proxy, solve_vertices, solve_triangles, head_points, config)
-    if dense_geometry is None:
-        # Short hair always follows the original measurement and synthesis path.
-        frame, scores, cascade, geometry, material_stats = _measure_source(
-            source_eval, vertices, triangles, head_points, config)
-    else:
-        geometry = dense_geometry
+    uv_data = _uv_island_data(source_eval)
+    # Classify once on the native evaluated mesh. Every solve face retains its
+    # native polygon ID through welding and into the texture provenance.
+    frame, scores, cascade, geometry, material_stats = _measure_source(
+        source_eval, vertices, triangles, head_points, config)
     flow_mode = material_stats.get("flow_mode", "DRAPE" if cascade else "COMPACT_SHELL")
     anatomy = material_stats.pop("_anatomy_polygons", np.empty(0, np.int32))
+    inserts = material_stats.pop("_insert_solids", ())
     neck = gathered = None
+    peeled = []
     if cascade:
         patches, accessories, rejected, inner, neck, points, solve_faces, gathered = geometry
         main_triangles = (patches[0].triangles if gathered is None else
@@ -2418,21 +2666,15 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
             canopy = full  # Proximal locks may belong to several welded components.
         ray_end = float(np.linalg.norm(retained.reshape(-1, 3), axis=1).max() + .025)
     else:
-        patches, accessories, rejected, canopy, full, ray_end = _source_patches(source_eval, frame, config)
-    volumetric_patches = ()
-    if flow_mode == "CONNECTED":
-        # Keep the connected solve mesh for route ownership, but retain the
-        # native face-group view for smooth volumetric lock envelopes.
-        volumetric_patches = tuple(_source_patches(source_eval, frame, config)[0])
-    if dense_geometry is None:
-        provenance = _face_provenance(source_eval.data, patches, accessories, anatomy)
-    else:
-        # Proxy indices have no stable relation to triangles on the native mesh.
-        _, _, native_cascade, native, native_stats = _measure_source(source_eval, vertices, triangles, head_points, config)
-        if not native_cascade:
-            native = _source_patches(source_eval, frame, config)
-        provenance = _face_provenance(source_eval.data, native[0], native[1], native_stats.get("_anatomy_polygons", ()))
-    head = _head_barrier(head_eval, frame) if head_eval is not None else None
+        patches, accessories, rejected, canopy, full, ray_end, peeled = _source_patches(source_eval, frame, config)
+    cavity_triangles = (np.concatenate(peeled) if peeled else
+                        _source_cavity_triangles(source_eval, frame, head_eval)
+                        if config.exclude_cavity_lining else np.empty((0, 3, 3), dtype=np.float64))
+    provenance = _face_provenance(source_eval.data, patches, accessories, anatomy)
+    solids = ((_head_barrier(head_eval, frame),) if head_eval is not None else ()) + inserts
+    head = None if not solids else solids[0] if len(solids) == 1 else SolidUnion(solids)
+    cavity_tree = _mesh_tree(cavity_triangles) if config.exclude_cavity_lining else None
+    uv_stats, smart_uv_clean = _smart_uv_summary(uv_data, patches)
     fit_disk, _ = _disk_grid(12, 72)
     bed, hair_hits, head_hits = _fit_bed(canopy, full if gathered is None else canopy, head,
                                        _disk_directions(fit_disk), config.scalp_inset_ratio)
@@ -2443,6 +2685,8 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
     directions = _disk_directions(disk)
     if cascade and head is None and gathered is None:
         bed = _recess_crown(bed, full, directions, ray_end)
+        if flow_mode == "CONNECTED":
+            bed = _fit_rear_relief(bed, full)
     parting = _solve_parting_profile(full, bed, frame.scale_to_canon, config.parting_mode,
                                      connected=flow_mode == "CONNECTED")
     cranial_canopy = (updo.canopy if updo is not None else _gathered_canopy(canopy) if gathered is not None else
@@ -2519,10 +2763,14 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
     rear_triangles = np.concatenate([p.triangles for p in patches]) if patches else np.empty((0, 3, 3))
     if len(rear_triangles):
         rear_centers = rear_triangles.mean(axis=1)
-        rear_area = .5 * np.linalg.norm(
-            np.cross(rear_triangles[:, 1] - rear_triangles[:, 0], rear_triangles[:, 2] - rear_triangles[:, 0]), axis=1)
+        rear_cross = np.cross(rear_triangles[:, 1] - rear_triangles[:, 0], rear_triangles[:, 2] - rear_triangles[:, 0])
+        rear_area = .5 * np.linalg.norm(rear_cross, axis=1)
+        rear_normal = unit(rear_cross)
         rear_mask = (rear_centers[:, 0] < -.05) & (rear_centers[:, 2] < -.45)
-        center_rear_mask = rear_mask & (rear_centers[:, 1] >= -.20) & (rear_centers[:, 1] <= .10)
+        # "Center rear" is the nape contract, not an arbitrary narrow Y
+        # slice. Count the rear-facing exterior faces that the plug guard
+        # protects, including welded side-to-center nape locks.
+        center_rear_mask = rear_mask & (rear_normal[:, 0] < -.18) & (rear_centers[:, 0] < -.06)
         measured_rear_area = float(rear_area[rear_mask].sum())
         measured_center_rear_area = float(rear_area[center_rear_mask].sum())
         measured_rear_components = sorted({p.component for p in patches
@@ -2540,8 +2788,13 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
                   measured_rear_components=measured_rear_components,
                  excluded_anatomy_faces=rejected if cascade else 0, measured_neck_plug=neck is not None,
                  **material_stats)
+    stats.update(smart_uv_mode=config.smart_uv_mode,
+                 smart_uv_clean=bool(smart_uv_clean and config.smart_uv_mode != "OFF"),
+                 smart_uv_raw_confetti=bool(uv_stats and uv_stats.get("raw_confetti")),
+                 smart_uv_stats=uv_stats or {},
+                 cavity_barrier_triangles=int(len(cavity_triangles)))
     if cascade:
-        stats.update(native_triangles=len(triangles), solve_triangles=solve_faces, dense_proxy=dense_geometry is not None,
+        stats.update(native_triangles=len(triangles), solve_triangles=solve_faces, dense_proxy=False,
                      crown_recess_ratio=bed.crown_recess, cranial_surface=cranial_canopy is not None)
     if roof_fill:
         stats.update(cranial_surface=True, cranial_roof_fill=True)
@@ -2571,4 +2824,7 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
                            updo=updo, flow_mode="UPDO" if updo is not None else flow_mode,
                            face_provenance=provenance, guide_color_sampler=guide_color_sampler,
                            side_plaits=_side_plaits(patches) if flow_mode == "CONNECTED" and updo is None else (),
-                           volumetric_patches=volumetric_patches)
+                           cavity_tree=cavity_tree,
+                           uv_islands=None if uv_data is None else uv_data[0],
+                           smart_uv_clean=bool(smart_uv_clean and config.smart_uv_mode != "OFF"),
+                           smart_uv_stats=uv_stats)

@@ -11,7 +11,14 @@ from bpy.props import (
     StringProperty,
 )
 
-from .core.types import AUTO_BUDGET_DEFAULT, GroomConfig, PARTING_MODE_ITEMS, PARTING_MODE_DEFAULT
+from .core.types import (
+    AUTO_BUDGET_DEFAULT,
+    GroomConfig,
+    PARTING_MODE_ITEMS,
+    PARTING_MODE_DEFAULT,
+    SMART_UV_MODE_ITEMS,
+    SMART_UV_MODE_DEFAULT,
+)
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
 
 
@@ -63,6 +70,12 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
         description="从发壳屋顶几何测量真实分缝；AUTO 会在中分、偏分和旋涡之间自动选择",
         items=PARTING_MODE_ITEMS,
         default=PARTING_MODE_DEFAULT,
+    )
+    smart_uv_mode: EnumProperty(
+        name="Smart UV 解算",
+        description="使用 3D 区域邻接图合并可用 UV 岛；检测到 P2 碎片 UV 时自动改用几何多分支解算",
+        items=SMART_UV_MODE_ITEMS,
+        default=SMART_UV_MODE_DEFAULT,
     )
     hide_source_mesh: BoolProperty(
         name="生成后隐藏源网格",
@@ -376,6 +389,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
         return GroomConfig(
             front_axis=self.front_axis,
             parting_mode=self.parting_mode,
+            smart_uv_mode=self.smart_uv_mode,
             hide_source_mesh=self.hide_source_mesh,
             exclude_cavity_lining=self.exclude_cavity_lining,
             separate_accessories=self.separate_accessories,
