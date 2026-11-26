@@ -1,22 +1,22 @@
 """Closed-loop 3D GT flow-driven + reverse-tip + residual distal refiner (v3.6.0).
 
-Integrates IntrinsicHairFlow (3D dihedral ridge/crease directions + harmonic
-crown potential + P2 BaseColor surface-gradient structure tensor) and
-Tip -> Crown reverse cusp routing from tip_reverse_ldf.py with r2's zero-
+Integrates macro-coherent IntrinsicHairFlow (14-pass diffused harmonic crown
+potential + 3D dihedral lock creases + P2 BaseColor surface-gradient tangents)
+and Tip -> Crown reverse cusp routing from tip_reverse_ldf.py with r2's zero-
 collateral smooth 0.75 deg cylindrical bang point-cut and open-face-window
 veil trim (keeping flow_atlas.py and source_analysis.py 100% frozen at 881051a):
-  1. IntrinsicHairFlow construction & before/after angular error telemetry (mean Δθ).
-  2. Step-by-Step Geodesic Flow Marching (s in [0.14, 1.00]): marches ALL visible
-     non-braid front canopy, forehead bangs, and cheek framing strands step-by-step
-     along 3D IntrinsicHairFlow directly on the GT mesh surface with a soft lock-
-     corridor tether and immediate inward solid projection (norm_out90 <= 0.00mm,
-     zero stray air wires, Back/Roof/braids/outer twin-tails 100% untouched).
+  1. Silky Crown Dome & Back/Roof Protection: strictly excludes CANOPY_COMPONENT,
+     braids, outer twin-tails, and all posterior/upper-crown strands (mid x <= 0.04
+     or z >= 0.20) so the creamy crown dome, Roof, and Back stay 100% untouched.
+  2. Coherent Low-Curvature Geodesic Flow Advection (s in [0.32, 1.00]): smoothly
+     ramps over s in [0.32, 0.58], preserves each strand's original inward laminar
+     depth dr_orig <= 0.00mm, applies 6 passes of displacement Laplacian fairing
+     (zero shrinkage, zero micro-kinks), and enforces a strict low-curvature gate
+     (min_cos > 0.88, < 28 deg max turn).
   3. Flow-Driven Anterior Bang Point-Cut & Reverse-Tip Cusp Convergence: trims
-     the already-flow-curved anterior bangs cleanly onto the 0.75 deg feathered
-     cylindrical hem while converging distal tips into sculpted 3D tooth cusps
-     {q_m} along IntrinsicHairFlow.integrate_reverse streamlines.
-  4. Open Face-Window Veil & Chin-Overhang Trim (r2 win: removes ex08 yellow tongue
-     & ex04 chin cavity leaks with zero collateral damage).
+     anterior bangs (|theta| < 46 deg) cleanly onto the 0.75 deg feathered hem
+     while smoothly converging tips into sculpted 3D tooth cusps {q_m}.
+  4. Open Face-Window Veil & Chin-Overhang Trim (r2 win: ex08 + ex04).
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from .source_analysis import quintic
 def _measure_cylindrical_front_shell(analysis):
     """Measure high-res cylindrical anterior GT bang shell, smoothed hem & cusps."""
     thetas = np.deg2rad(np.arange(-54.0, 54.01, 0.75))
-    zs = np.arange(0.32, -0.381, -0.0025)
+    zs = np.arange(0.24, -0.381, -0.0025)
     nt, nz = len(thetas), len(zs)
     ct, st = np.cos(thetas), np.sin(thetas)
     r_start = 0.88
@@ -81,7 +81,7 @@ def _measure_cylindrical_front_shell(analysis):
         up_gap = 0
         for zi in range(start_zi - 1, -1, -1):
             rv = hit_r[ti, zi]
-            if np.isfinite(rv) and abs(float(rv) - up_r) <= 0.048:
+            if np.isfinite(rv) and abs(float(rv) - up_r) <= 0.042:
                 up_r = float(rv)
                 sheet_r[ti, zi] = up_r
                 up_gap = 0
@@ -193,7 +193,7 @@ def _has_detached_twintails(analysis) -> bool:
 
 
 def _build_cylindrical_flow_grid(flow, thetas, zs, sheet_r):
-    """Pre-sample IntrinsicHairFlow angular slope d(theta)/d(-z) on the valid bang shell."""
+    """Pre-sample heavily smoothed IntrinsicHairFlow slope d(theta)/d(-z) on bang shell."""
     nt, nz = len(thetas), len(zs)
     dth_dz = np.zeros((nt, nz), dtype=np.float64)
     ct, st = np.cos(thetas), np.sin(thetas)
@@ -215,10 +215,11 @@ def _build_cylindrical_flow_grid(flow, thetas, zs, sheet_r):
     t_hat_x = -st[t_ti]
     t_hat_y = ct[t_ti]
     v_th = fv[:, 0] * t_hat_x + fv[:, 1] * t_hat_y
-    v_down = np.maximum(-fv[:, 2], 0.25)
-    slope = np.clip(v_th / np.maximum(rv[ok] * v_down, 0.08), -2.40, 2.40)
+    v_down = np.maximum(-fv[:, 2], 0.35)
+    # Silky macro slope cap (+-1.25 rad/m) to prevent any S-wiggle or kink
+    slope = np.clip(v_th / np.maximum(rv[ok] * v_down, 0.08), -1.25, 1.25)
     dth_dz[t_ti, t_zi] = slope
-    for _ in range(3):
+    for _ in range(5):
         acc = dth_dz.copy()
         w = valid.astype(np.float64)
         for dt_s in (-1, 0, 1):
@@ -227,31 +228,33 @@ def _build_cylindrical_flow_grid(flow, thetas, zs, sheet_r):
                     continue
                 sh = np.roll(np.roll(dth_dz, dt_s, axis=0), dz_s, axis=1)
                 sh_v = np.roll(np.roll(valid, dt_s, axis=0), dz_s, axis=1)
-                acc += np.where(sh_v, 0.28 * sh, 0.0)
-                w += np.where(sh_v, 0.28, 0.0)
+                acc += np.where(sh_v, 0.32 * sh, 0.0)
+                w += np.where(sh_v, 0.32, 0.0)
         dth_dz = np.where(valid, acc / np.maximum(w, 1.0), 0.0)
     return dth_dz
 
 
-def _geodesic_flow_march(
+def _geodesic_flow_march_silky(
     orig_sub: np.ndarray,
     flow,
     find_nearest,
     *,
     stride: int = 2,
-    flow_weight: float = 0.72,
-    corridor_soft: float = 0.032,
-    corridor_hard: float = 0.068,
-    air_limit: float = 0.018,
+    flow_weight: float = 0.46,
+    corridor_soft: float = 0.016,
+    corridor_hard: float = 0.032,
+    air_limit: float = 0.016,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Step-by-step geodesic flow marching along 3D IntrinsicHairFlow on the GT hair volume.
+    """Silky, coherent, laminar-depth-preserving geodesic flow marching.
 
-    Unlike single-pass tangent re-integration (which samples flow at stale orig
-    positions and increases angular error), marching step-by-step queries
-    IntrinsicHairFlow at the CURRENT advected position cur[:, k], projects any
-    convex overshoot immediately inward onto the solid GT skin (dot <= 0.00mm),
-    and softly tethers excursions beyond corridor_soft so strands carve silky
-    C/S lock trajectories without ever wandering off their lock into open air!
+    Fixes every root cause of crown/bang rumpling:
+      1. Slow quintic entry ramp over the first 40% of the marched segment so the
+         proximal crown transition stays 100% seamless cream silk.
+      2. Preserves each strand's exact original inward laminar depth dr_orig <= 0
+         instead of snapping inner strands onto the -0.8mm outer skin.
+      3. Moderate flow_weight (0.46) + tight corridor (16..32mm) + 6 passes of
+         displacement Laplacian fairing so adjacent strands curve coherently as
+         silky ribbons with zero kinks or crossings.
     """
     m_cnt, n_p, _ = orig_sub.shape
     knots = np.arange(0, n_p, stride, dtype=np.int32)
@@ -264,33 +267,53 @@ def _geodesic_flow_march(
     lens_c = np.linalg.norm(steps_c, axis=-1)
     orig_tan_c = steps_c / np.maximum(lens_c[..., None], 1e-9)
 
+    # Measure each strand's smooth original inward laminar depth at every 2nd coarse knot
+    # so surface clamping never flattens multi-layer volumetric plushness!
+    dr_orig_c = np.full((m_cnt, n_k), -0.001, dtype=np.float64)
+    dr_sample_ks = list(range(0, n_k, 2))
+    if dr_sample_ks[-1] != n_k - 1:
+        dr_sample_ks.append(n_k - 1)
+    ds_arr = np.asarray(dr_sample_ks, dtype=np.float64)
+    all_k_arr = np.arange(n_k, dtype=np.float64)
+    for li in range(m_cnt):
+        vals = np.full(len(dr_sample_ks), -0.001, dtype=np.float64)
+        for si, ki in enumerate(dr_sample_ks):
+            pt = orig_c[li, ki]
+            hit, nm, _, _ = find_nearest(Vector(pt), 0.045)
+            if hit is not None:
+                h_a = np.array((hit.x, hit.y, hit.z), dtype=np.float64)
+                n_a = np.array((nm.x, nm.y, nm.z), dtype=np.float64)
+                vals[si] = min(-0.0008, float(np.dot(pt - h_a, n_a)))
+        dr_orig_c[li] = np.interp(all_k_arr, ds_arr, vals)
+
     cur_c = orig_c.copy()
     prev_dir = orig_tan_c[:, 0].copy()
     ok_strand = np.ones(m_cnt, dtype=bool)
 
     for ki in range(n_k - 1):
         u_prog = float(ki + 1) / max(n_k - 1, 1)
-        ramp = float(quintic(min(u_prog / 0.16, 1.0)))
+        # Slow silky quintic ramp over first 40% of marched section (s in [0.32, 0.58])
+        ramp = float(quintic(min(u_prog / 0.40, 1.0)))
         pk = cur_c[:, ki]
         fk, _, idxk = flow.sample(pk)
         tk_orig = orig_tan_c[:, ki]
 
-        # Orient flow along smooth downward continuation (prev_dir + orig_tan)
-        ref_dir = 0.55 * prev_dir + 0.45 * tk_orig
+        ref_dir = 0.50 * prev_dir + 0.50 * tk_orig
         ref_dir /= np.maximum(np.linalg.norm(ref_dir, axis=-1, keepdims=True), 1e-9)
         dots = np.sum(fk * ref_dir, axis=-1, keepdims=True)
         fk = np.where(dots < 0.0, -fk, fk)
         abs_dot = np.clip(np.abs(dots[..., 0]), 0.0, 1.0)
 
-        # Soft corridor tether: free inside corridor_soft, gently pulls back toward
-        # the lock's corridor as offset approaches corridor_hard.
         off_vec = orig_c[:, ki + 1] - pk
         off_len = np.linalg.norm(off_vec, axis=-1)
         cur_drift = np.linalg.norm(pk - orig_c[:, ki], axis=-1)
-        tether = 0.06 + 0.36 * quintic(np.clip((cur_drift - corridor_soft) / max(corridor_hard - corridor_soft, 1e-4), 0.0, 1.0))
+        tether = 0.14 + 0.44 * quintic(
+            np.clip((cur_drift - corridor_soft) / max(corridor_hard - corridor_soft, 1e-4), 0.0, 1.0)
+        )
         to_orig = off_vec / np.maximum(off_len[:, None], 1e-9)
 
-        valid_f = (idxk >= 0) & (np.linalg.norm(fk, axis=-1) > 0.2) & (abs_dot > 0.22)
+        # Ignore high-angle noisy flow (> 62 deg from strand) so strands stay silky & coherent
+        valid_f = (idxk >= 0) & (np.linalg.norm(fk, axis=-1) > 0.2) & (abs_dot > 0.46)
         wf = (flow_weight * ramp) * valid_f * (1.0 - tether)
         wt = tether * ramp
         wo = np.maximum(1.0 - wf - wt, 0.0)
@@ -298,48 +321,34 @@ def _geodesic_flow_march(
         d = wf[:, None] * fk + wt[:, None] * to_orig + wo[:, None] * tk_orig
         d /= np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-9)
 
-        step_l = lens_c[:, ki:ki + 1]
-        nxt = pk + d * step_l
+        nxt = pk + d * lens_c[:, ki:ki + 1]
 
-        # Immediate inward solid projection + air-gap guard at every marched knot!
+        # Laminar-depth-preserving solid projection + air-gap guard
         for li in range(m_cnt):
             if not ok_strand[li]:
                 continue
             pt = nxt[li]
-            # Hard excursion ceiling
             dv = pt - orig_c[li, ki + 1]
             dl = float(np.linalg.norm(dv))
             if dl > corridor_hard:
                 pt = orig_c[li, ki + 1] + dv * (corridor_hard / dl)
-            hit, nm, _, dist = find_nearest(Vector(pt), 0.045)
+            hit, nm, _, dist = find_nearest(Vector(pt), 0.040)
             if hit is None:
-                # Fell off lock into open air -> damp smoothly toward orig
-                pt = 0.5 * (pt + orig_c[li, ki + 1])
-                hit, nm, _, dist = find_nearest(Vector(pt), 0.045)
-                if hit is None:
-                    ok_strand[li] = False
-                    continue
+                ok_strand[li] = False
+                continue
             h_a = np.array((hit.x, hit.y, hit.z), dtype=np.float64)
             n_a = np.array((nm.x, nm.y, nm.z), dtype=np.float64)
             signed = float(np.dot(pt - h_a, n_a))
+            target_dr = float(dr_orig_c[li, ki + 1])
             if signed > 0.0:
                 if float(dist) > air_limit:
-                    # Stepped outside lock edge into air -> blend back inside lock
-                    pt = 0.45 * h_a + 0.55 * orig_c[li, ki + 1]
-                    hit2, nm2, _, dist2 = find_nearest(Vector(pt), 0.035)
-                    if hit2 is None:
-                        ok_strand[li] = False
-                        continue
-                    h2 = np.array((hit2.x, hit2.y, hit2.z), dtype=np.float64)
-                    n2 = np.array((nm2.x, nm2.y, nm2.z), dtype=np.float64)
-                    s2 = float(np.dot(pt - h2, n2))
-                    if s2 > 0.0:
-                        if float(dist2) > air_limit:
-                            ok_strand[li] = False
-                            continue
-                        pt = h2 - 0.0008 * n2
-                else:
-                    pt = h_a - 0.0008 * n_a
+                    ok_strand[li] = False
+                    continue
+                # Preserve strand's own inward laminar layer (never snap deep hair onto skin!)
+                pt = h_a + max(target_dr, -0.012) * n_a
+            elif signed > target_dr + 0.002:
+                # Gently keep inner layers at their smooth laminar depth
+                pt = pt + 0.65 * (target_dr - signed) * n_a
             nxt[li] = pt
 
         cur_c[:, ki + 1] = nxt
@@ -347,11 +356,12 @@ def _geodesic_flow_march(
         new_len = np.linalg.norm(new_step, axis=-1, keepdims=True)
         prev_dir = np.where(new_len > 1e-7, new_step / np.maximum(new_len, 1e-9), prev_dir)
 
-    # Interpolate coarse marched displacement smoothly onto all n_p knots!
+    # Interpolate coarse marched displacement onto all n_p knots, then apply 6 passes
+    # of displacement Laplacian fairing (eliminates micro-kinks with zero shrinkage!)
     disp_c = cur_c - orig_c
-    out = orig_sub.copy()
+    disp = np.zeros_like(orig_sub)
     if stride == 1:
-        out = cur_c
+        disp = disp_c
     else:
         for seg in range(n_k - 1):
             k0, k1 = int(knots[seg]), int(knots[seg + 1])
@@ -359,18 +369,51 @@ def _geodesic_flow_march(
             span = max(k1 - k0, 1)
             for k in range(k0, k1 + 1):
                 t = (k - k0) / span
-                out[:, k] = orig_sub[:, k] + (1.0 - t) * da + t * db
+                disp[:, k] = (1.0 - t) * da + t * db
 
-    # Light 1-pass Laplacian interior fairing (preserves endpoints, removes any micro-jags)
     if n_p >= 5:
-        sm = out.copy()
-        sm[:, 2:-1] = 0.22 * out[:, 1:-2] + 0.56 * out[:, 2:-1] + 0.22 * out[:, 3:]
-        out = sm
+        disp[:, 0] = 0.0
+        for _ in range(6):
+            sm = disp.copy()
+            sm[:, 1:-1] = 0.25 * disp[:, :-2] + 0.50 * disp[:, 1:-1] + 0.25 * disp[:, 2:]
+            sm[:, -1] = 0.28 * disp[:, -2] + 0.72 * disp[:, -1]
+            sm[:, 0] = 0.0
+            disp = sm
+
+    out = orig_sub + disp
+    # Final non-destructive outward skin safety check at every 3rd knot (zero norm_out90!)
+    chk_ks = list(range(1, n_p, 3))
+    if chk_ks[-1] != n_p - 1:
+        chk_ks.append(n_p - 1)
+    ck_arr = np.asarray(chk_ks, dtype=np.float64)
+    np_arr = np.arange(n_p, dtype=np.float64)
+    for li in range(m_cnt):
+        if not ok_strand[li]:
+            continue
+        corr = np.zeros((len(chk_ks), 3), dtype=np.float64)
+        for ci, ki in enumerate(chk_ks):
+            pt = out[li, ki]
+            hit, nm, _, dist = find_nearest(Vector(pt), 0.036)
+            if hit is None:
+                ok_strand[li] = False
+                break
+            h_a = np.array((hit.x, hit.y, hit.z), dtype=np.float64)
+            n_a = np.array((nm.x, nm.y, nm.z), dtype=np.float64)
+            signed = float(np.dot(pt - h_a, n_a))
+            if signed > 0.0:
+                if float(dist) > air_limit:
+                    ok_strand[li] = False
+                    break
+                corr[ci] = -(signed + 0.0008) * n_a
+        if ok_strand[li] and np.any(corr != 0.0):
+            for ax in range(3):
+                out[li, :, ax] += np.interp(np_arr, ck_arr, corr[:, ax])
+            out[li, 0] = orig_sub[li, 0]
     return out, ok_strand
 
 
 def refine_distal_residual(p_world, analysis, component, braid, canopy_component):
-    """Run geodesic flow marching, bang hem point-cut + reverse-tip cusps, and face-veil trim."""
+    """Run silky crown-safe geodesic flow alignment, bang hem point-cut + cusps, and face-veil trim."""
     if not analysis.smart_uv_clean:
         return dict(
             pointcut_bang_strands=0,
@@ -388,8 +431,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
     scale = float(analysis.frame.scale_to_canon)
     p_can = p_world / scale
     n_strands, n_pts, _ = p_can.shape
-    k_bang = int(0.14 * n_pts)
-    if n_pts - 1 - k_bang < 6:
+    k_side = int(0.32 * n_pts)
+    if n_pts - 1 - k_side < 6:
         return dict(
             pointcut_bang_strands=0,
             flow_aligned_side_strands=0,
@@ -399,70 +442,76 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
             flow_angle_err_after_deg=0.0,
         )
 
+    # Evaluate IntrinsicHairFlow angular error strictly on the refined non-canopy
+    # front/bang/cheek domain (s >= 0.32, z < 0.20, x > 0.04) — crown dome & Back untouched!
     mid_pt = p_can[:, n_pts // 2]
     is_twintail = _has_detached_twintails(analysis)
-    y_eval_cap = 0.36 if is_twintail else 0.44
+    y_cap = 0.35 if is_twintail else 0.44
     front_eval_mask = (
-        (braid < 0)
-        & (mid_pt[:, 0] > -0.05)
-        & (np.abs(mid_pt[:, 1]) < y_eval_cap)
-        & (mid_pt[:, 2] > -0.45)
+        (component != canopy_component)
+        & (braid < 0)
+        & (mid_pt[:, 0] > 0.04)
+        & (np.abs(mid_pt[:, 1]) < y_cap)
+        & (mid_pt[:, 2] < 0.20)
+        & (mid_pt[:, 2] > -0.48)
     )
-    err_before = flow.mean_tangent_error_deg(p_can, front_eval_mask, k_start=k_bang)
+    err_before = flow.mean_tangent_error_deg(p_can, front_eval_mask, k_start=k_side)
 
     find_nearest = analysis.hair_tree.find_nearest
 
     # ------------------------------------------------------------------
-    # Stage 1: Step-by-Step Geodesic Flow Marching (s in [0.14, 1.00])
-    # Curves ALL visible non-braid front canopy, forehead bangs, and cheek
-    # framing locks smoothly along 3D IntrinsicHairFlow directly on the GT mesh!
+    # Stage 1: Crown-Safe Coherent Geodesic Flow Alignment (s in [0.32, 1.00])
+    # Strictly excludes CANOPY_COMPONENT, braids, outer twin-tails, Roof, and
+    # Back so the silky crown dome & rear stay 100% identical to r2!
     # ------------------------------------------------------------------
     flow_side_count = 0
-    k_side = k_bang
     n_stail = n_pts - 1 - k_side
-    if n_stail >= 6:
-        y_cap = 0.36 if is_twintail else 0.45
-        side_cand = (
-            (braid < 0)
-            & (mid_pt[:, 0] > -0.06)
-            & (np.abs(mid_pt[:, 1]) < y_cap)
-            & (mid_pt[:, 2] < 0.38)
-            & (mid_pt[:, 2] > -0.58)
+    s_ids = np.flatnonzero(front_eval_mask)
+    if len(s_ids):
+        orig_sub = p_can[s_ids, k_side:].copy()
+        marched, ok_m = _geodesic_flow_march_silky(
+            orig_sub,
+            flow,
+            find_nearest,
+            stride=2,
+            flow_weight=0.46,
+            corridor_soft=0.016,
+            corridor_hard=0.032,
+            air_limit=0.016,
         )
-        s_ids = np.flatnonzero(side_cand)
-        if len(s_ids):
-            orig_sub = p_can[s_ids, k_side:].copy()
-            marched, ok_m = _geodesic_flow_march(
-                orig_sub,
-                flow,
-                find_nearest,
-                stride=2,
-                flow_weight=0.76,
-                corridor_soft=0.030,
-                corridor_hard=0.064,
-                air_limit=0.018,
+        moved = ok_m & (np.linalg.norm(marched - orig_sub, axis=-1).max(axis=1) > 0.0010)
+        check_idx = np.flatnonzero(moved)
+        if len(check_idx):
+            # Strict low-curvature gate (< 28 deg max turn, no sharper kink than orig!)
+            def _min_cos(arr):
+                st = np.diff(arr, axis=1)
+                ln = np.linalg.norm(st, axis=-1)
+                dr = st / np.maximum(ln[..., None], 1e-9)
+                return np.sum(dr[:, :-1] * dr[:, 1:], axis=-1).min(axis=1)
+
+            # Include junction knot k_side - 1 so entry continuity is verified too!
+            j_orig = np.concatenate((p_can[s_ids[check_idx], k_side - 1:k_side], orig_sub[check_idx]), axis=1)
+            j_new = np.concatenate((p_can[s_ids[check_idx], k_side - 1:k_side], marched[check_idx]), axis=1)
+            cos_orig = _min_cos(j_orig)
+            cos_new = _min_cos(j_new)
+            tails = marched[check_idx, 1:]
+            gaps = flow_atlas.solid_gap(analysis, tails.reshape(-1, 3)).reshape(len(check_idx), n_stail)
+            ok_final = (
+                (gaps.min(axis=1) >= -0.002)
+                & (cos_new > 0.88)
+                & (cos_new >= np.minimum(0.88, cos_orig - 0.04))
             )
-            moved = ok_m & (np.linalg.norm(marched - orig_sub, axis=-1).max(axis=1) > 0.0012)
-            check_idx = np.flatnonzero(moved)
-            if len(check_idx):
-                tails = marched[check_idx, 1:]
-                t_steps = np.diff(marched[check_idx], axis=1)
-                t_lens = np.linalg.norm(t_steps, axis=-1)
-                t_dirs = t_steps / np.maximum(t_lens[..., None], 1e-9)
-                min_cos = np.sum(t_dirs[:, :-1] * t_dirs[:, 1:], axis=-1).min(axis=1)
-                gaps = flow_atlas.solid_gap(analysis, tails.reshape(-1, 3)).reshape(len(check_idx), n_stail)
-                ok_final = (gaps.min(axis=1) >= -0.002) & (min_cos > 0.15)
-                acc_local = check_idx[ok_final]
-                if len(acc_local):
-                    acc_global = s_ids[acc_local]
-                    acc_tails = marched[acc_local, 1:]
-                    p_world[acc_global, k_side + 1:] = (acc_tails * scale).astype(p_world.dtype)
-                    p_can[acc_global, k_side + 1:] = acc_tails
-                    flow_side_count = int(len(acc_global))
+            acc_local = check_idx[ok_final]
+            if len(acc_local):
+                acc_global = s_ids[acc_local]
+                acc_tails = marched[acc_local, 1:]
+                p_world[acc_global, k_side + 1:] = (acc_tails * scale).astype(p_world.dtype)
+                p_can[acc_global, k_side + 1:] = acc_tails
+                flow_side_count = int(len(acc_global))
 
     # ------------------------------------------------------------------
     # Stage 2: Anterior Bang Smooth 0.75 deg Feathered Hem Point-Cut
-    # + Reverse-Tip Tooth Cusp Convergence on the flow-curved bangs
+    # + Reverse-Tip Tooth Cusp Convergence (silky low-curvature flow!)
     # ------------------------------------------------------------------
     dth = float(thetas[1] - thetas[0])
     dz = float(zs[0] - zs[1])
@@ -505,7 +554,7 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
             r_pk = _sample_grid(sheet_r, th_pk, min(z_max - dz, z_pk + dz))
             if np.isfinite(r_pk):
                 q_pt = np.array((r_pk * np.cos(th_pk), r_pk * np.sin(th_pk), z_pk), dtype=np.float64)
-                rev_curve = flow.integrate_reverse(q_pt, length=max(0.12, z_nt - z_pk + 0.10), steps=20, method="rk2")
+                rev_curve = flow.integrate_reverse(q_pt, length=max(0.10, z_nt - z_pk + 0.08), steps=20, method="rk2")
                 rev_th = np.arctan2(rev_curve[:, 1], rev_curve[:, 0])
                 rev_z = rev_curve[:, 2]
             else:
@@ -522,20 +571,17 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
         thtip_all = np.arctan2(ptip_all[:, 1], ptip_all[:, 0])
         rtip_all = np.linalg.norm(ptip_all[:, :2], axis=1)
 
-        # Keep Stage 1's curved upper/mid shaft (0..k_mid) intact and smoothly
-        # flow-advect & point-cut the distal bang tips (k_mid..end) onto the
-        # 0.75 deg feathered hem + reverse-tip tooth cusps!
         cand = (
             (component != canopy_component)
             & (braid < 0)
             & (np.abs(th_mid_all) < np.deg2rad(46.0))
             & (r_mid_all > 0.13)
-            & (p_mid_all[:, 2] < 0.24)
+            & (p_mid_all[:, 2] < 0.20)
             & (p_mid_all[:, 2] > -0.18)
             & (np.abs(thtip_all) < np.deg2rad(52.0))
             & (rtip_all > 0.13)
             & (ptip_all[:, 2] > -0.32)
-            & (ptip_all[:, 2] < 0.05)
+            & (ptip_all[:, 2] < 0.04)
         )
         ids = np.flatnonzero(cand)
         cand_tails = []
@@ -558,7 +604,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
                 continue
             dr0 = float(np.clip(dr0, -0.060, 0.0))
 
-            # Advect distal half along IntrinsicHairFlow to find natural hem landing
+            # Gentle coherent flow advection (55% weight, capped +-7.5 deg) so bangs
+            # curve smoothly along lock slant without any S-wiggle!
             z_probe = z0
             th_probe = th0
             step_z = 0.008
@@ -570,8 +617,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
                 z_mid = z_probe - 0.5 * step_z
                 th_mid = float(np.clip(th_probe + 0.5 * step_z * s1, -th_bang_cap, th_bang_cap))
                 s2 = _sample_grid(dth_dz_grid, th_mid, z_mid, require_valid=False)
-                th_next = th_probe + 0.88 * step_z * s2
-                th_next = float(np.clip(th_next, th0 - np.deg2rad(12.0), th0 + np.deg2rad(12.0)))
+                th_next = th_probe + 0.55 * step_z * s2
+                th_next = float(np.clip(th_next, th0 - np.deg2rad(7.5), th0 + np.deg2rad(7.5)))
                 th_next = float(np.clip(th_next, -th_bang_cap, th_bang_cap))
                 if not np.isfinite(_sample_z_hem_safe(th_next)):
                     break
@@ -594,13 +641,13 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
                 best_pk = min(peak_info, key=lambda pk: abs(th_probe - pk[1]))
             _, th_pk, z_pk, z_nt, _, _, _, rev_th, rev_z = best_pk
             dth_to_pk = th_pk - th_probe
-            use_apex = (abs(dth_to_pk) < np.deg2rad(11.0)) and (z_target < z_nt - 0.006)
-            apex_shift = float(np.clip(0.42 * dth_to_pk, -np.deg2rad(4.2), np.deg2rad(4.2))) if use_apex else 0.0
+            use_apex = (abs(dth_to_pk) < np.deg2rad(10.0)) and (z_target < z_nt - 0.006)
+            apex_shift = float(np.clip(0.36 * dth_to_pk, -np.deg2rad(3.4), np.deg2rad(3.4))) if use_apex else 0.0
 
             th_end = float(np.clip(th_probe + apex_shift, -th_bang_cap, th_bang_cap))
             z_end = _sample_z_hem_safe(th_end)
             if np.isfinite(z_end) and z_end < z0 - 0.016:
-                z_target = (0.55 * z_target + 0.45 * z_end) if use_apex else z_target
+                z_target = (0.58 * z_target + 0.42 * z_end) if use_apex else z_target
             z_target = min(z0 - 0.014, z_target + z_feather)
 
             z_seq = z0 + u_t * (z_target - z0)
@@ -613,12 +660,12 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
                 u = float(u_t[t_i])
                 zk = float(z_seq[t_i])
                 z_prev_k = z0 if t_i == 0 else float(z_seq[t_i - 1])
-                ramp_in = float(quintic((t_i + 1) / 4.5)) if t_i < 4 else 1.0
+                ramp_in = float(quintic((t_i + 1) / 5.0)) if t_i < 5 else 1.0
                 s1 = _sample_grid(dth_dz_grid, th_cur, z_prev_k, require_valid=False)
                 th_m = float(np.clip(th_cur + 0.5 * dz_k * s1 * ramp_in, -th_bang_cap, th_bang_cap))
                 s2 = _sample_grid(dth_dz_grid, th_m, 0.5 * (z_prev_k + zk), require_valid=False)
-                th_adv = th_cur + 0.88 * dz_k * s2 * ramp_in
-                th_adv = float(np.clip(th_adv, th0 - np.deg2rad(12.0), th0 + np.deg2rad(12.0)))
+                th_adv = th_cur + 0.55 * dz_k * s2 * ramp_in
+                th_adv = float(np.clip(th_adv, th0 - np.deg2rad(7.5), th0 + np.deg2rad(7.5)))
                 th_adv = float(np.clip(th_adv, -th_bang_cap, th_bang_cap))
                 if np.isfinite(_sample_z_hem_safe(th_adv)):
                     th_cur = th_adv
@@ -628,8 +675,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
                     t_conv = float(quintic((z_nt - zk) / max(z_nt - z_target, 0.012)))
                     t_conv *= float(quintic((u - 0.25) / 0.75))
                     th_rev = float(np.interp(zk, rev_z, rev_th))
-                    d_rev = float(np.clip(th_rev - th_cur, -np.deg2rad(4.2), np.deg2rad(4.2)))
-                    th_try = float(np.clip(th_cur + 0.50 * d_rev * t_conv, -th_bang_cap, th_bang_cap))
+                    d_rev = float(np.clip(th_rev - th_cur, -np.deg2rad(3.4), np.deg2rad(3.4)))
+                    th_try = float(np.clip(th_cur + 0.42 * d_rev * t_conv, -th_bang_cap, th_bang_cap))
                     if np.isfinite(_sample_z_hem_safe(th_try)):
                         thk = th_try
 
@@ -645,8 +692,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
                     valid_tail = False
                     break
                 r_target = r_surf + dr0 * (1.0 - 0.50 * u)
-                if t_i < 4:
-                    blend_c2 = float(quintic((t_i + 1) / 4.5))
+                if t_i < 5:
+                    blend_c2 = float(quintic((t_i + 1) / 5.0))
                     rk = (1.0 - blend_c2) * r0 + blend_c2 * r_target
                 else:
                     rk = r_target
@@ -662,7 +709,7 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
             if float(lens.max()) > 0.056 or float(lens.min()) < 1e-5:
                 continue
             dirs = steps / lens[:, None]
-            if float(np.sum(dirs[:-1] * dirs[1:], axis=1).min()) < 0.10:
+            if float(np.sum(dirs[:-1] * dirs[1:], axis=1).min()) < 0.86:
                 continue
             cand_tails.append(tail)
             cand_meta.append(idx)
@@ -729,7 +776,7 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
             p_can[idx, k_veil + 1:] = kept_tail[1:]
             veil_trimmed += 1
 
-    err_after = flow.mean_tangent_error_deg(p_can, front_eval_mask, k_start=k_bang)
+    err_after = flow.mean_tangent_error_deg(p_can, front_eval_mask, k_start=k_side)
 
     return dict(
         pointcut_bang_strands=int(pointcut_count),

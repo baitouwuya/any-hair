@@ -270,7 +270,7 @@ class IntrinsicHairFlow:
         self.face_centers = face_centers
 
     @classmethod
-    def from_analysis(cls, analysis, *, texture=None, uv_faces=None, crease_weight=0.72, texture_weight=0.95, harmonic_weight=0.85):
+    def from_analysis(cls, analysis, *, texture=None, uv_faces=None, crease_weight=0.70, texture_weight=0.55, harmonic_weight=1.05):
         vertices, faces, patch_ids = _collect_patch_geometry(analysis)
         if len(faces) == 0:
             return cls(vertices, faces, np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), ())
@@ -316,20 +316,21 @@ class IntrinsicHairFlow:
         flow[sign] *= -1.0
         bad = np.linalg.norm(flow, axis=1) < 0.1
         flow[bad] = harmonic[bad]
-        # 5 passes of smooth normal-consistent face-neighbor tangent diffusion so
-        # advected hair curves flow silky-smooth along C/S-shaped lock creases.
+        # 14 passes of smooth normal-consistent face-neighbor tangent diffusion so
+        # high-frequency BaseColor/triangle micro-noise vanishes and adjacent strands
+        # curve coherently together as silky, low-curvature hair ribbons.
         if len(fa):
-            same_sheet = np.sum(normals[fa] * normals[fb], axis=1) > 0.55
+            same_sheet = np.sum(normals[fa] * normals[fb], axis=1) > 0.60
             ga, gb = fa[same_sheet], fb[same_sheet]
-            for _ in range(5):
+            for _ in range(14):
                 acc = flow.copy()
                 cnt = np.ones(len(flow), dtype=np.float64)
                 aligned_b = flow[gb] * np.where(np.sum(flow[ga] * flow[gb], axis=1, keepdims=True) < 0.0, -1.0, 1.0)
                 aligned_a = flow[ga] * np.where(np.sum(flow[ga] * flow[gb], axis=1, keepdims=True) < 0.0, -1.0, 1.0)
-                np.add.at(acc, ga, 0.65 * aligned_b)
-                np.add.at(acc, gb, 0.65 * aligned_a)
-                np.add.at(cnt, ga, 0.65)
-                np.add.at(cnt, gb, 0.65)
+                np.add.at(acc, ga, 0.72 * aligned_b)
+                np.add.at(acc, gb, 0.72 * aligned_a)
+                np.add.at(cnt, ga, 0.72)
+                np.add.at(cnt, gb, 0.72)
                 sm = acc / cnt[:, None]
                 sm = sm - np.sum(sm * normals, axis=1, keepdims=True) * normals
                 sm = _unit(sm)
