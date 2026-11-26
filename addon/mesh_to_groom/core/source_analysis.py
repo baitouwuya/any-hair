@@ -2068,11 +2068,11 @@ def _plait_phase(arc, offsets, weights, min_period, max_period):
     return float(periods[best]), float(np.angle(strength[best])), float(score[best])
 
 
-def _side_plaits(patches):
+def _side_plaits(patches, *, style_override: str = "AUTO"):
     """Fit full-envelope volumetric hanging braids with multi-style classification."""
     from .braid_solver import fit_side_plaits
 
-    return fit_side_plaits(patches, _component_shapes(patches))
+    return fit_side_plaits(patches, _component_shapes(patches), style_override=style_override)
 
 
 def _hanging_plait(shapes, bun, canopy, patches=()):
@@ -2807,7 +2807,7 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
                            fused_crown_band=bool(material_stats.get("material_band_triangles")), gathered_crown=gathered,
                            updo=updo, flow_mode="UPDO" if updo is not None else flow_mode,
                            face_provenance=provenance, guide_color_sampler=guide_color_sampler,
-                           side_plaits=_side_plaits(patches) if flow_mode == "CONNECTED" and updo is None else (),
+                           side_plaits=_side_plaits(patches, style_override=config.braid_style_override) if flow_mode == "CONNECTED" and updo is None else (),
                            cavity_tree=cavity_tree,
                            uv_islands=None if uv_data is None else uv_data[0],
                            smart_uv_clean=bool(smart_uv_clean and config.smart_uv_mode != "OFF"),

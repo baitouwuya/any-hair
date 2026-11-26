@@ -38,6 +38,33 @@ BUN_STYLE_ITEMS = (
 BUN_STYLE_VALUES = tuple(item[0] for item in BUN_STYLE_ITEMS)
 BUN_STYLE_DEFAULT = BUN_STYLE_VALUES[0]
 
+FLOW_PRECISION_ITEMS = (
+    ("COARSE", "Coarse (24mm)", "Macro hair flow skeleton (~220 guides, 24mm spacing)"),
+    ("STANDARD", "Standard (10mm)", "Balanced production flow guides (~750 guides, 10mm spacing)"),
+    ("ULTRA_FINE", "Ultra-Fine (4.5mm)", "High-detail micro-wisp & cusp guides (~2,400 guides, 4.5mm spacing)"),
+)
+FLOW_PRECISION_VALUES = tuple(item[0] for item in FLOW_PRECISION_ITEMS)
+FLOW_PRECISION_DEFAULT = "STANDARD"
+
+BRAID_STYLE_OVERRIDE_ITEMS = (
+    ("AUTO", "Auto", "Automatically classify braid style and strand count from 3D lobe geometry"),
+    ("PANCAKED_3", "Pancaked 3-Strand", "Full-volume pancaked/tapered 3-strand braid"),
+    ("CLASSIC_3", "Classic 3-Strand", "Standard balanced 3-strand braid"),
+    ("ROPE_2", "2-Strand Rope", "Twisted 2-strand helical rope braid"),
+    ("FISHTAIL_4", "4-Strand Fishtail", "Wide 4-strand chevron fishtail braid"),
+    ("SCALP_UPDO", "Scalp / Updo Braid", "Compact scalp-hugging / updo braid"),
+)
+BRAID_STYLE_OVERRIDE_VALUES = tuple(item[0] for item in BRAID_STYLE_OVERRIDE_ITEMS)
+BRAID_STYLE_OVERRIDE_DEFAULT = "AUTO"
+
+SOURCE_PROFILE_ITEMS = (
+    ("AUTO", "Auto (P2 / H3.5 >=500k)", "Dispatch >=500,000-triangle meshes to Tripo H3.5 High-Poly solver, <500k to P2"),
+    ("TRIPO_P2", "Tripo P2 / Sculpted Cards", "Classic multi-patch volumetric P2 hair solver"),
+    ("TRIPO_H35_HIGHPOLY", "Tripo H3.5 High-Poly", "Topology-constrained H3.5 high-poly tube solver with POINT-domain BaseColor"),
+)
+SOURCE_PROFILE_VALUES = tuple(item[0] for item in SOURCE_PROFILE_ITEMS)
+SOURCE_PROFILE_DEFAULT = "AUTO"
+
 
 @dataclass
 class GroomConfig:
@@ -47,6 +74,9 @@ class GroomConfig:
     front_axis: str = "AUTO"  # 'AUTO', 'POS_X', 'NEG_X', 'POS_Y', 'NEG_Y'
     parting_mode: str = PARTING_MODE_DEFAULT
     smart_uv_mode: str = SMART_UV_MODE_DEFAULT
+    source_profile: str = SOURCE_PROFILE_DEFAULT
+    flow_precision: str = FLOW_PRECISION_DEFAULT
+    braid_style_override: str = BRAID_STYLE_OVERRIDE_DEFAULT
     hide_source_mesh: bool = True
     exclude_cavity_lining: bool = True
     separate_accessories: bool = True

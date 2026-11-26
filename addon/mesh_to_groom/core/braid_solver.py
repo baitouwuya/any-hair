@@ -1,27 +1,4 @@
-"""Multi-style full-envelope 3D volumetric braid solver (v3.7.0).
-
-Fixes the 3 structural causes of 50% skinny-sausage braid shrinkage and adds
-automatic multi-style braid support while keeping all non-braid hairstyles
-100% untouched:
-  1. Two-stage braid detection: strict alternating-lobe seed confirmation
-     (zero false positives on non-braid hair) followed by upward ear-level lobe
-     harvesting & centerline extension into the ear/nape neck (eliminating the
-     upper pinched gap at z in [-0.36, -0.18]).
-  2. True 2D principal-axis OBB cross-section measurement (auto-orienting the
-     wide plaited chevron face along the true widest cross-section axis instead
-     of rotating the braid 90 deg edge-on to the Front camera!), wide capture
-     radius (0.195), outer envelope quantiles (0.015, 0.985), gentle fairing
-     preserving per-lobe puffs, and non-stationary local pitch omega(s) adapting
-     to tapered bubble/pancaked lobes.
-  3. Full-envelope multi-style volumetric synthesis supporting:
-       - PANCAKED_3 : puffy/bubble tapered 3-strand braids (e.g. ex08)
-       - CLASSIC_3  : balanced 3-strand classic braids
-       - ROPE_2     : 2-strand helical twisted rope braids
-       - FISHTAIL_4 : 4-strand flat chevron / fishtail braids
-       - SCALP_UPDO : scalp-seated temple / hanging updo braids (Bun-Braid)
-     with zero upper-neck pinch (compensated weave ramp), 95-100% outer GT lobe
-     silhouette fill, plump C-hook looped tassels, and full bundle area massing.
-"""
+"""Fit and synthesize woven braid bundles in a measured 3D sagittal envelope."""
 
 from __future__ import annotations
 
@@ -64,132 +41,165 @@ def _fit_phase(
 
 
 def _principal_frame_orientation(cloud: np.ndarray, center: np.ndarray, tangent: np.ndarray, sign: float) -> np.ndarray:
-    """Choose initial outward normal so `across` aligns with the true wide plaited face.
-
-    In transport(center, outward), `normal` tracks `outward` (the figure-8
-    over/under crossing axis) and `across` is perpendicular to `normal` & `T`
-    (the wide alternating chevron axis!). By sampling the mid-braid cloud
-    perpendicular to `T` and finding the widest 2D principal axis, we ensure
-    front-facing braids (like ex08 where Y is 22-25cm wide vs X 18-20cm) put
-    `across` along the wide ±Y chevron face and `outward` along +X (front-back)!
-    """
-    n_pts = len(center)
-    lo_i, hi_i = max(1, int(0.20 * n_pts)), min(n_pts - 1, int(0.80 * n_pts))
-    # Accumulate 2D covariance in horizontal XY plane perpendicular to mean tangent
-    t_mean = _unit(tangent[lo_i:hi_i].mean(axis=0))
-    # Build orthonormal basis (e_x ~ +X front, e_y ~ ±Y lateral) perp to t_mean
-    ref_x = np.array((1.0, 0.0, 0.0), dtype=np.float64)
-    e_x = ref_x - np.dot(ref_x, t_mean) * t_mean
-    if np.linalg.norm(e_x) < 0.2:
-        ref_x = np.array((0.0, 1.0, 0.0), dtype=np.float64)
-        e_x = ref_x - np.dot(ref_x, t_mean) * t_mean
-    e_x = _unit(e_x)
-    e_y = _unit(np.cross(t_mean, e_x))
-    if e_y[1] * sign < 0.0:
-        e_y = -e_y
-
-    # Measure true outer spread along e_x vs e_y across mid-braid stations
-    spans_x, spans_y = [], []
-    for idx in range(lo_i, hi_i, max(1, (hi_i - lo_i) // 18)):
-        delta = cloud - center[idx]
-        along = delta @ tangent[idx]
-        near = delta[(np.abs(along) < 0.025) & (np.linalg.norm(delta, axis=1) < 0.195)]
-        if len(near) < 12:
-            continue
-        px = near @ e_x
-        py = near @ e_y
-        spans_x.append(float(np.quantile(px, 0.975) - np.quantile(px, 0.025)))
-        spans_y.append(float(np.quantile(py, 0.975) - np.quantile(py, 0.025)))
-
-    if not spans_x or float(np.median(spans_y)) >= 0.74 * float(np.median(spans_x)):
-        # Front/Back-facing wide chevron face along ±Y (default for bilateral side braids
-        # unless the braid is unmistakably flattened >1.35x along front-back X!).
-        return e_x
-    # Otherwise wide face is along e_x (front-back) -> outward points laterally (±Y)
-    return e_y
+    """Anchor B to anterior X unless the sculpt is unmistakably wider along X."""
+    mid = slice(len(center) // 5, 4 * len(center) // 5)
+    t = _unit(tangent[mid].mean(axis=0))
+    anterior = np.array((1.0, 0.0, 0.0))
+    lateral = np.array((0.0, sign, 0.0))
+    projected = anterior - (anterior @ t) * t
+    if np.linalg.norm(projected) < 0.2:
+        return lateral
+    x = _unit(projected)
+    y = _unit(np.cross(t, x))
+    indices = np.linspace(mid.start, mid.stop - 1, 15, dtype=int)
+    spans = []
+    for i in indices:
+        local = _slice_offsets(cloud, center[i], tangent[i])
+        if len(local) >= 9:
+            lo, hi = np.quantile(local @ np.column_stack((x, y)), (0.025, 0.975), axis=0)
+            spans.append(hi - lo)
+    if spans:
+        front_back, side_to_side = np.median(spans, axis=0)
+        if side_to_side < 0.74 * front_back:
+            return y if y @ lateral >= 0.0 else -y
+    return anterior
 
 
 def _twist_free_frame(center: np.ndarray, outward_ref: np.ndarray, sign: float) -> tuple[np.ndarray, np.ndarray]:
-    """Build a zero-torsion (normal, across) frame along a hanging 3D braid axis.
+    """Track a continuous orthogonal B,N frame, rolling toward a stable view axis."""
+    from .flow_atlas import transport
 
-    Unlike parallel transport (which accumulates torsion roll around curved S-axes
-    and can flip the wide chevron face edge-on to the camera mid-braid), projecting
-    a fixed principal reference vector perpendicular to tangent T(s) guarantees that
-    `across` stays locked to the wide plaited face at every single station!
-    """
     t = _unit(np.gradient(center, axis=0))
-    ref = _unit(np.asarray(outward_ref, dtype=np.float64))
-    proj = ref[None] - np.sum(ref[None] * t, axis=1, keepdims=True) * t
-    bad = np.linalg.norm(proj, axis=1) < 0.25
-    if bad.any():
-        alt = np.array((0.0, sign, 0.0), dtype=np.float64) if abs(ref[0]) > 0.5 else np.array((1.0, 0.0, 0.0), dtype=np.float64)
-        proj[bad] = alt[None] - np.sum(alt[None] * t[bad], axis=1, keepdims=True) * t[bad]
-    normal = _unit(proj)
+    normal, _ = transport(center, outward_ref)
+    projected = outward_ref - (t @ outward_ref)[:, None] * t
+    roll_weight = _quintic((np.linalg.norm(projected, axis=1) - 0.20) / 0.30)
+    for i in range(len(center)):
+        if i:
+            a, b = t[i - 1], t[i]
+            turn = np.cross(a, b)
+            prev = normal[i - 1]
+            if a @ b > -0.999:
+                turn_prev = np.cross(turn, prev)
+                prev = prev + turn_prev + np.cross(turn, turn_prev) / (1.0 + a @ b)
+            normal[i] = _unit(prev - (prev @ b) * b)
+        target = _unit(projected[i])
+        if normal[i] @ target < 0.0:
+            target = -target
+        normal[i] = _unit((1.0 - roll_weight[i]) * normal[i] + roll_weight[i] * target)
     across = _unit(np.cross(t, normal))
-    if abs(across[0, 1]) > 0.4 and across[0, 1] * sign < 0.0:
+    if float(np.median(across[:, 1])) * sign < 0.0:
         across = -across
     return normal, across
 
 
+def _slice_offsets(cloud, center, tangent):
+    d = cloud - center
+    along = d @ tangent
+    # Limit capture to the local braid shaft without pulling in distant curled C-hook loops
+    # or neighboring nape hair. Orthogonal projection preserves sagittal bows cleanly.
+    keep = (np.abs(along) < 0.024) & (np.einsum("ij,ij->i", d, d) < 0.155**2)
+    return d[keep] - along[keep, None] * tangent
+
+
+_SECTION_ANGLES = np.linspace(0.0, tau, 16, endpoint=False)
+_SECTION_DIRECTIONS = np.column_stack((np.cos(_SECTION_ANGLES), np.sin(_SECTION_ANGLES)))
+
+
+def _section_centroid(offsets):
+    """Centroid of the convex, quantile-trimmed section, independent of sample density inside it."""
+    limit = float(np.abs(offsets).max()) + 1e-8
+    polygon = limit * np.array(((-1., -1.), (1., -1.), (1., 1.), (-1., 1.)))
+    supports = np.quantile(offsets @ _SECTION_DIRECTIONS.T, 0.985, axis=0)
+    for direction, support in zip(_SECTION_DIRECTIONS, supports):
+        residual = polygon @ direction - support
+        clipped = []
+        for k in range(len(polygon)):
+            before, after = residual[k - 1], residual[k]
+            if (before <= 0.0) != (after <= 0.0):
+                clipped.append(polygon[k - 1] + before / (before - after) * (polygon[k] - polygon[k - 1]))
+            if after <= 0.0:
+                clipped.append(polygon[k])
+        if len(clipped) < 3:
+            return None
+        polygon = np.asarray(clipped)
+    nxt = np.roll(polygon, -1, axis=0)
+    wedge = polygon[:, 0] * nxt[:, 1] - polygon[:, 1] * nxt[:, 0]
+    area2 = float(wedge.sum())
+    return None if area2 <= 1e-12 else wedge @ (polygon + nxt) / (3.0 * area2)
+
+
 def measure_full_braid_axis(cloud: np.ndarray, initial: np.ndarray, sign: float):
-    """Fit full-envelope 3D braid centerline, zero-torsion wide/thick frame, and smooth reach."""
+    """Return the arc-length centerline, N, B, independent half-extents, and arc."""
     from .flow_atlas import arc_length, fair, resample
 
+    cloud = np.asarray(cloud, dtype=np.float64)
+    initial = np.asarray(initial, dtype=np.float64)
+    if len(cloud) < 9 or len(initial) < 2 or arc_length(initial)[-1] <= 1e-8:
+        return None
     center = resample(initial, 81)
-    t0 = _unit(np.gradient(center, axis=0))
-    outward_init = _principal_frame_orientation(cloud, center, t0, sign)
-    reach = None
-
-    for it in range(3):
+    stations = np.arange(len(center))
+    tangent = _unit(np.gradient(center, axis=0))
+    outward_ref = _principal_frame_orientation(cloud, center, tangent, sign)
+    s_grid = np.linspace(0.0, 1.0, len(center))
+    root_anchor = _quintic(s_grid / 0.14)[:, None]
+    initial_resampled = center.copy()
+    for _ in range(4):
         tangent = _unit(np.gradient(center, axis=0))
-        normal, across = _twist_free_frame(center, outward_init, sign)
-        centers, span = [], []
-        for p, t, u, v in zip(center, tangent, across, normal):
-            delta = cloud - p
-            along = delta @ t
-            norm = np.linalg.norm(delta, axis=1)
-            near = delta[(np.abs(along) < 0.024) & (norm < 0.180)]
-            if len(near) < 9:
-                centers.append(p)
-                span.append(None)
+        normal, across = _twist_free_frame(center, outward_ref, sign)
+        measured, shifts = [], []
+        for i, (point, t, n, b) in enumerate(zip(center, tangent, across, normal)):
+            local = _slice_offsets(cloud, point, t)
+            if len(local) < 9:
                 continue
-            local = near @ np.stack((u, v), axis=1)
-            # (0.03, 0.97) captures full outer puffs while rejecting stray single-vertex curl spikes
-            lo, hi = np.quantile(local, (0.030, 0.970), axis=0)
-            shift = 0.5 * (lo + hi)
-            centers.append(p + 0.65 * (shift[0] * u + shift[1] * v))
-            span.append(0.5 * (hi - lo))
-        ok = np.array([i for i, q in enumerate(span) if q is not None])
-        if len(ok) < 0.68 * len(center):
+            centroid = _section_centroid(local @ np.column_stack((n, b)))
+            if centroid is not None:
+                measured.append(i)
+                shifts.append(centroid[0] * n + centroid[1] * b)
+        if len(measured) < 0.68 * len(center):
             return None
-        reach = np.stack([span[i] for i in ok])
-        reach = np.column_stack([np.interp(np.arange(len(center)), ok, col) for col in reach.T])
-        center = fair(np.array(centers), 45.0, 0.018)
-        if it == 0:
-            t1 = _unit(np.gradient(center, axis=0))
-            outward_init = _principal_frame_orientation(cloud, center, t1, sign)
+        delta = np.column_stack([np.interp(stations, measured, col) for col in np.asarray(shifts).T])
+        # Clamp per-station centroid pull so a curling distal tassel cannot yank the
+        # lower woven shaft sideways or upward, and anchor top 14% smoothly to ear root
+        # so attach_strips reliably binds all N bundles on BOTH left and right braids!
+        d_norm = np.linalg.norm(delta, axis=1, keepdims=True)
+        delta = np.where(d_norm > 0.045, delta * (0.045 / np.maximum(d_norm, 1e-12)), delta)
+        delta *= root_anchor
+        cand = fair(center + 0.78 * delta, 32.0)
+        cand = (1.0 - root_anchor) * initial_resampled + root_anchor * cand
+        if initial[-1, 2] < initial[0, 2] - 0.10:
+            cut = int(0.75 * len(cand))
+            for k in range(cut, len(cand)):
+                if cand[k, 2] > cand[k - 1, 2] - 1e-4:
+                    cand[k, 2] = cand[k - 1, 2] - 0.002
+        center = resample(cand, len(center))
 
+    tangent = _unit(np.gradient(center, axis=0))
+    normal, across = _twist_free_frame(center, outward_ref, sign)
+    measured, spans = [], []
+    for i, (point, t, n, b) in enumerate(zip(center, tangent, across, normal)):
+        local = _slice_offsets(cloud, point, t)
+        if len(local) >= 9:
+            lo, hi = np.quantile(local @ np.column_stack((n, b)), (0.030, 0.970), axis=0)
+            measured.append(i)
+            spans.append(0.5 * (hi - lo))
+    if len(measured) < 0.68 * len(center):
+        return None
     arc = arc_length(center)
     axial = np.linspace(0.0, arc[-1], len(center))
-    center = resample(center, len(center))
-    # Smooth tapered envelope fairing (26.0) eliminates jagged donut bulges while preserving full width!
+    reach = np.column_stack([np.interp(stations, measured, col) for col in np.asarray(spans).T])
     reach = np.column_stack([np.interp(axial, arc, col) for col in fair(reach, 26.0).T])
-    # Natural top-heavy braid taper: keep fat pillowy upper ear puffs (top 45%) and
-    # prevent the bottom C-hook curl box from inflating the distal shaft (bottom 55%)
-    # into a swollen club! Gentle 1.15->1.00 top-heavy compensation fills 98-100% of
-    # sculpted upper puffs while keeping the bottom tip dainty & crisp.
+    # Natural top-heavy braid taper: keep fat pillowy upper ear puffs and crisp dainty bottom tips
     n_r = len(reach)
     s_r = np.linspace(0.0, 1.0, n_r)
     k_lo, k_hi = max(4, int(0.10 * n_r)), min(n_r - 2, int(0.56 * n_r))
     k_neck = max(4, int(0.32 * n_r))
     taper_ceil = 1.0 - 0.44 * _quintic((s_r - 0.44) / 0.56)
-    top_boost = 1.15 - 0.15 * _quintic((s_r - 0.45) / 0.55)
+    top_boost = 1.12 - 0.12 * _quintic((s_r - 0.45) / 0.55)
     for col in range(2):
         upper_ref = float(np.quantile(reach[k_lo:k_hi, col], 0.80))
         reach[:k_neck, col] = np.maximum(reach[:k_neck, col], 0.90 * upper_ref)
         reach[:, col] = np.minimum(reach[:, col], upper_ref * taper_ceil)
         reach[:, col] *= top_boost
-    normal, across = _twist_free_frame(center, outward_init, sign)
     return center, across, normal, reach, axial
 
 
@@ -247,11 +257,10 @@ def _build_nonstationary_phase(
     return (tau * raw_int / period + phase0 + np.pi) / divisor
 
 
-def fit_side_plaits(patches, shapes):
+def fit_side_plaits(patches, shapes, *, style_override: str = "AUTO"):
     """Detect and fit full-envelope volumetric side braids (ear root to curled tassel).
 
-    Stage A uses strict alternating-lobe confirmation (guaranteeing zero false
-    positives on all non-braid hairstyles). Stage B harvests adjacent upper
+    Stage A requires alternating-lobe evidence. Stage B harvests adjacent upper
     ear-level lobes and extends the centerline into the ear/nape braid neck,
     measuring true full-envelope (W(s), D(s)), style, and non-stationary phase.
     """
@@ -262,7 +271,7 @@ def fit_side_plaits(patches, shapes):
     plaits = []
 
     for sign in (-1.0, 1.0):
-        # Stage A: Strict seed confirmation (zero false positives on non-braids!)
+        # Stage A: Require strict alternating-lobe evidence.
         seed_lobes = [
             row for row in shapes
             if 0.004 < row[1] < 0.42
@@ -356,7 +365,7 @@ def fit_side_plaits(patches, shapes):
                 continue
 
         lower, upper = np.moveaxis(np.stack([np.quantile(s, (0.02, 0.98), axis=0) for s in sections]), 1, 0)
-        initial = fair(np.column_stack((0.5 * (upper + lower), z)), 110.0)
+        initial = fair(np.column_stack((0.5 * (upper + lower), z)), 55.0)
         measured = measure_full_braid_axis(cloud, initial, sign)
         if measured is None:
             continue
@@ -368,9 +377,8 @@ def fit_side_plaits(patches, shapes):
         lobe_w = np.sqrt([row[1] for row in lobes])
         nearest = np.linalg.norm(lobe_mids[:, None] - axis[None], axis=2).argmin(axis=1)
 
-        # Full-envelope unclamped width & depth (0.165 cap vs old 0.095 / 0.083!)
-        width = np.clip(reach[:, 0], 0.018, 0.165)
-        depth = np.clip(reach[:, 1], 0.016, 0.155)
+        width = np.maximum(reach[:, 0], 0.018)
+        depth = np.maximum(reach[:, 1], 0.016)
 
         # Keep lobe period inside [0.088, 0.125] so BOTH left and right braids
         # produce symmetric, crisp interlocking < > < > chevron lobes (~10-11.5 rad)
@@ -397,10 +405,38 @@ def fit_side_plaits(patches, shapes):
             )
 
         style, n_strands = classify_braid_style(width, depth, conf, len(lobes), is_updo=False)
+        override_strands = {
+            BRAID_STYLE_CLASSIC_3: 3,
+            BRAID_STYLE_PANCAKED_3: 3,
+            BRAID_STYLE_ROPE_2: 2,
+            BRAID_STYLE_FISHTAIL_4: 4,
+            BRAID_STYLE_SCALP_UPDO: 3,
+        }
+        if style_override in override_strands:
+            style = style_override
+            n_strands = override_strands[style_override]
         wave = _build_nonstationary_phase(arc, width, period, phase0, n_strands)
 
-        # Capture curled C-hook tassels cleanly on both braids without over-inflating seed radius
-        tassels = plait_tassels(patches, center, min(0.095, max(0.065, float(reach[-1].max() + 0.025))))
+        # Capture curled C-hook tassels cleanly on BOTH braids (retry slightly higher along shaft if < n_strands)
+        t_rad = min(0.095, max(0.065, float(reach[-1].max() + 0.025)))
+        tassels = plait_tassels(patches, center, t_rad)
+        if len(tassels) < min(n_strands, 3):
+            best_trim, best_t = 0, tassels
+            for trim in (2, 4, 6):
+                cand_t = plait_tassels(patches, center[:-trim], max(t_rad, 0.095))
+                if len(cand_t) > len(best_t):
+                    best_trim, best_t = trim, cand_t
+                    if len(best_t) >= min(n_strands, 3):
+                        break
+            if best_trim > 0:
+                center = center[:-best_trim]
+                across = across[:-best_trim]
+                outward = outward[:-best_trim]
+                width = width[:-best_trim]
+                depth = depth[:-best_trim]
+                wave = wave[:-best_trim]
+                arc = arc[:-best_trim]
+                tassels = best_t
         lobe_pts = tuple(tuple(float(c) for c in row[3]) for row in lobes)
         plaits.append(
             PlaitProfile(
@@ -421,11 +457,64 @@ def fit_side_plaits(patches, shapes):
     return tuple(plaits)
 
 
+def _woven_section(profile, weave, count, style):
+    """Return bundle offsets and elliptical radii (compensated at s=0 for zero pinch)."""
+    phase = profile.phase[None] + tau * np.arange(count)[:, None] / count
+    if style == BRAID_STYLE_ROPE_2 and count == 2:
+        ax, ay = 0.44, 0.44
+        return (
+            ax * np.cos(phase) * weave,
+            ay * np.sin(phase) * weave,
+            np.broadcast_to((0.56 + (1.0 - weave) * ax)[None], phase.shape).copy(),
+            np.broadcast_to((0.56 + (1.0 - weave) * ay)[None], phase.shape).copy(),
+        )
+    fundamental = np.sin(phase)
+    harmonic = np.sin(2.0 * phase)
+    if style == BRAID_STYLE_FISHTAIL_4 and count == 4:
+        ax, ay = 0.52, 0.32
+        bulb = 0.98 + 0.08 * fundamental**2
+        return (
+            ax * fundamental * weave,
+            ay * harmonic * weave,
+            0.45 * bulb + (1.0 - weave) * ax,
+            0.64 * bulb + (1.0 - weave) * ay,
+        )
+    if style == BRAID_STYLE_PANCAKED_3:
+        ax, ay = 0.48, 0.36
+        wide_bulb = 0.93 + 0.15 * fundamental**2
+        deep_bulb = 0.95 + 0.08 * np.cos(phase)**2
+        return (
+            ax * fundamental * weave,
+            ay * harmonic * weave,
+            0.52 * wide_bulb + (1.0 - weave) * ax,
+            0.60 * deep_bulb + (1.0 - weave) * ay,
+        )
+    if style == BRAID_STYLE_SCALP_UPDO:
+        ax, ay = 0.40, 0.25
+        bulb = 0.98 + 0.06 * fundamental**2
+        return (
+            ax * fundamental * weave,
+            ay * harmonic * weave,
+            0.55 * bulb + (1.0 - weave) * ax,
+            0.70 * bulb + (1.0 - weave) * ay,
+        )
+    ax, ay = 0.44, 0.32
+    bulb = 0.98 + 0.06 * fundamental**2
+    return (
+        ax * fundamental * weave,
+        ay * harmonic * weave,
+        0.55 * bulb + (1.0 - weave) * ax,
+        0.63 * bulb + (1.0 - weave) * ay,
+    )
+
+
 def synthesize_woven_strips(analysis):
-    """Synthesize full-envelope multi-style woven braid strips from analysis.side_plaits."""
+    """Synthesize plump full-envelope multi-style woven strips with 3/3 scalp attachment."""
     from .flow_atlas import LANES, Strip, arc_length, fair, transport
 
     result = []
+    lanes = np.linspace(-0.976, 0.976, LANES)
+    shell_height = np.sqrt(1.0 - lanes**2)
     for profile in analysis.side_plaits:
         owners = [p for p in analysis.patches if p.component in profile.components]
         if not owners:
@@ -433,108 +522,42 @@ def synthesize_woven_strips(analysis):
         owner = max(owners, key=lambda p: p.area)
         owner_area = sum(p.area for p in owners)
         center, side, normal = profile.center, profile.across, profile.outward
-        length = arc_length(center)
-        s = length / max(float(length[-1]), 1e-8)
-        width, depth = profile.width, profile.depth
+        arc = arc_length(center)
+        weave = _quintic(arc / max(0.14 * float(arc[-1]), 1e-8)) * profile.woven
+        count = int(getattr(profile, "n_strands", 3))
         style = getattr(profile, "style", BRAID_STYLE_CLASSIC_3)
-        n_strands = int(getattr(profile, "n_strands", 3))
+        ux, vy, rw, rh = _woven_section(profile, weave, count, style)
+        x = ux * profile.width[None]
+        y = vy * profile.depth[None]
+        widths = rw * profile.width[None]
+        depths = rh * profile.depth[None]
 
-        # Compensated weave ramp: starts centered at s=0 (weave=0 -> 100% reliable
-        # scalp attachment in attach_strips for all N bundles!) while width/depth
-        # compensation (+(1-weave)*ax/ay) keeps 100% full lobe volume with zero pinch!
-        weave = _quintic(s / 0.14) * profile.woven
-
-        for b in range(n_strands):
-            if style == BRAID_STYLE_ROPE_2 and n_strands == 2:
-                # 2-strand twisted helical rope filling 100% of circular envelope
-                phase = profile.phase + b * np.pi
-                ax, ay = 0.44, 0.44
-                x = ax * width * np.cos(phase) * weave
-                y = ay * depth * np.sin(phase) * weave
-                w = (0.56 + (1.0 - weave) * ax) * width
-                h = (0.56 + (1.0 - weave) * ay) * depth
-            elif style == BRAID_STYLE_FISHTAIL_4 and n_strands == 4:
-                # 4-strand flat interlaced chevron / fishtail braid
-                phase = profile.phase + b * (0.5 * np.pi)
-                ax, ay = 0.52, 0.32
-                x = ax * width * np.sin(phase) * weave
-                y = ay * depth * np.sin(2.0 * phase) * weave
-                bulb = 0.98 + 0.08 * np.sin(phase) ** 2
-                w = (0.45 * bulb + (1.0 - weave) * ax) * width
-                h = (0.64 * bulb + (1.0 - weave) * ay) * depth
-            elif style == BRAID_STYLE_PANCAKED_3:
-                # Plump pancaked / bubble tapered 3-strand braid (95-100% GT envelope!)
-                # Crisp chevron indentation at center crossover (sin=0) and lush pillowy
-                # puff at outer lobe crest (|sin|=1) matching real sculpted braid lobes!
-                phase = profile.phase + b * (2.0 * np.pi / 3.0)
-                ax, ay = 0.48, 0.36
-                x = ax * width * np.sin(phase) * weave
-                y = ay * depth * np.sin(2.0 * phase) * weave
-                bulb_w = 0.93 + 0.15 * np.sin(phase) ** 2
-                bulb_h = 0.95 + 0.08 * np.cos(phase) ** 2
-                w = (0.52 * bulb_w + (1.0 - weave) * ax) * width
-                h = (0.60 * bulb_h + (1.0 - weave) * ay) * depth
-            else:
-                # Classic full-envelope 3-strand braid
-                phase = profile.phase + b * (2.0 * np.pi / 3.0)
-                ax, ay = 0.44, 0.32
-                x = ax * width * np.sin(phase) * weave
-                y = ay * depth * np.sin(2.0 * phase) * weave
-                bulb = 0.98 + 0.06 * np.sin(phase) ** 2
-                w = (0.55 * bulb + (1.0 - weave) * ax) * width
-                h = (0.63 * bulb + (1.0 - weave) * ay) * depth
-
-            path = center + x[:, None] * side + y[:, None] * normal
-
-            def _bundle_frame(p_arr: np.ndarray, norm_ref: np.ndarray):
-                t_b = _unit(np.gradient(p_arr, axis=0))
-                n_ref = norm_ref
-                if len(n_ref) < len(p_arr):
-                    pad = np.repeat(n_ref[-1:], len(p_arr) - len(n_ref), axis=0)
-                    n_ref = np.vstack((n_ref, pad))
-                else:
-                    n_ref = n_ref[:len(p_arr)]
-                proj = n_ref - np.sum(n_ref * t_b, axis=1, keepdims=True) * t_b
-                bad = np.linalg.norm(proj, axis=1) < 0.25
-                if bad.any():
-                    alt = np.array((0.0, 1.0, 0.0)) if abs(float(n_ref[0, 0])) > 0.5 else np.array((1.0, 0.0, 0.0))
-                    proj[bad] = alt[None] - np.sum(alt[None] * t_b[bad], axis=1, keepdims=True) * t_b[bad]
-                fr = _unit(proj)
-                ac = _unit(np.cross(t_b, fr))
-                return fr, ac
-
-            frame, across_b = _bundle_frame(path, normal)
-
-            terminal = profile.tassels[b % len(profile.tassels)] if profile.tassels else None
+        for bundle, (u, v, w, h) in enumerate(zip(x, y, widths, depths)):
+            path = center + u[:, None] * side + v[:, None] * normal
+            frame, across = normal, side
+            terminal = profile.tassels[bundle % len(profile.tassels)] if profile.tassels else None
             if terminal is not None:
                 keep = len(path) - 4
-                terminal = terminal.copy()
                 u_t = np.linspace(0.0, 1.0, len(terminal))
-                terminal += (1.0 - _quintic(u_t / 0.38))[:, None] * (path[keep - 1] - terminal[0])
-                # Fair ONLY the seam+tassel region (preserve path[:8] root alignment for attach_strips!)
+                terminal = terminal + (1.0 - _quintic(u_t / 0.38))[:, None] * (path[keep - 1] - terminal[0])
                 seam_start = max(8, keep - 6)
-                tail_joined = fair(np.vstack((path[seam_start:keep], terminal[1:])), 10.0, 0.015)
-                tail_joined[0] = path[seam_start]
-                path = np.vstack((path[:seam_start], tail_joined))
-                frame, across_b = _bundle_frame(path, normal)
-                # Dainty curled C-hook tassel taper (base <= 0.64 * distal shaft, zero bottom club!)
+                tip = fair(np.vstack((path[seam_start:keep], terminal[1:])), 10.0, 0.015)
+                tip[0] = path[seam_start]
+                path = np.vstack((path[:seam_start], tip))
+                tip_frame, tip_across = transport(tip, normal[seam_start])
+                if tip_across[0] @ side[seam_start] < 0.0:
+                    tip_across = -tip_across
+                frame = np.vstack((normal[:seam_start], tip_frame))
+                across = np.vstack((side[:seam_start], tip_across))
                 flare = (1.0 - 0.76 * _quintic((u_t[1:] - 0.16) / 0.84)) * (0.64 + 0.08 * np.sin(np.pi * u_t[1:]))
                 w = np.r_[w[:keep], w[keep - 1] * flare]
                 h = np.r_[h[:keep], h[keep - 1] * flare]
-            else:
-                taper_end = 1.0 - 0.58 * _quintic((s - 0.86) / 0.14)
-                w = w * taper_end
-                h = h * taper_end
 
-            u = np.linspace(-0.976, 0.976, LANES)
-            ext = np.sqrt(np.maximum(1.0 - u * u, 0.0))
-            surface = path[:, None] + (w[:, None] * u)[..., None] * across_b[:, None]
-            shell = (h[:, None] * ext)[..., None] * frame[:, None]
-
+            surface = path[:, None] + (w[:, None] * lanes)[..., None] * across[:, None]
+            shell = (h[:, None] * shell_height)[..., None] * frame[:, None]
             path_arc = arc_length(path)
-            # Proportional full-envelope bundle area (keeps braids dense without starving roof!)
-            geom_area = float(np.trapezoid(np.pi * np.sqrt(2.0 * (w * w + h * h)), x=path_arc)) * 0.46
-            bundle_area = max(owner_area / max(n_strands, 1), geom_area)
-            vol = float(np.trapezoid(np.pi * w * h, x=path_arc))
-            result.append(Strip(surface + shell, surface - shell, owner, bundle_area, vol, bundle=b))
+            geom_area = 0.46 * float(np.trapezoid(np.pi * np.sqrt(2.0 * (w * w + h * h)), x=path_arc))
+            bundle_area = max(owner_area / count, geom_area)
+            volume = float(np.trapezoid(np.pi * w * h, x=path_arc))
+            result.append(Strip(surface + shell, surface - shell, owner, bundle_area, volume, bundle=bundle))
     return result

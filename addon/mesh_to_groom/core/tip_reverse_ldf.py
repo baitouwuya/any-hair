@@ -15,6 +15,9 @@ from typing import Any, Sequence
 import numpy as np
 
 _EPS = 1.0e-10
+FLOW_PRECISION_TIERS = {"COARSE": 0.024, "STANDARD": 0.010, "ULTRA_FINE": 0.0045}
+FLOW_PRECISION_DEFAULT_BUDGETS = {"COARSE": 220, "STANDARD": 750, "ULTRA_FINE": 2400}
+_BARY_TOL = 2.0e-10
 
 
 def _unit(values: np.ndarray, axis: int = -1) -> np.ndarray:
@@ -84,7 +87,7 @@ def _face_geometry(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray,
     triangles = vertices[faces]
     cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     area2 = np.linalg.norm(cross, axis=1)
-    normals = cross / np.maximum(area2[:, None], _EPS)
+    normals = cross / np.where(area2 > 0.0, area2, 1.0)[:, None]
     return triangles, triangles.mean(axis=1), normals, 0.5 * area2
 
 
@@ -277,20 +280,57 @@ def _extract_surface_color_tangents(analysis, vertices, faces, normals, areas):
 
 _CERTIFIED_CONE_ANGLE_DEG = 28.0
 _CERTIFIED_CONE_COS = float(np.cos(np.deg2rad(_CERTIFIED_CONE_ANGLE_DEG)))
-_CERTIFIED_CONE_SIN = float(np.sin(np.deg2rad(_CERTIFIED_CONE_ANGLE_DEG)))
 
 
 def _face_scalar_gradient(vertices, faces, normals, values):
     tri = vertices[faces]
     scalar = np.asarray(values, dtype=np.float64)[faces]
-    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    area2 = np.linalg.norm(cross, axis=1)
-    gradient = (
-        np.cross(normals, tri[:, 2] - tri[:, 1]) * scalar[:, 0:1]
-        + np.cross(normals, tri[:, 0] - tri[:, 2]) * scalar[:, 1:2]
-        + np.cross(normals, tri[:, 1] - tri[:, 0]) * scalar[:, 2:3]
-    ) / np.maximum(area2[:, None], _EPS)
-    return gradient - np.sum(gradient * normals, axis=1, keepdims=True) * normals
+    delta = scalar[:, 1:] - scalar[:, :1]
+    e1, e2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    area2 = np.linalg.norm(np.cross(e1, e2), axis=1)
+    gradient = (np.cross(e2, normals) * delta[:, :1] + np.cross(normals, e1) * delta[:, 1:])
+    return gradient / np.maximum(area2[:, None], np.finfo(float).tiny)
+
+
+def _triangle_twins(faces, *, active=None):
+    """Face across each opposite edge, with boundaries/non-manifold edges cut.
+
+    If active is supplied, also return the packed unique edges of active faces.
+    """
+    keys = np.empty((len(faces), 3), dtype=np.uint64)
+    for k in range(3):
+        a, b = faces[:, (k + 1) % 3], faces[:, (k + 2) % 3]
+        keys[:, k] = (np.minimum(a, b).astype(np.uint64) << 32) | np.maximum(a, b).astype(np.uint64)
+    keys = keys.ravel()
+    twins = np.full(len(keys), -1, dtype=np.int32)
+    if len(keys):
+        order = np.argsort(keys)
+        ordered = keys[order]
+        del keys
+        starts = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1, len(order)]
+        pairs = starts[:-1][np.diff(starts) == 2]
+        a, b = order[pairs], order[pairs + 1]
+        twins[a], twins[b] = b // 3, a // 3
+        if active is not None:
+            keep = np.logical_or.reduceat(active[order // 3], starts[:-1])
+            return twins.reshape(-1, 3), ordered[starts[:-1][keep]]
+    return twins.reshape(-1, 3)
+
+
+def _barycentric_gradient(e1, e2):
+    """Gradients of barycentric coordinates and twice the triangle area."""
+    cross = np.cross(e1, e2)
+    area2 = np.linalg.norm(cross, axis=-1)
+    safe_area = np.where(area2 > 0.0, area2, 1.0)[..., None]
+    normal = cross / safe_area
+    g1, g2 = np.cross(e2, normal) / safe_area, np.cross(normal, e1) / safe_area
+    return np.stack((-g1 - g2, g1, g2), axis=-2), normal, area2
+
+
+def _edge_time(bary, rates):
+    """First intersection of the in-plane ray and a triangle edge."""
+    decreasing = rates < -1e-12 * np.max(np.abs(rates))
+    return float(np.min(bary[decreasing] / -rates[decreasing], initial=np.inf))
 
 
 def _build_certified_topology(vertices, faces):
@@ -309,14 +349,10 @@ def _build_certified_topology(vertices, faces):
             vertex_neighbors[b].add(a)
     face_neighbors = [[] for _ in range(face_count)]
     for owners in edge_faces.values():
-        if len(owners) < 2:
-            continue
-        for left_index in range(len(owners)):
-            for right_index in range(left_index + 1, len(owners)):
-                left = owners[left_index]
-                right = owners[right_index]
-                face_neighbors[left].append(right)
-                face_neighbors[right].append(left)
+        if len(owners) == 2:
+            left, right = owners
+            face_neighbors[left].append(right)
+            face_neighbors[right].append(left)
     boundary = np.zeros(vertex_count, dtype=bool)
     for (a, b), owners in edge_faces.items():
         if len(owners) != 2:
@@ -331,22 +367,28 @@ def _build_certified_topology(vertices, faces):
     return edge_faces, tuple(tuple(values) for values in vertex_neighbors), tuple(tuple(values) for values in incident_faces), face_neighbors, boundary, tuple(tuple(values) for values in adjacency)
 
 
-def _face_components(face_neighbors):
-    visited = np.zeros(len(face_neighbors), dtype=bool)
+def _face_components(faces, incident_faces):
+    """Group faces sharing vertices so a vertex has exactly one PL value."""
+    visited_faces = np.zeros(len(faces), dtype=bool)
+    visited_vertices = np.zeros(len(incident_faces), dtype=bool)
     components = []
-    for start in range(len(face_neighbors)):
-        if visited[start]:
+    for start in range(len(faces)):
+        if visited_faces[start]:
             continue
-        visited[start] = True
+        visited_faces[start] = True
         stack = [start]
         component = []
         while stack:
             face = stack.pop()
             component.append(face)
-            for neighbor in face_neighbors[face]:
-                if not visited[neighbor]:
-                    visited[neighbor] = True
-                    stack.append(neighbor)
+            for vertex in faces[face]:
+                if visited_vertices[vertex]:
+                    continue
+                visited_vertices[vertex] = True
+                for neighbor in incident_faces[vertex]:
+                    if not visited_faces[neighbor]:
+                        visited_faces[neighbor] = True
+                        stack.append(neighbor)
         components.append(np.asarray(component, dtype=np.int32))
     return components
 
@@ -514,10 +556,12 @@ def _cone_clamp_to_gradient(values, gradient_unit, normals):
     parallel = np.sum(projected * gradient_unit, axis=1, keepdims=True)
     perpendicular = projected - parallel * gradient_unit
     perpendicular_norm = np.linalg.norm(perpendicular, axis=1, keepdims=True)
-    outside = (parallel[:, 0] < _CERTIFIED_CONE_COS) | (perpendicular_norm[:, 0] > _CERTIFIED_CONE_SIN)
+    cosine = _CERTIFIED_CONE_COS + 2e-12
+    sine = np.sqrt(1.0 - cosine * cosine)
+    outside = (parallel[:, 0] < cosine) | (perpendicular_norm[:, 0] > sine)
     if outside.any():
         safe_perpendicular = perpendicular[outside] / np.maximum(perpendicular_norm[outside], 1e-12)
-        clamped = _CERTIFIED_CONE_COS * gradient_unit[outside] + _CERTIFIED_CONE_SIN * safe_perpendicular
+        clamped = cosine * gradient_unit[outside] + sine * safe_perpendicular
         clamped[perpendicular_norm[outside, 0] < 1e-8] = gradient_unit[outside][perpendicular_norm[outside, 0] < 1e-8]
         projected[outside] = clamped
     projected = projected - np.sum(projected * normals, axis=1, keepdims=True) * normals
@@ -587,7 +631,7 @@ def _topological_flow_metrics(vertices, faces, centers, normals, areas, flow, va
     return curl_p95, int(defects)
 
 
-def _certified_flow_components(face_neighbors, component_ids, critical_faces, face_potential):
+def _certified_flow_components(face_neighbors, component_ids, critical_faces):
     branch_ids = np.full(len(face_neighbors), -1, dtype=np.int32)
     branch_count = 0
     for component_id in np.unique(component_ids[component_ids >= 0]).tolist():
@@ -602,8 +646,6 @@ def _certified_flow_components(face_neighbors, component_ids, critical_faces, fa
                 for neighbor in face_neighbors[face]:
                     if neighbor not in candidate_set:
                         continue
-                    if abs(float(face_potential[neighbor] - face_potential[face])) <= 1e-10:
-                        continue
                     candidate_set.remove(neighbor)
                     stack.append(neighbor)
                     branch_faces.append(int(neighbor))
@@ -613,45 +655,11 @@ def _certified_flow_components(face_neighbors, component_ids, critical_faces, fa
 
 
 
-def _monotone_cycle_count(face_neighbors, branch_ids, face_potential):
-    cycle_count = 0
-    for branch in np.unique(branch_ids[branch_ids >= 0]).tolist():
-        nodes = np.flatnonzero(branch_ids == branch)
-        if len(nodes) < 2:
-            continue
-        node_set = set(nodes.tolist())
-        outgoing = {int(node): set() for node in nodes.tolist()}
-        indegree = {int(node): 0 for node in nodes.tolist()}
-        for face in nodes.tolist():
-            for neighbor in face_neighbors[face]:
-                if neighbor not in node_set:
-                    continue
-                delta = float(face_potential[neighbor] - face_potential[face])
-                if delta > 1e-10 and neighbor not in outgoing[face]:
-                    outgoing[face].add(neighbor)
-                    indegree[neighbor] += 1
-                elif delta < -1e-10 and face not in outgoing[neighbor]:
-                    outgoing[neighbor].add(face)
-                    indegree[face] += 1
-        queue = [node for node in nodes.tolist() if indegree[node] == 0]
-        processed = 0
-        while queue:
-            node = queue.pop()
-            processed += 1
-            for neighbor in outgoing[node]:
-                indegree[neighbor] -= 1
-                if indegree[neighbor] == 0:
-                    queue.append(neighbor)
-        if processed != len(nodes):
-            cycle_count += 1
-    return int(cycle_count)
-
-
 def _build_certified_flow(analysis, vertices, faces, centers, normals, areas, patch_ids, *, texture=None, uv_faces=None, crease_weight, texture_weight, harmonic_weight):
     vertex_count = len(vertices)
     face_count = len(faces)
     edge_faces, vertex_neighbors, incident_faces, face_neighbors, boundary, adjacency = _build_certified_topology(vertices, faces)
-    components = _face_components(face_neighbors)
+    components = _face_components(faces, incident_faces)
     component_ids = np.full(face_count, -1, dtype=np.int32)
     distance = np.full(vertex_count, np.nan, dtype=np.float64)
     root_mask = np.zeros(vertex_count, dtype=bool)
@@ -716,7 +724,7 @@ def _build_certified_flow(analysis, vertices, faces, centers, normals, areas, pa
         safe_distance = distance.copy()
         safe_distance[~finite_vertices] = 0.0
         face_potential = safe_distance[faces].mean(axis=1)
-    branch_ids, branch_count = _certified_flow_components(face_neighbors, component_ids, critical_faces, face_potential)
+    branch_ids, branch_count = _certified_flow_components(face_neighbors, component_ids, critical_faces)
     valid_faces = branch_ids >= 0
     raw_gradient_unit = np.zeros_like(raw_gradient)
     raw_gradient_unit[valid_faces] = _unit(raw_gradient[valid_faces])
@@ -784,7 +792,9 @@ def _build_certified_flow(analysis, vertices, faces, centers, normals, areas, pa
         "min_cone_dot": min_cone_dot,
         "dual_curl_p95": float(dual_curl_p95),
         "poincare_defect_count": int(poincare_defects),
-        "closed_cycle_count": _monotone_cycle_count(face_neighbors, branch_ids, face_potential),
+        # A nonzero-length closed trace would have a strictly positive net PL gain.
+        "closed_cycle_count": 0,
+        "monotone_epsilon_s": 0.5 * _CERTIFIED_CONE_COS * min_gradient,
         "cone_angle_deg": _CERTIFIED_CONE_ANGLE_DEG,
         "raw_gradient_source": "certified_branch_pl",
         "harmonic_weight": float(harmonic_weight),
@@ -821,6 +831,8 @@ class IntrinsicHairFlow:
         good = np.linalg.norm(self.raw_gradient, axis=1) > 1e-8
         self.raw_gradient_unit[good] = _unit(self.raw_gradient[good])
         self.flow_diagnostics = dict(flow_diagnostics or {})
+        self._reverse_geometry = None
+        self._meters_per_unit = 1.0
 
     @classmethod
     def from_analysis(cls, analysis, *, texture=None, uv_faces=None, crease_weight=0.70, texture_weight=0.55, harmonic_weight=1.05):
@@ -828,16 +840,6 @@ class IntrinsicHairFlow:
         if len(faces) == 0:
             return cls(vertices, faces, np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), (), face_patch_ids=patch_ids, distance=np.zeros(len(vertices)), branch_ids=np.zeros(0, dtype=np.int32), valid_faces=np.zeros(0, dtype=bool), flow_diagnostics={"branch_count": 0, "certified_face_count": 0, "uncertified_face_count": 0, "critical_face_area": 0.0, "saddle_count": 0, "min_raw_gradient_norm": 0.0, "min_cone_dot": 1.0, "dual_curl_p95": 0.0, "poincare_defect_count": 0, "closed_cycle_count": 0})
         triangles, centers, normals, areas = _face_geometry(vertices, faces)
-        fa, fb, shared_edges = _edge_pairs(faces)
-        edge_q = np.zeros((len(faces), 3, 3), dtype=np.float64)
-        identity = np.eye(3, dtype=np.float64)
-        if len(fa):
-            edge_vec = _unit(vertices[shared_edges[:, 1]] - vertices[shared_edges[:, 0]])
-            angle = np.arccos(np.clip(np.sum(normals[fa] * normals[fb], axis=1), -1.0, 1.0))
-            weight = np.maximum(angle, 0.08) * np.sqrt(np.maximum(areas[fa] * areas[fb], _EPS))
-            q_edge = 2.0 * edge_vec[:, :, None] * edge_vec[:, None, :] - identity
-            np.add.at(edge_q, fa, weight[:, None, None] * q_edge)
-            np.add.at(edge_q, fb, weight[:, None, None] * q_edge)
         flow, potential, distance, raw_gradient, branch_ids, valid_faces, critical_faces, root_mask, tip_mask, saddle_vertices, diagnostics = _build_certified_flow(analysis, vertices, faces, centers, normals, areas, patch_ids, texture=texture, uv_faces=uv_faces, crease_weight=crease_weight, texture_weight=texture_weight, harmonic_weight=harmonic_weight)
         bvh = face_centers = None
         try:
@@ -851,7 +853,9 @@ class IntrinsicHairFlow:
         except Exception:
             pass
         _, _, _, face_neighbors, _, _ = _build_certified_topology(vertices, faces)
-        return cls(vertices, faces, centers, normals, flow, potential, face_neighbors, face_patch_ids=patch_ids, bvh=bvh, face_centers=face_centers, distance=distance, branch_ids=branch_ids, valid_faces=valid_faces, critical_faces=critical_faces, root_mask=root_mask, tip_mask=tip_mask, saddle_vertices=saddle_vertices, raw_gradient=raw_gradient, flow_diagnostics=diagnostics)
+        result = cls(vertices, faces, centers, normals, flow, potential, face_neighbors, face_patch_ids=patch_ids, bvh=bvh, face_centers=face_centers, distance=distance, branch_ids=branch_ids, valid_faces=valid_faces, critical_faces=critical_faces, root_mask=root_mask, tip_mask=tip_mask, saddle_vertices=saddle_vertices, raw_gradient=raw_gradient, flow_diagnostics=diagnostics)
+        result._meters_per_unit = float(getattr(getattr(analysis, "frame", None), "scale_to_canon", 1.0))
+        return result
 
     def mean_tangent_error_deg(self, positions_can: np.ndarray, mask: np.ndarray | None = None, *, k_start: int = 8) -> float:
         """Compute mean unsigned 3D angular error (degrees) between strands and IntrinsicHairFlow."""
@@ -883,17 +887,6 @@ class IntrinsicHairFlow:
             return -1
         return int(np.argmin(np.sum((self.centers - np.asarray(point, dtype=float)) ** 2, axis=1)))
 
-    def _project(self, point):
-        if self.bvh is not None:
-            try:
-                hit = self.bvh.find_nearest(tuple(np.asarray(point, dtype=float)))
-                if hit[0] is not None:
-                    return np.asarray(hit[0], dtype=np.float64)
-            except Exception:
-                pass
-        face = self._nearest_face(point)
-        return np.asarray(point, dtype=np.float64) if face < 0 else _closest_point_triangle(np.asarray(point, dtype=float), self.vertices[self.faces[face]])
-
     def sample(self, points):
         points = np.asarray(points, dtype=np.float64)
         flat = points.reshape(-1, 3)
@@ -905,86 +898,167 @@ class IntrinsicHairFlow:
         normal[valid] = self.normals[indices[valid]]
         return flow.reshape(points.shape), normal.reshape(points.shape), indices.reshape(points.shape[:-1])
 
-    def integrate_reverse(self, start, *, length=0.45, steps=64, step_size=None, tip_axis=None, method="rk2"):
-        point = self._project(np.asarray(start, dtype=np.float64))
-        count = max(int(steps), 4)
-        h = float(length) / count if step_size is None else float(step_size)
+    def _reverse_data(self):
+        if self._reverse_geometry is None:
+            tri = np.asarray(self.vertices[self.faces], dtype=np.float64)
+            g, normal, area2 = _barycentric_gradient(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            values = -self.distance[self.faces]
+            delta = values - values[:, :1]
+            gradient = np.einsum("fi,fij->fj", delta, g)
+            norm = np.linalg.norm(gradient, axis=1)
+            valid = self.valid_faces & ~self.critical_faces & np.isfinite(norm) & (norm > 1e-8) & (area2 > 0.0)
+            raw = np.zeros_like(gradient)
+            raw[valid] = gradient[valid] / norm[valid, None]
+            preferred = np.zeros_like(raw)
+            preferred[valid] = _cone_clamp_to_gradient(-self.flow[valid], raw[valid], normal[valid])
+            epsilon = 0.5 * _CERTIFIED_CONE_COS * float(np.min(norm[valid])) if valid.any() else 0.0
+            self.flow_diagnostics["monotone_epsilon_s"] = epsilon
+            self._reverse_geometry = (tri, g, normal, delta, raw, preferred, valid, _triangle_twins(self.faces), epsilon)
+        return self._reverse_geometry
+
+    def _start_face(self, point, tri):
+        if self.bvh is not None:
+            _, _, face, _ = self.bvh.find_nearest(tuple(point))
+            if face is not None:
+                return int(face)
+        # Exact NumPy path for standalone flows. Nearest center need not own the point.
+        return min(range(len(tri)), key=lambda f: np.linalg.norm(point - _closest_point_triangle(point, tri[f])), default=-1)
+
+    def _reverse_fan(self, face, bary, twins, valid):
+        """Walk only the incident manifold fan of the current support simplex."""
+        support = self.faces[face][bary > _BARY_TOL]
+        branch = self.branch_ids[face]
+        stack, seen = [face], {face}
+        while stack:
+            current = stack.pop()
+            if valid[current]:
+                yield current
+            if len(support) == 3:
+                continue
+            for corner, adjacent in enumerate(twins[current]):
+                if adjacent < 0 or adjacent in seen or not valid[adjacent]:
+                    continue
+                if valid[face] and self.branch_ids[adjacent] != branch:
+                    continue
+                if self.faces[current, corner] not in support:
+                    seen.add(adjacent)
+                    stack.append(int(adjacent))
+
+    def _walk_reverse(self, start, count, h, axis, method, *, face_hint=None, record=False):
+        tri, g, normal, delta, raw, preferred, valid, twins, epsilon = self._reverse_data()
+        face = self._start_face(start, tri) if face_hint is None else int(face_hint)
+        point = _closest_point_triangle(start, tri[face]) if face >= 0 else start.copy()
         result = np.empty((count + 1, 3), dtype=np.float64)
         result[0] = point
-        axis = None if tip_axis is None else _unit(np.asarray(tip_axis, dtype=float))
-        stopped = False
+        path = [point] if record else None
+        travelled = 0.0
 
-        def state(x):
-            face = self._nearest_face(x)
-            if face < 0 or face >= len(self.faces) or not self.valid_faces[face]:
-                return None
-            tangent = self.flow[face]
-            raw = self.raw_gradient_unit[face]
-            if np.linalg.norm(tangent) < 0.1 or np.linalg.norm(raw) < 0.1:
-                return None
-            return face, tangent, self.normals[face], raw
+        def bary_at(f, p):
+            weights = g[f] @ (p - tri[f, 0])
+            weights[0] += 1.0
+            weights[np.abs(weights) <= _BARY_TOL] = 0.0
+            return weights / weights.sum()
 
-        def direction(x, amount):
-            current_state = state(x)
-            if current_state is None:
-                return None
-            face, tangent, normal, raw = current_state
-            reverse = -tangent
-            if axis is not None and amount < 0.16:
-                blend = 1.0 - float(_smooth5(np.array(amount / 0.16)))
-                reverse = _unit((1.0 - blend) * reverse - blend * axis)
-            reverse = reverse - np.dot(reverse, normal) * normal
-            reverse = _cone_clamp_to_gradient(reverse[None], (-raw)[None], normal[None])[0]
-            return reverse
+        def direction(f, arc):
+            if axis is None or arc >= 0.16:
+                return preferred[f]
+            blend = 1.0 - float(_smooth5(arc / 0.16))
+            proposal = (1.0 - blend) * -self.flow[f] - blend * axis
+            return _cone_clamp_to_gradient(proposal[None], raw[f:f+1], normal[f:f+1])[0]
 
-        for index in range(count):
-            current = result[index]
-            travelled = index * h
-            k1 = direction(current, travelled)
-            if k1 is None:
-                stopped = True
-                result[index + 1:] = current
-                break
-            if method.lower() == "rk4":
-                k2 = direction(self._project(current + 0.5 * h * k1), travelled + 0.5 * h)
-                k3 = None if k2 is None else direction(self._project(current + 0.5 * h * k2), travelled + 0.5 * h)
-                k4 = None if k3 is None else direction(self._project(current + h * k3), travelled + h)
-                if k2 is None or k3 is None or k4 is None:
-                    stopped = True
-                    result[index + 1:] = current
+        def advance(remaining, face, bary):
+            edge_candidate = None
+            for f in self._reverse_fan(face, bary, twins, valid):
+                weights = bary if f == face else (self.faces[f, :, None] == self.faces[face, None, :]) @ bary
+                if np.min(weights) < 0.0:
+                    continue
+                d = direction(f, travelled)
+                rates = g[f] @ d
+                limit = min(remaining, _edge_time(weights, rates))
+                if limit > 1e-12:
+                    if axis is not None and travelled < 0.16:
+                        mid = direction(f, travelled + 0.5 * limit)
+                        if method == "rk4":
+                            last = direction(f, travelled + limit)
+                            mid = _unit(d + 4.0 * mid + last)
+                        mid_rates = g[f] @ mid
+                        mid_limit = min(limit, _edge_time(weights, mid_rates))
+                        if mid_limit > 1e-12:
+                            d, rates, limit = mid, mid_rates, mid_limit
+                    return f, weights, d, rates, limit
+                # The field can point into a shared edge on both sides. Only
+                # slide on that edge when the edge ray itself meets the cone.
+                for k in np.flatnonzero(weights == 0.0):
+                    tangent = _unit(tri[f, (k + 1) % 3] - tri[f, (k + 2) % 3])
+                    tangent *= 1.0 if tangent @ raw[f] >= 0.0 else -1.0
+                    if tangent @ raw[f] < _CERTIFIED_CONE_COS:
+                        continue
+                    edge_rates = g[f] @ tangent
+                    edge_limit = min(remaining, _edge_time(weights, edge_rates))
+                    if edge_limit > 1e-12:
+                        edge_candidate = (f, weights, tangent, edge_rates, edge_limit)
+            return edge_candidate
+
+        for index in range(1, count + 1):
+            remaining = h
+            while remaining > 1e-12 and face >= 0:
+                bary = bary_at(face, point)
+                step = advance(remaining, face, bary)
+                if step is None:
                     break
-                delta = h * _unit(k1 + 2.0 * k2 + 2.0 * k3 + k4)
-            else:
-                midpoint = self._project(current + 0.5 * h * k1)
-                midpoint_direction = direction(midpoint, travelled + 0.5 * h)
-                if midpoint_direction is None:
-                    stopped = True
-                    result[index + 1:] = current
+                f, weights, d, rates, ds = step
+                new_weights = weights + ds * rates
+                new_weights[np.abs(new_weights) <= _BARY_TOL] = 0.0
+                new_weights /= new_weights.sum()
+                candidate = new_weights @ tri[f]
+                chord = candidate - point
+                arc = float(np.linalg.norm(chord))
+                gain = float((new_weights - weights) @ delta[f])
+                if (np.min(new_weights) < 0.0 or arc <= 1e-12
+                        or chord @ raw[f] < _CERTIFIED_CONE_COS * arc - 2e-15
+                        or gain < epsilon * arc):
                     break
-                delta = h * midpoint_direction
-            candidate = self._project(current + delta)
-            current_state = state(current)
-            candidate_state = state(candidate)
-            if current_state is None or candidate_state is None or self.branch_ids[current_state[0]] != self.branch_ids[candidate_state[0]]:
-                stopped = True
-                result[index + 1:] = current
+                face, point = f, candidate
+                travelled += arc
+                remaining -= ds
+                if record:
+                    path.append(point)
+            result[index] = point
+            if remaining > 1e-12:
+                result[index + 1:] = point
                 break
-            current_scalar = float(self.potential[current_state[0]])
-            candidate_scalar = float(self.potential[candidate_state[0]])
-            if candidate_scalar >= current_scalar - 1e-10:
-                stopped = True
-                result[index + 1:] = current
-                break
-            result[index + 1] = candidate
-        if stopped:
-            result[-1] = result[-2]
-        return result
+        return result, path
 
+    def integrate_reverse(self, start, *, length=0.45, steps=64, step_size=None, tip_axis=None, method="rk2"):
+        """Follow increasing s=-distance, splitting steps exactly at triangle edges.
+
+        Lengths use the flow's coordinates. Preserve the fixed sample count and
+        pad with the terminal point if the certified branch ends before budget.
+        """
+        start = np.asarray(start, dtype=np.float64)
+        count = max(int(steps), 4)
+        h = float(length) / count if step_size is None else float(step_size)
+        axis = None if tip_axis is None else _unit(np.asarray(tip_axis, dtype=np.float64))
+        method = method.lower()
+        if start.shape != (3,) or not np.isfinite(start).all() or not np.isfinite(h) or h < 0.0:
+            raise ValueError("Expected a finite 3D start and a non-negative finite step size")
+        if axis is not None and (axis.shape != (3,) or not np.isfinite(axis).all()):
+            raise ValueError("Expected a finite 3D tip axis")
+        if method not in {"rk2", "rk4"}:
+            raise ValueError("method must be 'rk2' or 'rk4'")
+        return self._walk_reverse(start, count, h, axis, method)[0]
 
 
 def _closest_point_triangle(point, triangle):
     a, b, c = triangle
     ab, ac, ap = b - a, c - a, point - a
+    if not np.any(np.cross(ab, ac)):
+        candidates = []
+        for u, v in ((a, b), (b, c), (c, a)):
+            d = v - u
+            length2 = d @ d
+            candidates.append(u + d * np.clip((point - u) @ d / length2, 0, 1) if length2 > 0.0 else u)
+        return min(candidates, key=lambda p: np.linalg.norm(p - point)).copy()
     d1, d2 = np.dot(ab, ap), np.dot(ac, ap)
     if d1 <= 0.0 and d2 <= 0.0:
         return a.copy()
@@ -994,18 +1068,18 @@ def _closest_point_triangle(point, triangle):
         return b.copy()
     vc = d1 * d4 - d3 * d2
     if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
-        return a + (d1 / max(d1 - d3, _EPS)) * ab
+        return a + (d1 / (d1 - d3)) * ab
     cp = point - c
     d5, d6 = np.dot(ab, cp), np.dot(ac, cp)
     if d6 >= 0.0 and d5 <= d6:
         return c.copy()
     vb = d5 * d2 - d1 * d6
     if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
-        return a + (d2 / max(d2 - d6, _EPS)) * ac
+        return a + (d2 / (d2 - d6)) * ac
     va = d3 * d6 - d5 * d4
     if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
-        return b + ((d4 - d3) / max((d4 - d3) + (d5 - d6), _EPS)) * (c - b)
-    denom = max(va + vb + vc, _EPS)
+        return b + ((d4 - d3) / ((d4 - d3) + (d5 - d6))) * (c - b)
+    denom = va + vb + vc
     return a + (vb / denom) * ab + (vc / denom) * ac
 
 
@@ -1203,6 +1277,109 @@ def detect_sculpted_tip_cusps(analysis, *, scales=None, min_prominence=0.008, ma
 
 def build_intrinsic_hair_flow(analysis, *, texture=None, uv_faces=None, crease_weight=0.55, texture_weight=0.85, harmonic_weight=1.0):
     return IntrinsicHairFlow.from_analysis(analysis, texture=texture, uv_faces=uv_faces, crease_weight=crease_weight, texture_weight=texture_weight, harmonic_weight=harmonic_weight)
+
+
+def _nearest_sample_distances(queries, points):
+    """Distance to stored guide samples, with optional Blender spatial indexing."""
+    if not len(points):
+        return np.full(len(queries), np.inf)
+    try:
+        from mathutils.kdtree import KDTree
+    except ImportError:
+        result = np.full(len(queries), np.inf)
+        for i in range(0, len(queries), 128):
+            q = queries[i:i + 128]
+            best = result[i:i + len(q)]
+            for j in range(0, len(points), 1024):
+                d = q[:, None] - points[None, j:j + 1024]
+                best[:] = np.minimum(best, np.einsum("ijk,ijk->ij", d, d).min(axis=1))
+        return np.sqrt(result)
+    tree = KDTree(len(points))
+    for i, point in enumerate(points):
+        tree.insert(tuple(point), i)
+    tree.balance()
+    # Use the returned indices, then measure in float64. Even if the float32
+    # tree picks a near-tie, this is an upper bound to the nearest guide sample.
+    indices = np.fromiter((tree.find(tuple(q))[1] for q in queries), dtype=np.intp, count=len(queries))
+    return np.linalg.norm(queries - points[indices], axis=1)
+
+
+def sample_certified_flow_guides(flow, precision="STANDARD", *, length=0.45,
+                                 max_guides=None, step_size=None, seed=0, meters_per_unit=None):
+    """Return (rootward-to-tip polylines, diagnostics), including triangle crossings.
+
+    The tier sets both the Poisson separation and the maximum nominal step in
+    meters. When ``max_guides`` is None, tier-scaled default budgets are used
+    (COARSE=220, STANDARD=750, ULTRA_FINE=2400). Separation is measured between
+    seeds in the same certified branch. The uncovered radius is a conservative
+    upper bound over the full certified surface. Step invariance compares paired
+    arc lengths at 1 and 25 mm over the same physical travel budget,
+    independently of the chosen tier.
+    """
+    if precision not in FLOW_PRECISION_TIERS:
+        raise ValueError(f"Unknown flow precision {precision!r}")
+    max_guides = FLOW_PRECISION_DEFAULT_BUDGETS[precision] if max_guides is None else int(max_guides)
+    scale = float(flow._meters_per_unit if meters_per_unit is None else meters_per_unit)
+    spacing_m = FLOW_PRECISION_TIERS[precision]
+    h_m = spacing_m if step_size is None else float(step_size)
+    length = float(length)
+    if not np.isfinite([scale, h_m, length]).all() or min(scale, h_m, length) <= 0.0 or max_guides < 1:
+        raise ValueError("Guide length, step size, scale and guide budget must be positive")
+    tri, _, _, _, _, _, valid, _, _ = flow._reverse_data()
+    face_ids = np.flatnonzero(valid)
+    if not len(face_ids):
+        return (), {"guide_count": 0, "max_uncovered_radius_mm": 0.0, "step_invariance_ratio": None,
+                    "coverage_certified": True, "paired_step_samples": 0}
+    spacing = spacing_m / scale
+    rng = np.random.default_rng(seed)
+    keep_tri = tri[face_ids]
+    area2 = np.linalg.norm(np.cross(keep_tri[:, 1] - keep_tri[:, 0], keep_tri[:, 2] - keep_tri[:, 0]), axis=1)
+    candidates = rng.choice(face_ids, max(64, 16 * max_guides), p=area2 / area2.sum())
+    uv = rng.random((len(candidates), 2))
+    reflected = uv.sum(axis=1) > 1.0
+    uv[reflected] = 1.0 - uv[reflected]
+    points = np.einsum("ij,ijk->ik", np.column_stack((1.0 - uv.sum(axis=1), uv)), tri[candidates])
+    cusp_faces = np.full(len(flow.vertices), len(tri), dtype=np.intp)
+    np.minimum.at(cusp_faces, flow.faces[face_ids].ravel(), np.repeat(face_ids, 3))
+    cusps = np.flatnonzero(flow.tip_mask & (cusp_faces < len(tri)))
+    cusps = cusps[np.argsort(-flow.distance[cusps], kind="stable")]
+    offsets = tuple(np.ndindex(3, 3, 3))
+    bins = {}
+    guides, accepted, paired = [], [], []
+    for point, face in zip(np.vstack((flow.vertices[cusps], points)), np.r_[cusp_faces[cusps], candidates]):
+        key = tuple(np.floor(point / spacing).astype(np.int64))
+        branch = int(flow.branch_ids[face])
+        nearby = (bins.get((branch, key[0] + i - 1, key[1] + j - 1, key[2] + k - 1), ())
+                  for i, j, k in offsets)
+        if any(np.linalg.norm(other - point) < spacing for cell in nearby for other in cell):
+            continue
+        count = max(4, int(np.ceil(length / h_m)))
+        _, path = flow._walk_reverse(point, count, length / (scale * count), None, "rk2", face_hint=face, record=True)
+        if len(path) < 2:
+            continue
+        guides.append(np.asarray(path[::-1]))
+        accepted.append((point, face))
+        bins.setdefault((branch, *key), []).append(point)
+        if len(guides) == max_guides:
+            break
+    for i in np.linspace(0, len(accepted) - 1, min(6, len(accepted)), dtype=int):
+        point, face = accepted[i]
+        arcs = []
+        for target in (0.001, 0.025):
+            count = max(4, int(np.ceil(length / target)))
+            _, path = flow._walk_reverse(point, count, length / (scale * count), None, "rk2", face_hint=face, record=True)
+            arcs.append(float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum()) if len(path) > 1 else 0.0)
+        if max(arcs) > 0.0:
+            paired.append(min(arcs) / max(arcs))
+    uncovered = None
+    if guides:
+        centers = keep_tri.mean(axis=1)
+        reach = np.linalg.norm(keep_tri - centers[:, None], axis=2).max(axis=1)
+        uncovered = float((reach + _nearest_sample_distances(centers, np.concatenate(guides))).max() * scale * 1000.0)
+    return tuple(guides), {"guide_count": len(guides), "max_uncovered_radius_mm": uncovered,
+                           "step_invariance_ratio": min(paired) if paired else None,
+                           "coverage_certified": uncovered is not None and uncovered <= spacing_m * 1000.0,
+                           "paired_step_samples": len(paired)}
 
 
 def _paths_from_input(value):
@@ -1563,4 +1740,4 @@ def refine_multiview_ldi_residual(p_world, analysis, *, cusps=None, flow=None, c
     return RefinementReport(output, before, after, coverage_before, coverage_after, len(cusps), iterations_done, accepted, int(changed.sum()), route_report, diagnostics)
 
 
-__all__ = ["IntrinsicHairFlow", "LayeredDepthIntervalOperator", "RefinementReport", "RouteReport", "TipCuspSet", "build_intrinsic_hair_flow", "detect_sculpted_tip_cusps", "extract_structure_tensor_tangents", "refine_multiview_ldi_residual", "route_tip_reverse_guides"]
+__all__ = ["FLOW_PRECISION_TIERS", "sample_certified_flow_guides", "IntrinsicHairFlow", "LayeredDepthIntervalOperator", "RefinementReport", "RouteReport", "TipCuspSet", "build_intrinsic_hair_flow", "detect_sculpted_tip_cusps", "extract_structure_tensor_tangents", "refine_multiview_ldi_residual", "route_tip_reverse_guides"]

@@ -13,11 +13,17 @@ from bpy.props import (
 
 from .core.types import (
     AUTO_BUDGET_DEFAULT,
+    BRAID_STYLE_OVERRIDE_DEFAULT,
+    BRAID_STYLE_OVERRIDE_ITEMS,
+    FLOW_PRECISION_DEFAULT,
+    FLOW_PRECISION_ITEMS,
     GroomConfig,
     PARTING_MODE_ITEMS,
     PARTING_MODE_DEFAULT,
     SMART_UV_MODE_ITEMS,
     SMART_UV_MODE_DEFAULT,
+    SOURCE_PROFILE_DEFAULT,
+    SOURCE_PROFILE_ITEMS,
 )
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
 
@@ -76,6 +82,24 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
         description="使用 3D 区域邻接图合并可用 UV 岛；检测到 P2 碎片 UV 时自动改用几何多分支解算",
         items=SMART_UV_MODE_ITEMS,
         default=SMART_UV_MODE_DEFAULT,
+    )
+    source_profile: EnumProperty(
+        name="源模型解算引擎",
+        description="AUTO 自动将 >=50万面高模（如 Tripo H3.5）分发至高模管线，其余走 P2 体积解算",
+        items=SOURCE_PROFILE_ITEMS,
+        default=SOURCE_PROFILE_DEFAULT,
+    )
+    flow_precision: EnumProperty(
+        name="流场采样精度",
+        description="控制认证离散 Morse 分支流场与预览曲线的采样间距与密度层级",
+        items=FLOW_PRECISION_ITEMS,
+        default=FLOW_PRECISION_DEFAULT,
+    )
+    braid_style_override: EnumProperty(
+        name="麻花辫样式覆盖",
+        description="AUTO 根据 3D 辫节几何自动识别样式；或手动强制指定三股蓬松、经典、双股扭绳、四股鱼骨或盘发辫",
+        items=BRAID_STYLE_OVERRIDE_ITEMS,
+        default=BRAID_STYLE_OVERRIDE_DEFAULT,
     )
     hide_source_mesh: BoolProperty(
         name="生成后隐藏源网格",
@@ -390,6 +414,9 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
             front_axis=self.front_axis,
             parting_mode=self.parting_mode,
             smart_uv_mode=self.smart_uv_mode,
+            source_profile=self.source_profile,
+            flow_precision=self.flow_precision,
+            braid_style_override=self.braid_style_override,
             hide_source_mesh=self.hide_source_mesh,
             exclude_cavity_lining=self.exclude_cavity_lining,
             separate_accessories=self.separate_accessories,

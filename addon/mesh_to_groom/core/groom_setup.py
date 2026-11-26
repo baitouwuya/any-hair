@@ -430,9 +430,14 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         material.diffuse_color = (.10, .055, .036, 1.)
     elif mode == "SOURCE_TEXTURE":
         fallback = (*config.root_color, 1.)
-        if "source_color" in groom_obj.data.attributes:
+        color_attr_name = (
+            "source_color"
+            if "source_color" in groom_obj.data.attributes
+            else ("surface_color" if "surface_color" in groom_obj.data.attributes else None)
+        )
+        if color_attr_name is not None:
             sampled = g.node("ShaderNodeAttribute", -695, 380, "Source surface Base Color (linear)")
-            sampled.attribute_name = "source_color"
+            sampled.attribute_name = color_attr_name
             shade = sampled.outputs["Color"]
         else:
             shade = fallback
@@ -443,7 +448,11 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         depth.attribute_name = "volume_depth"
         # Mesh albedo and Chiang's fiber reflectance are different quantities.
         # Modulate absorption without replacing the measured RGB or its gradients.
-        absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .109, .098)
+        is_h35 = groom_obj.get("solver_profile") == "TRIPO_H35_HIGHPOLY"
+        if is_h35:
+            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .26, .66)
+        else:
+            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .109, .098)
         tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness, absorption))
         g.set(bsdf.inputs["Color"], tint)
         material.diffuse_color = (*reference, 1.)
@@ -748,6 +757,397 @@ def _create_accessories(patches, scale, scalp, collection, objects, created, con
     return accessory
 
 
+_H35_AUTO_TRI_THRESHOLD = 500_000
+_H35_FRONT_MAP = {"POS_X": "+X", "NEG_X": "-X", "POS_Y": "+Y", "NEG_Y": "-Y"}
+_H35_AXIS_ANGLE = {"POS_X": 0.0, "POS_Y": 0.5 * np.pi, "NEG_X": np.pi, "NEG_Y": -0.5 * np.pi}
+
+
+def _extract_source_mesh_and_basecolor(context, source_obj):
+    depsgraph = context.evaluated_depsgraph_get()
+    evaluated = source_obj.evaluated_get(depsgraph)
+    mesh = evaluated.data
+    mesh.calc_loop_triangles()
+    if not mesh.loop_triangles:
+        raise ValueError(f"{source_obj.name}: evaluated mesh has no triangles")
+    n_verts = len(mesh.vertices)
+    n_tris = len(mesh.loop_triangles)
+    verts = np.empty((n_verts, 3), dtype=np.float32)
+    tris = np.empty((n_tris, 3), dtype=np.int32)
+    mesh.vertices.foreach_get("co", verts.ravel())
+    mesh.loop_triangles.foreach_get("vertices", tris.ravel())
+    mw = np.asarray(evaluated.matrix_world, dtype=np.float64)
+    verts_w = verts.astype(np.float64) @ mw[:3, :3].T + mw[:3, 3]
+    if np.linalg.det(mw[:3, :3]) < 0.0:
+        tris = tris[:, ::-1].copy()
+
+    uv_faces = None
+    basecolor = None
+    uv_layer = mesh.uv_layers.active
+    if uv_layer is not None and len(uv_layer.data):
+        loop_ids = np.empty((n_tris, 3), dtype=np.int32)
+        mesh.loop_triangles.foreach_get("loops", loop_ids.ravel())
+        uv_all = np.empty((len(uv_layer.data), 2), dtype=np.float32)
+        uv_layer.data.foreach_get("uv", uv_all.ravel())
+        uv_faces = uv_all[loop_ids]
+
+    if uv_faces is not None:
+        img = None
+        for mat in mesh.materials:
+            if mat is None or not mat.use_nodes or mat.node_tree is None:
+                continue
+            for node in mat.node_tree.nodes:
+                if node.type == "BSDF_PRINCIPLED":
+                    bc = node.inputs.get("Base Color")
+                    if bc is not None and bc.is_linked:
+                        src_n = bc.links[0].from_node
+                        if src_n.type == "TEX_IMAGE" and src_n.image is not None:
+                            img = src_n.image
+                            break
+            if img is None:
+                for node in mat.node_tree.nodes:
+                    if node.type == "TEX_IMAGE" and node.image is not None:
+                        img = node.image
+                        break
+            if img is not None:
+                break
+        if img is not None and img.size[0] > 0 and img.size[1] > 0:
+            w, h = int(img.size[0]), int(img.size[1])
+            buf = np.empty(w * h * 4, dtype=np.float32)
+            img.pixels.foreach_get(buf)
+            rgba = buf.reshape(h, w, 4)
+            cs = getattr(getattr(img, "colorspace_settings", None), "name", "sRGB")
+            if cs == "sRGB":
+                c = np.clip(rgba[..., :3], 0.0, 1.0)
+                rgba[..., :3] = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+            basecolor = rgba
+        else:
+            uv_faces = None
+    return verts_w, tris, uv_faces, basecolor
+
+
+def _front_vector_to_axis_name(front_vec: np.ndarray) -> str:
+    candidates = (("POS_X", (1.0, 0.0, 0.0)), ("NEG_X", (-1.0, 0.0, 0.0)),
+                  ("POS_Y", (0.0, 1.0, 0.0)), ("NEG_Y", (0.0, -1.0, 0.0)))
+    return max(candidates, key=lambda item: float(np.dot(front_vec, item[1])))[0]
+
+
+def _resample_polyline(pts: np.ndarray, m: int, col: np.ndarray | None = None):
+    if len(pts) == 1:
+        p_out = np.repeat(pts, m, axis=0)
+        c_out = None if col is None else np.repeat(col, m, axis=0)
+        return p_out, c_out
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    arc = np.r_[0.0, np.cumsum(seg)]
+    total = float(arc[-1])
+    if total <= 1e-10:
+        u = np.linspace(0.0, 1.0, len(pts))
+    else:
+        u = arc / total
+    t = np.linspace(0.0, 1.0, m)
+    p_out = np.column_stack([np.interp(t, u, pts[:, k]) for k in range(3)])
+    if col is None:
+        return p_out, None
+    c_out = np.column_stack([np.interp(t, u, col[:, k]) for k in range(col.shape[1])])
+    return p_out, c_out
+
+
+def _run_highpoly_h35_pipeline(
+    context: bpy.types.Context,
+    source_obj: bpy.types.Object,
+    head_obj: bpy.types.Object | None,
+    config: GroomConfig,
+    progress_cb=None,
+) -> GroomResult:
+    from .highpoly_h35_solver import solve_highpoly_h35_groom
+
+    if progress_cb is not None:
+        progress_cb(5.0)
+    verts_w, tris, uv_faces, basecolor = _extract_source_mesh_and_basecolor(context, source_obj)
+    lo, hi = verts_w.min(axis=0), verts_w.max(axis=0)
+    extent = hi - lo
+    scale = max(float(np.max(extent)) * 0.55, 1e-4)
+    center = 0.5 * (lo + hi)
+    center[2] = hi[2] - min(0.28 * float(extent[2]), 0.45 * scale)
+
+    front_arg = _H35_FRONT_MAP.get(config.front_axis)
+    guide_budget_map = {"COARSE": 220, "STANDARD": 720, "ULTRA_FINE": 1400}
+    max_guides = guide_budget_map.get(config.flow_precision, 720)
+    step_m = max(0.003 * (scale / 0.25), 1e-4)
+    cov_m = max(0.011 * (scale / 0.25), 3.0 * step_m)
+
+    if progress_cb is not None:
+        progress_cb(25.0)
+    res = solve_highpoly_h35_groom(
+        verts_w,
+        tris,
+        front_axis=front_arg,
+        uv_faces=uv_faces,
+        basecolor=basecolor,
+        image_origin="BOTTOM_LEFT",
+        step_size=step_m,
+        max_guides=max_guides,
+        coverage_radius=cov_m,
+        seed=int(config.seed),
+    )
+    if not res.guides:
+        raise ValueError(f"{source_obj.name}: High-Poly H3.5 solver produced 0 valid guides")
+
+    if progress_cb is not None:
+        progress_cb(60.0)
+    front_name = _front_vector_to_axis_name(res.front_axis)
+    angle = _H35_AXIS_ANGLE[front_name]
+    c_ang, s_ang = np.cos(angle), np.sin(angle)
+    axes = np.array(((c_ang, -s_ang, 0.0), (s_ang, c_ang, 0.0), (0.0, 0.0, 1.0)), dtype=np.float64)
+
+    n_pts = int(config.points_per_strand)
+    n_guides = len(res.guides)
+    g_pts = np.empty((n_guides, n_pts, 3), dtype=np.float64)
+    g_cols = np.ones((n_guides, n_pts, 4), dtype=np.float32)
+    fallback_rgb = np.asarray(config.mid_color, dtype=np.float32)
+    for gi, poly in enumerate(res.guides):
+        src_col = None if res.source_color is None else res.source_color[gi]
+        rp, rc = _resample_polyline(poly, n_pts, src_col)
+        g_pts[gi] = (rp - center) @ axes  # local coordinates in scalp frame
+        if rc is not None:
+            g_cols[gi, :, :rc.shape[1]] = np.clip(rc, 0.0, 1.0)
+        else:
+            g_cols[gi, :, :3] = fallback_rgb
+
+    # Pack volumetric parent curves cleanly around each high-poly guide
+    n_strands = int(config.strand_count)
+    rng = np.random.default_rng(int(config.seed))
+    parents = rng.integers(0, n_guides, size=n_strands, dtype=np.int32)
+    base_p = g_pts[parents]
+    tang = np.gradient(base_p, axis=1)
+    tang /= np.maximum(np.linalg.norm(tang, axis=-1, keepdims=True), 1e-12)
+    ref = np.where(np.abs(tang[..., 2:3]) < 0.85, np.array((0.0, 0.0, 1.0)), np.array((1.0, 0.0, 0.0)))
+    side_u = np.cross(tang, ref)
+    side_u /= np.maximum(np.linalg.norm(side_u, axis=-1, keepdims=True), 1e-12)
+    side_v = np.cross(tang, side_u)
+
+    theta_off = rng.uniform(0.0, 2.0 * np.pi, size=(n_strands, 1))
+    rad_off = np.sqrt(rng.uniform(0.0, 1.0, size=(n_strands, 1))) * (0.020 * scale * float(config.volume_loft))
+    s_t = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)[None, :]
+    taper_env = np.sin(np.pi * np.clip(s_t, 0.0, 1.0)) ** 0.50 * (1.0 - 0.50 * s_t)
+    offset_3d = (rad_off * taper_env)[..., None] * (
+        np.cos(theta_off)[..., None] * side_u + np.sin(theta_off)[..., None] * side_v
+    )
+    positions = (base_p + offset_3d).astype(np.float32)
+    source_colors = g_cols[parents].astype(np.float32)
+
+    r_scale = (scale / 0.25) if config.auto_scale_radius else 1.0
+    r_root = max(float(config.root_radius_mm), 0.55) * 0.001 * r_scale
+    r_tip = max(float(config.tip_radius_mm), 0.08) * 0.001 * r_scale
+    radii = (r_root + (r_tip - r_root) * (s_t ** 1.35)).astype(np.float32)
+    radii = np.broadcast_to(radii, (n_strands, n_pts)).copy()
+    ombre = np.broadcast_to(s_t.astype(np.float32), (n_strands, n_pts)).copy()
+    depth = np.clip(1.0 - (rad_off[:, 0] / max(0.011 * scale * float(config.volume_loft), 1e-6)), 0.0, 1.0).astype(np.float32)
+    density_key = rng.random(n_strands).astype(np.float32)
+    flyaway_key = rng.random(n_strands).astype(np.float32)
+    clump_offset = (-offset_3d * 0.45).astype(np.float32)
+    finish_allowance = np.full((n_strands, n_pts), 0.008 * scale, dtype=np.float32)
+    root_uv = np.full((n_strands, 2), 0.5, dtype=np.float32)
+
+    if progress_cb is not None:
+        progress_cb(82.0)
+
+    new_objects, created = [], []
+    collection = _collection(context.scene, config.collection_name, created)
+    previous = [obj for obj in collection.objects if obj.get(_GROOM) or obj.get(_SCALP) or obj.get(_ACCESSORY)
+                or is_guide_groom(obj)]
+    previous.extend(g for g in map(find_groom_guides, tuple(previous)) if g is not None and g not in previous)
+    reference_color = np.median(source_colors[::max(1, n_strands // 1024), :, :3], axis=(0, 1)).tolist()
+
+    try:
+        # Lightweight spherical UV scalp centered on head frame
+        phi_g = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+        th_g = np.linspace(0.08, 1.65, 12)
+        s_verts, s_uv, s_faces = [], [], []
+        r_cap = 0.24 * scale
+        for ti, th in enumerate(th_g):
+            for pi, ph in enumerate(phi_g):
+                s_verts.append((r_cap * np.sin(th) * np.cos(ph), r_cap * np.sin(th) * np.sin(ph), r_cap * np.cos(th)))
+                s_uv.append((0.5 + 0.45 * (th / 1.65) * np.cos(ph), 0.5 + 0.45 * (th / 1.65) * np.sin(ph)))
+        for ti in range(len(th_g) - 1):
+            for pi in range(len(phi_g)):
+                p_next = (pi + 1) % len(phi_g)
+                a = ti * len(phi_g) + pi
+                b = ti * len(phi_g) + p_next
+                c = (ti + 1) * len(phi_g) + p_next
+                d = (ti + 1) * len(phi_g) + pi
+                s_faces.append((a, b, c))
+                s_faces.append((a, c, d))
+        s_uv_arr = np.asarray(s_uv, dtype=np.float32)
+        s_faces_arr = np.asarray(s_faces, dtype=np.int32)
+        smesh = bpy.data.meshes.new("Mesh to Groom | UV Scalp")
+        created.append((bpy.data.meshes, smesh))
+        smesh[_OWNED] = True
+        smesh.from_pydata(s_verts, [], s_faces, shade_flat=False)
+        smesh.update()
+        uv = smesh.uv_layers.new(name=UV_NAME)
+        uv.uv.foreach_set("vector", np.ascontiguousarray(s_uv_arr[s_faces_arr]).ravel())
+        scalp = bpy.data.objects.new(_SCALP_NAME, smesh)
+        new_objects.append(scalp)
+        collection.objects.link(scalp)
+        scalp[_SCALP] = True
+        scalp["source_color_reference"] = reference_color
+        scalp.location = center.tolist()
+        scalp.rotation_euler.z = angle
+        scalp.add_rest_position_attribute = True
+        scalp.hide_render = True
+        scalp.hide_viewport = False
+        scalp.hide_select = True
+
+        hair = bpy.data.hair_curves.new("Mesh to Groom | Native Fibers (H3.5)")
+        created.append((bpy.data.hair_curves, hair))
+        hair[_OWNED] = True
+        hair.add_curves([n_pts] * n_strands)
+        hair.set_types(type="CATMULL_ROM")
+        hair.position_data.foreach_set("vector", positions.ravel())
+        for name, values, dtype, domain, field in (
+            ("radius", radii, "FLOAT", "POINT", "value"),
+            ("surface_uv_coordinate", root_uv, "FLOAT2", "CURVE", "vector"),
+            ("clump_offset", clump_offset, "FLOAT_VECTOR", "POINT", "vector"),
+            ("finish_allowance", finish_allowance, "FLOAT", "POINT", "value"),
+            ("volume_depth", depth, "FLOAT", "CURVE", "value"),
+            ("density_key", density_key, "FLOAT", "CURVE", "value"),
+            ("flyaway_key", flyaway_key, "FLOAT", "CURVE", "value"),
+            ("ombre_factor", ombre, "FLOAT", "POINT", "value"),
+            ("source_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
+            ("surface_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
+            ("groom_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
+        ):
+            hair.attributes.new(name, dtype, domain).data.foreach_set(field, values.ravel())
+        hair.surface, hair.surface_uv_map = scalp, UV_NAME
+        groom = bpy.data.objects.new(_GROOM_NAME, hair)
+        new_objects.append(groom)
+        collection.objects.link(groom)
+        groom.parent = scalp
+        groom.matrix_parent_inverse = Matrix.Identity(4)
+        groom[_GROOM] = True
+        groom["source_color_reference"] = reference_color
+        groom["detected_front_axis"] = front_name
+        groom["scale_to_canon"] = scale
+        groom["solver_profile"] = "TRIPO_H35_HIGHPOLY"
+        groom["h35_guide_count"] = n_guides
+        build_or_update_hair_material(groom, config)
+        _modifiers(groom, config, scale, created)
+    except Exception:
+        owned_ids = {block for _, block in created}
+        materials = [(bpy.data.materials, m) for o in new_objects for m in o.data.materials
+                     if m is not None and m not in owned_ids]
+        for obj in reversed(new_objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        if created and created[0][1] == collection:
+            context.scene.collection.children.unlink(collection)
+        _remove_owned((*created, *materials))
+        raise
+
+    _remove_generated(previous)
+    scalp.name, groom.name = _SCALP_NAME, _GROOM_NAME
+    for obj in bpy.data.objects:
+        obj.select_set(False)
+    if config.hide_source_mesh:
+        source_obj.hide_set(True)
+        source_obj.hide_render = True
+    groom.select_set(True)
+    context.view_layer.objects.active = groom
+    if progress_cb is not None:
+        progress_cb(100.0)
+    stats = {
+        **res.diagnostics,
+        "solver_profile": "TRIPO_H35_HIGHPOLY",
+        "input_triangles": int(len(tris)),
+        "source_ribbons": n_guides,
+        "guide_count": n_guides,
+        "point_domain_color": bool(res.source_color is not None),
+        "scale_to_canon": scale,
+    }
+    return GroomResult(
+        groom_object_name=groom.name,
+        scalp_object_name=scalp.name,
+        collection_name=collection.name,
+        detected_front_axis=front_name,
+        curve_count=n_strands,
+        points_per_curve=n_pts,
+        source_ribbons=n_guides,
+        cavity_folds_excluded=int(res.diagnostics.get("cavity_faces", 0) + res.diagnostics.get("face_plug_faces", 0)),
+        stats=stats,
+    )
+
+
+def preview_certified_hair_flow(
+    context: bpy.types.Context,
+    source_obj: bpy.types.Object,
+    config: GroomConfig,
+):
+    """Build native Blender Curves '<Source>_FlowPreview' from certified Morse-branch flow."""
+    from .tip_reverse_ldf import build_intrinsic_hair_flow, sample_certified_flow_guides
+
+    analysis = analyze_source(context, source_obj, None, config)
+    flow = build_intrinsic_hair_flow(analysis)
+    guides, sample_diag = sample_certified_flow_guides(
+        flow,
+        precision=config.flow_precision,
+        max_guides=None,
+        seed=int(config.seed),
+    )
+    frame = analysis.frame
+    axes_t = frame.axes.T
+    origin = frame.origin_world
+    scale = float(frame.scale_to_canon)
+
+    preview_name = f"{source_obj.name}_FlowPreview"
+    collection = _collection(context.scene, config.collection_name)
+    existing = bpy.data.objects.get(preview_name)
+    if existing is not None:
+        old_data = existing.data
+        bpy.data.objects.remove(existing, do_unlink=True)
+        if old_data is not None and old_data.users == 0:
+            bpy.data.hair_curves.remove(old_data)
+
+    hair = bpy.data.hair_curves.new(preview_name)
+    hair[_OWNED] = True
+    if guides:
+        lengths = [len(poly) for poly in guides]
+        hair.add_curves(lengths)
+        hair.set_types(type="POLY")
+        pts_w = np.concatenate([(np.asarray(poly, dtype=np.float64) * scale) @ axes_t + origin for poly in guides], axis=0)
+        hair.position_data.foreach_set("vector", pts_w.astype(np.float32).ravel())
+        radii = np.full(len(pts_w), 0.0014 * scale, dtype=np.float32)
+        hair.attributes.new("radius", "FLOAT", "POINT").data.foreach_set("value", radii)
+
+    mat_name = "Mesh to Groom | Flow Preview"
+    mat = bpy.data.materials.get(mat_name)
+    if mat is None:
+        mat = bpy.data.materials.new(mat_name)
+        mat[_OWNED] = True
+        mat.use_nodes = True
+        tree = mat.node_tree
+        tree.nodes.clear()
+        g = _Graph(tree)
+        emit = g.node("ShaderNodeEmission", 0, 0)
+        emit.inputs["Color"].default_value = (0.12, 0.90, 0.85, 1.0)
+        emit.inputs["Strength"].default_value = 1.6
+        g.set(g.node("ShaderNodeOutputMaterial", 260, 0).inputs["Surface"], emit.outputs["Emission"])
+        mat.diffuse_color = (0.12, 0.90, 0.85, 1.0)
+    hair.materials.append(mat)
+
+    obj = bpy.data.objects.new(preview_name, hair)
+    collection.objects.link(obj)
+    obj[_OWNED] = True
+    obj["mesh_to_groom_flow_preview"] = True
+    obj["flow_precision"] = config.flow_precision
+    fdiag = dict(getattr(flow, "flow_diagnostics", {}))
+    combined = {**fdiag, **sample_diag, "flow_precision": config.flow_precision}
+    for k in ("closed_cycle_count", "min_cone_dot", "branch_count", "saddle_count",
+              "guide_count", "max_uncovered_radius_mm", "step_invariance_ratio"):
+        if k in combined and combined[k] is not None:
+            obj[k] = combined[k]
+    obj.color = (0.12, 0.90, 0.85, 1.0)
+    return obj, combined
+
+
 def run_groom_pipeline(
     context: bpy.types.Context,
     source_obj: bpy.types.Object,
@@ -755,6 +1155,13 @@ def run_groom_pipeline(
     config: GroomConfig,
     progress_cb=None,
 ) -> GroomResult:
+    if config.source_profile == "TRIPO_H35_HIGHPOLY":
+        return _run_highpoly_h35_pipeline(context, source_obj, head_obj, config, progress_cb=progress_cb)
+    if config.source_profile == "AUTO":
+        eval_mesh = source_obj.evaluated_get(context.evaluated_depsgraph_get()).data
+        eval_mesh.calc_loop_triangles()
+        if len(eval_mesh.loop_triangles) >= _H35_AUTO_TRI_THRESHOLD:
+            return _run_highpoly_h35_pipeline(context, source_obj, head_obj, config, progress_cb=progress_cb)
     if progress_cb is not None:
         progress_cb(0.)
     analysis = analyze_source(context, source_obj, head_obj, config)

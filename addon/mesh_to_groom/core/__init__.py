@@ -43,6 +43,16 @@ def create_preview_studio(context: bpy.types.Context, target_obj: bpy.types.Obje
     return setup_studio_lighting(context, target_obj)
 
 
+def preview_hair_flow(
+    context: bpy.types.Context,
+    source_obj: bpy.types.Object,
+    config: GroomConfig,
+):
+    from .groom_setup import preview_certified_hair_flow
+
+    return preview_certified_hair_flow(context=context, source_obj=source_obj, config=config)
+
+
 __all__ = [
     "GroomConfig",
     "GroomResult",
@@ -50,4 +60,5 @@ __all__ = [
     "apply_hair_shader",
     "bind_scalp_to_head",
     "create_preview_studio",
+    "preview_hair_flow",
 ]

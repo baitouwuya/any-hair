@@ -46,8 +46,11 @@ class VIEW3D_PT_mesh_to_groom_main(bpy.types.Panel):
 
         box.prop(s, "head_mesh", text="角色头模")
         box.prop(s, "front_axis")
+        box.prop(s, "source_profile")
         box.prop(s, "parting_mode")
         box.prop(s, "smart_uv_mode")
+        box.prop(s, "flow_precision")
+        box.prop(s, "braid_style_override")
         row = box.row(align=True)
         row.prop(s, "exclude_cavity_lining", toggle=True)
         row.prop(s, "separate_accessories", toggle=True)
@@ -56,6 +59,8 @@ class VIEW3D_PT_mesh_to_groom_main(bpy.types.Panel):
         col = layout.column(align=True)
         col.scale_y = 1.45
         col.operator("mesh_to_groom.generate", icon="CURVES")
+        row = layout.row(align=True)
+        row.operator("mesh_to_groom.preview_flow", text="预览流场曲线 (Preview Hair Flow)", icon="FORCE_WIND")
 
         if s.last_summary:
             info = layout.box()

@@ -12,6 +12,7 @@ from .core import (
     bind_scalp_to_head,
     create_preview_studio,
     generate_volumetric_groom,
+    preview_hair_flow,
 )
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
@@ -328,10 +329,42 @@ class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
         return {"FINISHED"}
 
 
+class MESH_TO_GROOM_OT_preview_flow(bpy.types.Operator):
+    bl_idname = "mesh_to_groom.preview_flow"
+    bl_label = "Preview Hair Flow Curves"
+    bl_description = "生成认证无旋离散 Morse 流场预览曲线 (<Source>_FlowPreview)，可随流场精度档位调节密度"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return resolve_source_mesh(context) is not None
+
+    def execute(self, context: bpy.types.Context):
+        src = resolve_source_mesh(context)
+        if src is None:
+            self.report({"ERROR"}, "请先指定或选中一个源发片网格物体")
+            return {"CANCELLED"}
+        settings = context.scene.mesh_to_groom
+        config = settings.to_config()
+        try:
+            obj, diag = preview_hair_flow(context=context, source_obj=src, config=config)
+        except Exception as exc:
+            self.report({"ERROR"}, f"流场预览生成失败: {exc}")
+            return {"CANCELLED"}
+        cycles = diag.get("closed_cycle_count", 0)
+        count = diag.get("guide_count", len(obj.data.curves))
+        self.report(
+            {"INFO"},
+            f"已生成流场预览 {obj.name}: {count} 条曲线 ({config.flow_precision}, closed_cycles={cycles})",
+        )
+        return {"FINISHED"}
+
+
 CLASSES = (
     MESH_TO_GROOM_OT_import_mesh,
     MESH_TO_GROOM_OT_apply_preset,
     MESH_TO_GROOM_OT_generate,
+    MESH_TO_GROOM_OT_preview_flow,
     MESH_TO_GROOM_OT_update_shader,
     MESH_TO_GROOM_OT_toggle_sculpt,
     MESH_TO_GROOM_OT_bind_to_head,
