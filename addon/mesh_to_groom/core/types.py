@@ -73,7 +73,7 @@ class GroomConfig:
     tip_radius_mm: float = 0.042
 
     # Initial Geometry Nodes finish modifier defaults
-    gn_children: int = 2
+    gn_children: int = 3
     gn_density: float = 1.0
     gn_radius_scale: float = 1.0
     gn_clump_factor: float = 0.35

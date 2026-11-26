@@ -76,19 +76,20 @@ def _geometry_group(name, created):
     return group
 
 
-def _outward_finish(g, total, offset, outward, arc, seed, child, child_idx, flyaways, scale):
+def _outward_finish(g, total, offset, outward, arc, seed, child, child_idx, flyaways, scale, *, airy=False):
     # Keep the entire collision-limited offset. Any additional displacement
     # is purely radial and bounded by the certified exterior allowance.
     room = g.attribute("outward_allowance", "FLOAT", 1290, -3550)
     current = g.vector("DOT_PRODUCT", 1710, -3540, offset, outward)
     target = g.vector("DOT_PRODUCT", 1700, -3780, total, outward)
     key = g.math("FRACT", 1380, -2840, g.math("MULTIPLY_ADD", 1170, -2840, child_idx, .61803399, seed))
-    chance = g.math("MULTIPLY", 1190, -3030, flyaways, .055)
+    chance = g.math("MULTIPLY", 1190, -3030, flyaways, .095 if airy else .055)
     loose = g.math("LESS_THAN", 1550, -2930, key, chance)
     profile = _smooth_factor(g, arc, .05, .23, 1170, -3240)
-    down = _smooth_factor(g, arc, .38, .79, 1170, -3440)
+    down = _smooth_factor(g, arc, .38, .82 if airy else .79, 1170, -3440)
     profile = g.math("MULTIPLY", 1550, -3190, profile, g.math("SUBTRACT", 1380, -3380, 1., down))
-    tuft = g.math("MULTIPLY_ADD", 1750, -2840, loose, .020 * scale, .0032 * scale)
+    tuft = g.math("MULTIPLY_ADD", 1750, -2840, loose, (.022 if airy else .020) * scale,
+                  (.0038 if airy else .0032) * scale)
     lift = g.math("MULTIPLY", 1920, -2930, tuft, profile)
     lift = g.math("MULTIPLY", 2090, -3050, lift, g.math("MULTIPLY", 1720, -3190, flyaways, 4.))
     wanted = g.math("MULTIPLY_ADD", 2260, -3310, lift, child, target)
@@ -180,10 +181,18 @@ def _modifiers(groom, config, scale, created):
         cross_radius = g.math("MULTIPLY", -140, -2560, sample, child)
         lateral_gain = g.math("MULTIPLY", 50, -2030, g.math("COSINE", -155, -2090, rotation), cross_radius)
         transverse = g.vector("SCALE", 290, -1800, spread, lateral_gain)
-        normal = g.vector("NORMALIZE", 290, -2330, g.vector("CROSS_PRODUCT", 65, -2320, spread, tangent))
-        depth = g.math("MULTIPLY", 295, -2590, g.vector("LENGTH", 65, -2570, spread), .68)
-        normal_gain = g.math("MULTIPLY", 500, -2600, depth, g.math("SINE", 65, -2800, rotation))
-        loft = g.vector("SCALE", 690, -2360, normal, g.math("MULTIPLY", 520, -2780, normal_gain, cross_radius))
+        has_vol_normal = "ribbon_normal" in groom.data.attributes
+        if has_vol_normal:
+            r_norm = g.attribute("ribbon_normal", "FLOAT_VECTOR", 65, -2320)
+            # Outward-biased 3D thickness stagger: tightly clamped inward (-0.10)
+            # to protect scalp/face/neck openings, pillowy outward (+1.00) for airy volume.
+            normal_wave = g.math("MULTIPLY_ADD", 500, -2600, g.math("SINE", 65, -2800, rotation), .55, .45)
+            loft = g.vector("SCALE", 690, -2360, r_norm, g.math("MULTIPLY", 520, -2780, normal_wave, cross_radius))
+        else:
+            normal = g.vector("NORMALIZE", 290, -2330, g.vector("CROSS_PRODUCT", 65, -2320, spread, tangent))
+            depth = g.math("MULTIPLY", 295, -2590, g.vector("LENGTH", 65, -2570, spread), .68)
+            normal_gain = g.math("MULTIPLY", 500, -2600, depth, g.math("SINE", 65, -2800, rotation))
+            loft = g.vector("SCALE", 690, -2360, normal, g.math("MULTIPLY", 520, -2780, normal_gain, cross_radius))
         volume = g.vector("ADD", 875, -2320, transverse, loft)
         # Keep clump and flyaways on sheets too. Only the halo's cross-section
         # changes, and it blends into the old finish before the spiral tips.
@@ -194,12 +203,13 @@ def _modifiers(groom, config, scale, created):
         separation = g.vector("LENGTH", 1070, -2320, volume)
         resolved = g.math("MINIMUM", 665, -1930, 1., g.math("DIVIDE", 470, -1980, separation,
                           g.math("MULTIPLY_ADD", 260, -2230, rad, 2.2, 1e-9)))
-        fine_radius = g.math("POWER", 650, -2150, inp["Children"], -.32)
+        fine_radius = g.math("POWER", 650, -2150, inp["Children"], -.35 if has_vol_normal else -.32)
         # Coincident roots remain valid positive-width curves for Alembic.
         root_floor = g.math("MULTIPLY_ADD", 830, -2280, resolved, .92, .08)
         child_radius = g.math("MULTIPLY", 880, -1970, fine_radius, root_floor)
+        parent_radius = g.math("POWER", 880, -2420, inp["Children"], -.12) if has_vol_normal else 1.
         sheet_radius = g.math("MULTIPLY_ADD", 1090, -2010, child,
-                             g.math("SUBTRACT", 905, -2210, child_radius, 1.), 1.)
+                             g.math("SUBTRACT", 905, -2210, child_radius, parent_radius), parent_radius)
         density_radius = g.math("MULTIPLY_ADD", -750, -200, sheet,
                                g.math("SUBTRACT", -925, -205, sheet_radius, density_radius), density_radius)
     radius_scale = g.math("MULTIPLY", -550, 125, density_radius, inp["Radius Scale"])
@@ -208,7 +218,8 @@ def _modifiers(groom, config, scale, created):
     magnitude = g.math("MINIMUM", 1360, -415, gap, g.vector("LENGTH", 1155, -415, total))
     offset = g.vector("SCALE", 1575, -170, g.vector("NORMALIZE", 1155, -160, total), magnitude)
     if "outward_allowance" in groom.data.attributes:
-        offset = _outward_finish(g, total, offset, outward, t, seed, child, child_idx, inp["Flyaways"], scale)
+        offset = _outward_finish(g, total, offset, outward, t, seed, child, child_idx, inp["Flyaways"], scale,
+                                 airy="ribbon_normal" in groom.data.attributes)
     position = g.node("GeometryNodeSetPosition", 1575, 620, "Preserve roots and clearance")
     g.set(position.inputs["Geometry"], radius.outputs["Curve"])
     g.set(position.inputs["Offset"], offset)
@@ -664,6 +675,9 @@ def _write_curves(hair, strands, config, source_colors=None):
             "vector", strands.ribbon_spread.ravel())
         hair.attributes.new("ribbon_finish", "FLOAT", "POINT").data.foreach_set(
             "value", strands.ribbon_finish.ravel())
+    if strands.ribbon_normal is not None:
+        hair.attributes.new("ribbon_normal", "FLOAT_VECTOR", "POINT").data.foreach_set(
+            "vector", strands.ribbon_normal.ravel())
     if strands.outward_allowance is not None:
         hair.attributes.new("outward_allowance", "FLOAT", "POINT").data.foreach_set(
             "value", strands.outward_allowance.ravel())

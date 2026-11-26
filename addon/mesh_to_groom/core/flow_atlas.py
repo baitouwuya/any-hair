@@ -489,6 +489,11 @@ def _sheet_tracks(rear, half_width):
             if i not in matched:
                 next_row.append(len(tracks))
                 tracks.append([span])
+        # Keep the row-to-row assignment ordered across the sheet. The
+        # overlap score can otherwise accept a pair of equally good matches
+        # in reverse order, which turns a rear backing bank into diagonal
+        # lanes even though every individual strip is locally smooth.
+        next_row.sort(key=lambda track: tracks[track][-1][1])
         previous = next_row
     result = []
     for track in tracks:
@@ -1050,6 +1055,25 @@ def mass(strips):
     # Use measured cross-sectional volume only as a small density increment.
     # A single-sided strip gets the same area entitlement as a closed one.
     return base + .22 * positive / positive.sum()
+
+
+def sample_pair(strip, lanes, ends, count, inner_override=None):
+    """Evaluate outer and inner strip surfaces in one pass."""
+    arc = arc_length(strip.center)
+    arc /= arc[-1]
+    u = np.clip(lanes*(LANES-1), 0., LANES-1.000001)
+    j = u.astype(np.intp)
+    mix = (u-j)[:, None, None]
+    outer_src = (1.-mix)*strip.outer[:, j].transpose(1, 0, 2) + mix*strip.outer[:, j+1].transpose(1, 0, 2)
+    inner_arr = strip.inner if inner_override is None else inner_override
+    inner_src = (1.-mix)*inner_arr[:, j].transpose(1, 0, 2) + mix*inner_arr[:, j+1].transpose(1, 0, 2)
+    t = ends[:, None] * np.linspace(0., 1., count)
+    i = np.minimum(np.maximum(np.searchsorted(arc, t)-1, 0), len(arc)-2)
+    f = ((t-arc[i])/np.maximum(arc[i+1]-arc[i], 1e-9))[..., None]
+    row = np.arange(len(u))[:, None]
+    outer = (1.-f)*outer_src[row, i] + f*outer_src[row, i+1]
+    inner = (1.-f)*inner_src[row, i] + f*inner_src[row, i+1]
+    return outer, inner
 
 
 def sample(strip, lanes, ends, depth, count):

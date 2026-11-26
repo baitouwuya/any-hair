@@ -250,7 +250,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     gn_children: IntProperty(
         name="初始子发倍增 (Children)",
         description="几何节点非破坏子发插值倍率（1=仅原发，2~4=渲染时倍增丝滑浓密发量且不增加雕刻负担）",
-        default=2,
+        default=3,
         min=1,
         max=5,
     )

@@ -2771,13 +2771,17 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
         # slice. Count the rear-facing exterior faces that the plug guard
         # protects, including welded side-to-center nape locks.
         center_rear_mask = rear_mask & (rear_normal[:, 0] < -.18) & (rear_centers[:, 0] < -.06)
+        rear_cap_mask = ((rear_centers[:, 0] < -.10) & (np.abs(rear_centers[:, 1]) < .26) &
+                         (rear_centers[:, 2] > -.45) & (rear_centers[:, 2] < .32) &
+                         (rear_normal[:, 0] < -.18))
         measured_rear_area = float(rear_area[rear_mask].sum())
         measured_center_rear_area = float(rear_area[center_rear_mask].sum())
+        measured_rear_cap_area = float(rear_area[rear_cap_mask].sum())
         measured_rear_components = sorted({p.component for p in patches
                                             if np.any((p.triangles.mean(axis=1)[:, 0] < -.05) &
                                                       (p.triangles.mean(axis=1)[:, 2] < -.45))})
     else:
-        measured_rear_area = measured_center_rear_area = 0.0
+        measured_rear_area = measured_center_rear_area = measured_rear_cap_area = 0.0
         measured_rear_components = []
     stats = dict(front_scores=scores, scale_to_canon=frame.scale_to_canon,
                  origin_world=frame.origin_world.tolist(), scalp_fit_hair_rays=hair_hits,
@@ -2785,6 +2789,7 @@ def analyze_source(context, source, head_obj, config: GroomConfig):
                  accessory_components=[p.component for p in accessories],
                   measured_rear_area=measured_rear_area,
                   measured_center_rear_area=measured_center_rear_area,
+                  measured_rear_cap_area=measured_rear_cap_area,
                   measured_rear_components=measured_rear_components,
                  excluded_anatomy_faces=rejected if cascade else 0, measured_neck_plug=neck is not None,
                  **material_stats)
