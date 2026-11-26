@@ -83,13 +83,13 @@ def _outward_finish(g, total, offset, outward, arc, seed, child, child_idx, flya
     current = g.vector("DOT_PRODUCT", 1710, -3540, offset, outward)
     target = g.vector("DOT_PRODUCT", 1700, -3780, total, outward)
     key = g.math("FRACT", 1380, -2840, g.math("MULTIPLY_ADD", 1170, -2840, child_idx, .61803399, seed))
-    chance = g.math("MULTIPLY", 1190, -3030, flyaways, .095 if airy else .055)
+    chance = g.math("MULTIPLY", 1190, -3030, flyaways, .055)
     loose = g.math("LESS_THAN", 1550, -2930, key, chance)
     profile = _smooth_factor(g, arc, .05, .23, 1170, -3240)
-    down = _smooth_factor(g, arc, .38, .82 if airy else .79, 1170, -3440)
+    down = _smooth_factor(g, arc, .38, .79, 1170, -3440)
     profile = g.math("MULTIPLY", 1550, -3190, profile, g.math("SUBTRACT", 1380, -3380, 1., down))
-    tuft = g.math("MULTIPLY_ADD", 1750, -2840, loose, (.022 if airy else .020) * scale,
-                  (.0038 if airy else .0032) * scale)
+    tuft = g.math("MULTIPLY_ADD", 1750, -2840, loose, (.018 if airy else .020) * scale,
+                  (.0020 if airy else .0032) * scale)
     lift = g.math("MULTIPLY", 1920, -2930, tuft, profile)
     lift = g.math("MULTIPLY", 2090, -3050, lift, g.math("MULTIPLY", 1720, -3190, flyaways, 4.))
     wanted = g.math("MULTIPLY_ADD", 2260, -3310, lift, child, target)
@@ -203,13 +203,12 @@ def _modifiers(groom, config, scale, created):
         separation = g.vector("LENGTH", 1070, -2320, volume)
         resolved = g.math("MINIMUM", 665, -1930, 1., g.math("DIVIDE", 470, -1980, separation,
                           g.math("MULTIPLY_ADD", 260, -2230, rad, 2.2, 1e-9)))
-        fine_radius = g.math("POWER", 650, -2150, inp["Children"], -.35 if has_vol_normal else -.32)
+        fine_radius = g.math("POWER", 650, -2150, inp["Children"], -.28 if has_vol_normal else -.32)
         # Coincident roots remain valid positive-width curves for Alembic.
         root_floor = g.math("MULTIPLY_ADD", 830, -2280, resolved, .92, .08)
         child_radius = g.math("MULTIPLY", 880, -1970, fine_radius, root_floor)
-        parent_radius = g.math("POWER", 880, -2420, inp["Children"], -.12) if has_vol_normal else 1.
         sheet_radius = g.math("MULTIPLY_ADD", 1090, -2010, child,
-                             g.math("SUBTRACT", 905, -2210, child_radius, parent_radius), parent_radius)
+                             g.math("SUBTRACT", 905, -2210, child_radius, 1.), 1.)
         density_radius = g.math("MULTIPLY_ADD", -750, -200, sheet,
                                g.math("SUBTRACT", -925, -205, sheet_radius, density_radius), density_radius)
     radius_scale = g.math("MULTIPLY", -550, 125, density_radius, inp["Radius Scale"])

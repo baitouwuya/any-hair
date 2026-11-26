@@ -4390,14 +4390,14 @@ def _comb_roof(analysis, config, random, layer, skin, turn_rate, tie_anchors=())
     inset = np.where(seam_floor[:, None], np.minimum(inset, .004 + .016*quintic(progress/.32)), inset)
     handoff = quintic((progress - .59)/.41)*quintic((theta - .82)/.35)
     inset += .016*handoff + .010*quintic((theta - 1.55)/.7)
-    # Combed macro-ribbon relief + airy multi-layer cushion on Canopy/Halo so
-    # the crown reads as plush breathable silk hair with crisp strand striations.
+    # Combed macro-ribbon relief + restrained multi-layer cushion on Canopy/Halo
+    # so the crown reads as crisp, glossy, silky combed hair with 3D fullness.
     ribbon_phase = 22. * lane[:, None] + 1.35 * progress
-    ribbon_relief = .0042 * np.cos(ribbon_phase) * quintic(theta / .30) * (1. - .45 * quintic((theta - 1.15) / .45))
+    ribbon_relief = .0045 * np.cos(ribbon_phase) * quintic(theta / .30) * (1. - .45 * quintic((theta - 1.15) / .45))
     arch_env = np.sin(np.pi * progress) * quintic(theta / .26) * (1. - .62 * handoff)
-    layer_loft = (.0022 if layer == 1 else .0050 if layer == 2 else
-                  (.0080 + .0100 * random[:, 7:8]**1.5) if layer == 3 else 0.)
-    halo_extra = np.maximum(depth - 1., 0.)[:, None] * .038 * arch_env
+    layer_loft = (.0010 if layer == 1 else .0024 if layer == 2 else
+                  (.0035 + .0042 * random[:, 7:8]**1.8) if layer == 3 else 0.)
+    halo_extra = np.maximum(depth - 1., 0.)[:, None] * .018 * arch_env
     roof_puff = (layer_loft * arch_env + halo_extra) * config.volume_loft
     shell = np.maximum(bed + .004, surface - inset + ribbon_relief * config.volume_loft + roof_puff)
     body = d*shell[..., None]
@@ -4447,10 +4447,10 @@ def _comb_roof(analysis, config, random, layer, skin, turn_rate, tie_anchors=())
     if config.wander_strength > 0.:
         out_r = unit(p)
         phase_r = 2.*np.pi*random[:, 7:8] + (4.2 + 4.4*random[:, 4:5])*t
-        amp_r = (config.wander_strength * (.0007 + .0014*random[:, 2:3]) *
-                 np.sin(np.pi*t) * quintic(start / .12)[:, None])
+        amp_r = (config.wander_strength * (.00025 + .00055*random[:, 2:3]) *
+                 np.sin(np.pi*t) * quintic(start / .14)[:, None])
         if layer == 3:
-            amp_r *= 1.60
+            amp_r *= 1.35
         p = p + (amp_r * np.cos(phase_r))[..., None]*side + (.65*amp_r * np.sin(phase_r))[..., None]*out_r
     # Combed ribbon lateral clumping signal matching the 22 macro-ribbons.
     clump_sig = -.26 * np.sin(22. * lane[:, None] + 1.35 * t) * quintic(t / .24) * (1. - .35 * t)
@@ -4542,15 +4542,15 @@ def _atlas_fiber(strip, random, layer, analysis, config, rear=None, root_retreat
     elif strip.sheet_backing:
         extent = .91 + .09*random[:, 4]**.62
     # Open multi-layer radial breathing room: grounded Undercoat -> Body ->
-    # plush Canopy -> airy Halo (z ~ 1.03..1.16 where exterior-clear).
+    # plush Canopy -> airy Halo (z ~ 1.02..1.10 where exterior-clear).
     if layer == 3:
-        depth = .92 + .24*random[:, 2]
+        depth = .88 + .22*random[:, 2]
     elif layer == 2:
-        depth = .72 + .30*random[:, 2]
+        depth = .70 + .29*random[:, 2]
     else:
         depth = lo + (hi-lo)*random[:, 2]
     is_braid = strip.bundle >= 0
-    z_max = 1.06 if is_braid else 1.16
+    z_max = 1.05 if is_braid else 1.10
     z = np.clip(1. + (depth - 1.)*config.volume_loft, .035, z_max)
     lanes = .025 + .95*random[:, 0]
     outer_pts, inner_eff = flow_atlas.sample_pair(strip, lanes, extent, 53, inner_override=inner_override)
@@ -4569,28 +4569,27 @@ def _atlas_fiber(strip, random, layer, analysis, config, rear=None, root_retreat
                   quintic((np.linalg.norm(outer_pts, axis=-1) - .39) / .06))
     z_eff = np.where(projecting > .01, np.minimum(z[:, None], 1.04), z[:, None])
     body = outer_pts + (1. - z_eff[..., None])*(inner_eff - outer_pts)
-    # Mid-shaft convex arch cushion + soft feathered lock edges + 3D natural
-    # micro-wander: Body/Canopy stay sleek and readable while Halo blooms airy.
+    # Coherent macro 3D volume: convex mid-shaft pillow arch + restrained edge
+    # feathering & micro-wander so locks stay glossy, silky, and razor-crisp.
     s = np.linspace(0., 1., body.shape[1])[None, :]
     restraint = (.28 if is_braid else 1.) * (1. - .58 * anterior) * (1. - .72 * projecting)
     arch_env = np.sin(np.pi * s)**1.10 * quintic(s / .14)
     pillow = (.55 + .45 * np.sin(np.pi * lanes))[:, None]
-    base_arch = (0. if layer == 0 else .0036 if layer == 1 else .0072 if layer == 2 else
-                 (.0105 + .0135 * random[:, 8:9]**1.5))
+    base_arch = (0. if layer == 0 else .0026 if layer == 1 else .0052 if layer == 2 else
+                 (.0068 + .0062 * random[:, 8:9]**1.8))
     arch = base_arch * config.volume_loft * arch_env * pillow * restraint
-    # Subtle lateral edge feathering softens sharp clay lock borders without
-    # washing out individual silk strand contrast.
-    edge_gain = (0. if layer == 0 else .0018 if layer == 1 else .0046 if layer == 2 else .0095)
+    # Delicate edge feathering (<= 0.003) keeps lock borders crisp and silky.
+    edge_gain = (0. if layer == 0 else .0008 if layer == 1 else .0018 if layer == 2 else .0030)
     edge_flare = ((2. * lanes - 1.)[:, None] * edge_gain * config.volume_loft *
                   np.sin(np.pi * s)**.90 * quintic(s / .15) * restraint * (1. - .65 * anterior))
     if config.wander_strength > 0.:
         wave = 2.*np.pi*random[:, 5:6] + (4.2 + 4.8*random[:, 6:7]) * s
-        w_amp = (config.wander_strength * (.0012 + .0028*random[:, 7:8]) *
-                 quintic(s / .18) * (1. - .18*s) * restraint)
+        w_amp = (config.wander_strength * (.0005 + .0012*random[:, 7:8]) *
+                 quintic(s / .20) * (1. - .20*s) * restraint)
         if layer == 3:
-            w_amp *= 1.50
+            w_amp *= 1.30
         body = (body + (edge_flare + w_amp * np.cos(wave))[..., None]*side_b +
-                (arch + .72*w_amp * np.sin(wave))[..., None]*out_n)
+                (arch + .68*w_amp * np.sin(wave))[..., None]*out_n)
     else:
         body = body + edge_flare[..., None]*side_b + arch[..., None]*out_n
     p, uv, cavity_clear = _atlas_launch(strip, body, analysis, root_retreat)
@@ -4640,7 +4639,7 @@ def _atlas_outward_lift(p, allowance, arc, layer, tier, analysis, config, braide
     # Gate strictly to exterior-clear mid-to-distal shaft; restrain face/fringe
     # openings, anterior parting, and braided cores.
     profile = quintic(arc / .15) * (1. - quintic((arc - .82) / .18))
-    base = (.0065 if layer == 1 else .0130 if layer == 2 else .0240) * config.volume_loft
+    base = (.0028 if layer == 1 else .0052 if layer == 2 else .0095) * config.volume_loft
     restraint = np.ones((len(p), 1), dtype=np.float64)
     restraint[tier == _FRINGE] *= .32
     restraint[tier == _CHEEK] *= .60
@@ -4657,7 +4656,7 @@ def _atlas_outward_lift(p, allowance, arc, layer, tier, analysis, config, braide
     for _ in range(3):
         smooth[:, 1:-1] = .5 * smooth[:, 1:-1] + .25 * (smooth[:, :-2] + smooth[:, 2:])
     smooth[:, 0] = 0.
-    cap = np.minimum(3.2 * smooth, 5.2 * allowance)
+    cap = np.minimum(1.8 * smooth, 2.8 * allowance)
     return np.minimum(lift, cap)
 
 
@@ -4667,10 +4666,10 @@ def _atlas_pack(p, uv, depth, feather, layer, tier, rng, analysis, config, *,
     scale = analysis.frame.scale_to_canon
     margin = config.head_clearance_mm*.001
     # _route checks cubic bows, not just the controls, and its returned
-    # clearance limits the live Geometry Nodes offsets. Use a 0.017 canonical
-    # sheet cap (still strictly <= 0.48 * bed/head span) so exterior GN children
-    # disperse in genuine 3D while preserving crisp silky strand definition.
-    lengths, allowance, valid = _route(p, analysis, margin, sheet_finish=1., sheet_cap=.017)
+    # clearance limits the live Geometry Nodes offsets. Use a 0.0105 canonical
+    # sheet cap (vs v3.2's crushed 0.006) so GN children break 2D coplanarity
+    # while staying coherent and razor-crisp like glossy silk strands.
+    lengths, allowance, valid = _route(p, analysis, margin, sheet_finish=1., sheet_cap=.0105)
     if cavity_clear is not None:
         valid &= np.asarray(cavity_clear, dtype=bool)
     valid &= _accessory_clearance(p, allowance, analysis)
@@ -4697,17 +4696,17 @@ def _atlas_pack(p, uv, depth, feather, layer, tier, rng, analysis, config, *,
             valid[row[unsupported]] = False
     arc = np.column_stack((np.zeros(len(p)), np.cumsum(lengths, axis=1)))
     arc /= np.maximum(arc[:, -1:], 1e-9)
-    # Silky, feathery radius taper replacing stiff wire cords: crisp mid-shaft
-    # sheen tapering smoothly into fine airy tips.
-    r0 = config.root_radius_mm * _LAYERS[layer][6] * rng.uniform(.78, 1.12, (len(p), 1))
-    r0 = np.where(feather[:, None], r0 * .84, r0)
-    r1 = config.tip_radius_mm * rng.uniform(.52, .90, (len(p), 1))
+    # Plump, glossy v1.7.0-grade mid-shaft silk radius with soft distal tip
+    # feathering over the final 30% (no sub-pixel mid-shaft mist).
+    r0 = config.root_radius_mm * _LAYERS[layer][6] * rng.uniform(.86, 1.16, (len(p), 1))
+    r1 = config.tip_radius_mm * rng.uniform(.78, 1.12, (len(p), 1))
     airy_tip = feather[:, None] | (layer == 3)
-    taper = np.where(airy_tip, np.maximum(0., 1. - arc**1.35)**1.70,
-                     np.maximum(0., 1. - arc**1.55)**1.50)
+    distal_feather = 1. - .35 * quintic((arc - .70) / .30)
+    taper = np.where(airy_tip, np.maximum(0., 1. - arc**1.85)**1.35 * distal_feather,
+                     np.maximum(0., 1. - arc**1.98)**1.28)
     if config.auto_scale_radius:
         distal = quintic((-.45 - p[..., 2]) / .62)
-        rad_scale = .001 * scale * (.96 + .18 * distal)
+        rad_scale = .001 * scale * (1.06 + .22 * distal)
     else:
         rad_scale = .001
     radius = (r1 + (r0 - r1) * taper) * rad_scale
@@ -4738,27 +4737,26 @@ def _atlas_pack(p, uv, depth, feather, layer, tier, rng, analysis, config, *,
     broad_sheet = sheet_backing & (sheet_factor[:, 0] > .80)
     sheet_window = (broad_sheet[:, None] * quintic((arc - .50) / .16) *
                     (1. - quintic((arc - .88) / .12)))
-    clump_gain = .34 * (1. - .68*sheet_factor) * (1. - .55*sheet_window)
+    clump_gain = .42 * (1. - .62*sheet_factor) * (1. - .55*sheet_window)
     clump = side * (allowance*clump_gain * np.sin(np.pi*arc)**2)[..., None] * rng.uniform(-1., 1., (len(p), 1, 1))
-    # Genuine 3D volumetric child dispersion: coherent tangential spread +
-    # outward-oriented normal thickness (restrained on roof for silky comb clarity).
+    # Genuine 3D volumetric child dispersion (tangential spread + outward-biased
+    # normal thickness) calibrated to break 2D coplanarity without fogging silk.
     outward_allow = _atlas_outward_lift(p, allowance, arc, layer, tier, analysis, config, braided_mask)
     if roof:
-        outward_allow *= .58 if layer < 3 else .85
+        outward_allow *= .42 if layer < 3 else .62
     cross_profile = quintic(arc / .12) * (1. - .28 * arc**4)
-    fringe_damp = np.where((tier == _FRINGE)[:, None], .50, np.where((tier == _CHEEK)[:, None], .76, 1.))
-    braid_damp = np.where(braided_mask[:, None], .42, 1.)
-    roof_damp = (.66 if layer < 3 else .85) if roof else 1.
-    spread_gain = (.92 + .26*sheet_window) * cross_profile * fringe_damp * braid_damp * roof_damp
+    fringe_damp = np.where((tier == _FRINGE)[:, None], .48, np.where((tier == _CHEEK)[:, None], .74, 1.))
+    braid_damp = np.where(braided_mask[:, None], .40, 1.)
+    roof_damp = (.44 if layer < 3 else .58) if roof else 1.
+    spread_gain = (.64 + .22*sheet_window) * cross_profile * fringe_damp * braid_damp * roof_damp
     spread = side * (allowance * spread_gain)[..., None]
-    norm_profile = np.sin(np.pi * arc)**.90 * quintic(arc / .12)
-    norm_cap = (.0065 if layer == 0 else .0100 if layer == 1 else .0145 if layer == 2 else .0220) * config.volume_loft
-    norm_room = np.maximum(allowance * .95, outward_allow)
-    norm_mag = np.minimum(norm_room, norm_cap) * norm_profile * fringe_damp * braid_damp * roof_damp
+    norm_profile = np.sin(np.pi * arc)**.95 * quintic(arc / .12)
+    norm_cap = (.0026 if layer == 0 else .0040 if layer == 1 else .0056 if layer == 2 else .0075) * config.volume_loft
+    norm_mag = np.minimum(allowance * .72, norm_cap) * norm_profile * fringe_damp * braid_damp * roof_damp
     ribbon_normal = outward_n * norm_mag[..., None]
     finish = np.broadcast_to(.40 + .56*sheet_factor, allowance.shape).copy()
     gain = np.ones_like(allowance)
-    gain[tier == _FRINGE] = .32
+    gain[tier == _FRINGE] = .30
     gain[braided_mask] *= .35
     dye = arc.copy()
     return (p*scale, uv, radius, clump*scale, allowance*scale, depth, feather, dye,
