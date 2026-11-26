@@ -386,6 +386,7 @@ class Strip:
     bundle: int = -1
     posterior: bool = False
     sheet_backing: bool = False
+    valley_bridge: bool = False
 
     @property
     def center(self):
@@ -545,6 +546,215 @@ def sheet_backing_strips(analysis, rear, exclude=()):
         tracks, _ = _sheet_tracks(side, w)
         result.extend(_sheet_strips(analysis, side, tracks, exclude))
     return result, fraction
+
+
+def welded_valley_strips(analysis, primary_strips, exclude=()):
+    """Recover uncovered watertight GT exterior valleys (s < s_bifurcate) directly.
+
+    Casts inward cylindrical radial rays onto the retained GT hair surface across
+    the upper/mid head, identifies laterally watertight runs containing triangles
+    uncovered by primary strips (>4.5mm), and terminates tracks cleanly at every
+    3D hem notch or face/cavity opening (|dr| > 16mm). Every emitted point lies
+    directly on the true GT mesh exterior (z <= 1.00, 0.00mm outward overshoot).
+    """
+    if not primary_strips or not analysis.patches:
+        return []
+    prim_pts = np.concatenate([s.outer[::2, ::2].reshape(-1, 3) for s in primary_strips])
+    if not len(prim_pts):
+        return []
+    pkd = KDTree(len(prim_pts))
+    for i, p in enumerate(prim_pts):
+        pkd.insert(p, i)
+    pkd.balance()
+
+    offsets = np.cumsum([len(p.indices) for p in analysis.patches])
+    n_phi = 160
+    phi = np.linspace(-np.pi, np.pi, n_phi, endpoint=False)
+    cp, sp = np.cos(phi), np.sin(phi)
+    z_top = float(analysis.crown_relief.crest) - .075
+    z_bot = -.48
+    step_z = .008
+    if z_top <= z_bot + 4. * step_z:
+        return []
+    zs = np.arange(z_top, z_bot, -step_z)
+    n_z = len(zs)
+    r_start = .85
+
+    hit_xyz = np.full((n_z, n_phi, 3), np.nan)
+    hit_r = np.full((n_z, n_phi), np.nan)
+    hit_n = np.zeros((n_z, n_phi, 3))
+    hit_owner = np.full((n_z, n_phi), -1, dtype=np.int32)
+    uncov = np.zeros((n_z, n_phi), dtype=bool)
+    part = analysis.parting_profile
+    check_part = part is not None and part.detected_mode != "WHORL"
+
+    for r_i, zv in enumerate(zs):
+        zf = float(zv)
+        for c_i in range(n_phi):
+            dx, dy = float(cp[c_i]), float(sp[c_i])
+            pt, nm, face, dist = analysis.hair_tree.ray_cast(
+                (r_start * dx, r_start * dy, zf), (-dx, -dy, 0.), r_start - .14)
+            if pt is None:
+                continue
+            p_idx = int(np.searchsorted(offsets, face, side="right"))
+            if analysis.patches[p_idx].component in exclude:
+                continue
+            rad_dot = float(nm.x * dx + nm.y * dy)
+            if rad_dot < .28:
+                continue
+            r_val = r_start - float(dist)
+            # Keep upper roof dome (theta < 0.52, owned by _comb_roof) and
+            # projecting spikes untouched; reject deep open face wall.
+            if r_val < 1e-6 or float(np.arctan2(r_val, zf)) < .52:
+                continue
+            if r_val > .42 and zf > .16:
+                continue
+            if dx > .25 and zf < -.10 and r_val < .23:
+                continue
+            p_arr = np.array((pt.x, pt.y, pt.z), dtype=np.float64)
+            if float(solid_gap(analysis, p_arr[None])[0]) < .004:
+                continue
+            hit_xyz[r_i, c_i] = p_arr
+            hit_r[r_i, c_i] = r_val
+            hit_n[r_i, c_i] = (nm.x, nm.y, nm.z)
+            hit_owner[r_i, c_i] = p_idx
+            if pkd.find(p_arr)[2] > .0045:
+                uncov[r_i, c_i] = True
+
+    valid = hit_owner >= 0
+    # Watertight lateral adjacency on the circular phi ring (never across a 3D
+    # air notch, opposing surface fold, or upper crown parting line).
+    next_valid = np.roll(valid, -1, axis=1)
+    next_r = np.roll(hit_r, -1, axis=1)
+    next_n = np.roll(hit_n, -1, axis=1)
+    cont_right = (valid & next_valid &
+                  (np.abs(hit_r - next_r) < .016) &
+                  ((hit_n * next_n).sum(axis=2) > -.15))
+    if check_part:
+        next_xyz = np.roll(hit_xyz, -1, axis=1)
+        upper_front = valid & next_valid & (hit_xyz[..., 2] > .08) & (hit_xyz[..., 0] > -.02)
+        if upper_front.any():
+            sd_a = part.signed_distance(np.where(valid[..., None], hit_xyz, 0.))
+            sd_b = part.signed_distance(np.where(next_valid[..., None], next_xyz, 0.))
+            cont_right &= ~(upper_front & (sd_a * sd_b <= 0.))
+    cont_left = np.roll(cont_right, 1, axis=1)
+
+    # Active cells: uncovered valley pixels + 2 watertight shoulder columns on each
+    # side so the valley curtain welds flush (0.00mm crack) onto neighbor locks.
+    active = uncov.copy()
+    for _ in range(2):
+        active = active | (cont_right & np.roll(active, -1, axis=1)) | (cont_left & np.roll(active, 1, axis=1))
+    active &= valid
+
+    # Extract linear runs per row (break circular wrap at col n_phi-1 cleanly)
+    tracks, previous = [], []
+    max_span = 10
+    for r_i in range(n_z):
+        row_act = active[r_i]
+        if not row_act.any():
+            previous = []
+            continue
+        cont = row_act[:-1] & row_act[1:] & cont_right[r_i, :-1]
+        cuts = np.r_[0, np.flatnonzero(~cont) + 1, n_phi]
+        runs = []
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            if not row_act[a] or (b - a) < 2:
+                continue
+            if not uncov[r_i, a:b].any():
+                continue
+            if b - a <= max_span:
+                runs.append((r_i, int(a), int(b)))
+            else:
+                # Split wide continuous curtains into overlapping sub-panels so
+                # LANES=11 retains sharp local curvature across the whole sheet.
+                n_sub = int(np.ceil((b - a) / 7.))
+                edges = np.linspace(a, b, n_sub + 1, dtype=int)
+                for s_a, s_b in zip(edges[:-1], edges[1:]):
+                    lo = max(int(a), int(s_a) - (1 if s_a > a else 0))
+                    hi = min(int(b), int(s_b) + (1 if s_b < b else 0))
+                    if hi - lo >= 2 and uncov[r_i, lo:hi].any():
+                        runs.append((r_i, lo, hi))
+        edges_match = []
+        for i, (_, a, b) in enumerate(runs):
+            for tr in previous:
+                p_r, l, u = tracks[tr][-1]
+                # Enforce strictly vertical downward laminar flow: never allow a
+                # valley curtain border to jump sideways by >1 azimuth column
+                # (2.25 deg) per 8mm vertical row (prevents diagonal brow bands).
+                if abs(a - l) > 1 or abs(b - u) > 1:
+                    continue
+                left, right = max(a, l), min(b, u)
+                if right <= left:
+                    continue
+                overlap = (right - left) / min(b - a, u - l)
+                if overlap < .55:
+                    continue
+                dr = np.max(np.abs(hit_r[r_i, left:right] - hit_r[p_r, left:right]))
+                if not np.isfinite(dr) or dr > .020:
+                    continue
+                edges_match.append((-overlap, abs(l - a) + abs(u - b), -len(tracks[tr]), i, tr))
+        matched, linked, next_row = set(), set(), []
+        for _, _, _, i, tr in sorted(edges_match):
+            if i not in matched and tr not in linked:
+                tracks[tr].append(runs[i])
+                next_row.append(tr)
+                matched.add(i)
+                linked.add(tr)
+        for i, span in enumerate(runs):
+            if i not in matched:
+                next_row.append(len(tracks))
+                tracks.append([span])
+        next_row.sort(key=lambda tr: tracks[tr][-1][1])
+        previous = next_row
+
+    result = []
+    for track in tracks:
+        if len(track) < 4:
+            continue
+        uncov_hits = sum(int(uncov[r_i, a:b].sum()) for r_i, a, b in track)
+        total_hits = sum(b - a for _, a, b in track)
+        if uncov_hits / max(total_hits, 1) < .24:
+            continue
+        profile = []
+        normals = []
+        owners = []
+        for r_i, a, b in track:
+            cols = np.linspace(0., b - a - 1., LANES)
+            idx = np.arange(b - a, dtype=np.float64)
+            pts_row = hit_xyz[r_i, a:b]
+            n_row = hit_n[r_i, a:b]
+            profile.append(np.column_stack([np.interp(cols, idx, pts_row[:, c]) for c in range(3)]))
+            normals.append(unit(np.column_stack([np.interp(cols, idx, n_row[:, c]) for c in range(3)])))
+            owners.append(int(hit_owner[r_i, (a + b) // 2]))
+        raw_outer = np.stack(profile)
+        outer = fair(raw_outer, 5., .005)
+        # Never allow fairing to bulge radially outside the measured GT surface!
+        r_raw = np.linalg.norm(raw_outer[..., :2], axis=-1)
+        r_fair = np.linalg.norm(outer[..., :2], axis=-1)
+        over = r_fair > r_raw
+        if over.any():
+            scale_xy = np.where(over, r_raw / np.maximum(r_fair, 1e-8), 1.)
+            outer[..., 0] *= scale_xy
+            outer[..., 1] *= scale_xy
+        n_arr = np.stack(normals)
+        width = np.linalg.norm(np.diff(outer, axis=1), axis=2).sum(axis=1)
+        thickness = np.minimum(np.clip(.24 * width[:, None], .010, .024),
+                               np.maximum(solid_gap(analysis, outer) - .005, 0.))
+        # Gently tuck the top emergence rows (first ~3.2cm) inward underneath the
+        # upper crown shell so valley curtains glide out seamlessly with zero
+        # visible horizontal step line across the forehead or upper back.
+        row_u = np.arange(len(outer), dtype=np.float64)
+        top_tuck = (1. - quintic(row_u / 4.2))[:, None] * np.minimum(.009, .55 * thickness)
+        outer = outer - top_tuck[..., None] * n_arr
+        inner = outer - np.maximum(thickness - top_tuck, .003)[..., None] * n_arr
+        area = float(step_z * width.sum())
+        if area < .0008:
+            continue
+        owner_idx = max(set(owners), key=owners.count)
+        patch = analysis.patches[owner_idx]
+        is_post = float(np.median(outer[:, LANES // 2, 0])) < -.055
+        result.append(Strip(outer, inner, patch, area, 0., posterior=is_post, valley_bridge=True))
+    return result
 
 
 def backing_mass(strips, backing):

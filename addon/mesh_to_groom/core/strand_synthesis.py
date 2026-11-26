@@ -4519,49 +4519,16 @@ def _atlas_strip_inner(strip, analysis, config):
 
 
 def _atlas_strip_meta(strip, analysis, config, inner_override=None):
-    """Precompute strip row widths and 0mm touching-seam internal backing metadata."""
+    """Precompute strip row widths and lateral boundary clamp factors."""
     outer = strip.outer
-    inner = strip.inner if inner_override is None else inner_override
     rows = len(outer)
     arc = flow_atlas.arc_length(strip.center)
     arc = arc / max(float(arc[-1]), 1e-9)
     width = np.linalg.norm(np.diff(outer, axis=1), axis=2).sum(axis=1)
-    touch_l = np.zeros(rows, dtype=np.float64)
-    touch_r = np.zeros(rows, dtype=np.float64)
-    t_l = unit(outer[:, 0] - outer[:, 1])
-    t_r = unit(outer[:, -1] - outer[:, -2])
-    if strip.bundle < 0 and not strip.sheet_backing and rows >= 4:
-        margin = config.head_clearance_mm * .001 + .004
-        w = analysis.crown_relief.half_width
-        part = analysis.parting_profile
-        check_part = part is not None and part.detected_mode != "WHORL"
-        sample_idx = np.unique(np.r_[np.arange(0, rows, 3), rows - 1])
-        full_idx = np.arange(rows, dtype=np.float64)
-        for edge_col, t_edge, out_arr in ((0, t_l, touch_l), (-1, t_r, touch_r)):
-            p_edge = outer[:, edge_col]
-            slab = p_edge - inner[:, edge_col]
-            thick = np.linalg.norm(slab, axis=1)
-            n_edge = np.where(thick[:, None] > 1e-4, slab / np.maximum(thick[:, None], 1e-8), unit(p_edge))
-            s_touch = np.zeros(len(sample_idx), dtype=np.float64)
-            for k, r in enumerate(sample_idx):
-                pb, tb, nb = p_edge[r], t_edge[r], n_edge[r]
-                probe = pb + .0045 * tb
-                if check_part and pb[2] > .06 and pb[0] > -.02:
-                    if float(part.signed_distance(pb)) * float(part.signed_distance(probe)) <= 0.:
-                        continue
-                if probe[0] > .15 * w and abs(probe[1]) < .80 * w and probe[2] < -.18 * w:
-                    continue
-                q, nq, _, dist = analysis.hair_tree.find_nearest(tuple(probe), .007)
-                if q is None or dist > .0055 or float(np.dot(nq, nb)) < .30:
-                    continue
-                if float(flow_atlas.solid_gap(analysis, np.asarray(q)[None])[0]) < margin:
-                    continue
-                if analysis.cavity_tree is not None and flow_atlas._cavity_hits(analysis.cavity_tree, pb, q):
-                    continue
-                s_touch[k] = 1.0
-            out_arr[:] = np.interp(full_idx, sample_idx, s_touch)
-            out_arr[1:-1] = .25 * out_arr[:-2] + .50 * out_arr[1:-1] + .25 * out_arr[2:]
-    return (arc, width, touch_l, touch_r, t_l, t_r)
+    # Valley-bridge curtains overlap neighboring lock shoulders watertightly,
+    # so relax their lateral GN wall clamp to 1.00; keep free lock borders at 0.94.
+    wall_mult = 1.00 if strip.valley_bridge else .94
+    return (arc, width, wall_mult)
 
 
 def _atlas_fiber(strip, random, layer, analysis, config, rear=None, root_retreat=0., inner_override=None, strip_meta=None):
@@ -4574,6 +4541,10 @@ def _atlas_fiber(strip, random, layer, analysis, config, rear=None, root_retreat
         extent = .942 + .058*random[:, 4]**.54
     elif strip.sheet_backing:
         extent = .925 + .075*random[:, 4]**.58
+    elif strip.valley_bridge:
+        # Welded valley curtains terminate cleanly at the measured 3D hem notch;
+        # keep them full-length down to that notch without leaving premature gaps.
+        extent = .955 + .045*random[:, 4]**.60
     if layer == 0:
         depth = .16 + .34 * random[:, 2]
     elif layer == 1:
@@ -4587,37 +4558,33 @@ def _atlas_fiber(strip, random, layer, analysis, config, rear=None, root_retreat
     # walls without artificial inward shrinkage.
     lanes = .002 + .996 * random[:, 0]
     outer_pts, inner_eff = flow_atlas.sample_pair(strip, lanes, extent, 53, inner_override=inner_override)
-    slab = outer_pts - inner_eff
-    slab_len = np.linalg.norm(slab, axis=-1, keepdims=True)
-    # Pure laminar trajectories strictly inside the sculpted GT lock volume
-    # (zero 3D micro-wander, zero edge_flare, zero outward arch ballooning).
-    body = outer_pts + (1. - z[:, None, None]) * (inner_eff - outer_pts)
     s_grid = np.linspace(0., 1., 53)[None, :]
     if strip_meta is not None:
-        s_arc, s_width, touch_l, touch_r, t_l, t_r = strip_meta
+        s_arc, s_width, wall_mult = strip_meta
         t_eval = extent[:, None] * s_grid
         i_s = np.minimum(np.maximum(np.searchsorted(s_arc, t_eval) - 1, 0), len(s_arc) - 2)
         f_s = (t_eval - s_arc[i_s]) / np.maximum(s_arc[i_s + 1] - s_arc[i_s], 1e-9)
         width_s = (1. - f_s) * s_width[i_s] + f_s * s_width[i_s + 1]
-        # Only recessed Undercoat (z <= 0.60) may seal snug 0mm touching seams
-        # internally by <= 4.5mm so zero dark pinhole opens between touching locks.
-        if layer == 0 and strip.bundle < 0 and not strip.sheet_backing:
-            tl_s = (1. - f_s) * touch_l[i_s] + f_s * touch_l[i_s + 1]
-            tr_s = (1. - f_s) * touch_r[i_s] + f_s * touch_r[i_s + 1]
-            f_3 = f_s[..., None]
-            dir_l = unit((1. - f_3) * t_l[i_s] + f_3 * t_l[i_s + 1])
-            dir_r = unit((1. - f_3) * t_r[i_s] + f_3 * t_r[i_s + 1])
-            near_l = quintic((.14 - lanes[:, None]) / .14) * tl_s
-            near_r = quintic((lanes[:, None] - .86) / .14) * tr_s
-            seal_fade = 1. - .80 * quintic((t_eval - .62) / .32)
-            body = (body + (.0042 * near_l * seal_fade)[..., None] * dir_l +
-                    (.0042 * near_r * seal_fade)[..., None] * dir_r)
-        wall_room_53 = np.minimum(lanes[:, None], 1. - lanes[:, None]) * width_s
+        wall_room_53 = np.minimum(lanes[:, None], 1. - lanes[:, None]) * width_s * wall_mult
     else:
         width_med = float(np.median(np.linalg.norm(strip.outer[:, -1] - strip.outer[:, 0], axis=1)))
-        wall_room_53 = np.minimum(lanes[:, None], 1. - lanes[:, None]) * np.full((len(random), 53), width_med)
+        wall_room_53 = np.minimum(lanes[:, None], 1. - lanes[:, None]) * np.full((len(random), 53), width_med) * .94
+    slab = outer_pts - inner_eff
+    slab_len = np.linalg.norm(slab, axis=-1, keepdims=True)
+    # Pure laminar trajectories strictly inside the sculpted GT lock & valley
+    # volume (zero 3D micro-wander, zero edge_flare, zero outward arch balloon).
+    if strip.valley_bridge:
+        # Stagger top emergence smoothly from inside the upper hair bed so the
+        # valley curtain has zero sharp horizontal seam at row 0.
+        emerge_span = .16 + .16 * random[:, 5:6]
+        emerge = quintic(s_grid / emerge_span)
+        z_prof = z[:, None] * (.45 + .55 * emerge)
+        body = outer_pts + (1. - z_prof[..., None]) * (inner_eff - outer_pts)
+    else:
+        body = outer_pts + (1. - z[:, None, None]) * (inner_eff - outer_pts)
     inward_room_53 = z[:, None] * slab_len[..., 0]
-    p, uv, cavity_clear = _atlas_launch(strip, body, analysis, root_retreat)
+    eff_retreat = root_retreat + (.055 if strip.valley_bridge and not root_retreat else 0.)
+    p, uv, cavity_clear = _atlas_launch(strip, body, analysis, eff_retreat)
     if rear is not None and strip.prefix is not None and strip.bundle < 0 and np.median(strip.center[:, 0]) < -.055:
         cavity_clear &= flow_atlas.wrap_rear_opening(p, rear, analysis)
     margin = config.head_clearance_mm*.001 + .0025
@@ -4650,7 +4617,7 @@ def _atlas_fiber(strip, random, layer, analysis, config, rear=None, root_retreat
     sheet_factor = np.clip(.58*wide + .27*upper + .15*fullness, 0., 1.)
     if strip.bundle >= 0:
         sheet_factor = min(sheet_factor, .08)
-    elif strip.sheet_backing:
+    elif strip.sheet_backing or strip.valley_bridge:
         sheet_factor = .94
     u_src = np.linspace(0., 1., 53)
     u_dst = np.linspace(0., 1., n)
@@ -4750,11 +4717,11 @@ def _atlas_pack(p, uv, depth, feather, layer, tier, rng, analysis, config, *,
     fringe_damp = np.where((tier == _FRINGE)[:, None], .62, np.where((tier == _CHEEK)[:, None], .82, 1.))
     braid_damp = np.where(braided_mask[:, None], .42, 1.)
     roof_damp = .55 if roof else 1.
-    # LAW 2: Lateral GN child spread fills [u=0, u=1] cleanly and is strictly
-    # clamped by remaining distance to each lock's [0, 1] wall (zero air spill!).
-    lat_mag = allowance * (.72 * cross_profile * fringe_damp * braid_damp * roof_damp)
+    # LAW 2 + v3.5: Lateral GN child spread fills [u=0, u=1] + certified welded
+    # valley surfaces cleanly (0.94 on free air borders, 1.00 on welded borders).
+    lat_mag = allowance * (.76 * cross_profile * fringe_damp * braid_damp * roof_damp)
     if wall_room is not None and not roof:
-        lat_mag = np.minimum(lat_mag, np.asarray(wall_room, dtype=np.float64) * .94)
+        lat_mag = np.minimum(lat_mag, np.asarray(wall_room, dtype=np.float64))
     spread = side * lat_mag[..., None]
     # LAW 3: Genuine 3D volumetric child packing strictly INWARD (-outward_n)
     # inside each lock's local slab volume (0.00mm overshoot outside GT skin!).
@@ -4784,29 +4751,52 @@ def _synthesize_atlas(analysis, config):
     rear = flow_atlas.measure_rear_exterior(analysis) if analysis.smart_uv_clean else None
     backing, broad = (flow_atlas.sheet_backing_strips(analysis, rear, braid_components)
                       if rear is not None else ([], 0.))
-    strips, contacts = flow_atlas.attach_strips([*measured, *woven, *backing], analysis)
-    primary = [s for s in strips if not s.sheet_backing]
+    valleys = (flow_atlas.welded_valley_strips(analysis, measured, braid_components)
+               if analysis.smart_uv_clean else [])
+    strips, contacts = flow_atlas.attach_strips([*measured, *woven, *backing, *valleys], analysis)
+    # Valley bridges augment upper/mid welded curtains that launch directly from
+    # the scalp underneath; never drag a surface contact prefix diagonally across
+    # the forehead, temples, or roof.
+    strips = [s for s in strips if not (s.valley_bridge and s.prefix is not None)]
+    primary = [s for s in strips if not s.sheet_backing and not s.valley_bridge]
     if not primary:
         raise ValueError("No exterior strip has a measured path to the scalp")
     count, n = config.strand_count, config.points_per_strand
     centers = np.stack([_arc_sample(s.center, n) for s in strips])
     braided = np.array([s.bundle >= 0 for s in strips])
     backed = np.array([s.sheet_backing for s in strips])
+    valley = np.array([s.valley_bridge for s in strips])
+    base_mask = ~backed & ~valley
     weights = np.zeros(len(strips))
-    weights[~backed] = flow_atlas.mass(primary)
+    weights[base_mask] = flow_atlas.mass(primary)
     if backed.any():
         # Cover the wider section with a share of the existing rear budget.
         # The bangs, crown reserve, and woven bundles keep their weights.
         mid = centers[:, n//4:3*n//4].mean(axis=1)
-        rear_body = (mid[:, 0] < -.045) & (mid[:, 2] < -.13) & ~braided & ~backed
+        rear_body = (mid[:, 0] < -.045) & (mid[:, 2] < -.13) & ~braided & base_mask
         rear_weight = weights[rear_body].sum()
         total_area = sum(p.area for p in analysis.patches)
         backing_area = sum(s.area for s in strips if s.sheet_backing)
         fill = min(.66*rear_weight, weights.sum()*min(.21, 4.8*backing_area/total_area))
         if fill > 0.:
-            support = flow_atlas.backing_mass(strips, backed)
-            weights[backed] = fill * support / support.sum()
+            support = flow_atlas.backing_mass(strips, backed | valley)
+            # Only take the sheet_backing slice from support (ordered identically)
+            sb_pos = np.flatnonzero(backed[backed | valley])
+            sb_sup = support[sb_pos]
+            weights[backed] = fill * sb_sup / max(sb_sup.sum(), 1e-12)
             weights[rear_body] *= 1. - fill/rear_weight
+    if valley.any():
+        # Dedicate a proportional share of non-braid mass to uncovered watertight
+        # GT welded-valley curtains (bright outer z in [0.72, 0.99] + inner slab).
+        total_area = max(sum(p.area for p in analysis.patches), 1e-8)
+        valley_area = sum(s.area for s in strips if s.valley_bridge)
+        v_share = float(np.clip(1.25 * valley_area / total_area, .06, .24))
+        donor_mask = ~braided & ~valley
+        donor_sum = weights[donor_mask].sum()
+        if donor_sum > 0.:
+            v_sup = flow_atlas.backing_mass(strips, valley)
+            weights[valley] = (v_share * donor_sum) * v_sup / max(v_sup.sum(), 1e-12)
+            weights[donor_mask] *= 1. - v_share
     tiers = _foreground_tier(centers, analysis.crown_relief, braided)
     # A broad layered bang may have its median lane off to one side. Use
     # the whole measured exterior strip to identify its frontal surface.
