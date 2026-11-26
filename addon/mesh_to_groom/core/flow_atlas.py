@@ -1187,10 +1187,10 @@ def attach_strips(strips, analysis):
         posterior = strip.posterior or (strip.bundle < 0 and float(strip.center[:, 0].mean()) < -.035)
         choices = []
         for _, i, gap in tree.find_n(p,48):
-            if not np.isfinite(distance[i]) or gap > (.075 if strip.bundle >= 0 else .052):
+            if not np.isfinite(distance[i]) or gap > (.115 if strip.bundle >= 0 else .052):
                 continue
             q = vertices[i]
-            if gap > .014 and unit(p-q) @ tangent < -.52:
+            if gap > .014 and unit(p-q) @ tangent < (-.72 if strip.bundle >= 0 else -.52):
                 continue
             chord = q + np.array((.33,.67))[:,None]*(p-q)
             cavity_hit = _cavity_hits(analysis.cavity_tree, q + .33*(p-q), p - .33*(p-q))

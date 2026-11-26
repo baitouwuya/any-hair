@@ -4715,7 +4715,7 @@ def _atlas_pack(p, uv, depth, feather, layer, tier, rng, analysis, config, *,
     outward_allow = _atlas_outward_lift(p, allowance, arc, layer, tier, analysis, config, braided_mask)
     cross_profile = quintic(arc / .10) * (1. - .22 * arc**4)
     fringe_damp = np.where((tier == _FRINGE)[:, None], .62, np.where((tier == _CHEEK)[:, None], .82, 1.))
-    braid_damp = np.where(braided_mask[:, None], .78, 1.)
+    braid_damp = np.where(braided_mask[:, None], .56, 1.)
     roof_damp = .55 if roof else 1.
     # LAW 2 + v3.5: Lateral GN child spread fills [u=0, u=1] + certified welded
     # valley surfaces cleanly (0.94 on free air borders, 1.00 on welded borders).

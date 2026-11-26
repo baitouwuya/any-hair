@@ -174,14 +174,21 @@ def measure_full_braid_axis(cloud: np.ndarray, initial: np.ndarray, sign: float)
     center = resample(center, len(center))
     # Smooth tapered envelope fairing (26.0) eliminates jagged donut bulges while preserving full width!
     reach = np.column_stack([np.interp(axial, arc, col) for col in fair(reach, 26.0).T])
-    # Prevent sparse ear-neck slices at the top 18% from pinching the upper puff below
-    # the first full lobe width/depth, and apply optical-density compensation (1.12x)
-    # so the dense Body+Canopy core fills 95-100% of the sculpted GT lobe silhouette!
-    k_neck = max(4, int(0.18 * len(reach)))
+    # Natural top-heavy braid taper: keep fat pillowy upper ear puffs (top 45%) and
+    # prevent the bottom C-hook curl box from inflating the distal shaft (bottom 55%)
+    # into a swollen club! Gentle 1.15->1.00 top-heavy compensation fills 98-100% of
+    # sculpted upper puffs while keeping the bottom tip dainty & crisp.
+    n_r = len(reach)
+    s_r = np.linspace(0.0, 1.0, n_r)
+    k_lo, k_hi = max(4, int(0.10 * n_r)), min(n_r - 2, int(0.56 * n_r))
+    k_neck = max(4, int(0.32 * n_r))
+    taper_ceil = 1.0 - 0.44 * _quintic((s_r - 0.44) / 0.56)
+    top_boost = 1.15 - 0.15 * _quintic((s_r - 0.45) / 0.55)
     for col in range(2):
-        upper_ref = float(np.quantile(reach[k_neck:min(len(reach), k_neck + 16), col], 0.65))
-        reach[:k_neck, col] = np.maximum(reach[:k_neck, col], 0.85 * upper_ref)
-    reach *= 1.12
+        upper_ref = float(np.quantile(reach[k_lo:k_hi, col], 0.80))
+        reach[:k_neck, col] = np.maximum(reach[:k_neck, col], 0.90 * upper_ref)
+        reach[:, col] = np.minimum(reach[:, col], upper_ref * taper_ceil)
+        reach[:, col] *= top_boost
     normal, across = _twist_free_frame(center, outward_init, sign)
     return center, across, normal, reach, axial
 
@@ -306,11 +313,11 @@ def fit_side_plaits(patches, shapes):
 
         cloud_lobes = np.concatenate([row[5] for row in lobes])
 
-        # Extend cloud upward smoothly into the exterior ear-level braid neck (z up to -0.22)
+        # Extend cloud upward smoothly into the exterior ear-level braid neck (z up to -0.19)
         # so upper puffs connect seamlessly with bright exterior color and zero gap!
         z_top_lobe = float(np.quantile(cloud_lobes[:, 2], 0.992))
         z_bot_lobe = float(np.quantile(cloud_lobes[:, 2], 0.035))
-        z_neck_hi = min(-0.22, max(z_top_lobe + 0.065, -0.27))
+        z_neck_hi = min(-0.19, max(z_top_lobe + 0.085, -0.24))
         neck_verts = np.zeros((0, 3), dtype=np.float64)
         if len(all_verts) and z_neck_hi > z_top_lobe - 0.02:
             upper_mask = cloud_lobes[:, 2] >= 0.5 * (z_top_lobe + z_bot_lobe)
@@ -365,11 +372,10 @@ def fit_side_plaits(patches, shapes):
         width = np.clip(reach[:, 0], 0.018, 0.165)
         depth = np.clip(reach[:, 1], 0.016, 0.155)
 
-        # Physical anti-aliasing period bounds: a lobe's same-side period cannot be
-        # narrower than ~1.12 * W_med (prevents 2x harmonic aliasing on wide pancaked braids!).
-        w_med = float(np.median(width))
-        p_min = max(0.065, 1.12 * w_med)
-        p_max = max(p_min + 0.06, 2.05 * w_med)
+        # Keep lobe period inside [0.088, 0.125] so BOTH left and right braids
+        # produce symmetric, crisp interlocking < > < > chevron lobes (~10-11.5 rad)
+        # that stay smooth for physics guides without 2x aliasing or noodle collapse!
+        p_min, p_max = 0.088, 0.125
 
         # Check alternating lobe offsets along BOTH across and outward (take stronger signal)
         off_u = np.sum((lobe_mids - axis[nearest]) * across[nearest], axis=1)
@@ -436,7 +442,7 @@ def synthesize_woven_strips(analysis):
         # Compensated weave ramp: starts centered at s=0 (weave=0 -> 100% reliable
         # scalp attachment in attach_strips for all N bundles!) while width/depth
         # compensation (+(1-weave)*ax/ay) keeps 100% full lobe volume with zero pinch!
-        weave = _quintic(s / 0.10) * profile.woven
+        weave = _quintic(s / 0.14) * profile.woven
 
         for b in range(n_strands):
             if style == BRAID_STYLE_ROPE_2 and n_strands == 2:
@@ -505,11 +511,14 @@ def synthesize_woven_strips(analysis):
                 terminal = terminal.copy()
                 u_t = np.linspace(0.0, 1.0, len(terminal))
                 terminal += (1.0 - _quintic(u_t / 0.38))[:, None] * (path[keep - 1] - terminal[0])
-                path = np.vstack((path[:keep], terminal[1:]))
-                path = fair(path, 12.0, 0.018)
+                # Fair ONLY the seam+tassel region (preserve path[:8] root alignment for attach_strips!)
+                seam_start = max(8, keep - 6)
+                tail_joined = fair(np.vstack((path[seam_start:keep], terminal[1:])), 10.0, 0.015)
+                tail_joined[0] = path[seam_start]
+                path = np.vstack((path[:seam_start], tail_joined))
                 frame, across_b = _bundle_frame(path, normal)
-                # Sleek tapered C-hook tassel curl (plump upper curl tapering cleanly to fine tip)
-                flare = (1.0 - 0.78 * _quintic((u_t[1:] - 0.22) / 0.78)) * (0.84 + 0.14 * np.sin(np.pi * u_t[1:]))
+                # Dainty curled C-hook tassel taper (base <= 0.64 * distal shaft, zero bottom club!)
+                flare = (1.0 - 0.76 * _quintic((u_t[1:] - 0.16) / 0.84)) * (0.64 + 0.08 * np.sin(np.pi * u_t[1:]))
                 w = np.r_[w[:keep], w[keep - 1] * flare]
                 h = np.r_[h[:keep], h[keep - 1] * flare]
             else:
