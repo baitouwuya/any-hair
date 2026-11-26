@@ -385,10 +385,290 @@ class Strip:
     prefix: np.ndarray | None = None
     bundle: int = -1
     posterior: bool = False
+    sheet_backing: bool = False
 
     @property
     def center(self):
         return self.outer[:, LANES//2]
+
+
+@dataclass(frozen=True)
+class RearExterior:
+    """Canonical rear YZ cross sections measured against retained hair only."""
+
+    y: np.ndarray
+    z: np.ndarray
+    x: np.ndarray
+    owner: np.ndarray
+    step: float
+    basis: np.ndarray
+
+    def depth(self, points, grid=None):
+        """Interpolate within a coherent surface cell, never across an air gap."""
+        x = self.x if grid is None else grid
+        if min(x.shape) < 2:
+            return np.full(points.shape[:-1], np.nan)
+        u = (points[..., 1] - self.y[0]) / self.step
+        v = (self.z[0] - points[..., 2]) / self.step
+        inside = (u >= 0.) & (u < len(self.y)-1) & (v >= 0.) & (v < len(self.z)-1)
+        i = np.clip(np.floor(u).astype(np.intp), 0, len(self.y)-2)
+        j = np.clip(np.floor(v).astype(np.intp), 0, len(self.z)-2)
+        a, b = u-i, v-j
+        depths = np.stack((x[j, i], x[j, i+1], x[j+1, i], x[j+1, i+1]))
+        spread = depths.max(axis=0) - depths.min(axis=0)
+        return np.where(inside & (spread < 4.*self.step),
+                        (1.-b)*((1.-a)*depths[0]+a*depths[1]) + b*((1.-a)*depths[2]+a*depths[3]), np.nan)
+
+
+def measure_rear_exterior(analysis, angle=0.):
+    c, s = np.cos(angle), np.sin(angle)
+    basis = np.array(((c, -s, 0.), (s, c, 0.), (0., 0., 1.)))
+    vertices = np.concatenate([p.vertices for p in analysis.patches])
+    view = vertices @ basis
+    lo, hi = view.min(axis=0), view.max(axis=0)
+    w = analysis.crown_relief.half_width
+    step = .008
+    y = np.arange(max(lo[1], -1.83*w), min(hi[1], 1.83*w) + step, step)
+    z = np.arange(-.15*w, max(lo[2], -3.10*w) - step, -step)
+    # The BVH was built from the same retained triangles in patch order.
+    offsets = np.cumsum([len(p.indices) for p in analysis.patches])
+    x = np.full((len(z), len(y)), np.nan)
+    owner = np.full(x.shape, -1, np.int32)
+    ray_start = lo[0] - .01
+    direction = tuple(basis[:, 0])
+    for row, height in enumerate(z):
+        for col, across in enumerate(y):
+            start = (ray_start*c - across*s, ray_start*s + across*c, height)
+            point, _, face, distance = analysis.hair_tree.ray_cast(start, direction)
+            if point is not None and point.x < -.10*w:
+                if angle and -np.sign(angle)*point.y < .72*w:
+                    continue  # The oblique scan only supplies the near-side bank.
+                x[row, col] = ray_start + distance
+                owner[row, col] = np.searchsorted(offsets, face, side="right")
+    return RearExterior(y, z, x, owner, step, basis)
+
+
+def _sheet_tracks(rear, half_width):
+    """Match laterally continuous runs on the same surface through successive rows."""
+    if min(rear.x.shape) < 3:
+        return [], 0.
+    x, owner, h = rear.x, rear.owner, rear.step
+    tracks, previous = [], []
+    area = broad = 0
+    for r, height in enumerate(rear.z):
+        valid = (owner[r] >= 0) & (x[r] > -2.23*half_width)
+        continuous = valid[1:] & valid[:-1] & (owner[r, 1:] == owner[r, :-1])
+        continuous &= np.abs(np.diff(x[r])) <= 2.5*h
+        cuts = np.r_[0, np.flatnonzero(~continuous) + 1, x.shape[1]]
+        runs = [(r, a, b) for a, b in zip(cuts[:-1], cuts[1:]) if valid[a]]
+        if height < -.62*half_width:
+            area += int(valid.sum())
+            broad += sum(b-a for _, a, b in runs if (b-a)*h >= .36*half_width)
+        runs = [span for span in runs if span[2] - span[1] >= 3]
+        edges = []
+        for i, (_, a, b) in enumerate(runs):
+            for track in previous:
+                p, l, u = tracks[track][-1]
+                if owner[p, l] != owner[r, a]:
+                    continue
+                left, right = max(a, l), min(b, u)
+                overlap = (right - left) / min(b-a, u-l)
+                if overlap < .44:
+                    continue
+                if np.max(np.abs(x[r, left:right] - x[p, left:right])) > 3.1*h:
+                    continue
+                edges.append((-overlap, abs(l-a) + abs(u-b), -len(tracks[track]), i, track))
+        matched, linked, next_row = set(), set(), []
+        for _, _, _, i, track in sorted(edges):
+            if i not in matched and track not in linked:
+                tracks[track].append(runs[i])
+                next_row.append(track)
+                matched.add(i)
+                linked.add(track)
+        for i, span in enumerate(runs):
+            if i not in matched:
+                next_row.append(len(tracks))
+                tracks.append([span])
+        previous = next_row
+    result = []
+    for track in tracks:
+        width = np.asarray([(b-a-1)*h for _, a, b in track])
+        if (len(track)*h >= .49*half_width and np.count_nonzero(width >= .32*half_width)*h >= .24*half_width
+                and rear.z[track[-1][0]] < -.72*half_width):
+            result.append(track)
+    return result, broad / max(area, 1)
+
+
+def _sheet_strips(analysis, rear, tracks, exclude):
+    """Recover supported transverse area lost at the longitudinal UV chart banks."""
+    w = analysis.crown_relief.half_width
+    result = []
+    for track in tracks:
+        row, start, _ = track[0]
+        patch = analysis.patches[rear.owner[row, start]]
+        if patch.component in exclude or _hanging_tube(patch):
+            continue
+        profile = []
+        for row, a, b in track:
+            cols = np.linspace(a, b-1, LANES)
+            y = np.interp(cols, np.arange(len(rear.y)), rear.y)
+            x = np.interp(cols, np.arange(a, b), rear.x[row, a:b])
+            profile.append(np.column_stack((x, y, np.full(LANES, rear.z[row]))))
+        outer = fair(np.stack(profile) @ rear.basis.T, 8., .014)
+        width = np.linalg.norm(np.diff(outer, axis=1), axis=2).sum(axis=1)
+        thickness = np.minimum(np.clip(.27*width[:, None], .009, .033),
+                               np.maximum(solid_gap(analysis, outer) - .005, 0.))
+        inner = outer + thickness[..., None]*rear.basis[:, 0]
+        area = rear.step * width.sum()
+        result.append(Strip(outer, inner, patch, float(area), 0., posterior=True, sheet_backing=True))
+    return result
+
+
+def sheet_backing_strips(analysis, rear, exclude=()):
+    w = analysis.crown_relief.half_width
+    tracks, fraction = _sheet_tracks(rear, w)
+    # A few broad shoulders on a tubular style don't establish a sheet bank.
+    if fraction < .23:
+        return [], fraction
+    result = _sheet_strips(analysis, rear, tracks, exclude)
+    # A tall isolated tail can contain one flat section. A bank must have
+    # several rear runs before sharing support with oblique measurements.
+    if len(result) < 3:
+        return [], fraction
+    for angle in (-.52, .52):
+        side = measure_rear_exterior(analysis, angle)
+        tracks, _ = _sheet_tracks(side, w)
+        result.extend(_sheet_strips(analysis, side, tracks, exclude))
+    return result, fraction
+
+
+def backing_mass(strips, backing):
+    """Give more backing quota to source area not reached by the primary chart banks."""
+    controls = np.concatenate([s.outer[::3, ::2].reshape(-1, 3) for s, extra in zip(strips, backing) if not extra])
+    tree = KDTree(len(controls))
+    for i, p in enumerate(controls):
+        tree.insert(p, i)
+    tree.balance()
+    weights = []
+    for s in (s for s, extra in zip(strips, backing) if extra):
+        distances = np.array([tree.find(p)[2] for p in s.outer[::2, 1::2].reshape(-1, 3)])
+        deficit = np.mean(quintic((distances-.009)/.027))
+        weights.append(s.area*(.22 + .78*deficit))
+    return np.asarray(weights)
+
+
+def _rear_protrusions(path, rear, analysis, eligible):
+    """Locate unsupported material in front of a coherent rear wall, off the scalp pins."""
+    w = analysis.crown_relief.half_width
+    x, y, z = np.moveaxis(path, -1, 0)
+    inside = np.broadcast_to(eligible, (len(path),))[:, None]
+    inside = inside & (abs(y) < .76*w) & (z < -.25*w) & (z > -1.75*w)
+    inside[:, 0] = False
+    # Farther forward than the observed rear shaft, but still below the face.
+    # Do not move a valid, sculpted return of an exterior wave.
+    r, c = np.where(inside & (x > -.38))
+    if not len(r):
+        return r, c, np.empty(0)
+    p = path[r, c]
+    limit = rear.depth(p) + .026
+    need = np.isfinite(limit) & (p[:, 0] > limit + .013)
+    ids = np.flatnonzero(need)
+    unsupported = np.array([analysis.hair_tree.find_nearest(pt, .016)[0] is None for pt in p[ids]], dtype=bool)
+    ids = ids[unsupported]
+    return r[ids], c[ids], p[ids, 0] - limit[ids]
+
+
+def wrap_rear_opening(path, rear, analysis, eligible=True):
+    """Keep unsupported posterior controls on the rear wall of the neck opening."""
+    clear = np.ones(len(path), dtype=bool)
+    r, c, excess = _rear_protrusions(path, rear, analysis, eligible)
+    if not len(r):
+        return clear
+    shift = np.zeros(path.shape[:2])
+    shift[r, c] = excess
+    # Fade across neighboring controls and keep the same y/z path. The
+    # following solid and spline checks still certify the displaced lead.
+    for _ in range(3):
+        shift[:, 1:-1] = np.maximum(shift[:, 1:-1], .46*(shift[:, :-2]+shift[:, 2:]))
+    field = rear.depth(path)
+    x = path[..., 0]
+    shift = np.where(np.isfinite(field), np.minimum(shift, np.maximum(x-field-.014, 0.)), 0.)
+    shift[:, 0] = 0.
+    x -= shift
+    affected = (shift[:, :-1] > 0.) | (shift[:, 1:] > 0.)
+    r, c = np.where(affected)
+    clear[r[_cavity_hits(analysis.cavity_tree, path[r, c], path[r, c+1])]] = False
+    return clear
+
+
+def rear_opening_clear(path, rear, analysis, eligible):
+    """Check the final, clearance-projected controls of a posterior lane."""
+    n = path.shape[1]
+    posterior = eligible & (path[:, n//4:3*n//4, 0].mean(axis=1) < -.055)
+    row, _, _ = _rear_protrusions(path, rear, analysis, posterior)
+    clear = np.ones(len(path), dtype=bool)
+    clear[row] = False
+    return clear
+
+
+def measure_front_opening(analysis, rear):
+    """Find the first retained surface behind each ray through the face opening."""
+    x = np.full_like(rear.x, np.nan)
+    w = analysis.crown_relief.half_width
+    origin = max(p.vertices[:, 0].max() for p in analysis.patches) + .02
+    rows = np.flatnonzero((rear.z < -.20*w) & (rear.z > -1.85*w))
+    for col in np.flatnonzero(abs(rear.y) < .91*w):
+        for row in rows:
+            point, _, _, _ = analysis.hair_tree.ray_cast((origin, rear.y[col], rear.z[row]), (-1., 0., 0.))
+            if point is not None:
+                x[row, col] = point.x
+    return x
+
+
+def opening_span_clear(path, analysis, rear, front):
+    """Reject sustained frontal shortcuts, including near-vertical contact routes."""
+    w = analysis.crown_relief.half_width
+    x, y, z = np.moveaxis(path, -1, 0)
+    near = (x > .18*w) & (abs(y) < .80*w) & (-1.75*w < z) & (z < -.28*w)
+    near[:, :max(3, path.shape[1]//5)] = False
+    r, c = np.where(near)
+    clear = np.ones(len(path), dtype=bool)
+    if not len(r):
+        return clear
+    points = path[r, c]
+    ahead = points[:, 0] > rear.depth(points, front) + .033
+    unsupported = np.zeros(path.shape[:2], dtype=bool)
+    unsupported[r[ahead], c[ahead]] = [analysis.hair_tree.find_nearest(p, .027)[0] is None
+                                        for p in points[ahead]]
+    clear &= ~(unsupported[:, :-1] & unsupported[:, 1:]).any(axis=1)
+    return clear
+
+
+def trim_opening_ends(path, analysis, rear, front, *, roof=False):
+    """Shorten only unsupported terminal spans; keep real bangs and all root pins."""
+    w = analysis.crown_relief.half_width
+    x, y, z = np.moveaxis(path, -1, 0)
+    near = (abs(y) < .80*w) & (z < -.28*w) & (z > -1.75*w)
+    # A source-owned body tip may be visible deep in the opening. Only the
+    # inferred roof hand-off is tested there; body tips need frontal evidence.
+    if not roof:
+        near &= x > .18*w
+    starts = np.flatnonzero(near[:, -1])
+    trimmed = np.zeros(len(path), dtype=bool)
+    if not len(starts):
+        return trimmed
+    p = path[starts]
+    limit = rear.depth(p, front) + .028
+    end = np.arange(path.shape[1])
+    excess = near[starts] & (p[..., 0] > limit) & (end >= path.shape[1]//3)
+    for i in np.flatnonzero(excess[:, -1] & excess[:, -2]):
+        k = path.shape[1] - 1
+        while k > 0 and excess[i, k] and analysis.hair_tree.find_nearest(p[i, k], .023)[0] is None:
+            k -= 1
+        if k < path.shape[1] - 2 and arc_length(p[i, :k+1])[-1] > .075:
+            path[starts[i]] = resample(p[i, :k+1], path.shape[1])
+            trimmed[starts[i]] = True
+    return trimmed
 
 
 def _fit_chart(chart, gap, selection=None):
@@ -689,7 +969,7 @@ def attach_strips(strips, analysis):
             continue
         p = strip.center[0]
         tangent = unit(strip.center[min(5,len(strip.center)-1)]-p)
-        posterior = strip.bundle < 0 and float(strip.center[:, 0].mean()) < -.035
+        posterior = strip.posterior or (strip.bundle < 0 and float(strip.center[:, 0].mean()) < -.035)
         choices = []
         for _, i, gap in tree.find_n(p,48):
             if not np.isfinite(distance[i]) or gap > (.075 if strip.bundle >= 0 else .052):

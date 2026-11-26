@@ -4389,7 +4389,7 @@ def _comb_roof(analysis, config, random, layer, skin, turn_rate, tie_anchors=())
     return p, uv, side, good, depth, feather, clump_sig
 
 
-def _atlas_launch(strip, body, analysis):
+def _atlas_launch(strip, body, analysis, root_retreat=0.):
     """Bind a sampled lane and its contact prefix without moving the scalp pin."""
     joined_size = 0
     if strip.prefix is not None:
@@ -4405,7 +4405,7 @@ def _atlas_launch(strip, body, analysis):
         body = np.concatenate((joined, body), axis=1)
     entry = body[:, 0]
     theta, phi, _ = spherical(entry)
-    uv = analysis.scalp.polar_uv(np.maximum(.005, theta - .044), phi)
+    uv = analysis.scalp.polar_uv(np.maximum(.005, theta - .044 - root_retreat), phi)
     root = analysis.scalp.roots(uv)
     distance = np.linalg.norm(entry - root, axis=1)[:, None]
     incoming = unit(.70*unit(root) + .30*unit(entry-root))
@@ -4420,6 +4420,8 @@ def _atlas_launch(strip, body, analysis):
     # chords after scalp emergence. Never feed them into solid clearance.
     lead_chords = np.stack((a + .72*(b-a), b, entry), axis=1)
     cavity_clear = ~flow_atlas._cavity_polyline_hits(analysis, lead_chords)
+    if root_retreat:
+        cavity_clear &= flow_atlas.solid_gap(analysis, root) > 0.
     if joined_size:
         # Blend the contact tangent region without shortening a distal hook.
         lo, hi = max(5, 12+joined_size-8), 12+joined_size+7
@@ -4429,7 +4431,7 @@ def _atlas_launch(strip, body, analysis):
     return path, uv, cavity_clear
 
 
-def _atlas_fiber(strip, random, layer, analysis, config):
+def _atlas_fiber(strip, random, layer, analysis, config, rear=None, root_retreat=0.):
     n = config.points_per_strand
     _, lo, hi, _, _, _, _ = _LAYERS[layer]
     # Retain width across the entire shaft. Only the measured extremities
@@ -4438,11 +4440,23 @@ def _atlas_fiber(strip, random, layer, analysis, config):
     extent = np.where(feather, .988 + .012*random[:, 4], .902 + .098*random[:, 4]**.45)
     if strip.bundle >= 0:
         extent = .936 + .064*random[:, 4]**.56
+    elif strip.sheet_backing:
+        extent = .94 + .06*random[:, 4]**.65
     depth = lo + (hi-lo)*random[:, 2]
     z = np.clip(1. + (depth - 1.)*config.volume_loft, .035, 1.08)
     body = flow_atlas.sample(strip, .025 + .95*random[:, 0], extent, z, 53)
-    p, uv, cavity_clear = _atlas_launch(strip, body, analysis)
-    _keep_outside(p[:, 1:], analysis, config.head_clearance_mm*.001 + .0025)
+    p, uv, cavity_clear = _atlas_launch(strip, body, analysis, root_retreat)
+    if rear is not None and strip.prefix is not None and strip.bundle < 0 and np.median(strip.center[:, 0]) < -.055:
+        cavity_clear &= flow_atlas.wrap_rear_opening(p, rear, analysis)
+    margin = config.head_clearance_mm*.001 + .0025
+    if root_retreat:
+        # Leave room for the cubic between controls of the revised launch.
+        # Keep the measured distal body at its original clearance.
+        prefix = p.shape[1] - body.shape[1]
+        reserve = .009 * quintic((prefix - np.arange(1, p.shape[1])) / 8.)
+        _keep_outside(p[:, 1:], analysis, margin + reserve)
+    else:
+        _keep_outside(p[:, 1:], analysis, margin)
     p = np.stack([flow_atlas.resample(path, n) for path in p])
     # Bound the movement in the original section frame. A curl/hook does not
     # become straight just because one raw contour row turned abruptly.
@@ -4450,6 +4464,11 @@ def _atlas_fiber(strip, random, layer, analysis, config):
         move = .24*(p[:, :-2] + p[:, 2:] - 2.*p[:, 1:-1])
         p[:, 1:-1] += move * np.minimum(1., .006/np.maximum(np.linalg.norm(move, axis=2), 1e-8))[..., None]
     p[:, 0] = analysis.scalp.roots(uv)
+    if rear is not None and strip.bundle < 0 and (layer <= 1 or strip.sheet_backing):
+        # Resampling the wide lanes can put their inner controls back into
+        # the opening, including lanes that never needed a contact prefix.
+        posterior = p[:, n//4:3*n//4, 0].mean(axis=1) < -.055
+        cavity_clear &= flow_atlas.wrap_rear_opening(p, rear, analysis, posterior)
     center = strip.center
     length = max(float(flow_atlas.arc_length(center)[-1]), .08)
     width = float(np.median(np.linalg.norm(strip.outer[:, -1] - strip.outer[:, 0], axis=1)))
@@ -4460,6 +4479,8 @@ def _atlas_fiber(strip, random, layer, analysis, config):
     sheet_factor = np.clip(.58*wide + .27*upper + .15*fullness, 0., 1.)
     if strip.bundle >= 0:
         sheet_factor = min(sheet_factor, .08)
+    elif strip.sheet_backing:
+        sheet_factor = .94
     return p, uv, depth, feather, cavity_clear, np.full(len(p), sheet_factor)
 
 
@@ -4523,13 +4544,32 @@ def _synthesize_atlas(analysis, config):
     braid_components = {c for plait in analysis.side_plaits for c in plait.components}
     measured, chart_count = flow_atlas.build(analysis, braid_components)
     woven = flow_atlas.woven_strips(analysis)
-    strips, contacts = flow_atlas.attach_strips([*measured, *woven], analysis)
-    if not strips:
+    rear = flow_atlas.measure_rear_exterior(analysis) if analysis.smart_uv_clean else None
+    backing, broad = (flow_atlas.sheet_backing_strips(analysis, rear, braid_components)
+                      if rear is not None else ([], 0.))
+    strips, contacts = flow_atlas.attach_strips([*measured, *woven, *backing], analysis)
+    primary = [s for s in strips if not s.sheet_backing]
+    if not primary:
         raise ValueError("No exterior strip has a measured path to the scalp")
-    weights = flow_atlas.mass(strips)
     count, n = config.strand_count, config.points_per_strand
     centers = np.stack([_arc_sample(s.center, n) for s in strips])
     braided = np.array([s.bundle >= 0 for s in strips])
+    backed = np.array([s.sheet_backing for s in strips])
+    weights = np.zeros(len(strips))
+    weights[~backed] = flow_atlas.mass(primary)
+    if backed.any():
+        # Cover the wider section with a share of the existing rear budget.
+        # The bangs, crown reserve, and woven bundles keep their weights.
+        mid = centers[:, n//4:3*n//4].mean(axis=1)
+        rear_body = (mid[:, 0] < -.045) & (mid[:, 2] < -.13) & ~braided & ~backed
+        rear_weight = weights[rear_body].sum()
+        total_area = sum(p.area for p in analysis.patches)
+        backing_area = sum(s.area for s in strips if s.sheet_backing)
+        fill = min(.66*rear_weight, weights.sum()*min(.21, 4.8*backing_area/total_area))
+        if fill > 0.:
+            support = flow_atlas.backing_mass(strips, backed)
+            weights[backed] = fill * support / support.sum()
+            weights[rear_body] *= 1. - fill/rear_weight
     tiers = _foreground_tier(centers, analysis.crown_relief, braided)
     # A broad layered bang may have its median lane off to one side. Use
     # the whole measured exterior strip to identify its frontal surface.
@@ -4547,6 +4587,12 @@ def _synthesize_atlas(analysis, config):
     skin = _proximal_field(analysis) if caps else None
     turn = _shoulder_turns(centers, analysis) if caps else None
     ties = _tie_anchors(analysis) if caps else ()
+    # Bilateral tails expose the underside of the cap. The modeled top is
+    # unchanged, but its unsupported hand-off must not hang into that opening.
+    trim_roof = sum(t["kind"] == "TAIL" for t in ties) == 2
+    opening = (flow_atlas.measure_front_opening(analysis, rear)
+               if rear is not None and (trim_roof or (broad >= .12 and not braided.any())) else None)
+    contact_surface = rear if backed.any() else None
     outputs = (np.empty((count,n,3), np.float32), np.empty((count,2), np.float32), np.empty((count,n), np.float32),
                np.empty((count,n,3), np.float32), np.empty((count,n), np.float32), np.empty(count, np.float32),
                np.empty(count, bool), np.empty((count,n), np.float32), np.empty((count,n,3), np.float32),
@@ -4557,6 +4603,9 @@ def _synthesize_atlas(analysis, config):
     braid = np.full(count, -1, np.int32)
     assigned = np.zeros(len(strips), dtype=int)
     rejected = 0
+    trimmed = 0
+    reseated = 0
+    recovery_rng = np.random.default_rng(config.seed ^ 0x53484545) if opening is not None else None
     begin = 0
     for j, budget in enumerate(budgets):
         body_budget = int(budget-reserve[j])
@@ -4576,9 +4625,18 @@ def _synthesize_atlas(analysis, config):
             for i in np.unique(idx):
                 use = idx == i
                 p[use], uv[use], z[use], feather[use], cavity_clear[use], sheet_factor[use] = _atlas_fiber(
-                    strips[i], rng.random((int(use.sum()),6)), j, analysis, config)
+                    strips[i], rng.random((int(use.sum()),6)), j, analysis, config, contact_surface)
+            cut = None
+            if opening is not None:
+                cut = flow_atlas.trim_opening_ends(p, analysis, rear, opening)
+                cavity_clear &= flow_atlas.opening_span_clear(p, analysis, rear, opening)
             values, valid = _atlas_pack(p, uv, z, feather, j, tiers[idx], rng, analysis, config,
                                         cavity_clear=cavity_clear, sheet_factor=sheet_factor)
+            if contact_surface is not None:
+                guard = ~braided[idx] if j <= 1 else backed[idx]
+                valid &= flow_atlas.rear_opening_clear(p, contact_surface, analysis, valid & guard)
+            if cut is not None:
+                trimmed += int((cut & valid).sum())
             rejected += int((~valid).sum())
             for dst, src in zip(outputs, values):
                 dst[slots[valid]] = src[valid]
@@ -4593,18 +4651,33 @@ def _synthesize_atlas(analysis, config):
         for i, pending in missing.items():
             strip = strips[i]
             retry_limit = 1 if not analysis.smart_uv_clean else 3
-            for attempt in range(retry_limit):
+            alternate = (recovery_rng is not None and strip.bundle < 0 and not strip.sheet_backing and
+                         strip.area > .014 and strip.center[:, 2].min() < -.46)
+            for retreat in [0.] * retry_limit + ([.16, .32] if alternate else []):
                 if not len(pending):
                     break
+                if retreat and i in saved:
+                    break  # A valid launch for this measured strip already exists.
+                random = recovery_rng if retreat else rng
                 remaining = []
                 for start in range(0,len(pending),_BATCH):
                     ids = np.asarray(pending[start:start+_BATCH],np.intp)
                     p, uv, z, feather, cavity_clear, sheet_factor = _atlas_fiber(
-                        strip, rng.random((len(ids), 6)), j, analysis, config)
+                        strip, random.random((len(ids), 6)), j, analysis, config, contact_surface, retreat)
+                    cut = None
+                    if opening is not None:
+                        cut = flow_atlas.trim_opening_ends(p, analysis, rear, opening)
+                        cavity_clear &= flow_atlas.opening_span_clear(p, analysis, rear, opening)
                     values, valid = _atlas_pack(
-                        p, uv, z, feather, j, np.full(len(ids),tiers[i]), rng, analysis, config,
+                        p, uv, z, feather, j, np.full(len(ids),tiers[i]), random, analysis, config,
                         cavity_clear=cavity_clear, sheet_factor=sheet_factor)
+                    if contact_surface is not None and ((j <= 1 and not braided[i]) or backed[i]):
+                        valid &= flow_atlas.rear_opening_clear(p, contact_surface, analysis, valid)
+                    if cut is not None:
+                        trimmed += int((cut & valid).sum())
                     ok = ids[valid]
+                    if retreat:
+                        reseated += len(ok)
                     for dst, src in zip(outputs, values):
                         dst[ok] = src[valid]
                     component[ok], braid[ok], tier[ok] = strip.support.component, strip.bundle, tiers[i]
@@ -4635,8 +4708,14 @@ def _synthesize_atlas(analysis, config):
                 stop = min(start+_BATCH, cap_count)
                 slots = begin+body_budget+np.arange(start,stop)
                 p, uv, _, support, z, feather, _ = _comb_roof(analysis,config,random[start:stop],j,skin,turn,ties)
+                if opening is not None and trim_roof:
+                    cut = flow_atlas.trim_opening_ends(p, analysis, rear, opening, roof=True)
+                else:
+                    cut = None
                 values, valid = _atlas_pack(p,uv,z,feather,j,tier[slots],rng,analysis,config)
                 valid &= support
+                if cut is not None:
+                    trimmed += int((cut & valid).sum())
                 if not valid.all():
                     k = np.flatnonzero(~valid)
                     picks = rng.integers(0,len(caps),len(k))
@@ -4675,7 +4754,7 @@ def _synthesize_atlas(analysis, config):
         index = np.searchsorted(np.cumsum(assigned[order]), .5*assigned.sum())
         return float(np.asarray(metric)[order[index]])
     total_area = sum(s.area for s in analysis.patches)
-    lost_area = max(0., total_area - sum(s.area for i,s in enumerate(strips) if used[i]))
+    lost_area = max(0., total_area - sum(s.area for i,s in enumerate(strips) if used[i] and not backed[i]))
     resolved = {s.support.component for i,s in enumerate(strips) if used[i]} | braid_components
     unresolved = sorted({s.component for s in analysis.patches} - resolved)
     stats = dict(source_ribbons=int(used.sum()), spatial_ribbons=int(used.sum()), bridge_points=0,
@@ -4688,9 +4767,13 @@ def _synthesize_atlas(analysis, config):
                  braid_flow_paths=int(sum(s.bundle >= 0 for s in strips)),
                  section_width_p50=emitted_median(width), section_depth_p50=emitted_median(section_depth),
                  atlas_posterior_strips=int(sum(s.posterior for s in strips)),
+                  atlas_sheet_backing_strips=int((used & backed).sum()),
+                  atlas_sheet_backing_parents=int(assigned[backed].sum()),
+                     atlas_rear_broad_fraction=broad,
+                     atlas_reseated_parents=reseated,
                  supported_scalp_cells=int((areas>0.).sum()),
                  uncovered_scalp_area_fraction=float(areas[(areas>0.)&(visits<=.0005)].sum()/max(areas.sum(),1e-10)),
-                 layer_counts=dict(zip((spec[0] for spec in _LAYERS), budgets.tolist())), face_trimmed_strands=0)
+                  layer_counts=dict(zip((spec[0] for spec in _LAYERS), budgets.tolist())), face_trimmed_strands=trimmed)
     return StrandData(p,uv,radius,clump,allowance,layer,depth,feather,rng.random(count,dtype=np.float32),
                       rng.random(count,dtype=np.float32),component,dye,stats,ribbon_spread=spread,
                       ribbon_finish=finish,flyaway_gain=gain,foreground_tier=tier,

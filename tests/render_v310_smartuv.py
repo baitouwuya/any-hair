@@ -61,6 +61,7 @@ def main():
     parser.add_argument("--points", type=int, default=40)
     parser.add_argument("--size", type=int, default=384)
     parser.add_argument("--samples", type=int, default=16)
+    parser.add_argument("--solve-only", action="store_true")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :])
     args.output.mkdir(parents=True, exist_ok=True)
 
@@ -82,20 +83,6 @@ def main():
     result = setup.run_groom_pipeline(bpy.context, source, None, config)
     solve_seconds = perf_counter() - began
     groom = bpy.data.objects[result.groom_object_name]
-    setup.setup_studio_lighting(bpy.context, groom)
-
-    scene = bpy.context.scene
-    scene.render.engine = "CYCLES"
-    scene.cycles.device = "CPU"
-    scene.cycles.samples = args.samples
-    scene.cycles.use_denoising = True
-    scene.cycles.denoiser = "OPENIMAGEDENOISE"
-    scene.cycles.max_bounces = 8
-    scene.render.resolution_x = scene.render.resolution_y = args.size
-    scene.render.resolution_percentage = 100
-    scene.render.image_settings.file_format = "PNG"
-    scene.render.use_persistent_data = True
-    scene.view_settings.exposure = 0.0
 
     stats = dict(
         result.stats,
@@ -110,6 +97,23 @@ def main():
         smart_uv_mode=args.smart_uv,
     )
     (args.output / "solve.json").write_text(json.dumps(stats, indent=2, default=str), encoding="utf-8")
+    if args.solve_only:
+        print("Smart UV solve", args.smart_uv, stats["solve_seconds"], flush=True)
+        return
+
+    setup.setup_studio_lighting(bpy.context, groom)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = args.samples
+    scene.cycles.use_denoising = True
+    scene.cycles.denoiser = "OPENIMAGEDENOISE"
+    scene.cycles.max_bounces = 8
+    scene.render.resolution_x = scene.render.resolution_y = args.size
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.use_persistent_data = True
+    scene.view_settings.exposure = 0.0
 
     for view, camera_name in VIEWS.items():
         scene.camera = bpy.data.objects[f"Groom Camera | {camera_name}"]
