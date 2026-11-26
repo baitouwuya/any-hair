@@ -174,19 +174,21 @@ def _modifiers(groom, config, scale, created):
         # tangent frame. The axis length is already limited by local clearance.
         phase_key = g.math("MULTIPLY", -810, -2090, seed, 6.283185307)
         rotation = g.math("MULTIPLY_ADD", -600, -2100, child_idx, 2.39996323, phase_key)
-        twist = g.math("MULTIPLY_ADD", -600, -2340, t, 8., phase_key)
-        rotation = g.math("MULTIPLY_ADD", -380, -2200, g.math("SINE", -375, -2410, twist), .28, rotation)
+        has_vol_normal = "ribbon_normal" in groom.data.attributes
+        if not has_vol_normal:
+            twist = g.math("MULTIPLY_ADD", -600, -2340, t, 8., phase_key)
+            rotation = g.math("MULTIPLY_ADD", -380, -2200, g.math("SINE", -375, -2410, twist), .28, rotation)
         key = g.math("FRACT", -595, -2590, g.math("MULTIPLY_ADD", -810, -2580, child_idx, .61803399, seed))
         sample = g.math("MULTIPLY_ADD", -365, -2600, g.math("SQRT", -490, -2750, key), .55, .35)
         cross_radius = g.math("MULTIPLY", -140, -2560, sample, child)
         lateral_gain = g.math("MULTIPLY", 50, -2030, g.math("COSINE", -155, -2090, rotation), cross_radius)
         transverse = g.vector("SCALE", 290, -1800, spread, lateral_gain)
-        has_vol_normal = "ribbon_normal" in groom.data.attributes
         if has_vol_normal:
             r_norm = g.attribute("ribbon_normal", "FLOAT_VECTOR", 65, -2320)
-            # Outward-biased 3D thickness stagger: tightly clamped inward (-0.10)
-            # to protect scalp/face/neck openings, pillowy outward (+1.00) for airy volume.
-            normal_wave = g.math("MULTIPLY_ADD", 500, -2600, g.math("SINE", 65, -2800, rotation), .55, .45)
+            # Strictly one-sided [0.0, +1.0] 3D cross-sectional packing along
+            # ribbon_normal (oriented inward inside the GT lock slab) so zero
+            # children ever protrude outside the measured source silhouette.
+            normal_wave = g.math("MULTIPLY_ADD", 500, -2600, g.math("SINE", 65, -2800, rotation), .50, .50)
             loft = g.vector("SCALE", 690, -2360, r_norm, g.math("MULTIPLY", 520, -2780, normal_wave, cross_radius))
         else:
             normal = g.vector("NORMALIZE", 290, -2330, g.vector("CROSS_PRODUCT", 65, -2320, spread, tangent))
@@ -203,7 +205,7 @@ def _modifiers(groom, config, scale, created):
         separation = g.vector("LENGTH", 1070, -2320, volume)
         resolved = g.math("MINIMUM", 665, -1930, 1., g.math("DIVIDE", 470, -1980, separation,
                           g.math("MULTIPLY_ADD", 260, -2230, rad, 2.2, 1e-9)))
-        fine_radius = g.math("POWER", 650, -2150, inp["Children"], -.28 if has_vol_normal else -.32)
+        fine_radius = g.math("POWER", 650, -2150, inp["Children"], -.30 if has_vol_normal else -.32)
         # Coincident roots remain valid positive-width curves for Alembic.
         root_floor = g.math("MULTIPLY_ADD", 830, -2280, resolved, .92, .08)
         child_radius = g.math("MULTIPLY", 880, -1970, fine_radius, root_floor)

@@ -354,7 +354,7 @@ def _section_profile(segments, across, normal, loop):
     lo, hi = min(x.min(), y.min()), max(x.max(), y.max())
     if hi - lo < .002:
         return None
-    lanes = np.linspace(lo+.021*(hi-lo), hi-.021*(hi-lo), LANES)
+    lanes = np.linspace(lo+.002*(hi-lo), hi-.002*(hi-lo), LANES)
     t = (lanes[None] - x[:, None]) / np.where(abs(y-x) > 1e-9, y - x, np.inf)[:, None]
     valid = (t >= 0.) & (t <= 1.) & (abs(y-x)[:, None] > 1e-9)
     good = np.flatnonzero(valid.any(axis=0))
