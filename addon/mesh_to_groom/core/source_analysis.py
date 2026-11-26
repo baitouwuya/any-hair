@@ -1178,7 +1178,32 @@ def _cavity_face_mask(triangles, tree, ray_end, head_tree=None):
 
 
 def _cavity_lining(patch, tree, ray_end, head_tree=None):
-    return _cavity_face_mask(patch.triangles, tree, ray_end, head_tree)
+    tri = patch.triangles
+    a, b, c = np.moveaxis(tri, 1, 0)
+    normals = np.cross(b - a, c - a)
+    area = np.linalg.norm(normals, axis=1)
+    center = tri.mean(axis=1)
+    cumulative = np.cumsum(area)
+    # Area sampling keeps the decision independent of dense local tessellation.
+    ids = (np.searchsorted(cumulative, (np.arange(128) + .5) * cumulative[-1] / 128)
+           if len(tri) > 128 else np.arange(len(tri)))
+    center, normals = center[ids], normals[ids]
+    weights = np.ones(len(ids)) if len(tri) > 128 else area
+    radii = np.linalg.norm(center, axis=1)
+    directions = unit(center)
+    facing = np.sum(unit(normals) * directions, axis=1)
+    shadow = np.zeros(len(ids))
+    for i, (d, r) in enumerate(zip(directions, radii)):
+        _, _, _, distance = tree.ray_cast(tuple(ray_end * d), tuple(-d), ray_end)
+        if distance is not None:
+            shadow[i] = ray_end - distance - r
+    exposed = np.average(shadow < .012, weights=weights)
+    inward = np.average(facing < -.28, weights=weights)
+    enclosing = (_azimuth_span(center) > np.pi and exposed < .54 and np.median(shadow) > .042
+                 and np.quantile(patch.vertices[:, 2], .95) < .215)
+    # A long closed lock can have inward-facing folds unrelated to the cranial cavity.
+    near_bed = np.average((center[:, 2] > -.37) & (radii < .43), weights=weights) > .68
+    return enclosing or (near_bed and inward > .64 and exposed < .31)
 
 
 def _source_patches(evaluated, frame, config):
@@ -1209,17 +1234,10 @@ def _source_patches(evaluated, frame, config):
                     continue
                 if p.area < .00012 or np.ptp(p.vertices, axis=0).max() < .028:
                     continue
-                if config.exclude_cavity_lining:
-                    peel = _cavity_lining(p, full, ray_end)
-                    if peel.any():
-                        cavity_triangles.append(p.triangles[peel])
-                        rejected += int(peel.sum())
-                        if peel.all():
-                            continue
-                        kept = p.triangles[~peel]
-                        p = _patch(kept.reshape(-1, 3), np.arange(kept.size // 3).reshape(-1, 3),
-                                   p.component, p.index, p.accessory_kind,
-                                   None if p.source_polygons is None else p.source_polygons[~peel])
+                if config.exclude_cavity_lining and _cavity_lining(p, full, ray_end):
+                    cavity_triangles.append(p.triangles)
+                    rejected += len(p.triangles)
+                    continue
                 patches.append(p)
     return patches, accessories, rejected, canopy, full, ray_end, cavity_triangles
 
