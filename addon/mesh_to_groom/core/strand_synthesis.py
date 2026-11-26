@@ -4640,6 +4640,267 @@ def _atlas_outward_lift(p, allowance, arc, layer, tier, analysis, config, braide
     return np.minimum(lift, allowance)
 
 
+def _measure_anterior_bang_hem(analysis):
+    """Measure the exact +X exterior anterior bang surface & lower hem z_gt(y).
+
+    Casts rays strictly from +X front outside onto retained GT hair triangles
+    (never interior cavity triangles), traces downward continuously from the
+    upper forehead to the lower bang hem edge, and detects prominent sawtooth
+    teeth (>= 10mm below flanking V-notches).
+    """
+    ys = np.arange(-0.22, 0.221, 0.003)
+    zs = np.arange(0.18, -0.341, -0.003)
+    ny, nz = len(ys), len(zs)
+    hit_x = np.full((ny, nz), np.nan)
+    ray_cast = analysis.hair_tree.ray_cast
+    for yi, y in enumerate(ys):
+        yf = float(y)
+        for zi, z in enumerate(zs):
+            pt, nm, _, _ = ray_cast((0.85, yf, float(z)), (-1.0, 0.0, 0.0), 0.70)
+            if pt is not None and float(pt.x) >= 0.15 and float(nm.x) > 0.05:
+                hit_x[yi, zi] = float(pt.x)
+
+    z_hem = np.full(ny, np.nan)
+    # Keep only continuous exterior front-bang sheet cells in sheet_x so we
+    # never interpolate across open air or interior cavity walls.
+    sheet_x = np.full((ny, nz), np.nan)
+    for yi in range(ny):
+        start_zi = None
+        for zi, z in enumerate(zs):
+            if 0.02 <= z <= 0.18 and np.isfinite(hit_x[yi, zi]):
+                start_zi = zi
+                break
+        if start_zi is None:
+            continue
+        last_zi = start_zi
+        last_x = hit_x[yi, start_zi]
+        sheet_x[yi, start_zi] = last_x
+        gap_run = 0
+        for zi in range(start_zi + 1, nz):
+            xv = hit_x[yi, zi]
+            if np.isfinite(xv) and abs(xv - last_x) <= 0.032:
+                last_zi = zi
+                last_x = xv
+                sheet_x[yi, zi] = xv
+                gap_run = 0
+            else:
+                gap_run += 1
+                if gap_run >= 2:
+                    break
+        if -0.33 < zs[last_zi] < 0.02:
+            z_hem[yi] = zs[last_zi]
+
+    # Mild 3-tap median on z_hem to suppress single-triangle edge jitter without
+    # blunting sharp V-notches or sawtooth tips.
+    z_clean = z_hem.copy()
+    for yi in range(1, ny - 1):
+        win = z_hem[yi - 1:yi + 2]
+        if np.isfinite(win).sum() == 3:
+            z_clean[yi] = float(np.median(win))
+    z_hem = z_clean
+
+    # Detect local downward sawtooth tooth apexes (prominence >= 10mm) and
+    # their flanking V-notch saddle heights.
+    peaks = []  # (yi, y_peak, z_peak, z_notch, prom)
+    for yi in range(2, ny - 2):
+        if not np.isfinite(z_hem[yi]):
+            continue
+        zv = float(z_hem[yi])
+        win = z_hem[max(0, yi - 3):min(ny, yi + 4)]
+        if zv > float(np.nanmin(win)) + 1e-6:
+            continue
+        l_max = zv
+        for k in range(yi - 1, max(-1, yi - 16), -1):
+            if not np.isfinite(z_hem[k]):
+                l_max = max(l_max, 0.0)
+                break
+            l_max = max(l_max, float(z_hem[k]))
+            if z_hem[k] < zv - 0.004:
+                break
+        r_max = zv
+        for k in range(yi + 1, min(ny, yi + 16)):
+            if not np.isfinite(z_hem[k]):
+                r_max = max(r_max, 0.0)
+                break
+            r_max = max(r_max, float(z_hem[k]))
+            if z_hem[k] < zv - 0.004:
+                break
+        z_notch = min(l_max, r_max)
+        prom = z_notch - zv
+        if prom >= 0.010:
+            if not peaks or abs(float(ys[yi]) - peaks[-1][1]) >= 0.016:
+                peaks.append((yi, float(ys[yi]), zv, float(z_notch), float(prom)))
+            elif zv < peaks[-1][2]:
+                peaks[-1] = (yi, float(ys[yi]), zv, float(z_notch), float(prom))
+    return ys, zs, sheet_x, z_hem, peaks
+
+
+def _pointcut_anterior_bangs(p_world, analysis, component, braid):
+    """Surgical distal point-cut (s in [0.72, 1.00] ONLY) on anterior bangs.
+
+    Hard invariants guaranteed by construction:
+      1. Zero RNG calls, zero new strands, zero changes to flow_atlas/source_analysis.
+      2. 100% of non-anterior-bang strands (crown, roof, back, sides, cheeks,
+         braids, twin-tails) remain bit-identical (`np.array_equal == True`).
+      3. Even on modified anterior bang strands, control points `0 .. k0`
+         (`k0 = int(0.72 * M)`) remain bit-identical (`np.array_equal == True`).
+      4. Distal points `k0+1 .. M-1` un-pinch lateral cone collapse, follow the
+         measured +X exterior GT bang shell (`x <= x_gt`, 0.00mm outward overshoot),
+         terminate cleanly at `z_gt(y)`, and apply <= 2.0mm intra-tooth tip taper
+         below the local V-notch saddle.
+    """
+    if not analysis.smart_uv_clean:
+        return 0
+    ys, zs, sheet_x, z_hem, peaks = _measure_anterior_bang_hem(analysis)
+    if len(peaks) < 2:
+        return 0
+
+    scale = float(analysis.frame.scale_to_canon)
+    p_can = p_world / scale
+    n_strands, n_pts, _ = p_can.shape
+    k0 = int(0.72 * n_pts)
+    n_tail = n_pts - 1 - k0
+    if n_tail < 3:
+        return 0
+
+    dy = float(ys[1] - ys[0])
+    dz = float(zs[0] - zs[1])  # positive step downward
+    y_min, y_max = float(ys[0]), float(ys[-1])
+    z_max, z_min = float(zs[0]), float(zs[-1])
+    ny, nz = len(ys), len(zs)
+
+    # Strictly select ONLY exterior anterior forehead bang strands (never crown
+    # roof canopy, never braids, never long cheek/side locks below -0.32, never
+    # back/sides/twin-tails).
+    cand = (
+        (component != CANOPY_COMPONENT)
+        & (braid < 0)
+        & (p_can[:, k0, 0] > 0.16)
+        & (np.abs(p_can[:, k0, 1]) < 0.20)
+        & (p_can[:, k0, 2] < 0.10)
+        & (p_can[:, k0, 2] > -0.26)
+        & (p_can[:, -1, 0] > 0.15)
+        & (p_can[:, -1, 2] > -0.32)
+        & (p_can[:, -1, 2] < 0.02)
+    )
+    ids = np.flatnonzero(cand)
+    if not len(ids):
+        return 0
+
+    peak_ys = np.array([pk[1] for pk in peaks], dtype=np.float64)
+    peak_znotch = np.array([pk[3] for pk in peaks], dtype=np.float64)
+    u_tail = np.linspace(1.0 / n_tail, 1.0, n_tail)
+
+    def _sample_sheet_x(yv, zv):
+        fy = (yv - y_min) / dy
+        fz = (z_max - zv) / dz
+        if fy < 0.0 or fy > ny - 1.001 or fz < 0.0 or fz > nz - 1.001:
+            return np.nan
+        iy = int(fy)
+        iz = int(fz)
+        ay = fy - iy
+        az = fz - iz
+        c00 = sheet_x[iy, iz]
+        c10 = sheet_x[iy + 1, iz]
+        c01 = sheet_x[iy, iz + 1]
+        c11 = sheet_x[iy + 1, iz + 1]
+        vals = np.array((c00, c10, c01, c11), dtype=np.float64)
+        wts = np.array(((1.0 - ay) * (1.0 - az), ay * (1.0 - az), (1.0 - ay) * az, ay * az), dtype=np.float64)
+        ok = np.isfinite(vals)
+        if not ok.any():
+            return np.nan
+        w_sum = float(wts[ok].sum())
+        return float(np.dot(vals[ok], wts[ok]) / w_sum) if w_sum > 1e-6 else np.nan
+
+    def _sample_z_hem(yv):
+        fy = (yv - y_min) / dy
+        if fy < 0.0 or fy > ny - 1.001:
+            return np.nan
+        iy = int(fy)
+        ay = fy - iy
+        z0h, z1h = z_hem[iy], z_hem[iy + 1]
+        if np.isfinite(z0h) and np.isfinite(z1h):
+            return float((1.0 - ay) * z0h + ay * z1h)
+        if np.isfinite(z0h):
+            return float(z0h)
+        if np.isfinite(z1h):
+            return float(z1h)
+        return np.nan
+
+    modified = 0
+    for idx in ids.tolist():
+        p0 = p_can[idx, k0]
+        p_prev = p_can[idx, k0 - 1]
+        x0, y0, z0 = float(p0[0]), float(p0[1]), float(p0[2])
+        # Verify anchor p0 actually lies on/behind the measured +X exterior bang sheet
+        x0_surf = _sample_sheet_x(y0, z0)
+        if not np.isfinite(x0_surf):
+            continue
+        # Preserve each strand's own inward depth offset (strictly <= 0.00mm outward!)
+        dx0 = float(np.clip(x0 - x0_surf, -0.024, 0.0))
+        # C1-continuous incoming lateral slope at k0, damped smoothly to vertical
+        # (<= 7mm total lateral inertia so strands drop straight down their true y
+        # column instead of pinching 60-90mm sideways into a single cone!).
+        dy_step = float(y0 - float(p_prev[1]))
+        # Exact total lateral drift from integral of (1 - u)^2 = 1/3 * n_tail * dy_step,
+        # capped smoothly at +-7mm so heavily-pinched strands straighten cleanly.
+        y_drift = float(np.clip(dy_step * n_tail / 3.0, -0.007, 0.007))
+        y_col = float(np.clip(y0 + y_drift, y_min + dy, y_max - dy))
+
+        z_target = _sample_z_hem(y_col)
+        if not np.isfinite(z_target) or z_target >= z0 - 0.010:
+            continue
+
+        # Nearest sawtooth tooth peak for subtle <= 2.0mm intra-tooth tip taper
+        # strictly below the local V-notch saddle height.
+        pk_i = int(np.argmin(np.abs(peak_ys - y_col)))
+        y_pk = float(peak_ys[pk_i])
+        z_nt = float(peak_znotch[pk_i])
+        y_delta_pk = float(np.clip(y_pk - y_col, -0.0020, 0.0020)) if abs(y_pk - y_col) < 0.045 else 0.0
+
+        z_seq = z0 + u_tail * (z_target - z0)
+        y_seq = np.empty(n_tail, dtype=np.float64)
+        x_seq = np.empty(n_tail, dtype=np.float64)
+        valid_tail = True
+        for t_i in range(n_tail):
+            u = float(u_tail[t_i])
+            zk = float(z_seq[t_i])
+            # Smooth C1 cubic ease (1 - (1 - u)^3) matches incoming slope then turns vertical
+            ease_in = 1.0 - (1.0 - u) ** 3
+            yk = y0 + y_drift * ease_in
+            if y_delta_pk != 0.0 and zk < z_nt and z_target < z_nt - 0.004:
+                t_taper = float(quintic((z_nt - zk) / max(z_nt - z_target, 0.008)))
+                yk += y_delta_pk * t_taper
+            x_surf = _sample_sheet_x(yk, zk)
+            if not np.isfinite(x_surf):
+                x_surf = _sample_sheet_x(yk, min(z0, zk + dz))
+            if not np.isfinite(x_surf):
+                valid_tail = False
+                break
+            xk = x_surf + dx0 * (1.0 - 0.30 * u)
+            y_seq[t_i] = yk
+            x_seq[t_i] = xk
+        if not valid_tail:
+            continue
+
+        tail = np.column_stack((x_seq, y_seq, z_seq))
+        # Verify smooth step lengths, zero hairpin reversals, and safe solid clearance
+        full_tail = np.vstack((p_prev[None], p0[None], tail))
+        steps = np.diff(full_tail, axis=0)
+        lens = np.linalg.norm(steps, axis=1)
+        if float(lens.max()) > 0.058 or float(lens.min()) < 1e-5:
+            continue
+        dirs = steps / lens[:, None]
+        if float(np.sum(dirs[:-1] * dirs[1:], axis=1).min()) < 0.05:
+            continue
+        if float(flow_atlas.solid_gap(analysis, tail).min()) < -0.001:
+            continue
+        # Write ONLY control points k0+1 .. M-1 (0 .. k0 stay 100% untouched!)
+        p_world[idx, k0 + 1:] = (tail * scale).astype(p_world.dtype)
+        modified += 1
+    return modified
+
+
 def _atlas_pack(p, uv, depth, feather, layer, tier, rng, analysis, config, *,
                 cavity_clear=None, sheet_factor=None, sheet_backing=None, braided=None, roof=False,
                 wall_room=None, inward_room=None):
@@ -4988,6 +5249,7 @@ def _synthesize_atlas(analysis, config):
                     dst[slots] = src
         begin += int(budget)
     p, uv, radius, clump, allowance, depth, feather, dye, spread, finish, gain, ribbon_normal, outward_allow = outputs
+    pointcut_strands = _pointcut_anterior_bangs(p, analysis, component, braid)
     width = [np.median(np.linalg.norm(s.outer[:,-1]-s.outer[:,0], axis=1)) for s in strips]
     section_depth = [np.median(np.linalg.norm(s.outer[:,s.outer.shape[1]//2]-s.inner[:,s.inner.shape[1]//2], axis=1)) for s in strips]
     visits = _scalp_coverage(analysis, p/analysis.frame.scale_to_canon)
@@ -5016,7 +5278,8 @@ def _synthesize_atlas(analysis, config):
                      atlas_reseated_parents=reseated,
                  supported_scalp_cells=int((areas>0.).sum()),
                  uncovered_scalp_area_fraction=float(areas[(areas>0.)&(visits<=.0005)].sum()/max(areas.sum(),1e-10)),
-                  layer_counts=dict(zip((spec[0] for spec in _LAYERS), budgets.tolist())), face_trimmed_strands=trimmed)
+                  layer_counts=dict(zip((spec[0] for spec in _LAYERS), budgets.tolist())), face_trimmed_strands=trimmed,
+                  pointcut_bang_strands=int(pointcut_strands))
     return StrandData(p,uv,radius,clump,allowance,layer,depth,feather,rng.random(count,dtype=np.float32),
                       rng.random(count,dtype=np.float32),component,dye,stats,ribbon_spread=spread,
                       ribbon_finish=finish,outward_allowance=outward_allow,flyaway_gain=gain,
