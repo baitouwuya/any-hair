@@ -218,8 +218,9 @@ class RefinementReport:
         return self.metrics_before.get("underfill", 0.0) - self.metrics_after.get("underfill", 0.0)
 
 
+
 def _extract_surface_color_tangents(analysis, vertices, faces, normals, areas):
-    """Extract 3D UV-seam-free BaseColor streak tangents from guide_color_sampler."""
+    """Extract band-pass BaseColor streak cues without treating raw gradients as flow."""
     sampler = getattr(analysis, "guide_color_sampler", None)
     if sampler is None or len(faces) == 0:
         return None, None
@@ -232,11 +233,30 @@ def _extract_surface_color_tangents(analysis, vertices, faces, normals, areas):
     if rgba.ndim != 2 or len(rgba) != len(vertices) or rgba.shape[1] < 3:
         return None, None
     luma = rgba[:, 0] * 0.2126 + rgba[:, 1] * 0.7152 + rgba[:, 2] * 0.0722
-    if not np.isfinite(luma).all() or float(np.ptp(luma)) < 1e-4:
+    if not np.isfinite(luma).all():
         return None, None
-    # Surface gradient of luminance on each triangle: grad_S(L) = (n x e_i * L_i) / (2A)
+    if float(np.ptp(luma)) < 1e-4:
+        return None, None
+
+    # Remove the two-ring low-frequency component before extracting a tangent cue.
+    adjacency = [set() for _ in range(len(vertices))]
+    for a, b, c in faces.tolist():
+        adjacency[a].update((b, c))
+        adjacency[b].update((a, c))
+        adjacency[c].update((a, b))
+    low = luma.copy()
+    for _ in range(2):
+        smoothed = low.copy()
+        for index, neighbors in enumerate(adjacency):
+            if neighbors:
+                smoothed[index] = 0.5 * low[index] + 0.5 * float(np.mean(low[list(neighbors)]))
+        low = smoothed
+    detail = luma - low
+    if float(np.ptp(detail)) < 1e-5:
+        return None, None
+
     tri = vertices[faces]
-    lf = luma[faces]
+    lf = detail[faces]
     e0 = tri[:, 2] - tri[:, 1]
     e1 = tri[:, 0] - tri[:, 2]
     e2 = tri[:, 1] - tri[:, 0]
@@ -246,18 +266,539 @@ def _extract_surface_color_tangents(analysis, vertices, faces, normals, areas):
         + np.cross(normals, e2) * lf[:, 2:3]
     ) / np.maximum(2.0 * areas[:, None], _EPS)
     g_mag = np.linalg.norm(grad, axis=1)
-    # Hair streak runs perpendicular to intensity gradient inside the triangle plane
     streak = _unit(np.cross(normals, grad))
     p90 = float(np.quantile(g_mag, 0.90)) if len(g_mag) else 1.0
     coherence = np.clip(g_mag / max(p90, 1e-4), 0.0, 1.0)
     coherence[g_mag < 1e-5] = 0.0
+    streak[g_mag < 1e-5] = 0.0
     return streak, coherence
 
 
-class IntrinsicHairFlow:
-    """Piecewise intrinsic tangent flow over canonical P2 patch geometry."""
 
-    def __init__(self, vertices, faces, centers, normals, flow, potential, neighbors, *, face_patch_ids=None, bvh=None, face_centers=None):
+_CERTIFIED_CONE_ANGLE_DEG = 28.0
+_CERTIFIED_CONE_COS = float(np.cos(np.deg2rad(_CERTIFIED_CONE_ANGLE_DEG)))
+_CERTIFIED_CONE_SIN = float(np.sin(np.deg2rad(_CERTIFIED_CONE_ANGLE_DEG)))
+
+
+def _face_scalar_gradient(vertices, faces, normals, values):
+    tri = vertices[faces]
+    scalar = np.asarray(values, dtype=np.float64)[faces]
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area2 = np.linalg.norm(cross, axis=1)
+    gradient = (
+        np.cross(normals, tri[:, 2] - tri[:, 1]) * scalar[:, 0:1]
+        + np.cross(normals, tri[:, 0] - tri[:, 2]) * scalar[:, 1:2]
+        + np.cross(normals, tri[:, 1] - tri[:, 0]) * scalar[:, 2:3]
+    ) / np.maximum(area2[:, None], _EPS)
+    return gradient - np.sum(gradient * normals, axis=1, keepdims=True) * normals
+
+
+def _build_certified_topology(vertices, faces):
+    vertex_count = len(vertices)
+    face_count = len(faces)
+    edge_faces = {}
+    vertex_neighbors = [set() for _ in range(vertex_count)]
+    incident_faces = [[] for _ in range(vertex_count)]
+    for face_index, face in enumerate(faces.tolist()):
+        for vertex in face:
+            incident_faces[vertex].append(face_index)
+        for a, b in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])):
+            key = (a, b) if a < b else (b, a)
+            edge_faces.setdefault(key, []).append(face_index)
+            vertex_neighbors[a].add(b)
+            vertex_neighbors[b].add(a)
+    face_neighbors = [[] for _ in range(face_count)]
+    for owners in edge_faces.values():
+        if len(owners) < 2:
+            continue
+        for left_index in range(len(owners)):
+            for right_index in range(left_index + 1, len(owners)):
+                left = owners[left_index]
+                right = owners[right_index]
+                face_neighbors[left].append(right)
+                face_neighbors[right].append(left)
+    boundary = np.zeros(vertex_count, dtype=bool)
+    for (a, b), owners in edge_faces.items():
+        if len(owners) != 2:
+            boundary[a] = True
+            boundary[b] = True
+    adjacency = [[] for _ in range(vertex_count)]
+    for a, b in edge_faces:
+        length = max(float(np.linalg.norm(vertices[b] - vertices[a])), 1e-8)
+        adjacency[a].append((b, length))
+        adjacency[b].append((a, length))
+    face_neighbors = tuple(tuple(values) for values in face_neighbors)
+    return edge_faces, tuple(tuple(values) for values in vertex_neighbors), tuple(tuple(values) for values in incident_faces), face_neighbors, boundary, tuple(tuple(values) for values in adjacency)
+
+
+def _face_components(face_neighbors):
+    visited = np.zeros(len(face_neighbors), dtype=bool)
+    components = []
+    for start in range(len(face_neighbors)):
+        if visited[start]:
+            continue
+        visited[start] = True
+        stack = [start]
+        component = []
+        while stack:
+            face = stack.pop()
+            component.append(face)
+            for neighbor in face_neighbors[face]:
+                if not visited[neighbor]:
+                    visited[neighbor] = True
+                    stack.append(neighbor)
+        components.append(np.asarray(component, dtype=np.int32))
+    return components
+
+
+def _dijkstra_vertices(vertex_ids, root_ids, adjacency):
+    vertex_ids = np.asarray(vertex_ids, dtype=np.int32)
+    allowed = np.zeros(max(len(adjacency), int(vertex_ids.max(initial=-1)) + 1), dtype=bool)
+    allowed[vertex_ids] = True
+    distance = np.full(len(adjacency), np.inf, dtype=np.float64)
+    queue = []
+    for root in np.asarray(root_ids, dtype=np.int32).tolist():
+        distance[root] = 0.0
+        heapq.heappush(queue, (0.0, int(root)))
+    while queue:
+        current, vertex = heapq.heappop(queue)
+        if current > distance[vertex] + 1e-12:
+            continue
+        for neighbor, edge_length in adjacency[vertex]:
+            if not allowed[neighbor]:
+                continue
+            candidate = current + edge_length
+            if candidate < distance[neighbor]:
+                distance[neighbor] = candidate
+                heapq.heappush(queue, (candidate, int(neighbor)))
+    finite = np.isfinite(distance) & allowed
+    if not finite.any():
+        return distance
+    distance[allowed & ~finite] = float(distance[finite].max())
+    return distance
+
+
+def _component_root_mask(analysis, vertices, vertex_ids, boundary):
+    points = vertices[vertex_ids]
+    if len(points) == 0:
+        return np.zeros(0, dtype=bool)
+    gap = np.zeros(len(points), dtype=np.float64)
+    bed = getattr(analysis, "bed", None)
+    if bed is not None:
+        radius = np.linalg.norm(points, axis=1)
+        safe_radius = np.maximum(radius, 1e-8)
+        directions = points / safe_radius[:, None]
+        theta = np.arccos(np.clip(directions[:, 2], -1.0, 1.0))
+        phi = np.arctan2(directions[:, 1], directions[:, 0])
+        try:
+            bed_radius = np.asarray(bed.radius(theta, phi), dtype=np.float64)
+            gap = np.abs(radius - bed_radius)
+        except Exception:
+            gap = radius
+    else:
+        gap = np.linalg.norm(points - points.mean(axis=0), axis=1)
+    finite = np.isfinite(gap)
+    if not finite.any():
+        finite = np.ones(len(points), dtype=bool)
+        gap = np.zeros(len(points), dtype=np.float64)
+    threshold = float(np.quantile(gap[finite], 0.18))
+    root = finite & (gap <= threshold + 1e-8)
+    if boundary.any() and int(root.sum()) < 2:
+        candidates = np.flatnonzero(boundary & finite)
+        if len(candidates):
+            root[candidates[np.argsort(gap[candidates])[:min(4, len(candidates))]]] = True
+    if int(root.sum()) < 2:
+        root[:] = False
+        root[np.argsort(gap)[:min(4, len(root))]] = True
+    return root
+
+
+def _link_component_count(nodes, links):
+    remaining = set(nodes)
+    count = 0
+    while remaining:
+        count += 1
+        stack = [remaining.pop()]
+        while stack:
+            current = stack.pop()
+            for neighbor in links.get(current, ()):
+                if neighbor in remaining:
+                    remaining.remove(neighbor)
+                    stack.append(neighbor)
+    return count
+
+
+def _discrete_morse_saddles(faces, values, vertex_neighbors, incident_faces, boundary, vertex_ids):
+    saddles = set()
+    ties = set()
+    scalar = np.asarray(values, dtype=np.float64)
+    scale = max(float(np.ptp(scalar[np.asarray(vertex_ids, dtype=np.int32)])), 1e-8)
+    tolerance = 1e-8 * scale
+    for vertex in np.asarray(vertex_ids, dtype=np.int32).tolist():
+        if boundary[vertex]:
+            continue
+        neighbors = list(vertex_neighbors[vertex])
+        lower = {neighbor for neighbor in neighbors if scalar[neighbor] < scalar[vertex] - tolerance}
+        upper = {neighbor for neighbor in neighbors if scalar[neighbor] > scalar[vertex] + tolerance}
+        if len(lower) + len(upper) < len(neighbors):
+            ties.add(vertex)
+        if not lower or not upper:
+            continue
+        lower_links = {node: set() for node in lower}
+        upper_links = {node: set() for node in upper}
+        for face_index in incident_faces[vertex]:
+            other = [node for node in faces[face_index].tolist() if node != vertex]
+            if len(other) != 2:
+                continue
+            left, right = other
+            if left in lower and right in lower:
+                lower_links[left].add(right)
+                lower_links[right].add(left)
+            if left in upper and right in upper:
+                upper_links[left].add(right)
+                upper_links[right].add(left)
+        if _link_component_count(lower, lower_links) >= 2 and _link_component_count(upper, upper_links) >= 2:
+            saddles.add(vertex)
+    return saddles, ties
+
+
+def _compute_discrete_weingarten_axes(vertices, faces, normals, areas, face_a, face_b):
+    face_count = len(faces)
+    axes = np.zeros((face_count, 3), dtype=np.float64)
+    anisotropy = np.zeros(face_count, dtype=np.float64)
+    if len(face_a) == 0:
+        return axes, anisotropy
+    reference = np.where(np.abs(normals[:, 2:3]) < 0.85, np.array((0.0, 0.0, 1.0)), np.array((1.0, 0.0, 0.0)))
+    tangent_a = _unit(np.cross(normals, reference))
+    tangent_b = _unit(np.cross(normals, tangent_a))
+    smooth = np.sum(normals[face_a] * normals[face_b], axis=1) > 0.30
+    left = face_a[smooth]
+    right = face_b[smooth]
+    if len(left) == 0:
+        return axes, anisotropy
+    weights = np.sqrt(np.maximum(areas[left] * areas[right], 1e-12))
+    delta_left = normals[right] - normals[left]
+    delta_right = normals[left] - normals[right]
+    u_left = np.sum(delta_left * tangent_a[left], axis=1)
+    v_left = np.sum(delta_left * tangent_b[left], axis=1)
+    u_right = np.sum(delta_right * tangent_a[right], axis=1)
+    v_right = np.sum(delta_right * tangent_b[right], axis=1)
+    m00 = np.zeros(face_count, dtype=np.float64)
+    m01 = np.zeros(face_count, dtype=np.float64)
+    m11 = np.zeros(face_count, dtype=np.float64)
+    np.add.at(m00, left, weights * u_left * u_left)
+    np.add.at(m01, left, weights * u_left * v_left)
+    np.add.at(m11, left, weights * v_left * v_left)
+    np.add.at(m00, right, weights * u_right * u_right)
+    np.add.at(m01, right, weights * u_right * v_right)
+    np.add.at(m11, right, weights * v_right * v_right)
+    trace = m00 + m11
+    difference = m00 - m11
+    discriminant = np.sqrt(difference * difference + 4.0 * m01 * m01)
+    largest = 0.5 * (trace + discriminant)
+    smallest = np.maximum(0.5 * (trace - discriminant), 0.0)
+    anisotropy = np.clip((largest - smallest) / np.maximum(largest + smallest, 1e-10), 0.0, 1.0)
+    positive_trace = trace[trace > 0.0]
+    trace_floor = float(np.quantile(positive_trace, 0.35)) if len(positive_trace) else 1e-8
+    anisotropy *= np.clip(trace / max(trace_floor, 1e-8), 0.0, 1.0)
+    angle = 0.5 * np.arctan2(2.0 * m01, difference) + 0.5 * np.pi
+    axes = np.cos(angle)[:, None] * tangent_a + np.sin(angle)[:, None] * tangent_b
+    return _unit(axes), anisotropy
+
+
+def _cone_clamp_to_gradient(values, gradient_unit, normals):
+    values = np.asarray(values, dtype=np.float64)
+    gradient_unit = _unit(np.asarray(gradient_unit, dtype=np.float64))
+    projected = values - np.sum(values * normals, axis=1, keepdims=True) * normals
+    projected = _unit(projected)
+    parallel = np.sum(projected * gradient_unit, axis=1, keepdims=True)
+    perpendicular = projected - parallel * gradient_unit
+    perpendicular_norm = np.linalg.norm(perpendicular, axis=1, keepdims=True)
+    outside = (parallel[:, 0] < _CERTIFIED_CONE_COS) | (perpendicular_norm[:, 0] > _CERTIFIED_CONE_SIN)
+    if outside.any():
+        safe_perpendicular = perpendicular[outside] / np.maximum(perpendicular_norm[outside], 1e-12)
+        clamped = _CERTIFIED_CONE_COS * gradient_unit[outside] + _CERTIFIED_CONE_SIN * safe_perpendicular
+        clamped[perpendicular_norm[outside, 0] < 1e-8] = gradient_unit[outside][perpendicular_norm[outside, 0] < 1e-8]
+        projected[outside] = clamped
+    projected = projected - np.sum(projected * normals, axis=1, keepdims=True) * normals
+    projected = _unit(projected)
+    bad = np.sum(projected * gradient_unit, axis=1) < (_CERTIFIED_CONE_COS - 1e-10)
+    if bad.any():
+        projected[bad] = gradient_unit[bad]
+    return projected
+
+
+def _topological_flow_metrics(vertices, faces, centers, normals, areas, flow, valid_faces):
+    edge_faces, _, incident_faces, _, boundary, _ = _build_certified_topology(vertices, faces)
+    vertex_normals = np.zeros_like(vertices, dtype=np.float64)
+    for corner in range(3):
+        np.add.at(vertex_normals, faces[:, corner], normals * areas[:, None])
+    vertex_normals = _unit(vertex_normals)
+    curls = []
+    defects = 0
+    for vertex, owners in enumerate(incident_faces):
+        if boundary[vertex] or len(owners) < 3:
+            continue
+        owners = [face for face in owners if valid_faces[face]]
+        if len(owners) < 3:
+            continue
+        normal = vertex_normals[vertex]
+        reference = np.array((0.0, 0.0, 1.0)) if abs(normal[2]) < 0.85 else np.array((1.0, 0.0, 0.0))
+        basis_a = _unit(np.cross(normal, reference)[None])[0]
+        basis_b = np.cross(normal, basis_a)
+        offsets = centers[owners] - vertices[vertex]
+        order = np.argsort(np.arctan2(offsets @ basis_b, offsets @ basis_a))
+        owners = [owners[index] for index in order]
+        angles = []
+        projected_vectors = []
+        for face in owners:
+            vector = flow[face] - np.dot(flow[face], normal) * normal
+            magnitude = float(np.linalg.norm(vector))
+            if magnitude < 1e-8:
+                projected_vectors = []
+                break
+            vector /= magnitude
+            projected_vectors.append(vector)
+            angles.append(float(np.arctan2(np.dot(vector, basis_b), np.dot(vector, basis_a))))
+        if len(angles) < 3:
+            continue
+        delta = np.asarray([(angles[(index + 1) % len(angles)] - angles[index] + np.pi) % (2.0 * np.pi) - np.pi for index in range(len(angles))])
+        index = float(delta.sum() / (2.0 * np.pi))
+        if abs(index) > 0.25:
+            defects += 1
+        circulation = 0.0
+        dual_area = 0.0
+        for index_in_ring, face in enumerate(owners):
+            other = owners[(index_in_ring + 1) % len(owners)]
+            common = list(set(faces[face].tolist()).intersection(faces[other].tolist()))
+            if vertex not in common or len(common) != 2:
+                circulation = 0.0
+                dual_area = 0.0
+                break
+            other_vertex = common[0] if common[1] == vertex else common[1]
+            midpoint = 0.5 * (vertices[vertex] + vertices[other_vertex])
+            first = midpoint - centers[face]
+            second = centers[other] - midpoint
+            circulation += float(np.dot(flow[face], first) + np.dot(flow[other], second))
+            dual_area += 0.5 * abs(float(np.dot(normal, np.cross(first, centers[other] - centers[face]))))
+        if dual_area > 1e-12:
+            curls.append(circulation / dual_area)
+    curl_p95 = float(np.quantile(np.abs(np.asarray(curls, dtype=np.float64)), 0.95)) if curls else 0.0
+    return curl_p95, int(defects)
+
+
+def _certified_flow_components(face_neighbors, component_ids, critical_faces, face_potential):
+    branch_ids = np.full(len(face_neighbors), -1, dtype=np.int32)
+    branch_count = 0
+    for component_id in np.unique(component_ids[component_ids >= 0]).tolist():
+        candidates = np.flatnonzero((component_ids == component_id) & ~critical_faces)
+        candidate_set = set(candidates.tolist())
+        while candidate_set:
+            start = candidate_set.pop()
+            stack = [int(start)]
+            branch_faces = [int(start)]
+            while stack:
+                face = stack.pop()
+                for neighbor in face_neighbors[face]:
+                    if neighbor not in candidate_set:
+                        continue
+                    if abs(float(face_potential[neighbor] - face_potential[face])) <= 1e-10:
+                        continue
+                    candidate_set.remove(neighbor)
+                    stack.append(neighbor)
+                    branch_faces.append(int(neighbor))
+            branch_ids[np.asarray(branch_faces, dtype=np.int32)] = branch_count
+            branch_count += 1
+    return branch_ids, branch_count
+
+
+
+def _monotone_cycle_count(face_neighbors, branch_ids, face_potential):
+    cycle_count = 0
+    for branch in np.unique(branch_ids[branch_ids >= 0]).tolist():
+        nodes = np.flatnonzero(branch_ids == branch)
+        if len(nodes) < 2:
+            continue
+        node_set = set(nodes.tolist())
+        outgoing = {int(node): set() for node in nodes.tolist()}
+        indegree = {int(node): 0 for node in nodes.tolist()}
+        for face in nodes.tolist():
+            for neighbor in face_neighbors[face]:
+                if neighbor not in node_set:
+                    continue
+                delta = float(face_potential[neighbor] - face_potential[face])
+                if delta > 1e-10 and neighbor not in outgoing[face]:
+                    outgoing[face].add(neighbor)
+                    indegree[neighbor] += 1
+                elif delta < -1e-10 and face not in outgoing[neighbor]:
+                    outgoing[neighbor].add(face)
+                    indegree[face] += 1
+        queue = [node for node in nodes.tolist() if indegree[node] == 0]
+        processed = 0
+        while queue:
+            node = queue.pop()
+            processed += 1
+            for neighbor in outgoing[node]:
+                indegree[neighbor] -= 1
+                if indegree[neighbor] == 0:
+                    queue.append(neighbor)
+        if processed != len(nodes):
+            cycle_count += 1
+    return int(cycle_count)
+
+
+def _build_certified_flow(analysis, vertices, faces, centers, normals, areas, patch_ids, *, texture=None, uv_faces=None, crease_weight, texture_weight, harmonic_weight):
+    vertex_count = len(vertices)
+    face_count = len(faces)
+    edge_faces, vertex_neighbors, incident_faces, face_neighbors, boundary, adjacency = _build_certified_topology(vertices, faces)
+    components = _face_components(face_neighbors)
+    component_ids = np.full(face_count, -1, dtype=np.int32)
+    distance = np.full(vertex_count, np.nan, dtype=np.float64)
+    root_mask = np.zeros(vertex_count, dtype=bool)
+    tip_mask = np.zeros(vertex_count, dtype=bool)
+    raw_gradient = np.zeros((face_count, 3), dtype=np.float64)
+    raw_norm = np.zeros(face_count, dtype=np.float64)
+    critical_faces = np.zeros(face_count, dtype=bool)
+    saddle_vertices = set()
+
+    for component_id, face_ids in enumerate(components):
+        component_ids[face_ids] = component_id
+        vertex_ids = np.unique(faces[face_ids].ravel()).astype(np.int32)
+        local_boundary = boundary[vertex_ids]
+        local_root = _component_root_mask(analysis, vertices, vertex_ids, local_boundary)
+        root_ids = vertex_ids[local_root]
+        if len(root_ids) == 0:
+            critical_faces[face_ids] = True
+            continue
+        component_distance = _dijkstra_vertices(vertex_ids, root_ids, adjacency)
+        finite = np.isfinite(component_distance[vertex_ids])
+        if not finite.any():
+            critical_faces[face_ids] = True
+            continue
+        maximum = float(np.max(component_distance[vertex_ids][finite]))
+        scalar = np.zeros(vertex_count, dtype=np.float64)
+        scalar[vertex_ids] = component_distance[vertex_ids] / max(maximum, 1e-8)
+        distance[vertex_ids] = scalar[vertex_ids]
+        root_mask[root_ids] = True
+        local_tip = np.zeros(len(vertex_ids), dtype=bool)
+        local_values = scalar[vertex_ids]
+        local_tip |= local_values >= max(0.965, float(np.quantile(local_values, 0.96)))
+        local_index = {int(vertex): index for index, vertex in enumerate(vertex_ids.tolist())}
+        for vertex in vertex_ids.tolist():
+            value = scalar[vertex]
+            neighbors = [neighbor for neighbor in vertex_neighbors[vertex] if neighbor in local_index]
+            if value < 0.42:
+                continue
+            if neighbors and all(scalar[neighbor] <= value + 1e-8 for neighbor in neighbors):
+                local_tip[local_index[vertex]] = True
+        root_local_indices = [local_index[int(root)] for root in root_ids.tolist() if int(root) in local_index]
+        if root_local_indices:
+            local_tip[np.asarray(root_local_indices, dtype=np.int32)] = False
+        tip_mask[vertex_ids[local_tip]] = True
+        tip_mask[root_ids] = False
+
+        local_gradient = _face_scalar_gradient(vertices, faces[face_ids], normals[face_ids], scalar)
+        local_norm = np.linalg.norm(local_gradient, axis=1)
+        raw_gradient[face_ids] = local_gradient
+        raw_norm[face_ids] = local_norm
+        saddles, _ = _discrete_morse_saddles(faces, scalar, vertex_neighbors, incident_faces, boundary, vertex_ids)
+        saddle_vertices.update(saddles)
+        saddle_face_mask = np.zeros(len(face_ids), dtype=bool)
+        if saddles:
+            saddle_face_mask = np.any(np.isin(faces[face_ids], np.asarray(sorted(saddles), dtype=np.int32)), axis=1)
+        positive = local_norm[local_norm > 1e-8]
+        gradient_floor = max(1e-7, 0.02 * float(np.median(positive))) if len(positive) else 1e-7
+        critical_faces[face_ids] |= saddle_face_mask | (local_norm < gradient_floor)
+
+    face_potential = np.zeros(face_count, dtype=np.float64)
+    finite_vertices = np.isfinite(distance)
+    if finite_vertices.any():
+        safe_distance = distance.copy()
+        safe_distance[~finite_vertices] = 0.0
+        face_potential = safe_distance[faces].mean(axis=1)
+    branch_ids, branch_count = _certified_flow_components(face_neighbors, component_ids, critical_faces, face_potential)
+    valid_faces = branch_ids >= 0
+    raw_gradient_unit = np.zeros_like(raw_gradient)
+    raw_gradient_unit[valid_faces] = _unit(raw_gradient[valid_faces])
+
+    face_a, face_b, _ = _edge_pairs(faces)
+    weingarten_axis, anisotropy = _compute_discrete_weingarten_axes(vertices, faces, normals, areas, face_a, face_b)
+    if texture is not None and uv_faces is not None:
+        surface_axis, surface_coherence = extract_structure_tensor_tangents(texture, uv_faces, vertices[faces])
+    else:
+        surface_axis, surface_coherence = _extract_surface_color_tangents(analysis, vertices, faces, normals, areas)
+    flow = np.zeros_like(raw_gradient)
+    if valid_faces.any():
+        flow[valid_faces] = raw_gradient_unit[valid_faces]
+        shape = weingarten_axis[valid_faces]
+        shape_dot = np.sum(shape * raw_gradient_unit[valid_faces], axis=1, keepdims=True)
+        shape = np.where(shape_dot < 0.0, -shape, shape)
+        shape_weight = float(crease_weight) * np.clip(anisotropy[valid_faces], 0.0, 1.0)
+        flow[valid_faces] = raw_gradient_unit[valid_faces] + shape_weight[:, None] * shape
+        if surface_axis is not None and surface_coherence is not None:
+            texture = surface_axis[valid_faces]
+            texture_dot = np.sum(texture * raw_gradient_unit[valid_faces], axis=1, keepdims=True)
+            texture = np.where(texture_dot < 0.0, -texture, texture)
+            texture_weight_values = float(texture_weight) * np.clip(surface_coherence[valid_faces], 0.0, 1.0)
+            flow[valid_faces] += texture_weight_values[:, None] * texture
+        flow[valid_faces] = _cone_clamp_to_gradient(flow[valid_faces], raw_gradient_unit[valid_faces], normals[valid_faces])
+
+    if len(face_a):
+        same_sheet = np.sum(normals[face_a] * normals[face_b], axis=1) > 0.55
+        same_branch = branch_ids[face_a] >= 0
+        same_branch &= branch_ids[face_a] == branch_ids[face_b]
+        keep = same_sheet & same_branch
+        left = face_a[keep]
+        right = face_b[keep]
+        for _ in range(2):
+            if len(left) == 0:
+                break
+            accumulated = flow.copy()
+            counts = np.ones(face_count, dtype=np.float64)
+            right_on_left = flow[right] - np.sum(flow[right] * normals[left], axis=1, keepdims=True) * normals[left]
+            left_on_right = flow[left] - np.sum(flow[left] * normals[right], axis=1, keepdims=True) * normals[right]
+            np.add.at(accumulated, left, 0.55 * right_on_left)
+            np.add.at(accumulated, right, 0.55 * left_on_right)
+            np.add.at(counts, left, 0.55)
+            np.add.at(counts, right, 0.55)
+            smoothed = accumulated / counts[:, None]
+            if valid_faces.any():
+                flow[valid_faces] = _cone_clamp_to_gradient(smoothed[valid_faces], raw_gradient_unit[valid_faces], normals[valid_faces])
+    flow[~valid_faces] = 0.0
+
+    if valid_faces.any():
+        min_gradient = float(np.min(raw_norm[valid_faces]))
+        min_cone_dot = float(np.min(np.sum(flow[valid_faces] * raw_gradient_unit[valid_faces], axis=1)))
+    else:
+        min_gradient = 0.0
+        min_cone_dot = 1.0
+    dual_curl_p95, poincare_defects = _topological_flow_metrics(vertices, faces, centers, normals, areas, flow, valid_faces)
+    critical_area = float(np.sum(areas[critical_faces]))
+    diagnostics = {
+        "branch_count": int(branch_count),
+        "certified_face_count": int(valid_faces.sum()),
+        "uncertified_face_count": int((~valid_faces).sum()),
+        "critical_face_area": critical_area,
+        "saddle_count": int(len(saddle_vertices)),
+        "min_raw_gradient_norm": min_gradient,
+        "min_cone_dot": min_cone_dot,
+        "dual_curl_p95": float(dual_curl_p95),
+        "poincare_defect_count": int(poincare_defects),
+        "closed_cycle_count": _monotone_cycle_count(face_neighbors, branch_ids, face_potential),
+        "cone_angle_deg": _CERTIFIED_CONE_ANGLE_DEG,
+        "raw_gradient_source": "certified_branch_pl",
+        "harmonic_weight": float(harmonic_weight),
+        "shape_anisotropy_p50": float(np.quantile(anisotropy, 0.50)) if len(anisotropy) else 0.0,
+        "texture_coherence_p50": float(np.quantile(surface_coherence, 0.50)) if surface_coherence is not None and len(surface_coherence) else 0.0,
+    }
+    return flow, face_potential, distance, raw_gradient, branch_ids, valid_faces, critical_faces, root_mask, tip_mask, np.asarray(sorted(saddle_vertices), dtype=np.int32), diagnostics
+
+
+
+class IntrinsicHairFlow:
+    """Piecewise intrinsic tangent flow with certified discrete Morse branches."""
+
+    def __init__(self, vertices, faces, centers, normals, flow, potential, neighbors, *, face_patch_ids=None, bvh=None, face_centers=None, distance=None, branch_ids=None, valid_faces=None, critical_faces=None, root_mask=None, tip_mask=None, saddle_vertices=None, raw_gradient=None, flow_diagnostics=None):
         self.vertices = vertices
         self.faces = faces
         self.centers = centers
@@ -268,75 +809,36 @@ class IntrinsicHairFlow:
         self.face_patch_ids = face_patch_ids
         self.bvh = bvh
         self.face_centers = face_centers
+        self.distance = np.zeros(len(vertices), dtype=np.float64) if distance is None else np.asarray(distance, dtype=np.float64)
+        self.branch_ids = np.full(len(faces), -1, dtype=np.int32) if branch_ids is None else np.asarray(branch_ids, dtype=np.int32)
+        self.valid_faces = np.ones(len(faces), dtype=bool) if valid_faces is None else np.asarray(valid_faces, dtype=bool)
+        self.critical_faces = np.zeros(len(faces), dtype=bool) if critical_faces is None else np.asarray(critical_faces, dtype=bool)
+        self.root_mask = np.zeros(len(vertices), dtype=bool) if root_mask is None else np.asarray(root_mask, dtype=bool)
+        self.tip_mask = np.zeros(len(vertices), dtype=bool) if tip_mask is None else np.asarray(tip_mask, dtype=bool)
+        self.saddle_vertices = np.zeros(0, dtype=np.int32) if saddle_vertices is None else np.asarray(saddle_vertices, dtype=np.int32)
+        self.raw_gradient = np.zeros_like(self.flow) if raw_gradient is None else np.asarray(raw_gradient, dtype=np.float64)
+        self.raw_gradient_unit = np.zeros_like(self.raw_gradient)
+        good = np.linalg.norm(self.raw_gradient, axis=1) > 1e-8
+        self.raw_gradient_unit[good] = _unit(self.raw_gradient[good])
+        self.flow_diagnostics = dict(flow_diagnostics or {})
 
     @classmethod
     def from_analysis(cls, analysis, *, texture=None, uv_faces=None, crease_weight=0.70, texture_weight=0.55, harmonic_weight=1.05):
         vertices, faces, patch_ids = _collect_patch_geometry(analysis)
         if len(faces) == 0:
-            return cls(vertices, faces, np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), ())
+            return cls(vertices, faces, np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), (), face_patch_ids=patch_ids, distance=np.zeros(len(vertices)), branch_ids=np.zeros(0, dtype=np.int32), valid_faces=np.zeros(0, dtype=bool), flow_diagnostics={"branch_count": 0, "certified_face_count": 0, "uncertified_face_count": 0, "critical_face_area": 0.0, "saddle_count": 0, "min_raw_gradient_norm": 0.0, "min_cone_dot": 1.0, "dual_curl_p95": 0.0, "poincare_defect_count": 0, "closed_cycle_count": 0})
         triangles, centers, normals, areas = _face_geometry(vertices, faces)
         fa, fb, shared_edges = _edge_pairs(faces)
-        neighbor_lists = [[] for _ in range(len(faces))]
         edge_q = np.zeros((len(faces), 3, 3), dtype=np.float64)
-        edge_flow = np.zeros((len(faces), 3), dtype=np.float64)
         identity = np.eye(3, dtype=np.float64)
         if len(fa):
             edge_vec = _unit(vertices[shared_edges[:, 1]] - vertices[shared_edges[:, 0]])
             angle = np.arccos(np.clip(np.sum(normals[fa] * normals[fb], axis=1), -1.0, 1.0))
             weight = np.maximum(angle, 0.08) * np.sqrt(np.maximum(areas[fa] * areas[fb], _EPS))
-            for i, j in zip(fa.tolist(), fb.tolist()):
-                neighbor_lists[i].append(j)
-                neighbor_lists[j].append(i)
             q_edge = 2.0 * edge_vec[:, :, None] * edge_vec[:, None, :] - identity
             np.add.at(edge_q, fa, weight[:, None, None] * q_edge)
             np.add.at(edge_q, fb, weight[:, None, None] * q_edge)
-            np.add.at(edge_flow, fa, weight[:, None] * edge_vec)
-            np.add.at(edge_flow, fb, weight[:, None] * edge_vec)
-        neighbors = tuple(np.asarray(values, dtype=np.int32) for values in neighbor_lists)
-        potential = _harmonic_face_potential(centers, neighbors)
-        harmonic = _face_potential_gradient(centers, normals, neighbors, potential)
-        harmonic_q = 2.0 * harmonic[:, :, None] * harmonic[:, None, :] - identity
-        crease = _unit(edge_flow)
-        crease_q = 2.0 * crease[:, :, None] * crease[:, None, :] - identity
-        crease_q[~np.isfinite(crease_q)] = 0.0
-        q_total = harmonic_weight * harmonic_q + crease_weight * crease_q
-        if texture is not None and uv_faces is not None:
-            texture_flow, coherence = extract_structure_tensor_tangents(texture, uv_faces, triangles)
-            texture_q = 2.0 * texture_flow[:, :, None] * texture_flow[:, None, :] - identity
-            q_total += texture_weight * coherence[:, None, None] * texture_q
-        else:
-            surf_flow, surf_coh = _extract_surface_color_tangents(analysis, vertices, faces, normals, areas)
-            if surf_flow is not None:
-                texture_q = 2.0 * surf_flow[:, :, None] * surf_flow[:, None, :] - identity
-                q_total += texture_weight * surf_coh[:, None, None] * texture_q
-        q_total += 0.25 * identity[None]
-        _, vectors = np.linalg.eigh(q_total)
-        flow = _unit(vectors[:, :, -1] - np.sum(vectors[:, :, -1] * normals, axis=1, keepdims=True) * normals)
-        sign = np.sum(flow * harmonic, axis=1) < 0.0
-        flow[sign] *= -1.0
-        bad = np.linalg.norm(flow, axis=1) < 0.1
-        flow[bad] = harmonic[bad]
-        # 14 passes of smooth normal-consistent face-neighbor tangent diffusion so
-        # high-frequency BaseColor/triangle micro-noise vanishes and adjacent strands
-        # curve coherently together as silky, low-curvature hair ribbons.
-        if len(fa):
-            same_sheet = np.sum(normals[fa] * normals[fb], axis=1) > 0.60
-            ga, gb = fa[same_sheet], fb[same_sheet]
-            for _ in range(14):
-                acc = flow.copy()
-                cnt = np.ones(len(flow), dtype=np.float64)
-                aligned_b = flow[gb] * np.where(np.sum(flow[ga] * flow[gb], axis=1, keepdims=True) < 0.0, -1.0, 1.0)
-                aligned_a = flow[ga] * np.where(np.sum(flow[ga] * flow[gb], axis=1, keepdims=True) < 0.0, -1.0, 1.0)
-                np.add.at(acc, ga, 0.72 * aligned_b)
-                np.add.at(acc, gb, 0.72 * aligned_a)
-                np.add.at(cnt, ga, 0.72)
-                np.add.at(cnt, gb, 0.72)
-                sm = acc / cnt[:, None]
-                sm = sm - np.sum(sm * normals, axis=1, keepdims=True) * normals
-                sm = _unit(sm)
-                flip = np.sum(sm * harmonic, axis=1) < 0.0
-                sm[flip] *= -1.0
-                flow = sm
+        flow, potential, distance, raw_gradient, branch_ids, valid_faces, critical_faces, root_mask, tip_mask, saddle_vertices, diagnostics = _build_certified_flow(analysis, vertices, faces, centers, normals, areas, patch_ids, texture=texture, uv_faces=uv_faces, crease_weight=crease_weight, texture_weight=texture_weight, harmonic_weight=harmonic_weight)
         bvh = face_centers = None
         try:
             from mathutils.bvhtree import BVHTree
@@ -348,7 +850,8 @@ class IntrinsicHairFlow:
             face_centers.balance()
         except Exception:
             pass
-        return cls(vertices, faces, centers, normals, flow, potential, neighbors, face_patch_ids=patch_ids, bvh=bvh, face_centers=face_centers)
+        _, _, _, face_neighbors, _, _ = _build_certified_topology(vertices, faces)
+        return cls(vertices, faces, centers, normals, flow, potential, face_neighbors, face_patch_ids=patch_ids, bvh=bvh, face_centers=face_centers, distance=distance, branch_ids=branch_ids, valid_faces=valid_faces, critical_faces=critical_faces, root_mask=root_mask, tip_mask=tip_mask, saddle_vertices=saddle_vertices, raw_gradient=raw_gradient, flow_diagnostics=diagnostics)
 
     def mean_tangent_error_deg(self, positions_can: np.ndarray, mask: np.ndarray | None = None, *, k_start: int = 8) -> float:
         """Compute mean unsigned 3D angular error (degrees) between strands and IntrinsicHairFlow."""
@@ -409,33 +912,74 @@ class IntrinsicHairFlow:
         result = np.empty((count + 1, 3), dtype=np.float64)
         result[0] = point
         axis = None if tip_axis is None else _unit(np.asarray(tip_axis, dtype=float))
+        stopped = False
+
+        def state(x):
+            face = self._nearest_face(x)
+            if face < 0 or face >= len(self.faces) or not self.valid_faces[face]:
+                return None
+            tangent = self.flow[face]
+            raw = self.raw_gradient_unit[face]
+            if np.linalg.norm(tangent) < 0.1 or np.linalg.norm(raw) < 0.1:
+                return None
+            return face, tangent, self.normals[face], raw
 
         def direction(x, amount):
-            tangent = self.sample(x[None])[0][0]
-            if np.linalg.norm(tangent) < 0.1:
-                tangent = _unit(np.asarray(x, dtype=float) - self.centers.mean(axis=0)) if len(self.centers) else np.array((0., 0., 1.))
+            current_state = state(x)
+            if current_state is None:
+                return None
+            face, tangent, normal, raw = current_state
             reverse = -tangent
             if axis is not None and amount < 0.16:
                 blend = 1.0 - float(_smooth5(np.array(amount / 0.16)))
                 reverse = _unit((1.0 - blend) * reverse - blend * axis)
-            normal = self.sample(x[None])[1][0]
             reverse = reverse - np.dot(reverse, normal) * normal
-            return _unit(reverse)
+            reverse = _cone_clamp_to_gradient(reverse[None], (-raw)[None], normal[None])[0]
+            return reverse
 
         for index in range(count):
             current = result[index]
             travelled = index * h
             k1 = direction(current, travelled)
+            if k1 is None:
+                stopped = True
+                result[index + 1:] = current
+                break
             if method.lower() == "rk4":
                 k2 = direction(self._project(current + 0.5 * h * k1), travelled + 0.5 * h)
-                k3 = direction(self._project(current + 0.5 * h * k2), travelled + 0.5 * h)
-                k4 = direction(self._project(current + h * k3), travelled + h)
+                k3 = None if k2 is None else direction(self._project(current + 0.5 * h * k2), travelled + 0.5 * h)
+                k4 = None if k3 is None else direction(self._project(current + h * k3), travelled + h)
+                if k2 is None or k3 is None or k4 is None:
+                    stopped = True
+                    result[index + 1:] = current
+                    break
                 delta = h * _unit(k1 + 2.0 * k2 + 2.0 * k3 + k4)
             else:
                 midpoint = self._project(current + 0.5 * h * k1)
-                delta = h * direction(midpoint, travelled + 0.5 * h)
-            result[index + 1] = self._project(current + delta)
+                midpoint_direction = direction(midpoint, travelled + 0.5 * h)
+                if midpoint_direction is None:
+                    stopped = True
+                    result[index + 1:] = current
+                    break
+                delta = h * midpoint_direction
+            candidate = self._project(current + delta)
+            current_state = state(current)
+            candidate_state = state(candidate)
+            if current_state is None or candidate_state is None or self.branch_ids[current_state[0]] != self.branch_ids[candidate_state[0]]:
+                stopped = True
+                result[index + 1:] = current
+                break
+            current_scalar = float(self.potential[current_state[0]])
+            candidate_scalar = float(self.potential[candidate_state[0]])
+            if candidate_scalar >= current_scalar - 1e-10:
+                stopped = True
+                result[index + 1:] = current
+                break
+            result[index + 1] = candidate
+        if stopped:
+            result[-1] = result[-2]
         return result
+
 
 
 def _closest_point_triangle(point, triangle):
