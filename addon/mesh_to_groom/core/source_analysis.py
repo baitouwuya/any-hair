@@ -1858,10 +1858,13 @@ class PlaitProfile:
     outward: np.ndarray
     width: np.ndarray       # fitted half width of the entire plait
     depth: np.ndarray
-    phase: np.ndarray       # a full 2*pi rotation visits all three pairs of lobes
+    phase: np.ndarray       # a full 2*pi rotation visits all lobes
     woven: np.ndarray       # blends the plait into its terminal unplaited fibers
     components: tuple[int, ...]
     tassels: tuple[np.ndarray, ...] = ()
+    style: str = "CLASSIC_3"
+    n_strands: int = 3
+    lobe_centers: tuple[tuple[float, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2066,52 +2069,10 @@ def _plait_phase(arc, offsets, weights, min_period, max_period):
 
 
 def _side_plaits(patches):
-    """Fit compact hanging lobes with measured alternating phase on either side."""
-    from .flow_atlas import fair, plait_axis, plait_tassels
+    """Fit full-envelope volumetric hanging braids with multi-style classification."""
+    from .braid_solver import fit_side_plaits
 
-    shapes = _component_shapes(patches)
-    plaits = []
-    for sign in (-1., 1.):
-        lobes = [row for row in shapes if .004 < row[1] < .42 and
-                 .22 < sign*row[3][1] < .64 and -.82 < row[3][2] < -.27 and row[4][2] < -.09 and
-                 .05 < row[4][2] - row[2][2] < .45 and max((row[4] - row[2])[:2]) < .24]
-        if len(lobes) < 5 or sum(row[1] for row in lobes) < .14:
-            continue
-        mid = np.stack([row[3] for row in lobes])
-        w = np.sqrt([row[1] for row in lobes])
-        lobe_z = mid[:, 2]
-        design = np.column_stack((np.ones(len(mid)), lobe_z))
-        coarse = np.linalg.lstsq(design*w[:, None], mid[:, :2]*w[:, None], rcond=None)[0]
-        alternating = mid[:, 0] - design @ coarse[:, 0]
-        _, _, evidence = _plait_phase(lobe_z.max() - lobe_z, alternating, w, .058, .165)
-        if evidence < .68 or np.ptp(alternating) < .043 or min((alternating > .004).sum(), (alternating < -.004).sum()) < 2:
-            continue
-        cloud = np.concatenate([row[5] for row in lobes])
-        z = np.linspace(np.quantile(cloud[:, 2], .977), np.quantile(cloud[:, 2], .089), 81)
-        sections = [cloud[abs(cloud[:, 2] - level) < .021, :2] for level in z]
-        if min(map(len, sections)) < 7:
-            continue
-        lower, upper = np.moveaxis(np.stack([np.quantile(s, (.045, .955), axis=0) for s in sections]), 1, 0)
-        initial = fair(np.column_stack((.5*(upper + lower), z)), 125.)
-        measured = plait_axis(cloud, initial, np.array((0., sign, 0.)))
-        if measured is None:
-            continue
-        center, across, outward, reach, arc = measured
-        # Detrend the lobe offsets against the curved axis, not a line in Z.
-        axis = fair(center, 1400.)
-        nearest = np.linalg.norm(mid[:, None] - axis[None], axis=2).argmin(axis=1)
-        aa = unit(np.gradient(axis, axis=0))
-        direction = unit((1., 0., 0.) - aa[:, :1]*aa)
-        offsets = ((mid - axis[nearest])*direction[nearest]).sum(axis=1)
-        period, phase, confidence = _plait_phase(arc[nearest], offsets, w, .058, .176)
-        if confidence < .53 or np.ptp(offsets) < .035:
-            period, phase, _ = _plait_phase(arc[nearest], alternating, w, .058, .176)
-        wave = (tau * arc / period + phase + np.pi) / 3.
-        tassels = plait_tassels(patches, center, float(reach[-1].max() + .025))
-        plaits.append(PlaitProfile(center, across, outward, np.clip(reach[:, 0], .017, .095),
-                                   np.clip(reach[:, 1], .016, .083), wave, np.ones_like(arc),
-                                   tuple(row[0] for row in lobes), tassels))
-    return tuple(plaits)
+    return fit_side_plaits(patches, _component_shapes(patches))
 
 
 def _hanging_plait(shapes, bun, canopy, patches=()):

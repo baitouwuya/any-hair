@@ -1385,47 +1385,7 @@ def plait_tassels(patches, center, radius):
 
 
 def woven_strips(analysis):
-    """Three rounded, alternating bundles on the measured arc-length profile."""
-    result = []
-    for profile in analysis.side_plaits:
-        owners = [p for p in analysis.patches if p.component in profile.components]
-        if not owners:
-            continue
-        owner = max(owners, key=lambda p: p.area)
-        area = sum(p.area for p in owners) / 3.
-        center, side, normal = profile.center, profile.across, profile.outward
-        length = arc_length(center)
-        s = length / length[-1]
-        width, depth = profile.width, profile.depth
-        for b in range(3):
-            phase = profile.phase + b*(2.*np.pi/3.)
-            weave = quintic(s/.15) * profile.woven
-            x = .55*width*np.sin(phase)*weave
-            y = .26*depth*np.sin(2.*phase)*weave
-            path = center + x[:, None]*side + y[:, None]*normal
-            frame, across = transport(path, normal[0])
-            bulb = .98 - .07*np.cos(2.*phase)
-            w = .46*width*bulb
-            h = .49*depth*bulb
-            terminal = profile.tassels[b % len(profile.tassels)] if profile.tassels else None
-            if terminal is not None:
-                keep = len(path)-4
-                terminal = terminal.copy()
-                u = np.linspace(0., 1., len(terminal))
-                terminal += (1. - quintic(u/.38))[:, None]*(path[keep-1] - terminal[0])
-                path = np.vstack((path[:keep], terminal[1:]))
-                path = fair(path, 14., .017)
-                frame, across = transport(path, normal[0])
-                flare = (1. - .79*quintic((u[1:]-.24)/.76))*(.81 + .19*np.sin(np.pi*u[1:]))
-                w = np.r_[w[:keep], w[keep-1]*flare]
-                h = np.r_[h[:keep], h[keep-1]*flare]
-            else:
-                w *= 1. - .64*quintic((s-.87)/.13)
-                h *= 1. - .64*quintic((s-.87)/.13)
-            u = np.linspace(-.972, .972, LANES)
-            ext = np.sqrt(1. - u*u)
-            surface = path[:, None] + (w[:, None]*u)[..., None]*across[:, None]
-            shell = (h[:, None]*ext)[..., None]*frame[:, None]
-            result.append(Strip(surface+shell, surface-shell, owner, area,
-                                float(np.trapezoid(np.pi*w*h, x=arc_length(path))), bundle=b))
-    return result
+    """Multi-style full-envelope rounded woven bundles on the measured arc-length profile."""
+    from .braid_solver import synthesize_woven_strips
+
+    return synthesize_woven_strips(analysis)
