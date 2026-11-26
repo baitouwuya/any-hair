@@ -39,8 +39,8 @@ def _enable_installed_extension() -> None:
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "3.5.1", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (3, 5, 1), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "3.6.0", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (3, 6, 0), manifest
     print(f"TEST ADDON {manifest.parent}", flush=True)
     assert hasattr(bpy.context.scene, "mesh_to_groom"), "Extension PropertyGroup did not register on Scene"
 
