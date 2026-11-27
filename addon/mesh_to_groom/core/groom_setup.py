@@ -997,11 +997,15 @@ def _run_highpoly_h35_pipeline(
     blend_alpha = np.where(has_partner, rng.uniform(0.0, 0.72, size=n_strands), 0.0).astype(np.float64)
 
     s_t = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
-    # Continuous ribbon envelope: full width at root & mid-shaft (overlapping neighboring guides -> 0 bald gaps),
-    # tapering cleanly to wispy points at distal tips (NEVER sin(pi*s)^0.5 which inflated stubs into floating beads!)
-    root_env = np.clip(1.36 - 0.36 * (s_t / 0.16), 1.0, 1.36)
+    # Continuous ribbon envelope: full width at crown roots & mid-shaft (overlapping neighboring guides -> 0 bald gaps),
+    # tapering cleanly to wispy points at distal tips, AND softly feathering proximal roots on lower disconnected sub-locks
+    # (guide[0, 2] < -0.10 * scale) so lower curls never show blunt square-cut top edges!
+    root_env_crown = np.clip(1.36 - 0.36 * (s_t / 0.16), 1.0, 1.36)
+    root_env_sub = 0.22 + 0.78 * np.clip(s_t / 0.14, 0.0, 1.0)
     distal_env = np.clip(1.0 - np.power(s_t, 2.8), 0.0, 1.0) ** 0.72
-    lat_env = (root_env * distal_env)[None, :]
+    lat_env_crown = (root_env_crown * distal_env)[None, :]
+    lat_env_sub = (root_env_sub * distal_env)[None, :]
+    is_lower_sub = g_pts[parents, 0, 2] < (-0.10 * scale)
     dep_env = (1.0 - 0.65 * (s_t ** 2))[None, :]
 
     u_lat = np.clip(rng.normal(0.0, 0.52, size=n_strands), -1.30, 1.30).astype(np.float64)
@@ -1038,7 +1042,8 @@ def _run_highpoly_h35_pipeline(
         gn /= np.maximum(np.linalg.norm(gn, axis=-1, keepdims=True), 1e-12)
 
         w_arg = freq[st_i:ed_i, None] * np.pi * s_t[None, :] + phase[st_i:ed_i, None]
-        lat_off = (u_lat[st_i:ed_i, None] * base_hw) * lat_env + amp_lat[st_i:ed_i, None] * np.sin(w_arg) * wave_env
+        lat_env_c = np.where(is_lower_sub[st_i:ed_i, None], lat_env_sub, lat_env_crown)
+        lat_off = (u_lat[st_i:ed_i, None] * base_hw) * lat_env_c + amp_lat[st_i:ed_i, None] * np.sin(w_arg) * wave_env
         dep_off = np.clip(
             (u_dep[st_i:ed_i, None] * skin_depth) * dep_env + amp_dep[st_i:ed_i, None] * np.cos(w_arg) * wave_env,
             0.0002 * scale,

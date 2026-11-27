@@ -171,10 +171,10 @@ def _exterior(vertices, triangles, center, radius, front, front_confident, exclu
     radial = np.linalg.norm(offset[:, :2], axis=1)
     normal_radial = np.einsum("ij,ij->i", normals[:, :2], offset[:, :2])
     outward = np.einsum("ij,ij->i", normals, offset)
-    # Keep cavity strictly inside the inner cranial hollow (never carve outer side/back hair locks!)
+    # Keep cavity strictly inside the inner cranial hollow (never carve outer side/temple/back hair locks!)
     cavity = (
-        (radial < 0.78) & (z > -1.15) & (z < 0.85)
-        & ((outward < -0.28) | ((radial > 0.14) & (normal_radial < -0.35 * radial)))
+        (radial < 0.66) & (z > -1.05) & (z < 0.78)
+        & ((outward < -0.32) | ((radial > 0.14) & (normal_radial < -0.40 * radial)))
     )
     plug = np.zeros(len(triangles), dtype=bool)
     lip_depth = None
@@ -182,24 +182,24 @@ def _exterior(vertices, triangles, center, radius, front, front_confident, exclu
         anterior = offset @ front
         lateral = np.abs(offset @ np.array((-front[1], front[0], 0.0)))
         facing = normals @ front
-        brow = (lateral < 0.75) & (z > 0.12) & (z < 0.95) & (anterior > 0.35) & (facing > 0.15) & (areas > 0.0)
+        brow = (lateral < 0.72) & (z > 0.14) & (z < 0.95) & (anterior > 0.35) & (facing > 0.15) & (areas > 0.0)
         if brow.any():
             depths = anterior[brow]
             order = np.argsort(depths)
             mass = np.cumsum(areas[brow][order])
             lip_depth = float(depths[order[np.searchsorted(mass, 0.80 * mass[-1])]])
-            # Strictly anterior recessed face-plug ONLY;
-            # NEVER carve posterior back-hair curtains or lateral cheek locks!
+            # Strictly central recessed face-plug behind the front bang arch (lateral < 0.42, z < 0.12);
+            # NEVER carve outer temples, side-crown dome, or posterior back-hair curtains!
             plug = (
-                (lateral < 0.64) & (z > -1.18) & (z < 0.36)
-                & (anterior > -0.10) & (anterior < lip_depth - 0.14)
-                & (facing > 0.20)
+                (lateral < 0.42) & (z > -0.95) & (z < 0.12)
+                & (anterior > 0.04) & (anterior < lip_depth - 0.24)
+                & (facing > 0.35)
             )
-            # Exclude matte-black / dark-neutral inner mannequin face socket strictly inside front face oval
+            # Exclude matte-black / dark-neutral inner mannequin face socket strictly inside central face oval
             if basecolor is not None and uv_faces is not None:
                 oval_idx = np.flatnonzero(
-                    (lateral < 0.72) & (z > -1.20) & (z < 0.55)
-                    & (anterior > -0.32) & (anterior < lip_depth - 0.02) & (areas > 0.0)
+                    (lateral < 0.52) & (z > -1.05) & (z < 0.28)
+                    & (anterior > -0.22) & (anterior < lip_depth - 0.06) & (areas > 0.0)
                 )
                 if len(oval_idx):
                     bary_c = np.full((len(oval_idx), 3), 1.0 / 3.0, dtype=np.float64)
@@ -208,7 +208,7 @@ def _exterior(vertices, triangles, center, radius, front, front_confident, exclu
                     )[:, :3]
                     luma_c = 0.2126 * rgb_c[:, 0] + 0.7152 * rgb_c[:, 1] + 0.0722 * rgb_c[:, 2]
                     sat_c = rgb_c.max(axis=1) - rgb_c.min(axis=1)
-                    plug[oval_idx[(luma_c < 0.075) & (sat_c < 0.060)]] = True
+                    plug[oval_idx[(luma_c < 0.065) & (sat_c < 0.055)]] = True
     active = (areas > 0.0) & ~(cavity | plug | excluded)
     return active, centers, normals, areas, {"cavity_faces": int(cavity.sum()), "face_plug_faces": int(plug.sum()),
                                              "front_lip_depth_skull_radii": lip_depth}
@@ -611,14 +611,16 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
         ant = off @ front
         lat = np.abs(off @ side_axis)
         rad = np.linalg.norm(off[:, :2], axis=1)
+        # Strictly central inner face hollow ONLY (lateral < 0.40, radial < 0.54, z < 0.10);
+        # NEVER reject exterior temple / side-crown dome trajectories!
         void = (
-            (ant > -0.10) & (ant < lip_depth - 0.12)
-            & (lat < 0.62) & (rad < 0.84)
-            & (off[:, 2] > -1.12) & (off[:, 2] < 0.32)
+            (ant > 0.04) & (ant < lip_depth - 0.24)
+            & (lat < 0.40) & (rad < 0.54)
+            & (off[:, 2] > -0.95) & (off[:, 2] < 0.10)
         )
         if int(void.sum()) >= 2:
             return True
-        # Reject horizontal chin-cradle / face-arch bridge guides inside the anterior face window
+        # Reject horizontal chin-cradle bridges strictly across the center of the open face window
         if len(pts) >= 4:
             seg = np.diff(pts, axis=0)
             seg_u = seg / np.maximum(np.linalg.norm(seg, axis=1, keepdims=True), 1e-12)
@@ -626,12 +628,12 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
             mid_ant = mid_off @ front
             mid_lat = np.abs(mid_off @ side_axis)
             in_face = (
-                (mid_ant > -0.18) & (mid_ant < lip_depth + 0.05)
-                & (mid_lat < 0.66)
-                & (mid_off[:, 2] > -1.15) & (mid_off[:, 2] < 0.24)
+                (mid_ant > 0.00) & (mid_ant < lip_depth - 0.12)
+                & (mid_lat < 0.42)
+                & (mid_off[:, 2] > -0.95) & (mid_off[:, 2] < 0.08)
             )
             if int(in_face.sum()) >= 2:
-                horiz = np.abs(seg_u[in_face] @ side_axis) > 0.62
+                horiz = np.abs(seg_u[in_face] @ side_axis) > 0.70
                 if int(horiz.sum()) >= 2:
                     return True
         return False
@@ -667,11 +669,16 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
         states = backward[::-1] + forward[1:]
         links = [(b1, last, first, a1) for a1, first, last, b1 in back_links[::-1]] + front_links
         min_pts = 6 if strict_len else 3
-        if len(states) < min_pts or len(backward) < 2:
+        if len(states) < min_pts or (len(backward) < 2 and len(forward) < 5):
             rejected["short_or_blocked_seeds"] += 1
             return
         points = np.stack([state.point for state in states])
-        if strict_len and _arc_length(points) < min_arc_len:
+        eff_min_len = (
+            max(4.0 * step_size, 0.12 * radius)
+            if (family == "gap_fill_guides" and float(points[:, 2].mean()) > float(center[2]))
+            else min_arc_len
+        )
+        if strict_len and _arc_length(points) < eff_min_len:
             rejected["short_stub_guides"] += 1
             return
         if strict_len and (points[:, 2].max() < hi[2] - 0.08 * radius) and (points[-1, 2] > points[0, 2] + 0.08 * radius):
@@ -695,13 +702,13 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
                                                  np.stack([s.weights for s in states]), origin=image_origin, wrap=uv_wrap))
         families[family] += 1
 
-    # Draw by area, then favor distal starts within the draw.
+    # Draw by area, then favor distal starts within the draw; reserve 40% budget for gap-fill across upper side-crown dome.
     if len(eligible):
         rng = np.random.default_rng(seed)
         draws = rng.choice(eligible, min(len(eligible), 5 * max_guides), replace=False,
                            p=areas[eligible] / areas[eligible].sum())
         rank = geo[triangles[draws]].mean(axis=1)
-        base_budget = max(1, int(0.82 * max_guides))
+        base_budget = max(1, int(0.60 * max_guides))
         for f in draws[np.argsort(-rank, kind="stable")]:
             add(f, "primary_guides", strict_len=True)
             if len(guides) >= base_budget:
