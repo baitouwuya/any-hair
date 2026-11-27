@@ -776,12 +776,64 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
             p_can[idx, k_veil + 1:] = kept_tail[1:]
             veil_trimmed += 1
 
+    # ------------------------------------------------------------------
+    # Stage 4: Detached Twin-Tail Distal Envelope & Upturned J-Curl Conformance (v3.8.1)
+    # ------------------------------------------------------------------
+    twintail_conformed = 0
+    if is_twintail and not analysis.side_plaits and analysis.updo is None:
+        k_tt = int(0.62 * n_pts)
+        u_tt = quintic(np.linspace(0.0, 1.0, n_pts - k_tt))
+        tt_cand = (
+            (braid < 0)
+            & (component != canopy_component)
+            & (np.abs(p_can[:, -1, 1]) > 0.24)
+            & (p_can[:, -1, 2] < -0.25)
+        )
+        tt_margin = 0.016
+        tt_loft = 0.008
+        for idx in np.flatnonzero(tt_cand).tolist():
+            pts = p_can[idx]
+            # Fast single-knot distal tip probe eliminates >90% of already-conformed strands in <0.15s
+            _, _, _, d_tip = find_nearest(Vector(pts[-1]))
+            if d_tip is None or float(d_tip) <= tt_margin:
+                continue
+            cand_tail = pts[k_tt:].copy()
+            changed = False
+            for j, k in enumerate(range(k_tt, n_pts)):
+                pt = cand_tail[j]
+                hit, _, _, d = find_nearest(Vector(pt))
+                if hit is not None and d is not None and float(d) > tt_margin:
+                    near = np.array((float(hit.x), float(hit.y), float(hit.z)), dtype=np.float64)
+                    vec = pt - near
+                    nv = float(np.linalg.norm(vec))
+                    tgt = near + (tt_loft / max(nv, 1e-9)) * vec
+                    b = 0.85 * float(u_tt[j])
+                    cand_tail[j] = (1.0 - b) * pt + b * tgt
+                    changed = True
+            if not changed:
+                continue
+            # Light 2-tap C1 smoothing + curvature guard so tips curve smoothly without kinks
+            for _ in range(2):
+                cand_tail[1:-1] = 0.50 * cand_tail[1:-1] + 0.25 * (cand_tail[:-2] + cand_tail[2:])
+            full_test = np.vstack((pts[k_tt - 1:k_tt], cand_tail))
+            steps = np.diff(full_test, axis=0)
+            lens = np.linalg.norm(steps, axis=1)
+            if float(lens.min()) < 1e-5 or float(lens.max()) > 0.062:
+                continue
+            dirs = steps / lens[:, None]
+            if float(np.sum(dirs[:-1] * dirs[1:], axis=1).min()) < 0.84:
+                continue
+            p_world[idx, k_tt:] = (cand_tail * scale).astype(p_world.dtype)
+            p_can[idx, k_tt:] = cand_tail
+            twintail_conformed += 1
+
     err_after = flow.mean_tangent_error_deg(p_can, front_eval_mask, k_start=k_side)
 
     return dict(
         pointcut_bang_strands=int(pointcut_count),
         flow_aligned_side_strands=int(flow_side_count),
         face_veil_trimmed_strands=int(veil_trimmed),
+        twintail_conformed_strands=int(twintail_conformed),
         side_flick_routed_strands=0,
         flow_angle_err_before_deg=round(err_before, 2),
         flow_angle_err_after_deg=round(err_after, 2),

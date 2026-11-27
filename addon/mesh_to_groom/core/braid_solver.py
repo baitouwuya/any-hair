@@ -480,14 +480,14 @@ def _woven_section(profile, weave, count, style):
             0.64 * bulb + (1.0 - weave) * ay,
         )
     if style == BRAID_STYLE_PANCAKED_3:
-        ax, ay = 0.48, 0.36
+        ax, ay = 0.48, 0.40
         wide_bulb = 0.93 + 0.15 * fundamental**2
         deep_bulb = 0.95 + 0.08 * np.cos(phase)**2
         return (
             ax * fundamental * weave,
             ay * harmonic * weave,
             0.52 * wide_bulb + (1.0 - weave) * ax,
-            0.60 * deep_bulb + (1.0 - weave) * ay,
+            0.67 * deep_bulb + (1.0 - weave) * ay,
         )
     if style == BRAID_STYLE_SCALP_UPDO:
         ax, ay = 0.40, 0.25
@@ -498,13 +498,13 @@ def _woven_section(profile, weave, count, style):
             0.55 * bulb + (1.0 - weave) * ax,
             0.70 * bulb + (1.0 - weave) * ay,
         )
-    ax, ay = 0.44, 0.32
+    ax, ay = 0.44, 0.36
     bulb = 0.98 + 0.06 * fundamental**2
     return (
         ax * fundamental * weave,
         ay * harmonic * weave,
         0.55 * bulb + (1.0 - weave) * ax,
-        0.63 * bulb + (1.0 - weave) * ay,
+        0.70 * bulb + (1.0 - weave) * ay,
     )
 
 
@@ -523,7 +523,7 @@ def synthesize_woven_strips(analysis):
         owner_area = sum(p.area for p in owners)
         center, side, normal = profile.center, profile.across, profile.outward
         arc = arc_length(center)
-        weave = _quintic(arc / max(0.14 * float(arc[-1]), 1e-8)) * profile.woven
+        weave = _quintic(arc / max(0.18 * float(arc[-1]), 1e-8)) * profile.woven
         count = int(getattr(profile, "n_strands", 3))
         style = getattr(profile, "style", BRAID_STYLE_CLASSIC_3)
         ux, vy, rw, rh = _woven_section(profile, weave, count, style)

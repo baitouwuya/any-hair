@@ -33,8 +33,8 @@ def _enable_v380():
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "3.8.0", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (3, 8, 0), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "3.8.1", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (3, 8, 1), manifest
     s = bpy.context.scene.mesh_to_groom
     for prop in ("flow_precision", "braid_style_override", "source_profile"):
         assert hasattr(s, prop), f"Missing v3.8.0 property: {prop}"
@@ -149,6 +149,7 @@ def test_h35_highpoly_operator():
     groom = bpy.context.view_layer.objects.active
     assert groom is not None and groom.type == "CURVES"
     assert groom.get("solver_profile") == "TRIPO_H35_HIGHPOLY"
+    assert groom.get("h35_conformal_wrapped") is True
     assert len(groom.data.curves) == 12000
     for attr_name in ("source_color", "surface_color", "radius", "ombre_factor"):
         attr = groom.data.attributes.get(attr_name)
@@ -162,6 +163,17 @@ def test_h35_highpoly_operator():
     assert np.isfinite(cols).all()
     # Verify non-uniform per-point color variation along curves
     root_tip_diff = float(np.mean(np.abs(cols[:, -1, :3] - cols[:, 0, :3])))
+    # Verify GPT v3.8.1 conformal child projection keeps lateral detachment <= 1.5mm on a curved cylinder
+    from mesh_to_groom.core.highpoly_h35_solver import conformal_child_projection
+    z_g = np.linspace(0.0, 0.12, 16)
+    r_cyl = 0.05
+    g_pts = np.column_stack((np.full_like(z_g, r_cyl), np.zeros_like(z_g), z_g))
+    g_nrm = np.column_stack((np.ones_like(z_g), np.zeros_like(z_g), np.zeros_like(z_g)))
+    lat_off = np.broadcast_to(np.array((-0.012, 0.0, 0.012)), (16, 3))
+    proj, diag = conformal_child_projection(g_pts, g_nrm, lat_off, surface_curvature=1.0 / r_cyl)
+    assert proj.shape == (16, 3, 3) and np.isfinite(proj).all()
+    assert diag["max_detachment_mm"] <= 1.501, diag
+    print(f"H35_CONFORMAL_OK max_det={diag['max_detachment_mm']:.4f}mm clamped={diag['clamped_fraction']:.3f}", flush=True)
     print(f"H35_OPERATOR_OK curves={len(groom.data.curves)} guides={groom.get('h35_guide_count')} root_tip_dE={root_tip_diff:.4f}", flush=True)
 
 

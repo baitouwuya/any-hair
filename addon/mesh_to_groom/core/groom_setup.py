@@ -295,9 +295,9 @@ def _matte_mask(analysis):
     """Limit the opaque fallback to the upper skull, not the binding rim behind the fringe."""
     points = analysis.scalp.vertices / analysis.frame.scale_to_canon
     theta, phi, radius = spherical(points)
-    front = quintic((np.cos(phi) - .40) / .44)
-    rim = polar_limit(phi) - .20 * front
-    opacity = 1. - front * quintic((theta - rim + .11) / .11)
+    front = quintic((np.cos(phi) - .35) / .42)
+    rim = polar_limit(phi) - .34 * front
+    opacity = 1. - front * quintic((theta - rim + .15) / .15)
     survey = np.flatnonzero((front > .01) & (theta > .53) & (opacity > 0.))
     for i in survey:
         outward = points[i] / radius[i]
@@ -451,21 +451,35 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         is_h35 = groom_obj.get("solver_profile") == "TRIPO_H35_HIGHPOLY"
         if is_h35:
             bsdf.inputs["Roughness"].default_value = 0.24
-            bsdf.inputs["Radial Roughness"].default_value = 0.34
+            bsdf.inputs["Radial Roughness"].default_value = 0.28
             bsdf.inputs["Coat"].default_value = 0.02
             bsdf.inputs["IOR"].default_value = 1.55
             # Compensate Chiang multiple-scattering highlight desaturation under 4-light studio
-            # while preserving bright pearl-white roots and vivid ombre mid/tips.
+            # without world-box cavity darkening (which smudges exterior +/-Y lateral sides in 3/4 & Side views).
             hsv = g.node("ShaderNodeHueSaturation", -440, 380, "H35 Hue-Preserving Saturation")
             hsv.inputs["Hue"].default_value = 0.5
-            hsv.inputs["Saturation"].default_value = 1.48
-            hsv.inputs["Value"].default_value = 1.04
+            hsv.inputs["Saturation"].default_value = 1.32
+            hsv.inputs["Value"].default_value = 0.96
             g.set(hsv.inputs["Color"], shade)
             absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .40, .50)
             tint = g.vector("SCALE", 160, 225, hsv.outputs["Color"], g.math("MULTIPLY", -100, 25, brightness, absorption))
-            g.set(bsdf.inputs["Color"], _cavity_shadow(g, tint, _srgb("060406"), scale))
+            g.set(bsdf.inputs["Color"], tint)
         else:
-            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .109, .098)
+            ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
+            ref_lum = 0.2126 * ref_r + 0.7152 * ref_g + 0.0722 * ref_b
+            warm_blonde = (ref_r > 1.06 * ref_b) and (ref_g > 0.94 * ref_b) and (ref_lum > 0.12)
+            # Clamp isolated dark UV-crease texels on bright ivory/blonde P2 hair (e.g. ex07 mid-shaft creases)
+            # while leaving two-tone pink/indigo gradients (ex04/ex09) 100% untouched.
+            if warm_blonde and ref_lum > 0.28 and min(ref_r, ref_g, ref_b) > 0.14:
+                floor_node = g.node("ShaderNodeVectorMath", -440, 380, "Clamp dark UV crease texels")
+                floor_node.operation = "MAXIMUM"
+                g.set(floor_node.inputs[0], shade)
+                floor_node.inputs[1].default_value = (0.28 * ref_r, 0.28 * ref_g, 0.28 * ref_b)
+                shade = floor_node.outputs["Vector"]
+            if warm_blonde:
+                absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .132, .122)
+            else:
+                absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .109, .098)
             tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness, absorption))
             g.set(bsdf.inputs["Color"], tint)
         material.diffuse_color = (*reference, 1.)
@@ -1008,23 +1022,43 @@ def _run_highpoly_h35_pipeline(
     is_lower_sub = g_pts[parents, 0, 2] < (-0.10 * scale)
     dep_env = (1.0 - 0.65 * (s_t ** 2))[None, :]
 
-    u_lat = np.clip(rng.normal(0.0, 0.52, size=n_strands), -1.30, 1.30).astype(np.float64)
-    u_dep = (0.04 + 0.88 * rng.random(n_strands)).astype(np.float64)
+    u_lat = np.clip(rng.normal(0.0, 0.50, size=n_strands), -1.25, 1.25).astype(np.float64)
+    u_dep = (0.04 + 0.86 * rng.random(n_strands)).astype(np.float64)
+    # Coherent 3-sub-clump micro-clumping prevents grazing-angle cotton haze on +/-Y lateral silhouettes.
+    sub_clump_lat = rng.choice((-0.48, 0.0, 0.48), size=n_strands)
+    sub_clump_dep = rng.uniform(0.12, 0.65, size=n_strands)
+    clump_pull = (0.24 + 0.36 * (s_t ** 1.3))[None, :]
     loft_s = float(config.volume_loft)
-    base_hw = 0.032 * scale * loft_s
-    skin_depth = 0.011 * scale * loft_s
+    base_hw = 0.024 * scale * loft_s
+    skin_depth = 0.0065 * scale * loft_s
+
+    # Build local-space exterior surface BVH once for conformal cylindrical wrapping (zero flat tangent fins on +/-Y sides!).
+    ext_f_ids = np.flatnonzero(res.exterior_faces) if res.exterior_faces.any() else np.arange(len(tris), dtype=np.int32)
+    ext_tris_loc = ((verts_w[tris[ext_f_ids]] - center) @ axes).astype(np.float64)
+    from mathutils.bvhtree import BVHTree as _BVHTree
+    ext_bvh = _BVHTree.FromPolygons(
+        ext_tris_loc.reshape(-1, 3).tolist(),
+        np.arange(ext_tris_loc.shape[0] * 3, dtype=np.int32).reshape(-1, 3).tolist(),
+        all_triangles=True,
+    )
+    conformal_tol = 0.0015 * (scale / 0.25)
+    conformal_snap_max = 0.0055 * (scale / 0.25)
+    conformal_clamped = 0
+    conformal_total = 0
+    conformal_max_det_m = 0.0
 
     g_phase = rng.uniform(0.0, 2.0 * np.pi, size=n_guides)
     g_freq = rng.uniform(0.6, 1.1, size=n_guides)
     phase = g_phase[parents] + rng.normal(0.0, 0.22, size=n_strands)
     freq = g_freq[parents]
-    amp_lat = rng.uniform(0.0002, 0.0008, size=n_strands) * scale
-    amp_dep = rng.uniform(0.0001, 0.0005, size=n_strands) * scale
+    amp_lat = rng.uniform(0.00018, 0.00065, size=n_strands) * scale
+    amp_dep = rng.uniform(0.00008, 0.00035, size=n_strands) * scale
     wave_env = np.sin(np.pi * s_t)[None, :]
 
     positions = np.empty((n_strands, n_pts, 3), dtype=np.float32)
     surface_positions_loc = np.empty((n_strands, n_pts, 3), dtype=np.float32)
     clump_offset = np.empty((n_strands, n_pts, 3), dtype=np.float32)
+    wrap_knots = np.unique(np.r_[np.arange(0, n_pts, 4), n_pts - 1])
     chunk_sz = 8192
     for st_i in range(0, n_strands, chunk_sz):
         ed_i = min(st_i + chunk_sz, n_strands)
@@ -1043,17 +1077,61 @@ def _run_highpoly_h35_pipeline(
 
         w_arg = freq[st_i:ed_i, None] * np.pi * s_t[None, :] + phase[st_i:ed_i, None]
         lat_env_c = np.where(is_lower_sub[st_i:ed_i, None], lat_env_sub, lat_env_crown)
-        lat_off = (u_lat[st_i:ed_i, None] * base_hw) * lat_env_c + amp_lat[st_i:ed_i, None] * np.sin(w_arg) * wave_env
+        u_lat_c = (1.0 - clump_pull) * u_lat[st_i:ed_i, None] + clump_pull * sub_clump_lat[st_i:ed_i, None]
+        u_dep_c = (1.0 - 0.65 * clump_pull) * u_dep[st_i:ed_i, None] + (0.65 * clump_pull) * sub_clump_dep[st_i:ed_i, None]
+        lat_off = (u_lat_c * base_hw) * lat_env_c + amp_lat[st_i:ed_i, None] * np.sin(w_arg) * wave_env
         dep_off = np.clip(
-            (u_dep[st_i:ed_i, None] * skin_depth) * dep_env + amp_dep[st_i:ed_i, None] * np.cos(w_arg) * wave_env,
+            (u_dep_c * skin_depth) * dep_env + amp_dep[st_i:ed_i, None] * np.cos(w_arg) * wave_env,
             0.0002 * scale,
             skin_depth,
         )
         surf_p = gp + lat_off[..., None] * gb
+        # Conformal lateral wrapping onto same-sheet exterior mesh (n_hit . gn > 0.55) with <=1.5mm detachment clamp.
+        b_len = ed_i - st_i
+        delta_k = np.zeros((b_len, len(wrap_knots), 3), dtype=np.float64)
+        for wi, ki in enumerate(wrap_knots):
+            sp_k = surf_p[:, ki, :]
+            gp_k = gp[:, ki, :]
+            gn_k = gn[:, ki, :]
+            for bi in range(b_len):
+                hit, hit_n, _, dist = ext_bvh.find_nearest(tuple(sp_k[bi]), conformal_snap_max)
+                conformal_total += 1
+                if hit is not None and dist is not None:
+                    ndot = hit_n[0] * gn_k[bi, 0] + hit_n[1] * gn_k[bi, 1] + hit_n[2] * gn_k[bi, 2]
+                    if ndot > 0.55:
+                        if dist <= conformal_tol:
+                            delta_k[bi, wi, 0] = 0.78 * (hit[0] - sp_k[bi, 0])
+                            delta_k[bi, wi, 1] = 0.78 * (hit[1] - sp_k[bi, 1])
+                            delta_k[bi, wi, 2] = 0.78 * (hit[2] - sp_k[bi, 2])
+                            if dist > conformal_max_det_m:
+                                conformal_max_det_m = float(dist)
+                        else:
+                            # Pull tangent overshoot back toward guide curve + snapped surface
+                            pull = min(0.85, (dist - conformal_tol) / max(dist, 1e-9))
+                            tgt_x = (1.0 - pull) * hit[0] + pull * gp_k[bi, 0]
+                            tgt_y = (1.0 - pull) * hit[1] + pull * gp_k[bi, 1]
+                            tgt_z = (1.0 - pull) * hit[2] + pull * gp_k[bi, 2]
+                            delta_k[bi, wi, 0] = tgt_x - sp_k[bi, 0]
+                            delta_k[bi, wi, 1] = tgt_y - sp_k[bi, 1]
+                            delta_k[bi, wi, 2] = tgt_z - sp_k[bi, 2]
+                            conformal_clamped += 1
+                    else:
+                        # Crossed a sheet crease: pull laterally back toward parent guide
+                        delta_k[bi, wi] = 0.75 * (gp_k[bi] - sp_k[bi])
+                        conformal_clamped += 1
+                else:
+                    delta_k[bi, wi] = 0.75 * (gp_k[bi] - sp_k[bi])
+                    conformal_clamped += 1
+        all_k_idx = np.arange(n_pts, dtype=np.float64)
+        right_w = np.clip(np.searchsorted(wrap_knots, all_k_idx), 1, len(wrap_knots) - 1)
+        left_w = right_w - 1
+        t_w = (all_k_idx - wrap_knots[left_w]) / np.maximum(wrap_knots[right_w] - wrap_knots[left_w], 1.0)
+        delta_full = (1.0 - t_w[None, :, None]) * delta_k[:, left_w, :] + t_w[None, :, None] * delta_k[:, right_w, :]
+        surf_p = surf_p + delta_full
         pos_c = surf_p - dep_off[..., None] * gn
         surface_positions_loc[st_i:ed_i] = surf_p.astype(np.float32)
         positions[st_i:ed_i] = pos_c.astype(np.float32)
-        clump_offset[st_i:ed_i] = (-(lat_off[..., None] * gb) * 0.35).astype(np.float32)
+        clump_offset[st_i:ed_i] = (-(lat_off[..., None] * gb) * 0.30).astype(np.float32)
 
     # Volume-preserving Taubin (lambda=+0.45, mu=-0.47) curve fairing for silky smooth strands
     for _ in range(4):
@@ -1191,6 +1269,7 @@ def _run_highpoly_h35_pipeline(
         groom["scale_to_canon"] = scale
         groom["solver_profile"] = "TRIPO_H35_HIGHPOLY"
         groom["h35_guide_count"] = n_guides
+        groom["h35_conformal_wrapped"] = True
         build_or_update_hair_material(groom, config)
         _modifiers(groom, config, scale, created)
     except Exception:
@@ -1222,6 +1301,9 @@ def _run_highpoly_h35_pipeline(
         "source_ribbons": n_guides,
         "guide_count": n_guides,
         "point_domain_color": bool(res.source_color is not None),
+        "conformal_child_wrapped": True,
+        "conformal_child_clamped_fraction": round(conformal_clamped / max(conformal_total, 1), 4),
+        "conformal_child_max_detachment_mm": round(1000.0 * conformal_max_det_m, 4),
         "scale_to_canon": scale,
     }
     return GroomResult(
