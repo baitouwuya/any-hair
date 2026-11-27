@@ -28,6 +28,7 @@ class HighpolyH35Result:
     exterior_faces: np.ndarray
     front_axis: np.ndarray
     diagnostics: dict
+    guide_normals: tuple[np.ndarray, ...] | None = None
 
 
 def sample_point_basecolor(basecolor, uv_faces, face_indices, barycentric, *, origin="TOP_LEFT", wrap="REPEAT"):
@@ -152,7 +153,8 @@ def _front(vertices, triangles, center, radius, front_axis):
     return np.asarray(_CARDINALS[best]), scores, margin, margin >= 0.06
 
 
-def _exterior(vertices, triangles, center, radius, front, front_confident, excluded):
+def _exterior(vertices, triangles, center, radius, front, front_confident, excluded,
+              *, uv_faces=None, basecolor=None, image_origin="TOP_LEFT", uv_wrap="REPEAT"):
     centers = np.empty((len(triangles), 3), dtype=np.float64)
     normals = np.empty((len(triangles), 3), dtype=np.float32)
     areas = np.empty(len(triangles), dtype=np.float64)
@@ -169,22 +171,44 @@ def _exterior(vertices, triangles, center, radius, front, front_confident, exclu
     radial = np.linalg.norm(offset[:, :2], axis=1)
     normal_radial = np.einsum("ij,ij->i", normals[:, :2], offset[:, :2])
     outward = np.einsum("ij,ij->i", normals, offset)
-    cavity = ((radial < 1.12) & (z > -1.35) & (z < 0.95)
-              & ((outward < -0.25) | ((radial > 0.18) & (normal_radial < -0.30 * radial))))
+    # Keep cavity strictly inside the inner cranial hollow (never carve outer side/back hair locks!)
+    cavity = (
+        (radial < 0.78) & (z > -1.15) & (z < 0.85)
+        & ((outward < -0.28) | ((radial > 0.14) & (normal_radial < -0.35 * radial)))
+    )
     plug = np.zeros(len(triangles), dtype=bool)
     lip_depth = None
     if front_confident:
         anterior = offset @ front
         lateral = np.abs(offset @ np.array((-front[1], front[0], 0.0)))
         facing = normals @ front
-        brow = (lateral < 0.95) & (z > 0.14) & (z < 0.98) & (anterior > 0.55) & (facing > 0.12) & (areas > 0.0)
+        brow = (lateral < 0.75) & (z > 0.12) & (z < 0.95) & (anterior > 0.35) & (facing > 0.15) & (areas > 0.0)
         if brow.any():
             depths = anterior[brow]
             order = np.argsort(depths)
             mass = np.cumsum(areas[brow][order])
             lip_depth = float(depths[order[np.searchsorted(mass, 0.80 * mass[-1])]])
-            plug = ((lateral < 0.74) & (z > -1.30) & (z < 0.36)
-                    & (anterior > -0.55) & (anterior < lip_depth - 0.23) & (facing > 0.22))
+            # Strictly anterior recessed face-plug ONLY;
+            # NEVER carve posterior back-hair curtains or lateral cheek locks!
+            plug = (
+                (lateral < 0.64) & (z > -1.18) & (z < 0.36)
+                & (anterior > -0.10) & (anterior < lip_depth - 0.14)
+                & (facing > 0.20)
+            )
+            # Exclude matte-black / dark-neutral inner mannequin face socket strictly inside front face oval
+            if basecolor is not None and uv_faces is not None:
+                oval_idx = np.flatnonzero(
+                    (lateral < 0.72) & (z > -1.20) & (z < 0.55)
+                    & (anterior > -0.32) & (anterior < lip_depth - 0.02) & (areas > 0.0)
+                )
+                if len(oval_idx):
+                    bary_c = np.full((len(oval_idx), 3), 1.0 / 3.0, dtype=np.float64)
+                    rgb_c = sample_point_basecolor(
+                        basecolor, uv_faces, oval_idx, bary_c, origin=image_origin, wrap=uv_wrap
+                    )[:, :3]
+                    luma_c = 0.2126 * rgb_c[:, 0] + 0.7152 * rgb_c[:, 1] + 0.0722 * rgb_c[:, 2]
+                    sat_c = rgb_c.max(axis=1) - rgb_c.min(axis=1)
+                    plug[oval_idx[(luma_c < 0.075) & (sat_c < 0.060)]] = True
     active = (areas > 0.0) & ~(cavity | plug | excluded)
     return active, centers, normals, areas, {"cavity_faces": int(cavity.sum()), "face_plug_faces": int(plug.sum()),
                                              "front_lip_depth_skull_radii": lip_depth}
@@ -527,6 +551,14 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
         raise ValueError("Supply BaseColor with one (3,2) UV array per triangle")
     lo, hi = vertices.min(axis=0), vertices.max(axis=0)
     extent = hi - lo
+    # Weld spatially coincident UV-seam vertices so geodesic & surface tracing flow
+    # seamlessly across glTF/Smart-UV seams (uv_faces stays per-triangle, untouched!).
+    weld_eps = max(float(np.max(extent)) * 1e-5, 1e-6)
+    q_verts = np.round(vertices / weld_eps).astype(np.int64)
+    _, first_v, inv_v = np.unique(q_verts, axis=0, return_index=True, return_inverse=True)
+    if len(first_v) < len(vertices):
+        vertices = vertices[first_v]
+        triangles = inv_v[triangles].astype(np.int32)
     estimate = min(0.55 * min(extent[:2]), 0.45 * extent[2])
     if estimate <= 1e-8:
         estimate = 0.25 * float(np.max(extent))
@@ -537,7 +569,10 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
     if not np.isfinite(radius) or radius <= 1e-8 or center.shape != (3,) or not np.isfinite(center).all():
         raise ValueError("Expected a real skull radius and center")
     front, scores, margin, confident = _front(vertices, triangles, center, radius, front_axis)
-    active, centers, normals, areas, masks = _exterior(vertices, triangles, center, radius, front, confident, excluded)
+    active, centers, normals, areas, masks = _exterior(
+        vertices, triangles, center, radius, front, confident, excluded,
+        uv_faces=uv_faces, basecolor=basecolor, image_origin=image_origin, uv_wrap=uv_wrap,
+    )
     if not active.any():
         raise ValueError("No exterior triangle survived H35 carrier classification")
     twins, keys = _triangle_twins(triangles, active=active)
@@ -552,23 +587,70 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
     del keys, a, b, offsets, targets, lengths
     valid = active & np.all(np.isfinite(geo)[triangles], axis=1)
     eligible = np.flatnonzero(valid)
-    vertex_normals = None
-    if directions is None:
-        vertex_normals = np.zeros_like(vertices)
-        for i in range(0, len(eligible), _TILE):
-            tile = eligible[i:i + _TILE]
-            weighted = normals[tile] * areas[tile, None]
-            for k in range(3):
-                np.add.at(vertex_normals, triangles[tile, k], weighted)
-        lengths = np.linalg.norm(vertex_normals, axis=1)
-        vertex_normals /= np.where(lengths > 0.0, lengths, 1.0)[:, None]
+    vertex_normals = np.zeros_like(vertices)
+    for i in range(0, len(eligible), _TILE):
+        tile = eligible[i:i + _TILE]
+        weighted = normals[tile] * areas[tile, None]
+        for k in range(3):
+            np.add.at(vertex_normals, triangles[tile, k], weighted)
+    vlen = np.linalg.norm(vertex_normals, axis=1)
+    vertex_normals /= np.where(vlen > 0.0, vlen, 1.0)[:, None]
     del normals
     flow = _SurfaceFlow(vertices, triangles, twins, valid, geo, vertex_normals, directions)
     cone = float(np.cos(np.deg2rad(forward_cone_deg)))
     families, rejected, attempts, fairing = Counter(), Counter(), set(), Counter()
-    guides, colors, drifts, root_gaps = [], [], [], []
+    guides, guide_normals, colors, drifts, root_gaps = [], [], [], [], []
+    min_arc_len = max(5.0 * step_size, 0.22 * radius)
+    lip_depth = masks.get("front_lip_depth_skull_radii")
+    side_axis = np.array((-front[1], front[0], 0.0), dtype=np.float64)
 
-    def add(face, family):
+    def _in_face_void(pts: np.ndarray) -> bool:
+        if not confident or lip_depth is None:
+            return False
+        off = (pts - center) / radius
+        ant = off @ front
+        lat = np.abs(off @ side_axis)
+        rad = np.linalg.norm(off[:, :2], axis=1)
+        void = (
+            (ant > -0.10) & (ant < lip_depth - 0.12)
+            & (lat < 0.62) & (rad < 0.84)
+            & (off[:, 2] > -1.12) & (off[:, 2] < 0.32)
+        )
+        if int(void.sum()) >= 2:
+            return True
+        # Reject horizontal chin-cradle / face-arch bridge guides inside the anterior face window
+        if len(pts) >= 4:
+            seg = np.diff(pts, axis=0)
+            seg_u = seg / np.maximum(np.linalg.norm(seg, axis=1, keepdims=True), 1e-12)
+            mid_off = 0.5 * (off[:-1] + off[1:])
+            mid_ant = mid_off @ front
+            mid_lat = np.abs(mid_off @ side_axis)
+            in_face = (
+                (mid_ant > -0.18) & (mid_ant < lip_depth + 0.05)
+                & (mid_lat < 0.66)
+                & (mid_off[:, 2] > -1.15) & (mid_off[:, 2] < 0.24)
+            )
+            if int(in_face.sum()) >= 2:
+                horiz = np.abs(seg_u[in_face] @ side_axis) > 0.62
+                if int(horiz.sum()) >= 2:
+                    return True
+        return False
+
+    def _sample_guide_normals(states_seq) -> np.ndarray:
+        f_ids = np.array([s.face for s in states_seq], dtype=np.int32)
+        w_b = np.stack([s.weights for s in states_seq], axis=0)
+        tri_vn = vertex_normals[triangles[f_ids]]
+        n_g = np.einsum("ij,ijk->ik", w_b, tri_vn)
+        n_norm = np.linalg.norm(n_g, axis=1, keepdims=True)
+        n_g = n_g / np.where(n_norm > 1e-12, n_norm, 1.0)
+        for _ in range(4):
+            if len(n_g) >= 3:
+                n_g[1:-1] = 0.5 * n_g[1:-1] + 0.25 * (n_g[:-2] + n_g[2:])
+                n_norm = np.linalg.norm(n_g, axis=1, keepdims=True)
+                n_g = n_g / np.where(n_norm > 1e-12, n_norm, 1.0)
+        return n_g
+
+    def add(face, family, *, strict_len: bool = True):
         face = int(face)
         attempts.add(face)
         if not valid[face]:
@@ -584,10 +666,20 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
         forward, front_links = flow.trace(start, 1.0, step_size, max_steps, cone, kappa_max, history)
         states = backward[::-1] + forward[1:]
         links = [(b1, last, first, a1) for a1, first, last, b1 in back_links[::-1]] + front_links
-        if len(states) < 3 or len(backward) < 2:
+        min_pts = 6 if strict_len else 3
+        if len(states) < min_pts or len(backward) < 2:
             rejected["short_or_blocked_seeds"] += 1
             return
         points = np.stack([state.point for state in states])
+        if strict_len and _arc_length(points) < min_arc_len:
+            rejected["short_stub_guides"] += 1
+            return
+        if strict_len and (points[:, 2].max() < hi[2] - 0.08 * radius) and (points[-1, 2] > points[0, 2] + 0.08 * radius):
+            rejected["upward_inverted_guides"] += 1
+            return
+        if strict_len and _in_face_void(points):
+            rejected["face_void_guides"] += 1
+            return
         k, dot = _curve_metrics(points)
         if k > kappa_max or dot < cone or any(b0.scalar <= a0.scalar for a0, b0 in zip(states, states[1:])):
             rejected["uncertified_joins"] += 1
@@ -597,6 +689,7 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
         drifts.append(drift)
         root_gaps.append(states[0].scalar)
         guides.append(np.stack([state.point for state in states]))
+        guide_normals.append(_sample_guide_normals(states))
         if basecolor is not None:
             colors.append(sample_point_basecolor(basecolor, uv_faces, np.array([s.face for s in states]),
                                                  np.stack([s.weights for s in states]), origin=image_origin, wrap=uv_wrap))
@@ -605,21 +698,29 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
     # Draw by area, then favor distal starts within the draw.
     if len(eligible):
         rng = np.random.default_rng(seed)
-        draws = rng.choice(eligible, min(len(eligible), 4 * max_guides), replace=False,
+        draws = rng.choice(eligible, min(len(eligible), 5 * max_guides), replace=False,
                            p=areas[eligible] / areas[eligible].sum())
         rank = geo[triangles[draws]].mean(axis=1)
-        base_budget = max(1, max_guides // 2)
+        base_budget = max(1, int(0.82 * max_guides))
         for f in draws[np.argsort(-rank, kind="stable")]:
-            add(f, "primary_guides")
+            add(f, "primary_guides", strict_len=True)
             if len(guides) >= base_budget:
                 break
+        if not guides:
+            for f in draws[np.argsort(-rank, kind="stable")]:
+                add(f, "primary_guides", strict_len=False)
+                if len(guides) >= base_budget:
+                    break
 
     reps, ball = _canopy_witnesses(vertices, triangles, centers, active & canopy, coverage_radius)
     witness_points = centers[reps]
     samples = np.concatenate(guides) if guides else np.empty((0, 3))
     distances = _nearest_sample_distances(witness_points, samples)
     considered = np.zeros(len(reps), dtype=bool)
-    while len(guides) < max_guides and len(reps):
+    # Cap gap-fill attempts to keep runtime crisp even on dense meshes
+    gap_tries = 0
+    max_gap_tries = max(256, 3 * max_guides)
+    while len(guides) < max_guides and len(reps) and gap_tries < max_gap_tries:
         starts = np.concatenate([g[:-1] for g in guides]) if guides else samples
         deltas = np.concatenate([np.diff(g, axis=0) for g in guides]) if guides else samples
         norm2 = np.einsum("ij,ij->i", deltas, deltas)
@@ -627,10 +728,13 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
         candidates = np.flatnonzero(~considered & (distances > coverage_radius))
         for i in candidates[np.argsort(-distances[candidates], kind="stable")]:
             considered[i] = True
+            gap_tries += 1
+            if gap_tries > max_gap_tries:
+                break
             f = int(reps[i])
             if f in attempts or not _gap_is_uncovered(witness_points[i], starts, deltas, norm2, coverage_radius):
                 continue
-            add(f, "gap_fill_guides")
+            add(f, "gap_fill_guides", strict_len=True)
             if len(guides) > starting_count:
                 distances = np.minimum(distances, _nearest_sample_distances(witness_points, guides[-1]))
                 break
@@ -651,7 +755,14 @@ def solve_highpoly_h35_groom(vertices, triangles, *, head_center=None, skull_rad
                    "uncertified_canopy_witnesses": int(np.count_nonzero(upper > coverage_radius)),
                    "canopy_coverage_certified": bool(radius_bound <= coverage_radius),
                    "max_uncovered_radius_mm": 1000.0 * radius_bound if np.isfinite(radius_bound) else None}
-    return HighpolyH35Result(tuple(guides), None if basecolor is None else tuple(colors), active, front, diagnostics)
+    return HighpolyH35Result(
+        tuple(guides),
+        None if basecolor is None else tuple(colors),
+        active,
+        front,
+        diagnostics,
+        guide_normals=tuple(guide_normals),
+    )
 
 
 __all__ = ["HighpolyH35Result", "sample_point_basecolor", "solve_highpoly_h35_groom", "taubin_fair_curve"]

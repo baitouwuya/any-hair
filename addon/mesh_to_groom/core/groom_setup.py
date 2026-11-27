@@ -450,11 +450,24 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         # Modulate absorption without replacing the measured RGB or its gradients.
         is_h35 = groom_obj.get("solver_profile") == "TRIPO_H35_HIGHPOLY"
         if is_h35:
-            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .26, .66)
+            bsdf.inputs["Roughness"].default_value = 0.24
+            bsdf.inputs["Radial Roughness"].default_value = 0.34
+            bsdf.inputs["Coat"].default_value = 0.02
+            bsdf.inputs["IOR"].default_value = 1.55
+            # Compensate Chiang multiple-scattering highlight desaturation under 4-light studio
+            # while preserving bright pearl-white roots and vivid ombre mid/tips.
+            hsv = g.node("ShaderNodeHueSaturation", -440, 380, "H35 Hue-Preserving Saturation")
+            hsv.inputs["Hue"].default_value = 0.5
+            hsv.inputs["Saturation"].default_value = 1.48
+            hsv.inputs["Value"].default_value = 1.04
+            g.set(hsv.inputs["Color"], shade)
+            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .40, .50)
+            tint = g.vector("SCALE", 160, 225, hsv.outputs["Color"], g.math("MULTIPLY", -100, 25, brightness, absorption))
+            g.set(bsdf.inputs["Color"], _cavity_shadow(g, tint, _srgb("060406"), scale))
         else:
             absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .109, .098)
-        tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness, absorption))
-        g.set(bsdf.inputs["Color"], tint)
+            tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness, absorption))
+            g.set(bsdf.inputs["Color"], tint)
         material.diffuse_color = (*reference, 1.)
     elif mode == "OMBRE":
         def _ramp(stops, fac, x, y, label):
@@ -870,10 +883,10 @@ def _run_highpoly_h35_pipeline(
     center[2] = hi[2] - min(0.28 * float(extent[2]), 0.45 * scale)
 
     front_arg = _H35_FRONT_MAP.get(config.front_axis)
-    guide_budget_map = {"COARSE": 220, "STANDARD": 720, "ULTRA_FINE": 1400}
-    max_guides = guide_budget_map.get(config.flow_precision, 720)
+    guide_budget_map = {"COARSE": 360, "STANDARD": 1150, "ULTRA_FINE": 2000}
+    max_guides = guide_budget_map.get(config.flow_precision, 1150)
     step_m = max(0.003 * (scale / 0.25), 1e-4)
-    cov_m = max(0.011 * (scale / 0.25), 3.0 * step_m)
+    cov_m = max(0.008 * (scale / 0.25), 2.5 * step_m)
 
     if progress_cb is not None:
         progress_cb(25.0)
@@ -894,6 +907,10 @@ def _run_highpoly_h35_pipeline(
 
     if progress_cb is not None:
         progress_cb(60.0)
+    from mathutils.kdtree import KDTree as _KDTree
+    from .flow_atlas import transport as _transport
+    from .highpoly_h35_solver import sample_point_basecolor as _sample_bc
+
     front_name = _front_vector_to_axis_name(res.front_axis)
     angle = _H35_AXIS_ANGLE[front_name]
     c_ang, s_ang = np.cos(angle), np.sin(angle)
@@ -902,50 +919,189 @@ def _run_highpoly_h35_pipeline(
     n_pts = int(config.points_per_strand)
     n_guides = len(res.guides)
     g_pts = np.empty((n_guides, n_pts, 3), dtype=np.float64)
+    g_nrm = np.empty((n_guides, n_pts, 3), dtype=np.float64)
     g_cols = np.ones((n_guides, n_pts, 4), dtype=np.float32)
     fallback_rgb = np.asarray(config.mid_color, dtype=np.float32)
+    has_gnrm = res.guide_normals is not None and len(res.guide_normals) == n_guides
     for gi, poly in enumerate(res.guides):
         src_col = None if res.source_color is None else res.source_color[gi]
         rp, rc = _resample_polyline(poly, n_pts, src_col)
-        g_pts[gi] = (rp - center) @ axes  # local coordinates in scalp frame
+        loc_p = (rp - center) @ axes
+        g_pts[gi] = loc_p
+        if has_gnrm:
+            rn, _ = _resample_polyline(res.guide_normals[gi], n_pts)
+            rn = rn @ axes
+            rn /= np.maximum(np.linalg.norm(rn, axis=-1, keepdims=True), 1e-12)
+            for _ in range(4):
+                rn[1:-1] = 0.5 * rn[1:-1] + 0.25 * (rn[:-2] + rn[2:])
+                rn /= np.maximum(np.linalg.norm(rn, axis=-1, keepdims=True), 1e-12)
+            g_nrm[gi] = rn
+        else:
+            tn, _ = _transport(loc_p)
+            g_nrm[gi] = tn
         if rc is not None:
             g_cols[gi, :, :rc.shape[1]] = np.clip(rc, 0.0, 1.0)
         else:
             g_cols[gi, :, :3] = fallback_rgb
 
-    # Pack volumetric parent curves cleanly around each high-poly guide
+    # Build smooth surface-tangent orthonormal frames (Tang, Binorm, Normal) with ZERO axis-flip kinks
+    g_tang = np.gradient(g_pts, axis=1)
+    g_tang /= np.maximum(np.linalg.norm(g_tang, axis=-1, keepdims=True), 1e-12)
+    g_binorm = np.cross(g_tang, g_nrm)
+    bn_len = np.linalg.norm(g_binorm, axis=-1, keepdims=True)
+    # Fallback via parallel transport if a normal is nearly collinear with tangent
+    bad_bn = bn_len[..., 0] < 1e-4
+    if np.any(bad_bn):
+        for gi in np.flatnonzero(bad_bn.any(axis=1)):
+            tn, tb = _transport(g_pts[gi])
+            g_nrm[gi] = tn
+            g_binorm[gi] = tb
+        bn_len = np.linalg.norm(g_binorm, axis=-1, keepdims=True)
+    g_binorm /= np.maximum(bn_len, 1e-12)
+    g_nrm = np.cross(g_binorm, g_tang)
+    g_nrm /= np.maximum(np.linalg.norm(g_nrm, axis=-1, keepdims=True), 1e-12)
+
+    # Precompute co-directional neighbor guide table for continuous inter-guide interpolation (zero bald gaps!)
+    g_lens = np.sum(np.linalg.norm(np.diff(g_pts, axis=1), axis=2), axis=1)
+    g_mids = g_pts[:, n_pts // 2, :]
+    g_mid_t = g_tang[:, n_pts // 2, :]
+    g_tree = _KDTree(n_guides)
+    for gi in range(n_guides):
+        g_tree.insert(g_mids[gi], gi)
+    g_tree.balance()
+    max_nb_dist = 0.26 * scale
+    nb_idx = np.arange(n_guides, dtype=np.int32)
+    nb_ok = np.zeros(n_guides, dtype=bool)
+    for gi in range(n_guides):
+        t0 = g_mid_t[gi]
+        l0 = max(float(g_lens[gi]), 1e-6)
+        for _, cand_i, dist in g_tree.find_n(g_mids[gi], 10):
+            if cand_i == gi or dist > max_nb_dist:
+                continue
+            if float(np.dot(t0, g_mid_t[cand_i])) < 0.45:
+                continue
+            lr = float(g_lens[cand_i]) / l0
+            if 0.55 <= lr <= 1.80:
+                nb_idx[gi] = int(cand_i)
+                nb_ok[gi] = True
+                break
+
+    # Allocate parent curves proportional to sqrt(guide_length) for uniform, gap-free silky sheets
     n_strands = int(config.strand_count)
     rng = np.random.default_rng(int(config.seed))
-    parents = rng.integers(0, n_guides, size=n_strands, dtype=np.int32)
-    base_p = g_pts[parents]
-    tang = np.gradient(base_p, axis=1)
-    tang /= np.maximum(np.linalg.norm(tang, axis=-1, keepdims=True), 1e-12)
-    ref = np.where(np.abs(tang[..., 2:3]) < 0.85, np.array((0.0, 0.0, 1.0)), np.array((1.0, 0.0, 0.0)))
-    side_u = np.cross(tang, ref)
-    side_u /= np.maximum(np.linalg.norm(side_u, axis=-1, keepdims=True), 1e-12)
-    side_v = np.cross(tang, side_u)
+    g_weights = np.sqrt(np.maximum(g_lens, 0.02 * scale))
+    g_weights /= max(float(g_weights.sum()), 1e-12)
+    parents = rng.choice(n_guides, size=n_strands, replace=True, p=g_weights).astype(np.int32)
+    partners = nb_idx[parents]
+    has_partner = nb_ok[parents]
+    blend_alpha = np.where(has_partner, rng.uniform(0.0, 0.72, size=n_strands), 0.0).astype(np.float64)
 
-    theta_off = rng.uniform(0.0, 2.0 * np.pi, size=(n_strands, 1))
-    rad_off = np.sqrt(rng.uniform(0.0, 1.0, size=(n_strands, 1))) * (0.020 * scale * float(config.volume_loft))
-    s_t = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)[None, :]
-    taper_env = np.sin(np.pi * np.clip(s_t, 0.0, 1.0)) ** 0.50 * (1.0 - 0.50 * s_t)
-    offset_3d = (rad_off * taper_env)[..., None] * (
-        np.cos(theta_off)[..., None] * side_u + np.sin(theta_off)[..., None] * side_v
-    )
-    positions = (base_p + offset_3d).astype(np.float32)
-    source_colors = g_cols[parents].astype(np.float32)
+    s_t = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
+    # Continuous ribbon envelope: full width at root & mid-shaft (overlapping neighboring guides -> 0 bald gaps),
+    # tapering cleanly to wispy points at distal tips (NEVER sin(pi*s)^0.5 which inflated stubs into floating beads!)
+    root_env = np.clip(1.36 - 0.36 * (s_t / 0.16), 1.0, 1.36)
+    distal_env = np.clip(1.0 - np.power(s_t, 2.8), 0.0, 1.0) ** 0.72
+    lat_env = (root_env * distal_env)[None, :]
+    dep_env = (1.0 - 0.65 * (s_t ** 2))[None, :]
 
+    u_lat = np.clip(rng.normal(0.0, 0.52, size=n_strands), -1.30, 1.30).astype(np.float64)
+    u_dep = (0.04 + 0.88 * rng.random(n_strands)).astype(np.float64)
+    loft_s = float(config.volume_loft)
+    base_hw = 0.032 * scale * loft_s
+    skin_depth = 0.011 * scale * loft_s
+
+    g_phase = rng.uniform(0.0, 2.0 * np.pi, size=n_guides)
+    g_freq = rng.uniform(0.6, 1.1, size=n_guides)
+    phase = g_phase[parents] + rng.normal(0.0, 0.22, size=n_strands)
+    freq = g_freq[parents]
+    amp_lat = rng.uniform(0.0002, 0.0008, size=n_strands) * scale
+    amp_dep = rng.uniform(0.0001, 0.0005, size=n_strands) * scale
+    wave_env = np.sin(np.pi * s_t)[None, :]
+
+    positions = np.empty((n_strands, n_pts, 3), dtype=np.float32)
+    surface_positions_loc = np.empty((n_strands, n_pts, 3), dtype=np.float32)
+    clump_offset = np.empty((n_strands, n_pts, 3), dtype=np.float32)
+    chunk_sz = 8192
+    for st_i in range(0, n_strands, chunk_sz):
+        ed_i = min(st_i + chunk_sz, n_strands)
+        p0 = parents[st_i:ed_i]
+        p1 = partners[st_i:ed_i]
+        al = blend_alpha[st_i:ed_i, None, None]
+        gp = (1.0 - al) * g_pts[p0] + al * g_pts[p1]
+        gn = (1.0 - al) * g_nrm[p0] + al * g_nrm[p1]
+        gn /= np.maximum(np.linalg.norm(gn, axis=-1, keepdims=True), 1e-12)
+        gt = np.gradient(gp, axis=1)
+        gt /= np.maximum(np.linalg.norm(gt, axis=-1, keepdims=True), 1e-12)
+        gb = np.cross(gt, gn)
+        gb /= np.maximum(np.linalg.norm(gb, axis=-1, keepdims=True), 1e-12)
+        gn = np.cross(gb, gt)
+        gn /= np.maximum(np.linalg.norm(gn, axis=-1, keepdims=True), 1e-12)
+
+        w_arg = freq[st_i:ed_i, None] * np.pi * s_t[None, :] + phase[st_i:ed_i, None]
+        lat_off = (u_lat[st_i:ed_i, None] * base_hw) * lat_env + amp_lat[st_i:ed_i, None] * np.sin(w_arg) * wave_env
+        dep_off = np.clip(
+            (u_dep[st_i:ed_i, None] * skin_depth) * dep_env + amp_dep[st_i:ed_i, None] * np.cos(w_arg) * wave_env,
+            0.0002 * scale,
+            skin_depth,
+        )
+        surf_p = gp + lat_off[..., None] * gb
+        pos_c = surf_p - dep_off[..., None] * gn
+        surface_positions_loc[st_i:ed_i] = surf_p.astype(np.float32)
+        positions[st_i:ed_i] = pos_c.astype(np.float32)
+        clump_offset[st_i:ed_i] = (-(lat_off[..., None] * gb) * 0.35).astype(np.float32)
+
+    # Volume-preserving Taubin (lambda=+0.45, mu=-0.47) curve fairing for silky smooth strands
+    for _ in range(4):
+        positions[:, 1:-1] = positions[:, 1:-1] + 0.45 * (0.5 * (positions[:, :-2] + positions[:, 2:]) - positions[:, 1:-1])
+        positions[:, 1:-1] = positions[:, 1:-1] - 0.47 * (0.5 * (positions[:, :-2] + positions[:, 2:]) - positions[:, 1:-1])
+
+    # Sample true POINT-domain exterior BaseColor at EVERY strand's actual displaced exterior surface position
+    # (sample strided knots + linear interpolate to all n_pts for 2x faster high-poly solve!)
+    if basecolor is not None and uv_faces is not None and res.exterior_faces.any():
+        ext_f_ids = np.flatnonzero(res.exterior_faces)
+        ext_centers = verts_w[tris[ext_f_ids]].mean(axis=1)
+        f_tree = _KDTree(len(ext_f_ids))
+        for fi_local, fc in enumerate(ext_centers):
+            f_tree.insert(fc, fi_local)
+        f_tree.balance()
+        axes_t = axes.T
+        knot_idx = np.unique(np.r_[np.arange(0, n_pts, 2), n_pts - 1])
+        sub_surf_w = surface_positions_loc[:, knot_idx, :].reshape(-1, 3).astype(np.float64) @ axes_t + center
+        nearest_f = np.empty(len(sub_surf_w), dtype=np.int32)
+        for pi_idx, pt_w in enumerate(sub_surf_w):
+            _, fi_local, _ = f_tree.find(pt_w)
+            nearest_f[pi_idx] = ext_f_ids[fi_local]
+        bary_mid = np.full((len(sub_surf_w), 3), 1.0 / 3.0, dtype=np.float64)
+        sampled_sub = _sample_bc(basecolor, uv_faces, nearest_f, bary_mid, origin="BOTTOM_LEFT", wrap="REPEAT")
+        sampled_sub = np.clip(sampled_sub.reshape(n_strands, len(knot_idx), -1), 0.0, 1.0)
+        source_colors = np.ones((n_strands, n_pts, 4), dtype=np.float32)
+        ch = sampled_sub.shape[2]
+        if len(knot_idx) == n_pts:
+            source_colors[..., :ch] = sampled_sub
+        else:
+            all_k = np.arange(n_pts, dtype=np.float32)
+            right = np.clip(np.searchsorted(knot_idx, all_k), 1, len(knot_idx) - 1)
+            left = right - 1
+            t_k = (all_k - knot_idx[left]) / np.maximum(knot_idx[right] - knot_idx[left], 1.0)
+            source_colors[..., :ch] = (
+                (1.0 - t_k[None, :, None]) * sampled_sub[:, left, :] + t_k[None, :, None] * sampled_sub[:, right, :]
+            )
+        source_colors[:, 1:-1, :3] = (
+            0.70 * source_colors[:, 1:-1, :3] + 0.15 * (source_colors[:, :-2, :3] + source_colors[:, 2:, :3])
+        )
+    else:
+        source_colors = ((1.0 - blend_alpha[:, None, None]) * g_cols[parents] + blend_alpha[:, None, None] * g_cols[partners]).astype(np.float32)
+
+    # Calibrated silky fiber radii (matching verified H35 plushness; never chunky 3mm worms!)
     r_scale = (scale / 0.25) if config.auto_scale_radius else 1.0
-    r_root = max(float(config.root_radius_mm), 0.55) * 0.001 * r_scale
-    r_tip = max(float(config.tip_radius_mm), 0.08) * 0.001 * r_scale
-    radii = (r_root + (r_tip - r_root) * (s_t ** 1.35)).astype(np.float32)
-    radii = np.broadcast_to(radii, (n_strands, n_pts)).copy()
-    ombre = np.broadcast_to(s_t.astype(np.float32), (n_strands, n_pts)).copy()
-    depth = np.clip(1.0 - (rad_off[:, 0] / max(0.011 * scale * float(config.volume_loft), 1e-6)), 0.0, 1.0).astype(np.float32)
+    r_prof = np.interp(s_t, [0.0, 0.08, 0.72, 0.92, 1.0], [0.00056, 0.00060, 0.00048, 0.00024, 0.00009]) * r_scale
+    r_var = rng.uniform(0.85, 1.15, size=(n_strands, 1))
+    radii = (r_var * r_prof[None, :]).astype(np.float32)
+    ombre = np.broadcast_to(s_t[None, :].astype(np.float32), (n_strands, n_pts)).copy()
+    depth = np.clip(1.0 - u_dep, 0.0, 1.0).astype(np.float32)
     density_key = rng.random(n_strands).astype(np.float32)
     flyaway_key = rng.random(n_strands).astype(np.float32)
-    clump_offset = (-offset_3d * 0.45).astype(np.float32)
-    finish_allowance = np.full((n_strands, n_pts), 0.008 * scale, dtype=np.float32)
+    finish_allowance = np.full((n_strands, n_pts), 0.0032 * scale, dtype=np.float32)
     root_uv = np.full((n_strands, 2), 0.5, dtype=np.float32)
 
     if progress_cb is not None:
