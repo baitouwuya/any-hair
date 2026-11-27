@@ -33,8 +33,8 @@ def _enable_v380():
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "4.0.0", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (4, 0, 0), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "4.1.0", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (4, 1, 0), manifest
     s = bpy.context.scene.mesh_to_groom
     for prop in ("flow_precision", "braid_style_override", "source_profile"):
         assert hasattr(s, prop), f"Missing v3.8.0 property: {prop}"
@@ -222,6 +222,7 @@ def test_v400_bang_clump_solver_and_cavity_shader():
     strands = ss.synthesize_strands(an, cfg)
     assert strands.stats.get("bang_clump_strands", 0) >= 200, strands.stats
     assert strands.stats.get("bang_clump_count", 0) >= 2, strands.stats
+    assert strands.stats.get("lateral_fill_strands", 0) >= 150, strands.stats
     assert np.isfinite(strands.positions).all()
     # Verify Blender 5.3 ShaderNodeVectorTransform links use named "Vector" socket (not inputs[0] LightIndex!)
     from unittest.mock import patch

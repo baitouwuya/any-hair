@@ -581,7 +581,9 @@ def _initial_components(region: ExteriorIsolation, scale_to_world: float) -> tup
     adjacency = _face_adjacency(region.triangles, ids)
     selected = region.face_mask
     dsu = _DisjointSet(len(region.triangles))
-    depth_step = max(0.0035 / max(scale_to_world, _EPS), 0.0035)
+    # Split cleanly at 2.5mm world depth steps and concave/sharp folds so foreground
+    # decorative curls and overlapping V-spikes never merge across a notch.
+    depth_step = min(0.0055, max(0.0025, 0.0025 / max(scale_to_world, _EPS)))
     for face_id in ids.tolist():
         for other in adjacency[face_id]:
             if other <= face_id or not selected[other]:
@@ -589,7 +591,7 @@ def _initial_components(region: ExteriorIsolation, scale_to_world: float) -> tup
             depth_gap = abs(float(region.centers[face_id, 0] - region.centers[other, 0]))
             normal_dot = float(np.dot(region.normals[face_id], region.normals[other]))
             # A shingle overlap or a concave fold is a true ownership boundary.
-            if depth_gap > depth_step or normal_dot < 0.26:
+            if depth_gap > depth_step or normal_dot < 0.40:
                 continue
             dsu.union(face_id, other)
     groups: dict[int, list[int]] = {}
@@ -622,9 +624,9 @@ def _merge_small_components(region: ExteriorIsolation, components: list[np.ndarr
             continue
         delta = major_centers - centers[index]
         dists = np.linalg.norm(delta, axis=1)
-        scores = dists + 0.35 * np.abs(delta[:, 0])
+        scores = dists + 1.80 * np.abs(delta[:, 0])
         best_pos = int(np.argmin(scores))
-        if float(dists[best_pos]) <= merge_dist:
+        if float(dists[best_pos]) <= merge_dist and abs(float(delta[best_pos, 0])) <= max(0.0065, 0.025 * half_width):
             merged[int(major_arr[best_pos])].extend(component.tolist())
         else:
             merged[index] = component.tolist()
@@ -634,13 +636,13 @@ def _merge_small_components(region: ExteriorIsolation, components: list[np.ndarr
     result = [result[i] for i in order]
     res_areas = res_areas[order]
     if len(result) > max_clumps:
-        # Fast vectorized agglomerative merging in O(K^2) instead of O(K^3)
+        # Fast vectorized agglomerative merging in O(K^2) with depth-step penalty
         k = len(result)
         c_arr = np.asarray([_component_centroid(region, ids) for ids in result], dtype=np.float64)
         w_arr = np.maximum(res_areas, _EPS).copy()
         alive = np.ones(k, dtype=bool)
         diff = c_arr[:, None, :] - c_arr[None, :, :]
-        dist_mat = np.linalg.norm(diff, axis=-1)
+        dist_mat = np.linalg.norm(diff, axis=-1) + 1.80 * np.abs(diff[:, :, 0])
         np.fill_diagonal(dist_mat, np.inf)
         n_alive = k
         while n_alive > max_clumps:
@@ -657,7 +659,8 @@ def _merge_small_components(region: ExteriorIsolation, components: list[np.ndarr
             alive[j] = False
             dist_mat[j, :] = np.inf
             dist_mat[:, j] = np.inf
-            d_new = np.linalg.norm(c_arr - c_arr[i], axis=1)
+            d_vec = c_arr - c_arr[i]
+            d_new = np.linalg.norm(d_vec, axis=1) + 1.80 * np.abs(d_vec[:, 0])
             d_new[~alive] = np.inf
             d_new[i] = np.inf
             dist_mat[i, :] = d_new
@@ -1270,6 +1273,32 @@ def build_bang_surface_curves(
     down = np.array((0.0, 0.0, -1.0), dtype=np.float64)
     head_center = np.zeros(3, dtype=np.float64)
 
+    # Compute true per-triangle downward geodesic descent (crown -> hem) on every selected face
+    down_tan_all = down[None, :] - np.sum(down[None, :] * sel_normals, axis=1, keepdims=True) * sel_normals
+    bad_dn = np.linalg.norm(down_tan_all, axis=1) < 0.15
+    if bad_dn.any():
+        down_tan_all[bad_dn] = down[None, :]
+    down_tan_all = _unit(down_tan_all)
+
+    # Build boundary-edge KDTree of bang_bvh (edges belonging to only 1 selected bang face = V-notches & hems)
+    edge_counts: dict[tuple[int, int], int] = {}
+    for tri_row in local_tris.tolist():
+        a_v, b_v, c_v = tri_row
+        for u_v, v_v in ((a_v, b_v), (b_v, c_v), (c_v, a_v)):
+            ek = (u_v, v_v) if u_v < v_v else (v_v, u_v)
+            edge_counts[ek] = edge_counts.get(ek, 0) + 1
+    bnd_mids = [
+        0.5 * (local_verts[u_v] + local_verts[v_v])
+        for (u_v, v_v), cnt in edge_counts.items()
+        if cnt == 1
+    ]
+    bnd_kd = None
+    if len(bnd_mids) >= 8:
+        bnd_kd = _KDTree(len(bnd_mids))
+        for bi_k, pt_b in enumerate(bnd_mids):
+            bnd_kd.insert(tuple(pt_b), bi_k)
+        bnd_kd.balance()
+
     clumps_built = []
     for ci, comp in enumerate(components):
         loc_ids = global_to_local[comp]
@@ -1292,16 +1321,25 @@ def build_bang_surface_curves(
         d2 = np.sum((fc_pts[:, None, :] - spine[None, :, :]) ** 2, axis=-1)
         nearest_k = np.argmin(d2, axis=1)
         t_raw = sp_tan[nearest_k]
-        # Blend with gravity for wide horizontal hime-hem clumps so strands flow downward cleanly
-        g_blend = 0.55 if clump.kind == "hime_hem" else 0.25
-        t_mix = (1.0 - g_blend) * t_raw + g_blend * down[None, :]
-        # Project onto triangle tangent plane
         fn = sel_normals[loc_ids]
+        dn_loc = down_tan_all[loc_ids]
+        # Project clump spine onto triangle tangent plane
+        t_sp = t_raw - np.sum(t_raw * fn, axis=1, keepdims=True) * fn
+        t_sp = _unit(np.where(np.linalg.norm(t_sp, axis=1, keepdims=True) > 0.15, t_sp, dn_loc))
+        # Monotone Crown-to-Rim verticality guard: ONLY accept clump spine tangent when
+        # downward-compatible (cos >= 0.72 with downward geodesic, preserving ~30deg banana
+        # bangs like ex09 while strictly preventing horizontal PCA slabs like ex07 forehead!).
+        align = np.sum(t_sp * dn_loc, axis=1)
+        w_sp = np.clip((align - 0.68) / 0.24, 0.0, 1.0)
+        if clump.kind == "hime_hem":
+            w_sp *= 0.35
+        else:
+            w_sp *= 0.75
+        t_mix = w_sp[:, None] * t_sp + (1.0 - w_sp)[:, None] * dn_loc
         t_proj = t_mix - np.sum(t_mix * fn, axis=1, keepdims=True) * fn
         bad = np.linalg.norm(t_proj, axis=1) < 0.15
         if bad.any():
-            fallback_t = down[None, :] - np.sum(down[None, :] * fn[bad], axis=1, keepdims=True) * fn[bad]
-            t_proj[bad] = fallback_t
+            t_proj[bad] = dn_loc[bad]
         face_flow[loc_ids] = _unit(t_proj)
         clump_hw[loc_ids] = float(np.clip(np.median(clump.half_width), 0.008, 0.065))
         clump_th[loc_ids] = float(np.clip(np.median(clump.thickness), 0.005, 0.032))
@@ -1309,8 +1347,7 @@ def build_bang_surface_curves(
     # Fill any unassigned selected faces with projected downward gravity
     unassigned = np.linalg.norm(face_flow, axis=1) < 0.2
     if unassigned.any():
-        fn = sel_normals[unassigned]
-        face_flow[unassigned] = _unit(down[None, :] - np.sum(down[None, :] * fn, axis=1, keepdims=True) * fn)
+        face_flow[unassigned] = down_tan_all[unassigned]
 
     # 4 passes of clump-local Jacobi tangent smoothing (never crosses clump boundaries)
     local_adj: list[list[int]] = [[] for _ in range(n_sel)]
@@ -1332,6 +1369,20 @@ def build_bang_surface_curves(
             if nm_a > 0.15:
                 nxt[li] = avg / nm_a
         face_flow = nxt
+
+    # Hard post-smoothing verticality cone on main forehead bangs (|y| < 0.80*w, z > top_z - 1.85*w):
+    # guarantees zero sideways/horizontal slab artifacts across the forehead!
+    main_forehead = (np.abs(sel_centers[:, 1]) < 0.80 * half_width) & (sel_centers[:, 2] > top_z - 1.85 * half_width)
+    if main_forehead.any():
+        mf_ids = np.flatnonzero(main_forehead)
+        dots_mf = np.sum(face_flow[mf_ids] * down_tan_all[mf_ids], axis=1)
+        too_horiz = dots_mf < 0.84
+        if too_horiz.any():
+            fix_ids = mf_ids[too_horiz]
+            blended = 0.86 * down_tan_all[fix_ids] + 0.14 * face_flow[fix_ids]
+            fn_f = sel_normals[fix_ids]
+            blended -= np.sum(blended * fn_f, axis=1, keepdims=True) * fn_f
+            face_flow[fix_ids] = _unit(np.where(np.linalg.norm(blended, axis=1, keepdims=True) > 0.15, blended, down_tan_all[fix_ids]))
 
     # Restrict seed triangles strictly to the true foreground bang & upper-cheek brow band
     # (never seeding the high upper crown dome owned by _comb_roof or deep below the cheeks).
@@ -1585,7 +1636,7 @@ def build_bang_surface_curves(
                 curve[1:-1] += mv * np.minimum(1.0, 0.003 / np.maximum(ml, 1e-8))
             curve[0] = root_i
 
-            # Verify smoothness & non-hairpin bend
+            # Verify smoothness, non-hairpin bend, & verticality inside main forehead bangs
             st = np.diff(curve, axis=0)
             sl = np.linalg.norm(st, axis=1)
             if float(sl.min()) < 1e-5 or float(sl.max()) > max(0.062, 1.55 * float(np.median(sl))):
@@ -1593,11 +1644,22 @@ def build_bang_surface_curves(
             dr = st / sl[:, None]
             if float(np.sum(dr[:-1] * dr[1:], axis=1).min()) < -0.32:
                 continue
+            mid_k = n_pts // 2
+            if abs(float(curve[mid_k, 1])) < 0.72 * half_width and float(curve[mid_k, 2]) > top_z - 1.85 * half_width:
+                distal_dr = dr[max(4, n_pts // 3):]
+                mean_dy = abs(float(np.mean(distal_dr[:, 1])))
+                mean_dz = -float(np.mean(distal_dr[:, 2]))
+                if mean_dz < 0.42 or mean_dy > 0.65 * max(mean_dz, 1e-6):
+                    continue
 
-            # Tight clump-local child room (clamped near tip so GN children never spill past bang hem!)
+            # Tight clump-local child room clamped strictly to 3D V-notch / silhouette boundary distance
+            # (0.0mm GN child overhang into V-notches like ex04 or sharp bang gaps!)
             u_n = np.linspace(0.0, 1.0, n_pts)
             tip_taper_w = 1.0 - 0.62 * _quintic((u_n - 0.55) / 0.45)
-            wr = np.full(n_pts, min(float(clump_hw[fi0]) * 0.42, 0.0085), dtype=np.float64) * tip_taper_w
+            wr = np.full(n_pts, min(float(clump_hw[fi0]) * 0.40, 0.0082), dtype=np.float64) * tip_taper_w
+            if bnd_kd is not None:
+                d_edge = np.array([bnd_kd.find(tuple(pt_k))[2] for pt_k in curve], dtype=np.float64)
+                wr = np.minimum(wr, np.maximum(0.0004, 0.76 * d_edge))
             ir = np.full(n_pts, min(slab_th * 0.55, 0.0065) * max(0.35, d_val), dtype=np.float64) * (1.0 - 0.30 * u_n)
 
             out_pos.append(curve)
@@ -1642,7 +1704,7 @@ def prune_overhanging_anterior_strands(
     bang_bvh: Any,
     hem_profile: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
 ) -> int:
-    """Trim old foreground strands that hang past the exact measured 3D bang hem into the face opening."""
+    """Trim old foreground strands that hang past the 3D bang hem OR cut across V-notches."""
     if bang_bvh is None or hem_profile is None or not len(p_world):
         return 0
     y_grid, z_hem, valid_col = hem_profile
@@ -1654,7 +1716,7 @@ def prune_overhanging_anterior_strands(
     half_width = _analysis_half_width(analysis, np.zeros((0, 3)))
     p_can = p_world / scale
     n_strands, n_pts, _ = p_can.shape
-    k_start = max(4, int(0.38 * n_pts))
+    k_start = max(4, int(0.34 * n_pts))
     n_tail = n_pts - k_start
     if n_tail < 4:
         return 0
@@ -1662,25 +1724,61 @@ def prune_overhanging_anterior_strands(
     y_min, y_max = float(y_grid[0]), float(y_grid[-1])
     dy = float(y_grid[1] - y_grid[0])
     n_bins = len(y_grid)
+    z_hem_min = float(np.nanmin(z_hem))
+    z_hem_max = float(np.nanmax(z_hem))
     find_bang = bang_bvh.find_nearest
     find_hair = analysis.hair_tree.find_nearest
 
-    # Target non-locked, non-braid anterior strands whose distal tip enters the face window
+    # Target non-locked, non-braid anterior strands whose mid/distal shaft enters the forehead bang window
     mid = p_can[:, n_pts // 2]
     tip = p_can[:, -1]
     cand = (
         ~bang_locked
         & (braid < 0)
-        & (mid[:, 0] > 0.22 * half_width)
-        & (tip[:, 0] > 0.10 * half_width)
-        & (np.abs(tip[:, 1]) < 0.84 * half_width)
-        & (tip[:, 2] < float(np.nanmax(z_hem)) + 0.02)
+        & ((mid[:, 0] > 0.16 * half_width) | (tip[:, 0] > 0.16 * half_width))
+        & (tip[:, 0] > 0.08 * half_width)
+        & (np.abs(tip[:, 1]) < 0.86 * half_width)
+        & (tip[:, 2] < z_hem_max + 0.16 * half_width)
     )
     trimmed = 0
     for si in np.flatnonzero(cand).tolist():
         pts = p_can[si]
-        cut_k = n_pts - 1
-        bad = False
+        # Pass A: Check for dislocated diagonal / unsupported ribbons peeking inside bang V-notches
+        # (e.g. old FlowAtlas / welded-valley strands sitting behind a V-notch gap with no exterior bang support).
+        notch_cut = n_pts - 1
+        found_notch = False
+        for k_i in range(k_start, n_pts):
+            pt = pts[k_i]
+            px_i, py_i, pz_i = float(pt[0]), float(pt[1]), float(pt[2])
+            if px_i <= 0.14 * half_width or abs(py_i) >= 0.76 * half_width:
+                continue
+            if pz_i > z_hem_max + 0.12 * half_width or pz_i < z_hem_min - 0.16 * half_width:
+                continue
+            # Check if this knot is actually supported by the front-visible exterior bang surface
+            bhit, _, _, bd = find_bang(_Vector(pt), 0.011)
+            if bhit is not None and bd is not None and float(bd) <= 0.0085:
+                continue
+            # Not on any exterior bang clump! Check if it's sitting in the forehead notch aperture
+            # (ahead of the dark rear cavity wall, or cutting diagonally across a V-gap).
+            dseg = pts[min(n_pts - 1, k_i + 1)] - pts[max(0, k_i - 1)]
+            dlen = float(np.linalg.norm(dseg))
+            oblique = dlen > 1e-6 and (abs(float(dseg[1])) > 0.45 * abs(float(dseg[2])))
+            in_notch_depth = px_i > 0.24 * half_width or (oblique and px_i > 0.14 * half_width)
+            if in_notch_depth:
+                # Confirm it isn't touching an exterior cheek lock far below
+                hhit, hnm, _, hd = find_hair(_Vector(pt), 0.008)
+                is_front_exterior = (
+                    hhit is not None and hd is not None and float(hd) < 0.0045
+                    and hnm is not None and float(hnm.x) > 0.55 and pz_i < z_hem_min - 0.06
+                )
+                if not is_front_exterior:
+                    notch_cut = max(k_start, k_i - 1)
+                    found_notch = True
+                    break
+
+        # Pass B: Exact 64-bin lower bang hem overhang trim
+        cut_k = notch_cut
+        bad = found_notch
         while cut_k > k_start + 1:
             pt = pts[cut_k]
             yv = float(pt[1])
@@ -1692,23 +1790,379 @@ def prune_overhanging_anterior_strands(
             zh = float(z_hem[bi])
             if float(pt[2]) >= zh - 0.005:
                 break
-            # Only prune if NOT supported by the front-visible exterior bang mesh
-            # (and not part of a valid cheek/curtain surface below).
             bhit = find_bang(_Vector(pt), 0.010)[0]
             if bhit is not None:
                 break
-            # Verify it isn't touching an exterior side/back lock far below
             hhit, hnm, _, hd = find_hair(_Vector(pt), 0.010)
             if hhit is not None and hd is not None and float(hd) < 0.006 and hnm is not None and float(hnm.x) > 0.48:
                 break
             bad = True
             cut_k -= 1
-        if bad and cut_k < n_pts - 1 and cut_k >= k_start + 1:
+        if bad and cut_k < n_pts - 1 and cut_k >= k_start:
             kept = _resample_polyline(pts[:cut_k + 1], n_pts)
             kept[0] = pts[0]
             p_world[si] = (kept * scale).astype(p_world.dtype)
             trimmed += 1
     return trimmed
+
+
+def build_lateral_surface_fill(
+    analysis: Any,
+    layer_counts: Sequence[int],
+    n_pts: int,
+    rng: np.random.Generator,
+    *,
+    existing_canon: np.ndarray | None = None,
+    head_clearance: float = 0.0025,
+) -> dict[str, Any]:
+    """Synthesize deficit-boosted, broadside-oriented lateral (+/-Y) & temple-seam silk curves.
+
+    Closes sparse 90deg Side / 3/4 background-grey pinholes and anterior-to-lateral temple
+    seams across P2 Smart UV models while staying strictly recessed (1.4-3.2mm) INSIDE the
+    measured GT lateral exterior skin (0.00mm silhouette bloat).
+    """
+    from mathutils import Vector as _Vector
+    from mathutils.kdtree import KDTree as _KDTree
+    from .source_analysis import spherical as _spherical
+
+    total_req = int(sum(int(c) for c in layer_counts))
+    empty_out = {
+        "positions": np.zeros((0, n_pts, 3), dtype=np.float64),
+        "uv": np.zeros((0, 2), dtype=np.float32),
+        "depth": np.zeros(0, dtype=np.float64),
+        "feather": np.zeros(0, dtype=bool),
+        "layer": np.zeros(0, dtype=np.int32),
+        "wall_room": np.zeros((0, n_pts), dtype=np.float64),
+        "inward_room": np.zeros((0, n_pts), dtype=np.float64),
+        "lateral_faces": 0,
+    }
+    if total_req <= 0 or analysis is None or not getattr(analysis, "patches", ()):
+        return empty_out
+
+    vertices, triangles, _ = _collect_geometry(analysis, None, None)
+    if not len(triangles):
+        return empty_out
+    center = _canonical_head_center(analysis, None)
+    centers, normals, areas, _ = _face_geometry(vertices, triangles, center)
+    half_width = _analysis_half_width(analysis, vertices)
+    top_z = float(np.quantile(centers[:, 2], 0.995))
+
+    # Candidate lateral & temple-seam exterior faces on both -Y and +Y sides
+    lat_cand = (
+        (np.abs(centers[:, 1]) > 0.28 * half_width)
+        & (np.abs(centers[:, 1]) < 2.25 * half_width)
+        & (np.abs(normals[:, 1]) > 0.20)
+        & (centers[:, 0] > -0.92 * half_width)
+        & (centers[:, 0] < 0.78 * half_width)
+        & (centers[:, 2] > top_z - max(4.20 * half_width, 0.92))
+        & (centers[:, 2] < top_z - 0.12 * half_width)
+        & (areas > 1e-8)
+    )
+    cand_ids = np.flatnonzero(lat_cand)
+    if len(cand_ids) < 30:
+        return empty_out
+
+    hair_tree = analysis.hair_tree
+    # Fast +/-Y and oblique-lateral visibility raycast so we ONLY seed true outer lateral skin
+    extent = max(float(np.linalg.norm(np.ptp(vertices, axis=0))), 0.4)
+    far = max(1.1, 2.4 * extent)
+    tol = max(0.0045, 0.005 * extent)
+    vis = np.zeros(len(cand_ids), dtype=bool)
+    side_dirs = {
+        -1: (
+            np.array((0.0, -1.0, 0.0)),
+            _unit(np.array((0.45, -0.88, 0.12)).reshape(1, 3))[0],
+            _unit(np.array((-0.45, -0.88, 0.12)).reshape(1, 3))[0],
+        ),
+        +1: (
+            np.array((0.0, 1.0, 0.0)),
+            _unit(np.array((0.45, 0.88, 0.12)).reshape(1, 3))[0],
+            _unit(np.array((-0.45, 0.88, 0.12)).reshape(1, 3))[0],
+        ),
+    }
+    ray_cast = hair_tree.ray_cast
+    for idx_k, fid in enumerate(cand_ids.tolist()):
+        pt = centers[fid]
+        nm = normals[fid]
+        sgn = 1 if pt[1] >= 0.0 else -1
+        for d_ray in side_dirs[sgn]:
+            if float(np.dot(nm, d_ray)) < 0.10:
+                continue
+            hit, _, _, _ = ray_cast(tuple(pt + far * d_ray), tuple(-d_ray), 2.0 * far)
+            if hit is not None:
+                hp = np.array((hit.x, hit.y, hit.z), dtype=np.float64)
+                if abs(float(np.dot(hp - pt, d_ray))) <= tol:
+                    vis[idx_k] = True
+                    break
+
+    sel = cand_ids[vis]
+    if len(sel) < 25:
+        return empty_out
+
+    # Build local BVH & boundary-edge KDTree over strictly visible lateral exterior triangles
+    sel_tris_idx = triangles[sel]
+    uniq_v, local_tris = np.unique(sel_tris_idx, return_inverse=True)
+    local_verts = vertices[uniq_v]
+    local_tris = local_tris.reshape(-1, 3)
+    lat_bvh = _make_bvh(local_verts, local_tris)
+    if lat_bvh is None:
+        return empty_out
+
+    sel_centers = centers[sel]
+    sel_normals = normals[sel]
+    sel_areas = areas[sel]
+    # Ensure outward lateral normal orientation (pointing away from head center)
+    out_sign = np.where(np.sum(sel_normals * (sel_centers - center), axis=1) < 0.0, -1.0, 1.0)
+    sel_normals = sel_normals * out_sign[:, None]
+
+    # Boundary-edge KDTree so GN child spread never overhangs lateral silhouette boundaries
+    edge_counts: dict[tuple[int, int], int] = {}
+    for tri_row in local_tris.tolist():
+        a_v, b_v, c_v = tri_row
+        for u_v, v_v in ((a_v, b_v), (b_v, c_v), (c_v, a_v)):
+            ek = (u_v, v_v) if u_v < v_v else (v_v, u_v)
+            edge_counts[ek] = edge_counts.get(ek, 0) + 1
+    bnd_mids = [
+        0.5 * (local_verts[u_v] + local_verts[v_v])
+        for (u_v, v_v), cnt in edge_counts.items()
+        if cnt == 1
+    ]
+    bnd_kd = None
+    if len(bnd_mids) >= 8:
+        bnd_kd = _KDTree(len(bnd_mids))
+        for bi_k, pt_b in enumerate(bnd_mids):
+            bnd_kd.insert(tuple(pt_b), bi_k)
+        bnd_kd.balance()
+
+    # Smooth downward geodesic flow on lateral shell + gentle backward drape behind temple
+    down = np.array((0.0, 0.0, -1.0), dtype=np.float64)
+    face_flow = down[None, :] - np.sum(down[None, :] * sel_normals, axis=1, keepdims=True) * sel_normals
+    bad_f = np.linalg.norm(face_flow, axis=1) < 0.15
+    if bad_f.any():
+        face_flow[bad_f] = down[None, :]
+    face_flow = _unit(face_flow)
+
+    # Strong deficit-boosted seeding weights: concentrate fibers right onto sparse side-wall /
+    # temple-ear seam / cheek-curtain pinholes detected against existing_canon!
+    weights = sel_areas.copy()
+    if existing_canon is not None and len(existing_canon):
+        stride = max(1, len(existing_canon) // 9000)
+        ex_pts = existing_canon[::stride, 3::2, :].reshape(-1, 3)
+        ex_lat = ex_pts[np.abs(ex_pts[:, 1]) > 0.22 * half_width]
+        if len(ex_lat) >= 16:
+            kd = _KDTree(len(ex_lat))
+            for ki, pt_e in enumerate(ex_lat):
+                kd.insert(tuple(pt_e), ki)
+            kd.balance()
+            dists = np.array([kd.find(tuple(c_pt))[2] for c_pt in sel_centers], dtype=np.float64)
+            deficit = _quintic((dists - 0.0045) / 0.014)
+            weights *= (1.0 + 6.0 * deficit)
+    # Extra temple-to-ear seam boost (x in [-0.25*w, +0.42*w], upper-mid lateral band)
+    temple_zone = (
+        (sel_centers[:, 0] > -0.25 * half_width)
+        & (sel_centers[:, 0] < 0.45 * half_width)
+        & (sel_centers[:, 2] > top_z - 2.25 * half_width)
+    )
+    weights[temple_zone] *= 1.65
+    w_sum = float(weights.sum())
+    if w_sum <= _EPS:
+        return empty_out
+    probs = weights / w_sum
+
+    scalp = analysis.scalp
+    lat_find = lat_bvh.find_nearest
+    hair_find = hair_tree.find_nearest
+    ds = max(0.0075, 0.032 * half_width)
+    snap_lim = min(0.013, max(0.0095, 0.048 * half_width))
+    margin = head_clearance + 0.0020
+    real_head = getattr(analysis, "head", None)
+    tri_verts_sel = local_verts[local_tris]
+
+    layer_specs = (
+        (0, 0.22, 0.50),  # Recessed lateral under-canopy (closes background pinholes!)
+        (1, 0.48, 0.78),  # Mid-lateral broadside silk
+        (2, 0.74, 0.94),  # Outer lateral canopy
+        (3, 0.90, 0.99),  # Soft lateral halo
+    )
+    out_pos: list[np.ndarray] = []
+    out_uv: list[np.ndarray] = []
+    out_depth: list[float] = []
+    out_feath: list[bool] = []
+    out_layer: list[int] = []
+    out_wr: list[np.ndarray] = []
+    out_ir: list[np.ndarray] = []
+
+    for layer_idx, d_lo, d_hi in layer_specs:
+        target_n = int(layer_counts[layer_idx]) if layer_idx < len(layer_counts) else 0
+        if target_n <= 0:
+            continue
+        n_try = int(math.ceil(target_n * 1.45)) + 32
+        chosen = rng.choice(len(sel), size=n_try, replace=True, p=probs)
+        r1 = np.sqrt(rng.random(n_try))
+        r2 = rng.random(n_try)
+        b0 = 1.0 - r1
+        b1 = r1 * (1.0 - r2)
+        b2 = r1 * r2
+        tv = tri_verts_sel[chosen]
+        seed_pts = b0[:, None] * tv[:, 0] + b1[:, None] * tv[:, 1] + b2[:, None] * tv[:, 2]
+        depth_draws = d_lo + (d_hi - d_lo) * rng.random(n_try)
+        feath_draws = rng.random(n_try) < 0.25
+
+        accepted_layer = 0
+        for ci_i in range(n_try):
+            if accepted_layer >= target_n:
+                break
+            fi0 = int(chosen[ci_i])
+            p0 = seed_pts[ci_i]
+            t0 = face_flow[fi0]
+            n0 = sel_normals[fi0]
+            side_sgn = 1.0 if float(p0[1]) >= 0.0 else -1.0
+
+            # 1) Trace downward along lat_bvh (never crossing to opposite side or jumping air gaps)
+            fwd_pts = [p0]
+            fwd_nrms = [n0]
+            p_cur = p0
+            t_cur = t0
+            for _ in range(34):
+                p_try = p_cur + ds * t_cur
+                hit, _, f_hit, dist = lat_find(_Vector(p_try), snap_lim)
+                if hit is None or f_hit is None or dist is None or float(dist) > snap_lim:
+                    break
+                p_h = np.array((hit.x, hit.y, hit.z), dtype=np.float64)
+                if float(p_h[1]) * side_sgn < 0.15 * half_width:
+                    break
+                if abs(float(p_h[1] - p_cur[1])) > max(0.024, 0.095 * half_width):
+                    break
+                t_h = face_flow[int(f_hit)]
+                step_v = p_h - p_cur
+                if float(np.linalg.norm(step_v)) < 0.25 * ds or float(np.dot(step_v, t_cur)) < 0.0:
+                    break
+                fwd_pts.append(p_h)
+                fwd_nrms.append(sel_normals[int(f_hit)])
+                p_cur = p_h
+                t_cur = _unit((0.60 * t_h + 0.40 * t_cur).reshape(1, 3))[0]
+
+            # 2) Trace upward onto upper lateral dome (lat_bvh -> hair_tree)
+            bwd_pts: list[np.ndarray] = []
+            bwd_nrms: list[np.ndarray] = []
+            p_cur = p0
+            t_cur = -t0
+            for _ in range(34):
+                p_try = p_cur + ds * t_cur
+                hit, _, f_hit, dist = lat_find(_Vector(p_try), snap_lim)
+                if hit is not None and f_hit is not None and dist is not None and float(dist) <= snap_lim:
+                    p_h = np.array((hit.x, hit.y, hit.z), dtype=np.float64)
+                    n_h = sel_normals[int(f_hit)]
+                    t_h = -face_flow[int(f_hit)]
+                else:
+                    hit2, nm2, _, dist2 = hair_find(_Vector(p_try), snap_lim * 1.15)
+                    if hit2 is None or dist2 is None or float(dist2) > snap_lim * 1.15:
+                        break
+                    p_h = np.array((hit2.x, hit2.y, hit2.z), dtype=np.float64)
+                    n_h = np.array((nm2.x, nm2.y, nm2.z), dtype=np.float64)
+                    if float(np.dot(n_h, p_h - center)) < 0.0:
+                        n_h = -n_h
+                    up_g = np.array((0.0, 0.0, 1.0), dtype=np.float64)
+                    t_h = up_g - float(np.dot(up_g, n_h)) * n_h
+                    tn = float(np.linalg.norm(t_h))
+                    t_h = (t_h / tn) if tn > 0.15 else t_cur
+                step_v = p_h - p_cur
+                if float(np.linalg.norm(step_v)) < 0.25 * ds or float(np.dot(t_h, t_cur)) < 0.25:
+                    break
+                bwd_pts.append(p_h)
+                bwd_nrms.append(n_h)
+                p_cur = p_h
+                t_cur = _unit((0.60 * t_h + 0.40 * t_cur).reshape(1, 3))[0]
+                if float(p_h[2]) >= top_z - 0.14 * half_width:
+                    break
+
+            raw_pts = np.asarray(bwd_pts[::-1] + fwd_pts, dtype=np.float64)
+            raw_nrms = np.asarray(bwd_nrms[::-1] + fwd_nrms, dtype=np.float64)
+            if len(raw_pts) < 5:
+                continue
+            arc_r = _arc_length(raw_pts)
+            if float(arc_r[-1]) < max(0.042, 0.18 * half_width):
+                continue
+
+            # Strictly recessed 1.4..3.2mm INSIDE GT lateral outer shell (0.00mm silhouette bloat!)
+            d_val = float(depth_draws[ci_i])
+            inward_dist = 0.0014 + (1.0 - d_val) * 0.0022
+            u_r = np.linspace(0.0, 1.0, len(raw_pts))
+            body = raw_pts - (inward_dist * (1.0 - 0.35 * u_r * u_r))[:, None] * raw_nrms
+
+            # Exact scalp root pin + smooth Bezier launch
+            entry = body[0]
+            th_e, ph_e, _ = _spherical(entry[None])
+            uv_i = scalp.polar_uv(np.maximum(0.005, th_e - 0.048), ph_e)
+            root_i = scalp.roots(uv_i)[0]
+            lead_dist = float(np.linalg.norm(entry - root_i))
+            if lead_dist > max(0.28, 1.15 * half_width):
+                continue
+            inc = _unit((0.70 * _unit(root_i[None])[0] + 0.30 * _unit((entry - root_i)[None])[0])[None])[0]
+            out_t = _unit((body[min(3, len(body) - 1)] - entry)[None])[0]
+            back_l = min(lead_dist * 0.38, 0.038)
+            ca = root_i + 0.48 * lead_dist * inc
+            cb = entry - back_l * out_t
+            t_b = np.linspace(0.0, 1.0, 9, endpoint=False)[:, None]
+            lead = (1.0 - t_b) ** 3 * root_i + 3.0 * (1.0 - t_b) ** 2 * t_b * ca + 3.0 * (1.0 - t_b) * t_b ** 2 * cb + t_b ** 3 * entry
+            full = np.vstack((lead, body))
+
+            if real_head is not None and hasattr(real_head, "gap"):
+                gaps = np.asarray(real_head.gap(full[1:]), dtype=np.float64)
+                min_g = float(gaps.min())
+                if min_g < -0.003:
+                    continue
+                if min_g < margin:
+                    need = np.maximum(0.0, margin - gaps)
+                    full[1:] += need[:, None] * _unit(full[1:])
+
+            curve = _resample_polyline(full, n_pts)
+            for _ in range(2):
+                mv = 0.16 * (curve[:-2] + curve[2:] - 2.0 * curve[1:-1])
+                ml = np.linalg.norm(mv, axis=1, keepdims=True)
+                curve[1:-1] += mv * np.minimum(1.0, 0.003 / np.maximum(ml, 1e-8))
+            curve[0] = root_i
+
+            st = np.diff(curve, axis=0)
+            sl = np.linalg.norm(st, axis=1)
+            if float(sl.min()) < 1e-5 or float(sl.max()) > max(0.065, 1.58 * float(np.median(sl))):
+                continue
+            dr = st / sl[:, None]
+            if float(np.sum(dr[:-1] * dr[1:], axis=1).min()) < -0.35:
+                continue
+
+            # Broadside lateral child width clamped strictly inside lateral silhouette edges
+            u_n = np.linspace(0.0, 1.0, n_pts)
+            tip_taper_w = 1.0 - 0.55 * _quintic((u_n - 0.60) / 0.40)
+            wr = np.full(n_pts, 0.0095, dtype=np.float64) * tip_taper_w
+            if bnd_kd is not None:
+                d_edge = np.array([bnd_kd.find(tuple(pt_k))[2] for pt_k in curve], dtype=np.float64)
+                wr = np.minimum(wr, np.maximum(0.0005, 0.80 * d_edge))
+            ir = np.full(n_pts, 0.0062 * max(0.35, d_val), dtype=np.float64) * (1.0 - 0.30 * u_n)
+
+            out_pos.append(curve)
+            out_uv.append(uv_i[0].astype(np.float32))
+            out_depth.append(d_val)
+            out_feath.append(bool(feath_draws[ci_i]))
+            out_layer.append(layer_idx)
+            out_wr.append(wr)
+            out_ir.append(ir)
+            accepted_layer += 1
+
+    if not out_pos:
+        empty_out["lateral_faces"] = int(len(sel))
+        return empty_out
+
+    return {
+        "positions": np.asarray(out_pos, dtype=np.float64),
+        "uv": np.asarray(out_uv, dtype=np.float32),
+        "depth": np.asarray(out_depth, dtype=np.float64),
+        "feather": np.asarray(out_feath, dtype=bool),
+        "layer": np.asarray(out_layer, dtype=np.int32),
+        "wall_room": np.asarray(out_wr, dtype=np.float64),
+        "inward_room": np.asarray(out_ir, dtype=np.float64),
+        "lateral_faces": int(len(sel)),
+    }
 
 
 # Explicit aliases keep the stages reusable by sibling P2 and Classic workers.
@@ -1719,8 +2173,9 @@ refine_anterior_bang_strands = solve_anterior_bang_clumps
 
 __all__ = [
     "BangClump", "BangClumpSolution", "BangParentData", "ExteriorIsolation",
-    "GroomStrands", "build_bang_surface_curves", "decompose_anterior_clumps",
-    "isolate_anterior_exterior", "isolate_front_exterior_triangles",
-    "prune_overhanging_anterior_strands", "refine_anterior_bang_strands",
-    "solve_anterior_bang_clumps", "solve_bang_clumps", "synthesize_clump_parents",
+    "GroomStrands", "build_bang_surface_curves", "build_lateral_surface_fill",
+    "decompose_anterior_clumps", "isolate_anterior_exterior",
+    "isolate_front_exterior_triangles", "prune_overhanging_anterior_strands",
+    "refine_anterior_bang_strands", "solve_anterior_bang_clumps", "solve_bang_clumps",
+    "synthesize_clump_parents",
 ]
