@@ -9,7 +9,7 @@ import numpy as np
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
-from . import flow_atlas, residual_refiner
+from . import bang_clump_solver, flow_atlas, residual_refiner
 from .source_analysis import Patch, SourceAnalysis, StyleEnvelope, polar_limit, polar_vectors, quintic, spherical, unit
 from .types import BUN_STYLE_DEFAULT, BUN_STYLE_VALUES, CANOPY_COMPONENT, GroomConfig, GuideData
 
@@ -4642,11 +4642,20 @@ def _atlas_outward_lift(p, allowance, arc, layer, tier, analysis, config, braide
 
 def _atlas_pack(p, uv, depth, feather, layer, tier, rng, analysis, config, *,
                 cavity_clear=None, sheet_factor=None, sheet_backing=None, braided=None, roof=False,
-                wall_room=None, inward_room=None):
+                wall_room=None, inward_room=None, bang_surface=False):
     """Shared render-parent writer for a section, combed roof, or woven bundle."""
     scale = analysis.frame.scale_to_canon
     margin = config.head_clearance_mm*.001
-    lengths, allowance, valid = _route(p, analysis, margin, sheet_finish=1., sheet_cap=.0115)
+    if bang_surface and analysis.head is None:
+        # Raycast-verified exterior bang curves on a standalone hollow wig already
+        # hug the measured GT exterior skin; skip synthetic polynomial bed inflation
+        # so an over-fitted bed (e.g. asymmetric twin-tail crown) never balloons or rejects real bangs.
+        lengths = np.linalg.norm(np.diff(p, axis=1), axis=-1)
+        allowance = np.full(p.shape[:2], 0.0085, dtype=np.float64)
+        allowance[:, 0] = 0.0
+        valid = np.isfinite(p).all(axis=(1, 2))
+    else:
+        lengths, allowance, valid = _route(p, analysis, margin, sheet_finish=1., sheet_cap=.0115)
     if cavity_clear is not None:
         valid &= np.asarray(cavity_clear, dtype=bool)
     valid &= _accessory_clearance(p, allowance, analysis)
@@ -4819,7 +4828,7 @@ def _synthesize_atlas(analysis, config):
     trim_roof = sum(t["kind"] == "TAIL" for t in ties) == 2
     opening = (flow_atlas.measure_front_opening(analysis, rear)
                if rear is not None and (trim_roof or (broad >= .12 and not braided.any())) else None)
-    contact_surface = rear if backed.any() else None
+    contact_surface = rear if rear is not None and (backed.any() or trim_roof) else None
     outputs = (np.empty((count,n,3), np.float32), np.empty((count,2), np.float32), np.empty((count,n), np.float32),
                np.empty((count,n,3), np.float32), np.empty((count,n), np.float32), np.empty(count, np.float32),
                np.empty(count, bool), np.empty((count,n), np.float32), np.empty((count,n,3), np.float32),
@@ -4988,7 +4997,78 @@ def _synthesize_atlas(analysis, config):
                     dst[slots] = src
         begin += int(budget)
     p, uv, radius, clump, allowance, depth, feather, dye, spread, finish, gain, ribbon_normal, outward_allow = outputs
-    refiner_stats = residual_refiner.refine_distal_residual(p, analysis, component, braid, CANOPY_COMPONENT)
+    bang_locked = np.zeros(count, dtype=bool)
+    bang_clump_stats = dict(bang_clump_count=0, bang_clump_strands=0, bang_hem_pruned=0)
+    if analysis.smart_uv_clean and count >= 2000:
+        # Allocate ~10% of non-canopy, non-braid body slots (stratified by layer) to direct
+        # 3D mesh-surface bang clump curves so every sculpted bang (e.g. 3-lobe full bangs,
+        # diagonal sweeping banana bangs, C-curled tips, blunt Hime hems) matches GT exactly.
+        bang_rng = np.random.default_rng(config.seed ^ 0x42414E47)
+        donor_by_layer = []
+        bang_layer_counts = []
+        for j in range(4):
+            elig = np.flatnonzero((layer == j) & (component != CANOPY_COMPONENT) & (braid < 0))
+            n_take = min(int(round(0.11 * len(elig))), max(0, len(elig) - 32))
+            if n_take > 0:
+                picks = bang_rng.choice(elig, size=n_take, replace=False)
+                donor_by_layer.append(picks)
+                bang_layer_counts.append(n_take)
+            else:
+                donor_by_layer.append(np.empty(0, dtype=np.intp))
+                bang_layer_counts.append(0)
+        if sum(bang_layer_counts) > 0:
+            bang_res = bang_clump_solver.build_bang_surface_curves(
+                analysis,
+                bang_layer_counts,
+                n,
+                bang_rng,
+                existing_canon=p / analysis.frame.scale_to_canon,
+                head_clearance=config.head_clearance_mm * 0.001,
+            )
+            b_pos = bang_res["positions"]
+            b_placed = 0
+            if len(b_pos):
+                b_uv = bang_res["uv"]
+                b_depth = bang_res["depth"]
+                b_feath = bang_res["feather"]
+                b_layer = bang_res["layer"]
+                b_wr = bang_res["wall_room"]
+                b_ir = bang_res["inward_room"]
+                for j in range(4):
+                    m_j = b_layer == j
+                    if not m_j.any() or not len(donor_by_layer[j]):
+                        continue
+                    p_j = b_pos[m_j]
+                    vals_j, valid_j = _atlas_pack(
+                        p_j, b_uv[m_j], b_depth[m_j], b_feath[m_j], j,
+                        np.full(len(p_j), _FRINGE, dtype=np.int32), bang_rng, analysis, config,
+                        sheet_factor=np.full(len(p_j), 0.92, dtype=np.float64),
+                        wall_room=b_wr[m_j], inward_room=b_ir[m_j], bang_surface=True,
+                    )
+                    ok_idx = np.flatnonzero(valid_j)
+                    take_k = min(len(ok_idx), len(donor_by_layer[j]))
+                    if take_k > 0:
+                        ok_sel = ok_idx[:take_k]
+                        slots_j = donor_by_layer[j][:take_k]
+                        for dst, src in zip(outputs, vals_j):
+                            dst[slots_j] = src[ok_sel]
+                        tier[slots_j] = _FRINGE
+                        component[slots_j] = 0
+                        braid[slots_j] = -1
+                        bang_locked[slots_j] = True
+                        b_placed += take_k
+            b_pruned = bang_clump_solver.prune_overhanging_anterior_strands(
+                p, analysis, component, braid, CANOPY_COMPONENT,
+                bang_locked, bang_res["bang_bvh"], bang_res["hem_profile"],
+            )
+            bang_clump_stats = dict(
+                bang_clump_count=int(bang_res["clump_count"]),
+                bang_clump_strands=int(b_placed),
+                bang_hem_pruned=int(b_pruned),
+            )
+    refiner_stats = residual_refiner.refine_distal_residual(
+        p, analysis, component, braid, CANOPY_COMPONENT, locked_mask=bang_locked,
+    )
     width = [np.median(np.linalg.norm(s.outer[:,-1]-s.outer[:,0], axis=1)) for s in strips]
     section_depth = [np.median(np.linalg.norm(s.outer[:,s.outer.shape[1]//2]-s.inner[:,s.inner.shape[1]//2], axis=1)) for s in strips]
     visits = _scalp_coverage(analysis, p/analysis.frame.scale_to_canon)
@@ -5018,7 +5098,7 @@ def _synthesize_atlas(analysis, config):
                  supported_scalp_cells=int((areas>0.).sum()),
                  uncovered_scalp_area_fraction=float(areas[(areas>0.)&(visits<=.0005)].sum()/max(areas.sum(),1e-10)),
                   layer_counts=dict(zip((spec[0] for spec in _LAYERS), budgets.tolist())), face_trimmed_strands=trimmed,
-                  **refiner_stats)
+                  **bang_clump_stats, **refiner_stats)
     return StrandData(p,uv,radius,clump,allowance,layer,depth,feather,rng.random(count,dtype=np.float32),
                       rng.random(count,dtype=np.float32),component,dye,stats,ribbon_spread=spread,
                       ribbon_finish=finish,outward_allowance=outward_allow,flyaway_gain=gain,

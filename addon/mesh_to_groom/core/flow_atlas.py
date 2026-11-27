@@ -579,6 +579,10 @@ def welded_valley_strips(analysis, primary_strips, exclude=()):
     zs = np.arange(z_top, z_bot, -step_z)
     n_z = len(zs)
     r_start = .85
+    w_head = float(analysis.crown_relief.half_width)
+    r_min_cast = min(.14, .42 * w_head)
+    z_face_cut = -.42 * w_head
+    r_face_cut = min(.23, .78 * w_head)
 
     hit_xyz = np.full((n_z, n_phi, 3), np.nan)
     hit_r = np.full((n_z, n_phi), np.nan)
@@ -593,7 +597,7 @@ def welded_valley_strips(analysis, primary_strips, exclude=()):
         for c_i in range(n_phi):
             dx, dy = float(cp[c_i]), float(sp[c_i])
             pt, nm, face, dist = analysis.hair_tree.ray_cast(
-                (r_start * dx, r_start * dy, zf), (-dx, -dy, 0.), r_start - .14)
+                (r_start * dx, r_start * dy, zf), (-dx, -dy, 0.), r_start - r_min_cast)
             if pt is None:
                 continue
             p_idx = int(np.searchsorted(offsets, face, side="right"))
@@ -609,7 +613,7 @@ def welded_valley_strips(analysis, primary_strips, exclude=()):
                 continue
             if r_val > .42 and zf > .16:
                 continue
-            if dx > .25 and zf < -.10 and r_val < .23:
+            if dx > .25 and zf < z_face_cut and r_val < r_face_cut:
                 continue
             p_arr = np.array((pt.x, pt.y, pt.z), dtype=np.float64)
             if float(solid_gap(analysis, p_arr[None])[0]) < .004:

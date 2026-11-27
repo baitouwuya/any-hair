@@ -33,8 +33,8 @@ def _enable_v380():
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "3.9.0", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (3, 9, 0), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "4.0.0", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (4, 0, 0), manifest
     s = bpy.context.scene.mesh_to_groom
     for prop in ("flow_precision", "braid_style_override", "source_profile"):
         assert hasattr(s, prop), f"Missing v3.8.0 property: {prop}"
@@ -196,11 +196,58 @@ def test_h35_highpoly_operator():
     print(f"H35_OPERATOR_OK curves={len(groom.data.curves)} guides={groom.get('h35_guide_count')} root_tip_dE={root_tip_diff:.4f}", flush=True)
 
 
+def test_v400_bang_clump_solver_and_cavity_shader():
+    """Verify v4.0.0 mesh-faithful anterior bang clump solver & Blender 5.3 VectorTransform wiring."""
+    from mesh_to_groom.core import bang_clump_solver as bcs
+    from mesh_to_groom.core import groom_setup as gs
+    from mesh_to_groom.core import source_analysis as sa
+    from mesh_to_groom.core import strand_synthesis as ss
+    from mesh_to_groom.core.types import GroomConfig
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    _enable_v380()
+    src = _import_merged(EX04_GLB)
+    cfg = GroomConfig(
+        strand_count=6000,
+        points_per_strand=32,
+        gn_children=2,
+        shader_mode="SOURCE_TEXTURE",
+        smart_uv_mode="AUTO",
+        auto_budget=False,
+        generate_guides=False,
+    )
+    an = sa.analyze_source(bpy.context, src, None, cfg)
+    region = bcs.isolate_anterior_exterior(an, raycast=True, bvh=an.hair_tree, forehead_only=True)
+    assert len(region.selected_faces) >= 50, f"Too few exterior bang faces: {len(region.selected_faces)}"
+    strands = ss.synthesize_strands(an, cfg)
+    assert strands.stats.get("bang_clump_strands", 0) >= 200, strands.stats
+    assert strands.stats.get("bang_clump_count", 0) >= 2, strands.stats
+    assert np.isfinite(strands.positions).all()
+    # Verify Blender 5.3 ShaderNodeVectorTransform links use named "Vector" socket (not inputs[0] LightIndex!)
+    from unittest.mock import patch
+    with patch.object(gs, "analyze_source", return_value=an), patch.object(gs, "synthesize_strands", return_value=strands):
+        res = gs.run_groom_pipeline(bpy.context, src, None, cfg)
+    groom = bpy.data.objects[res.groom_object_name]
+    mat = groom.data.materials[0]
+    vt_nodes = [n for n in mat.node_tree.nodes if n.type == "VECT_TRANSFORM"]
+    assert len(vt_nodes) >= 2, f"Expected P2 cavity VectorTransform nodes, got {len(vt_nodes)}"
+    for vt in vt_nodes:
+        assert vt.inputs["Vector"].is_linked, f"VectorTransform {vt.name} missing Vector input link!"
+        assert vt.outputs["Vector"].is_linked, f"VectorTransform {vt.name} missing Vector output link!"
+    print(
+        f"V400_BANG_CLUMP_OK faces={len(region.selected_faces)} clumps={strands.stats['bang_clump_count']} "
+        f"bang_st={strands.stats['bang_clump_strands']} pruned={strands.stats.get('bang_overhang_pruned', 0)} "
+        f"vt_nodes={len(vt_nodes)}",
+        flush=True,
+    )
+
+
 def main():
     test_preview_flow_tiers()
     test_ex08_tassels_and_braid_overrides()
     test_h35_highpoly_operator()
-    print("V380 UNIFIED TESTS PASSED", flush=True)
+    test_v400_bang_clump_solver_and_cavity_shader()
+    print("V400 UNIFIED TESTS PASSED", flush=True)
 
 
 if __name__ == "__main__":

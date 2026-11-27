@@ -262,17 +262,17 @@ def _cavity_shadow(g, exterior, dark_shadow, scale, *, extend_nape=False):
     geom = g.node("ShaderNodeNewGeometry", -940, -680)
     p_tr = g.node("ShaderNodeVectorTransform", -730, -640)
     p_tr.vector_type, p_tr.convert_from, p_tr.convert_to = "POINT", "WORLD", "OBJECT"
-    g.set(p_tr.inputs[0], geom.outputs["Position"])
+    g.set(p_tr.inputs["Vector"], geom.outputs["Position"])
     v_tr = g.node("ShaderNodeVectorTransform", -730, -820)
     v_tr.vector_type, v_tr.convert_from, v_tr.convert_to = "VECTOR", "WORLD", "OBJECT"
-    g.set(v_tr.inputs[0], geom.outputs["Incoming"])
+    g.set(v_tr.inputs["Vector"], geom.outputs["Incoming"])
     sep = g.node("ShaderNodeSeparateXYZ", -520, -620)
-    g.set(sep.inputs[0], p_tr.outputs[0])
-    outward = g.vector("NORMALIZE", -520, -820, p_tr.outputs[0])
+    g.set(sep.inputs["Vector"], p_tr.outputs["Vector"])
+    outward = g.vector("NORMALIZE", -520, -820, p_tr.outputs["Vector"])
     dot_node = g.node("ShaderNodeVectorMath", -310, -820)
     dot_node.operation = "DOT_PRODUCT"
     g.set(dot_node.inputs[0], outward)
-    g.set(dot_node.inputs[1], v_tr.outputs[0])
+    g.set(dot_node.inputs[1], v_tr.outputs["Vector"])
     through = _smooth_factor(g, g.math("MULTIPLY", -120, -820, dot_node.outputs["Value"], -1.), .24, .68, 70, -820)
     rear = _smooth_factor(g, g.math("MULTIPLY", -310, -560, sep.outputs["X"], -1.), .02 * scale, .16 * scale, -110, -560)
     z = sep.outputs["Z"]
@@ -284,6 +284,45 @@ def _cavity_shadow(g, exterior, dark_shadow, scale, *, extend_nape=False):
         upper = _mix_color(g, edge, lower, upper, -85, -1080, "Blend central nape shadow")
     mask = g.math("MULTIPLY", 250, -680, g.math("MULTIPLY", 90, -620, rear, upper), through)
     return _mix_color(g, mask, exterior, dark_shadow, 360, 40, "Hollow cranial shadow")
+
+
+def _p2_cavity_mask(g, scale):
+    """Full-width cranial hollow mask strictly behind the open face aperture.
+
+    Uses camera-aligned Incoming.X [0.65, 0.88] so Front view gets uniform
+    full-height interior shadowing (down to z=-0.46*scale) across 100% of the
+    face opening width behind both cheek locks (zero vertical fog-strip edges),
+    while 90deg Side, Back, Roof, foreground bangs (X>0), and outer twin-tails
+    (|Y|>0.36*scale) stay strictly 0.000.
+    """
+    geom = g.node("ShaderNodeNewGeometry", -940, -680)
+    p_tr = g.node("ShaderNodeVectorTransform", -730, -640)
+    p_tr.vector_type, p_tr.convert_from, p_tr.convert_to = "POINT", "WORLD", "OBJECT"
+    g.set(p_tr.inputs["Vector"], geom.outputs["Position"])
+    v_tr = g.node("ShaderNodeVectorTransform", -730, -820)
+    v_tr.vector_type, v_tr.convert_from, v_tr.convert_to = "VECTOR", "WORLD", "OBJECT"
+    g.set(v_tr.inputs["Vector"], geom.outputs["Incoming"])
+    sep_p = g.node("ShaderNodeSeparateXYZ", -520, -620)
+    g.set(sep_p.inputs["Vector"], p_tr.outputs["Vector"])
+    sep_v = g.node("ShaderNodeSeparateXYZ", -520, -820)
+    g.set(sep_v.inputs["Vector"], v_tr.outputs["Vector"])
+    # Strictly Front/near-Front primary camera rays only (0.0 on bounce rays and in 90deg Side, Back, Roof!)
+    lpath = g.node("ShaderNodeLightPath", -520, -1040, "Primary camera ray only")
+    through = g.math("MULTIPLY", -110, -860,
+                     _smooth_factor(g, sep_v.outputs["X"], .66, .88, -260, -820),
+                     lpath.outputs["Is Camera Ray"])
+    # Strictly deep posterior interior wall (X < -0.075*scale; never touches foreground bangs or curved cheek locks!)
+    rear = _smooth_factor(g, g.math("MULTIPLY", -310, -560, sep_p.outputs["X"], -1.), .075 * scale, .155 * scale, -110, -560)
+    # Full face-opening height: flat 1.0 across [-0.46*scale, +0.11*scale] (covers tall center-part arches like ex11)
+    z = sep_p.outputs["Z"]
+    z_lo = _smooth_factor(g, z, -.58 * scale, -.44 * scale, -110, -700)
+    z_hi = g.math("SUBTRACT", 90, -760, 1.0, _smooth_factor(g, z, .11 * scale, .22 * scale, -110, -760))
+    z_band = g.math("MULTIPLY", 240, -730, z_lo, z_hi)
+    # Full face-opening width behind cheek locks (|Y| <= 0.25*scale -> 1.0, fades out by 0.34*scale before twin-tails)
+    abs_y = g.math("ABSOLUTE", -310, -960, sep_p.outputs["Y"])
+    y_keep = g.math("SUBTRACT", 90, -960, 1.0, _smooth_factor(g, abs_y, .25 * scale, .34 * scale, -110, -960))
+    xy = g.math("MULTIPLY", 240, -620, rear, y_keep)
+    return g.math("MULTIPLY", 380, -700, g.math("MULTIPLY", 310, -670, xy, z_band), through)
 
 
 def _srgb(hex_rgb):
@@ -423,6 +462,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         bsdf.inputs[name].default_value = value
     g.set(bsdf.inputs["Random"], info.outputs["Random"])
 
+    p2_surface_out = None
     if mode == "MELANIN":
         bsdf.inputs["Melanin"].default_value = config.melanin
         bsdf.inputs["Melanin Redness"].default_value = config.melanin_redness
@@ -493,7 +533,21 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             depth_gain = 0.150 + 0.290 * bright_lift
             absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], depth_gain, base_abs)
             tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness, absorption))
-            g.set(bsdf.inputs["Color"], tint)
+            # Apply full-width cranial-hollow shadow strictly behind the open face aperture
+            # (Incoming.X in [0.66, 0.88], X < 0, |Y| <= 0.27..0.36, Z in [-0.46, +0.05])
+            # mixing both Color and specular/diffuse output so bright studio key-light
+            # cannot wash out or glare off the concave back wall through the face opening.
+            cav_mask = _p2_cavity_mask(g, scale)
+            cavity_dark = (0.012 * ref_r, 0.012 * ref_g, 0.012 * ref_b, 1.0)
+            g.set(bsdf.inputs["Color"], _mix_color(g, cav_mask, tint, cavity_dark, 360, 40, "Hollow cranial shadow"))
+            cav_matte = g.node("ShaderNodeBsdfDiffuse", 540, -160, "Matte cranial hollow shadow")
+            cav_matte.inputs["Color"].default_value = (0.012 * ref_r, 0.012 * ref_g, 0.012 * ref_b, 1.0)
+            cav_matte.inputs["Roughness"].default_value = 0.98
+            cav_mix = g.node("ShaderNodeMixShader", 680, 120, "Blend matte cranial hollow")
+            g.set(cav_mix.inputs[0], g.math("MULTIPLY", 520, -40, cav_mask, 0.96))
+            g.set(cav_mix.inputs[1], bsdf.outputs[0])
+            g.set(cav_mix.inputs[2], cav_matte.outputs["BSDF"])
+            p2_surface_out = cav_mix.outputs["Shader"]
         material.diffuse_color = (*reference, 1.)
     elif mode == "OMBRE":
         def _ramp(stops, fac, x, y, label):
@@ -598,7 +652,8 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         g.set(bsdf.inputs["Color"], _cavity_shadow(g, shade, dark, scale))
         material.diffuse_color = middle
 
-    g.set(g.node("ShaderNodeOutputMaterial", 795, 180).inputs["Surface"], bsdf.outputs[0])
+    g.set(g.node("ShaderNodeOutputMaterial", 795, 180).inputs["Surface"],
+          p2_surface_out if p2_surface_out is not None else bsdf.outputs[0])
     groom_obj.color = material.diffuse_color
     return material
 

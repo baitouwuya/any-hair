@@ -36,7 +36,8 @@ def _measure_cylindrical_front_shell(analysis):
     nt, nz = len(thetas), len(zs)
     ct, st = np.cos(thetas), np.sin(thetas)
     r_start = 0.88
-    max_dist = r_start - 0.14
+    w_head = float(analysis.crown_relief.half_width)
+    max_dist = r_start - min(0.14, 0.42 * w_head)
 
     hit_r = np.full((nt, nz), np.nan)
     ray_cast = analysis.hair_tree.ray_cast
@@ -412,7 +413,7 @@ def _geodesic_flow_march_silky(
     return out, ok_strand
 
 
-def refine_distal_residual(p_world, analysis, component, braid, canopy_component):
+def refine_distal_residual(p_world, analysis, component, braid, canopy_component, *, locked_mask=None):
     """Run silky crown-safe geodesic flow alignment, bang hem point-cut + cusps, and face-veil trim."""
     if not analysis.smart_uv_clean:
         return dict(
@@ -431,6 +432,7 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
     scale = float(analysis.frame.scale_to_canon)
     p_can = p_world / scale
     n_strands, n_pts, _ = p_can.shape
+    unlocked = np.ones(n_strands, dtype=bool) if locked_mask is None else ~np.asarray(locked_mask, dtype=bool)
     k_side = int(0.32 * n_pts)
     if n_pts - 1 - k_side < 6:
         return dict(
@@ -448,7 +450,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
     is_twintail = _has_detached_twintails(analysis)
     y_cap = 0.35 if is_twintail else 0.44
     front_eval_mask = (
-        (component != canopy_component)
+        unlocked
+        & (component != canopy_component)
         & (braid < 0)
         & (mid_pt[:, 0] > 0.04)
         & (np.abs(mid_pt[:, 1]) < y_cap)
@@ -571,17 +574,21 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
         thtip_all = np.arctan2(ptip_all[:, 1], ptip_all[:, 0])
         rtip_all = np.linalg.norm(ptip_all[:, :2], axis=1)
 
+        w_head = float(analysis.crown_relief.half_width)
+        r_min_bang = min(0.13, 0.40 * w_head)
+        z_tip_cap = max(0.04, 0.34 * w_head)
         cand = (
-            (component != canopy_component)
+            unlocked
+            & (component != canopy_component)
             & (braid < 0)
             & (np.abs(th_mid_all) < np.deg2rad(46.0))
-            & (r_mid_all > 0.13)
+            & (r_mid_all > r_min_bang)
             & (p_mid_all[:, 2] < 0.20)
             & (p_mid_all[:, 2] > -0.18)
             & (np.abs(thtip_all) < np.deg2rad(52.0))
-            & (rtip_all > 0.13)
+            & (rtip_all > r_min_bang)
             & (ptip_all[:, 2] > -0.32)
-            & (ptip_all[:, 2] < 0.04)
+            & (ptip_all[:, 2] < z_tip_cap)
         )
         ids = np.flatnonzero(cand)
         cand_tails = []
@@ -735,7 +742,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
     n_vtail = n_pts - 1 - k_veil
     veil_trimmed = 0
     distal_in_win = (
-        (braid < 0)
+        unlocked
+        & (braid < 0)
         & np.any(
             (np.abs(p_can[:, k_veil:, 1]) < 0.25)
             & (p_can[:, k_veil:, 2] < 0.02)
