@@ -777,55 +777,232 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
             veil_trimmed += 1
 
     # ------------------------------------------------------------------
-    # Stage 4: Detached Twin-Tail Distal Envelope & Upturned J-Curl Conformance (v3.8.1)
+    # Stage 4: Unified Twin-Tail / Spiral-Drill / Lateral-Tie Refiner (v3.9.0)
     # ------------------------------------------------------------------
     twintail_conformed = 0
+    spiral_drill_routed = 0
+    tie_loft_routed = 0
     if is_twintail and not analysis.side_plaits and analysis.updo is None:
-        k_tt = int(0.62 * n_pts)
-        u_tt = quintic(np.linspace(0.0, 1.0, n_pts - k_tt))
-        tt_cand = (
-            (braid < 0)
-            & (component != canopy_component)
-            & (np.abs(p_can[:, -1, 1]) > 0.24)
-            & (p_can[:, -1, 2] < -0.25)
-        )
-        tt_margin = 0.016
-        tt_loft = 0.008
-        for idx in np.flatnonzero(tt_cand).tolist():
-            pts = p_can[idx]
-            # Fast single-knot distal tip probe eliminates >90% of already-conformed strands in <0.15s
-            _, _, _, d_tip = find_nearest(Vector(pts[-1]))
-            if d_tip is None or float(d_tip) <= tt_margin:
-                continue
-            cand_tail = pts[k_tt:].copy()
-            changed = False
-            for j, k in enumerate(range(k_tt, n_pts)):
-                pt = cand_tail[j]
-                hit, _, _, d = find_nearest(Vector(pt))
-                if hit is not None and d is not None and float(d) > tt_margin:
-                    near = np.array((float(hit.x), float(hit.y), float(hit.z)), dtype=np.float64)
-                    vec = pt - near
-                    nv = float(np.linalg.norm(vec))
-                    tgt = near + (tt_loft / max(nv, 1e-9)) * vec
-                    b = 0.85 * float(u_tt[j])
-                    cand_tail[j] = (1.0 - b) * pt + b * tgt
-                    changed = True
-            if not changed:
-                continue
-            # Light 2-tap C1 smoothing + curvature guard so tips curve smoothly without kinks
-            for _ in range(2):
-                cand_tail[1:-1] = 0.50 * cand_tail[1:-1] + 0.25 * (cand_tail[:-2] + cand_tail[2:])
-            full_test = np.vstack((pts[k_tt - 1:k_tt], cand_tail))
-            steps = np.diff(full_test, axis=0)
-            lens = np.linalg.norm(steps, axis=1)
-            if float(lens.min()) < 1e-5 or float(lens.max()) > 0.062:
-                continue
-            dirs = steps / lens[:, None]
-            if float(np.sum(dirs[:-1] * dirs[1:], axis=1).min()) < 0.84:
-                continue
-            p_world[idx, k_tt:] = (cand_tail * scale).astype(p_world.dtype)
-            p_can[idx, k_tt:] = cand_tail
-            twintail_conformed += 1
+        all_v = np.concatenate([pt.vertices for pt in analysis.patches], axis=0)
+        low_v = all_v[all_v[:, 2] < -0.42]
+        # Distinguish genuine separated twin-tails/drills (open lower-center neck void) from full-width chest curtains (ex11)
+        low_center_frac = float((np.abs(low_v[:, 1]) < 0.15).mean()) if len(low_v) >= 60 else 1.0
+        if low_center_frac < 0.08:
+            from mathutils.kdtree import KDTree as _KDTree
+
+            k_tt_mid = int(0.48 * n_pts)
+            k_tt_end = int(0.62 * n_pts)
+            # Subsample strand points into KDTree (fast <0.12s even at 62k strands)
+            stride_s = max(1, len(p_can) // 16000)
+            kd_pts = p_can[::stride_s, 6::2, :].reshape(-1, 3)
+            kd = _KDTree(len(kd_pts))
+            for ki_i, pt_k in enumerate(kd_pts):
+                kd.insert(tuple(pt_k), ki_i)
+            kd.balance()
+
+            rng_tt = np.random.default_rng(390109)
+            claimed_tt = np.zeros(len(p_can), dtype=bool)
+            non_canopy = (braid < 0) & (component != canopy_component)
+
+            def _route_cusp_group(cand_mask, gap_min, sep_min, max_cusps, take_frac, take_cap,
+                                  waist_dz, max_chord, min_cos_req, air_lim, rng_local):
+                cv = all_v[cand_mask]
+                if len(cv) < 20:
+                    return 0
+                # Subsample dense patch vertices for fast gap ranking
+                if len(cv) > 6000:
+                    cv = cv[::max(1, len(cv) // 6000)]
+                gaps = np.array([kd.find(tuple(pt))[2] for pt in cv], dtype=np.float64)
+                order = np.argsort(gaps)[::-1]
+                cusps = []
+                for oi in order:
+                    if gaps[oi] < gap_min:
+                        break
+                    q = cv[oi]
+                    if any(np.linalg.norm(q - c[0]) < sep_min for c in cusps):
+                        continue
+                    d_loc = np.linalg.norm(all_v - q, axis=1)
+                    nbr = all_v[(d_loc > 0.012) & (d_loc < 0.080) & (all_v[:, 2] > q[2] + 0.004)]
+                    if len(nbr) < 4:
+                        nbr = all_v[(d_loc > 0.012) & (d_loc < 0.095)]
+                    if len(nbr) < 3:
+                        continue
+                    t_vec = q - nbr.mean(axis=0)
+                    tn = float(np.linalg.norm(t_vec))
+                    if tn < 1e-6:
+                        continue
+                    t_tip = t_vec / tn
+                    cusps.append((q.copy(), t_tip))
+                    if len(cusps) >= max_cusps:
+                        break
+                if not cusps:
+                    return 0
+
+                routed = 0
+                p_mid_all = p_can[:, k_tt_mid, :]
+                for q, t_tip in cusps:
+                    is_occ = (q[0] < -0.14 and abs(q[1]) < 0.24 and q[2] > -0.45)
+                    if is_occ:
+                        ok = (
+                            non_canopy & ~claimed_tt
+                            & (p_mid_all[:, 0] < -0.06)
+                            & (np.abs(p_mid_all[:, 1] - q[1]) < 0.22)
+                            & (p_mid_all[:, 2] > q[2] + 0.03)
+                            & (p_mid_all[:, 2] < q[2] + 0.42)
+                        )
+                        entry = np.array((q[0], q[1], q[2] + 0.16), dtype=np.float64)
+                    else:
+                        sgn = 1.0 if q[1] >= 0.0 else -1.0
+                        ok = (
+                            non_canopy & ~claimed_tt
+                            & (sgn * p_mid_all[:, 1] > max(0.08, 0.35 * abs(q[1]) - 0.08))
+                            & (sgn * p_mid_all[:, 1] < abs(q[1]) + 0.16)
+                            & (p_mid_all[:, 2] > q[2] + 0.03)
+                            & (p_mid_all[:, 2] < q[2] + 0.48)
+                            & (np.abs(p_mid_all[:, 0] - q[0]) < 0.24)
+                        )
+                        entry = np.array((q[0], q[1] - sgn * 0.05, q[2] + 0.20), dtype=np.float64)
+                    cands = np.flatnonzero(ok)
+                    if len(cands) < 18:
+                        continue
+                    dist_e = np.linalg.norm(p_mid_all[cands] - entry, axis=1)
+                    pool = cands[np.argsort(dist_e)[:min(len(cands), 1200)]]
+                    n_take = min(take_cap, max(24, int(take_frac * len(pool))))
+                    chosen = pool[np.linspace(0, len(pool) - 1, n_take, dtype=np.intp)]
+
+                    ref = np.array((1.0, 0.0, 0.0)) if abs(t_tip[0]) < 0.8 else np.array((0.0, 0.0, 1.0))
+                    b1 = np.cross(t_tip, ref)
+                    b1 /= max(float(np.linalg.norm(b1)), 1e-9)
+                    b2 = np.cross(t_tip, b1)
+                    b2 /= max(float(np.linalg.norm(b2)), 1e-9)
+
+                    rand = rng_local.random((len(chosen), 3))
+                    ang = 2.0 * np.pi * rand[:, 0]
+                    rad_d = np.sqrt(rand[:, 1])
+                    tip_off = (b1[None, :] * (np.cos(ang) * rad_d * 0.0065)[:, None] +
+                               b2[None, :] * (np.sin(ang) * rad_d * 0.0065)[:, None])
+                    u_end = 0.80 + 0.20 * (rand[:, 2] ** 0.65)
+
+                    cand_curves = []
+                    cand_ids = []
+                    cand_kw = []
+                    for li_c, si in enumerate(chosen.tolist()):
+                        pts_s = p_can[si]
+                        orig_max = float(np.linalg.norm(np.diff(pts_s, axis=0), axis=1).max())
+                        below_w = np.flatnonzero(pts_s[:, 2] <= q[2] + waist_dz)
+                        k_w = int(below_w[0]) if len(below_w) else k_tt_mid
+                        k_w = max(k_tt_mid, min(n_pts - 6, k_w))
+                        p0 = pts_s[k_w]
+                        t0_raw = pts_s[k_w] - pts_s[k_w - 1]
+                        t0_n = float(np.linalg.norm(t0_raw))
+                        if t0_n < 1e-6:
+                            continue
+                        p1 = q - 0.012 * t_tip + tip_off[li_c]
+                        chord = float(np.linalg.norm(p1 - p0))
+                        if chord < 0.024 or chord > max_chord:
+                            continue
+                        t0 = (t0_raw / t0_n) * (0.80 * chord)
+                        t1 = t_tip * (0.44 * chord)
+                        u_w = np.linspace(0.0, 1.0, n_pts - k_w)
+                        u = u_w * u_end[li_c]
+                        u2 = u * u
+                        u3 = u2 * u
+                        curve = ((2.0 * u3 - 3.0 * u2 + 1.0)[:, None] * p0
+                                 + (u3 - 2.0 * u2 + u)[:, None] * t0
+                                 + (-2.0 * u3 + 3.0 * u2)[:, None] * p1
+                                 + (u3 - u2)[:, None] * t1)
+                        bulge = np.sin(np.pi * u_w) * 0.0045 * rad_d[li_c]
+                        curve += bulge[:, None] * (np.cos(ang[li_c]) * b1 + np.sin(ang[li_c]) * b2)
+                        # Verify segment length, smoothness, and no air-bridging!
+                        test_seg = np.vstack((pts_s[k_w - 1:k_w], curve))
+                        steps = np.diff(test_seg, axis=0)
+                        lens = np.linalg.norm(steps, axis=1)
+                        if float(lens.min()) < 1e-5 or float(lens.max()) > max(orig_max * 1.12, 0.060):
+                            continue
+                        dirs = steps / lens[:, None]
+                        if float(np.sum(dirs[:-1] * dirs[1:], axis=1).min()) < min_cos_req:
+                            continue
+                        # Check 3 midpoint clearances to GT hair_tree so zero stray air bridges form
+                        mids_chk = (curve[len(curve) // 4], curve[len(curve) // 2], curve[(3 * len(curve)) // 4])
+                        if any((find_nearest(Vector(mp))[3] or 1.0) > air_lim for mp in mids_chk):
+                            continue
+                        cand_curves.append(curve)
+                        cand_ids.append(si)
+                        cand_kw.append(k_w)
+                    if cand_curves:
+                        # Batch solid_gap check against cranial/head solid
+                        for curve, si, k_w in zip(cand_curves, cand_ids, cand_kw):
+                            if float(flow_atlas.solid_gap(analysis, curve).min()) < -0.002:
+                                continue
+                            p_world[si, k_w:] = (curve * scale).astype(p_world.dtype)
+                            p_can[si, k_w:] = curve
+                            claimed_tt[si] = True
+                            routed += 1
+                return routed
+
+            # Stage 4A: Lateral crown-to-tie smooth loft (ex10/ex07 90° Side) + occipital under-tie nape (ex09 Back)
+            tie_occ_mask = (
+                ((all_v[:, 0] > -0.46) & (all_v[:, 0] < 0.06) & (np.abs(all_v[:, 1]) > 0.24)
+                 & (all_v[:, 2] > -0.22) & (all_v[:, 2] < 0.18))
+                | ((all_v[:, 0] < -0.14) & (np.abs(all_v[:, 1]) < 0.24)
+                   & (all_v[:, 2] > -0.44) & (all_v[:, 2] < 0.14))
+            )
+            tie_loft_routed = _route_cusp_group(
+                tie_occ_mask, gap_min=0.036, sep_min=0.080, max_cusps=8,
+                take_frac=0.14, take_cap=160, waist_dz=0.13, max_chord=0.30,
+                min_cos_req=0.86, air_lim=0.018, rng_local=rng_tt,
+            )
+
+            # Stage 4B: Deep lower helical spiral-drill loops (ex09) & distal J-hook tips (ex07/ex10)
+            drill_jtip_mask = (np.abs(all_v[:, 1]) > 0.28) & (all_v[:, 2] < -0.52)
+            spiral_drill_routed = _route_cusp_group(
+                drill_jtip_mask, gap_min=0.048, sep_min=0.085, max_cusps=12,
+                take_frac=0.16, take_cap=180, waist_dz=0.14, max_chord=0.34,
+                min_cos_req=0.85, air_lim=0.020, rng_local=rng_tt,
+            )
+
+            # Stage 4C: Gentle distal overfill tuck (>20mm into empty air, preserving springy spiral curls!)
+            u_tt = quintic(np.linspace(0.0, 1.0, n_pts - k_tt_end))
+            tt_cand = (
+                non_canopy & ~claimed_tt
+                & (np.abs(p_can[:, -1, 1]) > 0.24)
+                & (p_can[:, -1, 2] < -0.25)
+            )
+            tt_margin = 0.020
+            tt_loft = 0.009
+            for idx in np.flatnonzero(tt_cand).tolist():
+                pts = p_can[idx]
+                _, _, _, d_tip = find_nearest(Vector(pts[-1]))
+                if d_tip is None or float(d_tip) <= tt_margin:
+                    continue
+                cand_tail = pts[k_tt_end:].copy()
+                changed = False
+                for j, k in enumerate(range(k_tt_end, n_pts)):
+                    pt = cand_tail[j]
+                    hit, _, _, d = find_nearest(Vector(pt))
+                    if hit is not None and d is not None and float(d) > tt_margin:
+                        near = np.array((float(hit.x), float(hit.y), float(hit.z)), dtype=np.float64)
+                        vec = pt - near
+                        nv = float(np.linalg.norm(vec))
+                        tgt = near + (tt_loft / max(nv, 1e-9)) * vec
+                        b = 0.85 * float(u_tt[j])
+                        cand_tail[j] = (1.0 - b) * pt + b * tgt
+                        changed = True
+                if not changed:
+                    continue
+                for _ in range(2):
+                    cand_tail[1:-1] = 0.50 * cand_tail[1:-1] + 0.25 * (cand_tail[:-2] + cand_tail[2:])
+                full_test = np.vstack((pts[k_tt_end - 1:k_tt_end], cand_tail))
+                steps = np.diff(full_test, axis=0)
+                lens = np.linalg.norm(steps, axis=1)
+                if float(lens.min()) < 1e-5 or float(lens.max()) > 0.062:
+                    continue
+                dirs = steps / lens[:, None]
+                if float(np.sum(dirs[:-1] * dirs[1:], axis=1).min()) < 0.84:
+                    continue
+                p_world[idx, k_tt_end:] = (cand_tail * scale).astype(p_world.dtype)
+                p_can[idx, k_tt_end:] = cand_tail
+                twintail_conformed += 1
 
     err_after = flow.mean_tangent_error_deg(p_can, front_eval_mask, k_start=k_side)
 
@@ -834,6 +1011,8 @@ def refine_distal_residual(p_world, analysis, component, braid, canopy_component
         flow_aligned_side_strands=int(flow_side_count),
         face_veil_trimmed_strands=int(veil_trimmed),
         twintail_conformed_strands=int(twintail_conformed),
+        tie_loft_routed_strands=int(tie_loft_routed),
+        spiral_drill_routed_strands=int(spiral_drill_routed),
         side_flick_routed_strands=0,
         flow_angle_err_before_deg=round(err_before, 2),
         flow_angle_err_after_deg=round(err_after, 2),

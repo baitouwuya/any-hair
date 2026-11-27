@@ -33,8 +33,8 @@ def _enable_v380():
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "3.8.1", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (3, 8, 1), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "3.9.0", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (3, 9, 0), manifest
     s = bpy.context.scene.mesh_to_groom
     for prop in ("flow_precision", "braid_style_override", "source_profile"):
         assert hasattr(s, prop), f"Missing v3.8.0 property: {prop}"
@@ -163,6 +163,25 @@ def test_h35_highpoly_operator():
     assert np.isfinite(cols).all()
     # Verify non-uniform per-point color variation along curves
     root_tip_diff = float(np.mean(np.abs(cols[:, -1, :3] - cols[:, 0, :3])))
+    # Verify non-degenerate spherical root UVs (not hardcoded 0.5, 0.5) & pinned XPBD guides + UE5 .abc export!
+    uv_arr = np.empty(12000 * 2, dtype=np.float32)
+    groom.data.attributes["surface_uv_coordinate"].data.foreach_get("vector", uv_arr)
+    uv_arr = uv_arr.reshape(12000, 2)
+    assert np.isfinite(uv_arr).all() and float(np.std(uv_arr)) > 0.02, f"Degenerate root_uv std={np.std(uv_arr)}"
+    from mesh_to_groom.core.groom_setup import find_groom_guides
+    from mesh_to_groom.core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
+    import tempfile
+    guides_obj = find_groom_guides(groom)
+    assert guides_obj is not None and 150 <= len(guides_obj.data.curves) <= 450, guides_obj
+    with tempfile.TemporaryDirectory() as tmpd:
+        abc_full = Path(tmpd) / "h35_full.abc"
+        abc_guides = Path(tmpd) / "h35_guides.abc"
+        res_full = export_ue_groom_alembic(abc_full, groom, profile=UE_GROOM_FULL, context=bpy.context)
+        res_g = export_ue_groom_alembic(abc_guides, groom, profile=UE_GUIDES_ONLY, export_xpbd_pins=True, context=bpy.context)
+        assert abc_full.is_file() and abc_full.stat().st_size > 100_000, res_full
+        assert abc_guides.is_file() and abc_guides.stat().st_size > 10_000, res_g
+        assert res_g.pins_path is not None and Path(res_g.pins_path).is_file(), res_g
+    print(f"H35_UE5_ABC_OK guides={len(guides_obj.data.curves)} uv_std={float(np.std(uv_arr)):.4f}", flush=True)
     # Verify GPT v3.8.1 conformal child projection keeps lateral detachment <= 1.5mm on a curved cylinder
     from mesh_to_groom.core.highpoly_h35_solver import conformal_child_projection
     z_g = np.linspace(0.0, 0.12, 16)

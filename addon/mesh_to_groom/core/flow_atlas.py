@@ -886,6 +886,23 @@ def trim_opening_ends(path, analysis, rear, front, *, roof=False):
     return trimmed
 
 
+def _fair_helical_spine(raw_spine, strength=14., limit=.028):
+    """Preserve 360-deg helical corkscrew & tight J-curl radius while fairing the axial spine."""
+    if len(raw_spine) < 12 or float(np.median(raw_spine[:, 2])) > -.10:
+        return fair(raw_spine, strength, limit), False
+    dxy = np.diff(raw_spine[:, :2], axis=0)
+    ang = np.arctan2(dxy[:, 1], dxy[:, 0])
+    da = np.abs(np.arctan2(np.sin(np.diff(ang)), np.cos(np.diff(ang))))
+    step_xy = np.linalg.norm(dxy, axis=1)
+    valid_turn = (step_xy[:-1] > 1e-4) & (step_xy[1:] > 1e-4)
+    cum_turn = float(da[valid_turn].sum()) if valid_turn.any() else 0.0
+    if cum_turn < 1.85:
+        return fair(raw_spine, strength, limit), False
+    axis = fair(raw_spine, 140.)
+    radial = raw_spine - axis
+    return axis + 1.08 * fair(radial, 2.2, .009), True
+
+
 def _fit_chart(chart, gap, selection=None):
     progress = _progress(chart)
     rows = [] if progress is None else _sections(chart, progress)
@@ -906,7 +923,7 @@ def _fit_chart(chart, gap, selection=None):
         chosen = [(i, *rows[i][j]) for i, j in selection if i < len(rows) and j < len(rows[i])]
     if len(chosen) < 8:
         return None
-    spine = fair(np.stack([a[2] for a in chosen]), 14., .028)
+    spine, is_helical = _fair_helical_spine(np.stack([a[2] for a in chosen]), 14., .028)
     chart_normal = np.cross(chart.triangles[:, 1]-chart.triangles[:, 0], chart.triangles[:, 2]-chart.triangles[:, 0]).sum(axis=0)
     outward = unit(chart_normal) if np.linalg.norm(chart_normal) > chart.area*.38 else None
     if outward is not None and outward @ spine[len(spine)//2] < 0.:
@@ -926,7 +943,7 @@ def _fit_chart(chart, gap, selection=None):
         return None
     valid = np.asarray(valid)[keep]
     outer, depth, paired = map(np.stack, zip(*(profiles[k] for k in keep)))
-    outer = fair(outer, 18., .023)
+    outer = fair(outer, 4.5 if is_helical else 18., .010 if is_helical else .023)
     # Keep lateral shading smooth without replacing the observed silhouette.
     outer[:, 1:-1] = .64*outer[:, 1:-1] + .18*(outer[:, :-2] + outer[:, 2:])
     normal = normal[valid]

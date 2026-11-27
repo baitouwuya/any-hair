@@ -468,6 +468,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
             ref_lum = 0.2126 * ref_r + 0.7152 * ref_g + 0.0722 * ref_b
             warm_blonde = (ref_r > 1.06 * ref_b) and (ref_g > 0.94 * ref_b) and (ref_lum > 0.12)
+            pastel_pink_cool = (ref_r > 0.55) and (ref_b > 0.35) and (ref_lum > 0.25)
             # Clamp isolated dark UV-crease texels on bright ivory/blonde P2 hair (e.g. ex07 mid-shaft creases)
             # while leaving two-tone pink/indigo gradients (ex04/ex09) 100% untouched.
             if warm_blonde and ref_lum > 0.28 and min(ref_r, ref_g, ref_b) > 0.14:
@@ -476,10 +477,21 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
                 g.set(floor_node.inputs[0], shade)
                 floor_node.inputs[1].default_value = (0.28 * ref_r, 0.28 * ref_g, 0.28 * ref_b)
                 shade = floor_node.outputs["Vector"]
-            if warm_blonde:
-                absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .132, .122)
-            else:
-                absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .109, .098)
+            elif pastel_pink_cool:
+                # Preserve vivid sakura-pink & galaxy-indigo saturation under Chiang multi-scatter
+                hsv_p2 = g.node("ShaderNodeHueSaturation", -440, 380, "P2 Pastel Hue-Preserving Saturation")
+                hsv_p2.inputs["Hue"].default_value = 0.5
+                hsv_p2.inputs["Saturation"].default_value = 1.24
+                hsv_p2.inputs["Value"].default_value = 1.0
+                g.set(hsv_p2.inputs["Color"], shade)
+                shade = hsv_p2.outputs["Color"]
+            # Compensate Chiang nonlinear multi-scatter darkening (R_sheet ~ C_fiber^0.58) on bright/pastel P2
+            # albedos (ex04 pearl-pink, ex10 platinum, ex07 ivory, ex08 blonde, ex09 pink-indigo, ex11 honey)
+            # while keeping rich undercoat-to-canopy depth contrast and dark-hair fidelity.
+            bright_lift = float(np.clip((ref_lum - 0.08) / 0.36, 0.0, 1.0))
+            base_abs = 0.140 + 0.300 * bright_lift
+            depth_gain = 0.150 + 0.290 * bright_lift
+            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], depth_gain, base_abs)
             tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness, absorption))
             g.set(bsdf.inputs["Color"], tint)
         material.diffuse_color = (*reference, 1.)
@@ -1185,7 +1197,13 @@ def _run_highpoly_h35_pipeline(
     density_key = rng.random(n_strands).astype(np.float32)
     flyaway_key = rng.random(n_strands).astype(np.float32)
     finish_allowance = np.full((n_strands, n_pts), 0.0032 * scale, dtype=np.float32)
-    root_uv = np.full((n_strands, 2), 0.5, dtype=np.float32)
+    # Compute true spherical scalp root UVs from each curve's root position for DeformCurvesOnSurface binding.
+    roots_loc = positions[:, 0, :].astype(np.float64)
+    r_len = np.maximum(np.linalg.norm(roots_loc, axis=1), 1e-8)
+    th_r = np.arccos(np.clip(roots_loc[:, 2] / r_len, -1.0, 1.0))
+    ph_r = np.arctan2(roots_loc[:, 1], roots_loc[:, 0])
+    uv_rad = np.clip(0.45 * (th_r / 1.65), 0.0, 0.48)
+    root_uv = np.column_stack((0.5 + uv_rad * np.cos(ph_r), 0.5 + uv_rad * np.sin(ph_r))).astype(np.float32)
 
     if progress_cb is not None:
         progress_cb(82.0)
@@ -1254,9 +1272,102 @@ def _run_highpoly_h35_pipeline(
             ("ombre_factor", ombre, "FLOAT", "POINT", "value"),
             ("source_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
             ("surface_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
-            ("groom_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
         ):
             hair.attributes.new(name, dtype, domain).data.foreach_set(field, values.ravel())
+
+        # Build scalp-pinned XPBD guides (150..450) & groom tags so UE5 Groom Alembic export works natively on H3.5!
+        guide = None
+        n_xpbd_guides = 0
+        group_names = ("Hair",)
+        if config.generate_guides:
+            from .types import GuideData as _GuideData
+            s_verts_arr = np.asarray(s_verts, dtype=np.float64)
+            s_bvh = _BVHTree.FromPolygons(s_verts_arr.tolist(), s_faces_arr.tolist(), all_triangles=True)
+            target_g = max(150, min(450, int(config.guide_count)))
+            g_cv = max(16, min(96, int(config.points_per_guide)))
+            # Pick evenly-spaced smooth candidate strands from positions
+            cand_order = np.linspace(0, n_strands - 1, min(n_strands, target_g * 3), dtype=np.int32)
+            sel_pts, sel_uv, sel_col, sel_w, sel_tri, sel_bary, sel_par = [], [], [], [], [], [], []
+            for si_g in cand_order.tolist():
+                raw_c = positions[si_g].astype(np.float64)
+                col_c = source_colors[si_g, :, :3].astype(np.float64)
+                if len(raw_c) != g_cv:
+                    raw_c, col_c = _resample_polyline(raw_c, g_cv, col_c)
+                hit, _, fi_s, _ = s_bvh.find_nearest(tuple(raw_c[0]))
+                if hit is None or fi_s is None:
+                    continue
+                tri_v = s_verts_arr[s_faces_arr[fi_s]]
+                p_hit = np.array((hit[0], hit[1], hit[2]), dtype=np.float64)
+                # Compute exact clamped barycentric coordinates on triangle (v0, v1, v2)
+                e0 = tri_v[1] - tri_v[0]
+                e1 = tri_v[2] - tri_v[0]
+                ep = p_hit - tri_v[0]
+                d00, d01, d11 = float(e0 @ e0), float(e0 @ e1), float(e1 @ e1)
+                d20, d21 = float(ep @ e0), float(ep @ e1)
+                denom = d00 * d11 - d01 * d01
+                if abs(denom) < 1e-12:
+                    bary = np.array((1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), dtype=np.float64)
+                else:
+                    bv = (d11 * d20 - d01 * d21) / denom
+                    bw = (d00 * d21 - d01 * d20) / denom
+                    bu = 1.0 - bv - bw
+                    bary = np.clip(np.array((bu, bv, bw), dtype=np.float64), 0.0, 1.0)
+                    bary /= max(float(bary.sum()), 1e-12)
+                p_pin = bary[0] * tri_v[0] + bary[1] * tri_v[1] + bary[2] * tri_v[2]
+                uv_pin = (bary[0] * s_uv_arr[s_faces_arr[fi_s, 0]] +
+                          bary[1] * s_uv_arr[s_faces_arr[fi_s, 1]] +
+                          bary[2] * s_uv_arr[s_faces_arr[fi_s, 2]])
+                # Smoothly anchor root onto p_pin without sharp <90deg reversals
+                g_curve = raw_c.copy()
+                shift_r = p_pin - g_curve[0]
+                blend_r = np.power(np.linspace(1.0, 0.0, g_cv), 2.5)[:, None]
+                g_curve = g_curve + blend_r * shift_r[None, :]
+                g_curve[0] = p_pin
+                # Light fairing on interior knots to guarantee strictly smooth <90deg turns for XPBD
+                for _ in range(3):
+                    g_curve[1:-1] = 0.50 * g_curve[1:-1] + 0.25 * (g_curve[:-2] + g_curve[2:])
+                g_curve[0] = p_pin
+                steps_g = np.diff(g_curve, axis=0)
+                rest_g = np.linalg.norm(steps_g, axis=1)
+                if float(rest_g.min()) <= 1e-6:
+                    continue
+                dirs_g = steps_g / rest_g[:, None]
+                if float(np.sum(dirs_g[1:] * dirs_g[:-1], axis=1).min()) <= 0.15:
+                    continue
+                w_prof = 2.0 * np.interp(np.linspace(0.0, 1.0, g_cv), s_t, radii[si_g]).astype(np.float32)
+                sel_pts.append(g_curve.astype(np.float32))
+                sel_uv.append(uv_pin.astype(np.float32))
+                sel_col.append(np.clip(col_c, 0.0, 1.0).astype(np.float32))
+                sel_w.append(np.maximum(w_prof, 1e-5))
+                sel_tri.append(int(fi_s))
+                sel_bary.append(bary.astype(np.float32))
+                sel_par.append(int(si_g))
+                if len(sel_pts) >= target_g:
+                    break
+            if len(sel_pts) >= 150:
+                n_xpbd_guides = len(sel_pts)
+                guide_data = _GuideData(
+                    positions=np.stack(sel_pts, axis=0),
+                    root_uv=np.stack(sel_uv, axis=0),
+                    group_id=np.zeros(n_xpbd_guides, dtype=np.int32),
+                    guide_id=np.arange(n_xpbd_guides, dtype=np.int32),
+                    width=np.stack(sel_w, axis=0),
+                    color=np.stack(sel_col, axis=0),
+                    root_triangle=np.asarray(sel_tri, dtype=np.int32),
+                    root_barycentric=np.stack(sel_bary, axis=0),
+                    parent_index=np.asarray(sel_par, dtype=np.int32),
+                    group_names=group_names,
+                )
+                guide = _create_guides(guide_data, scalp, collection, new_objects, created, config.show_guides)
+
+        _write_groom_tags(
+            hair,
+            False,
+            np.zeros(n_strands, dtype=np.int32),
+            np.arange(n_xpbd_guides, n_xpbd_guides + n_strands, dtype=np.int32),
+            root_uv,
+        )
+        _write_groom_color(hair, source_colors[..., :3])
         hair.surface, hair.surface_uv_map = scalp, UV_NAME
         groom = bpy.data.objects.new(_GROOM_NAME, hair)
         new_objects.append(groom)
@@ -1264,6 +1375,9 @@ def _run_highpoly_h35_pipeline(
         groom.parent = scalp
         groom.matrix_parent_inverse = Matrix.Identity(4)
         groom[_GROOM] = True
+        if guide is not None:
+            groom[_GUIDES_LINK] = guide
+        groom["groom_group_names"] = list(group_names)
         groom["source_color_reference"] = reference_color
         groom["detected_front_axis"] = front_name
         groom["scale_to_canon"] = scale
