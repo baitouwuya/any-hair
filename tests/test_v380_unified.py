@@ -33,8 +33,8 @@ def _enable_v380():
     addon = addon_utils.enable(PACKAGE, default_set=False)
     assert addon is not None, PACKAGE
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
-    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "4.1.0", manifest
-    assert addon_utils.module_bl_info(addon)["version"] == (4, 1, 0), manifest
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "4.2.0", manifest
+    assert addon_utils.module_bl_info(addon)["version"] == (4, 2, 0), manifest
     s = bpy.context.scene.mesh_to_groom
     for prop in ("flow_precision", "braid_style_override", "source_profile"):
         assert hasattr(s, prop), f"Missing v3.8.0 property: {prop}"
@@ -235,10 +235,30 @@ def test_v400_bang_clump_solver_and_cavity_shader():
     for vt in vt_nodes:
         assert vt.inputs["Vector"].is_linked, f"VectorTransform {vt.name} missing Vector input link!"
         assert vt.outputs["Vector"].is_linked, f"VectorTransform {vt.name} missing Vector output link!"
+    # Verify v4.2.0 TRIPO_P2 pure-curves lateral/cheek + posterior undercoat refiner (0 visible MESH objects!)
+    cfg_p2 = GroomConfig(
+        source_profile="TRIPO_P2",
+        strand_count=6000,
+        points_per_strand=32,
+        gn_children=2,
+        shader_mode="SOURCE_TEXTURE",
+        smart_uv_mode="AUTO",
+        auto_budget=False,
+        generate_guides=False,
+        hide_source_mesh=True,
+    )
+    res_p2 = gs.run_groom_pipeline(bpy.context, src, None, cfg_p2)
+    groom_p2 = bpy.data.objects[res_p2.groom_object_name]
+    scalp_p2 = bpy.data.objects[res_p2.scalp_object_name]
+    ref_notes = res_p2.stats.get("p2_lateral_refiner", {})
+    assert ref_notes.get("added_parents", 0) > 0, ref_notes
+    assert len(groom_p2.data.curves) == res_p2.curve_count and res_p2.curve_count > 6000
+    assert scalp_p2.hide_render is True, "P2 scalp must remain hidden in render"
+    visible_meshes = [o.name for o in bpy.context.scene.objects if o.type == "MESH" and not o.hide_render]
+    assert not visible_meshes, f"v4.2.0 must emit 0 visible MESH objects, found: {visible_meshes}"
     print(
-        f"V400_BANG_CLUMP_OK faces={len(region.selected_faces)} clumps={strands.stats['bang_clump_count']} "
-        f"bang_st={strands.stats['bang_clump_strands']} pruned={strands.stats.get('bang_overhang_pruned', 0)} "
-        f"vt_nodes={len(vt_nodes)}",
+        f"V420_PURE_CURVES_OK curves={res_p2.curve_count} added_lat={ref_notes.get('added_parents')} "
+        f"post_undercoat={ref_notes.get('posterior_undercoat_curves', 0)} visible_meshes=0",
         flush=True,
     )
 
@@ -248,7 +268,7 @@ def main():
     test_ex08_tassels_and_braid_overrides()
     test_h35_highpoly_operator()
     test_v400_bang_clump_solver_and_cavity_shader()
-    print("V400 UNIFIED TESTS PASSED", flush=True)
+    print("V420 UNIFIED TESTS PASSED", flush=True)
 
 
 if __name__ == "__main__":

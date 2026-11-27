@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from .p2_lateral_and_cheek_refiner import refine_p2_lateral_and_cheek
 from .source_analysis import UV_NAME, analyze_source, polar_limit, quintic, sample_source_colors, spherical
 from .strand_synthesis import _guide_regions, resolve_auto_budget, synthesize_strands
 from .types import GroomConfig, GroomResult
@@ -1581,6 +1584,10 @@ def run_groom_pipeline(
     if progress_cb is not None:
         progress_cb(26.)
     strands = synthesize_strands(analysis, effective)
+    # v4.2.0: 100% pure Hair Curves lateral/cheek + central-posterior undercoat refiner
+    # (strictly zero visible MESH lining objects; scalp remains hide_render=True).
+    strands, _ = refine_p2_lateral_and_cheek(analysis, strands, effective)
+    effective = replace(effective, strand_count=len(strands.positions))
     stats = {**analysis.stats, **strands.stats}
     source_colors, sampled_slots = sample_source_colors(context, source_obj, analysis.frame, strands.positions,
                                                         effective.root_color, provenance=analysis.face_provenance)
