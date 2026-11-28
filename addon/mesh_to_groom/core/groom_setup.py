@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import ctypes
+import json
 
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from .p2_lateral_and_cheek_refiner import refine_p2_lateral_and_cheek
-from .source_analysis import UV_NAME, analyze_source, polar_limit, quintic, sample_source_colors, spherical
-from .strand_synthesis import _guide_regions, resolve_auto_budget, synthesize_strands
+from . import native_bridge
+UV_NAME = 'UVMap'
 from .types import GroomConfig, GroomResult
 
 
@@ -146,8 +146,7 @@ def _modifiers(groom, config, scale, created):
     if "flyaway_gain" in groom.data.attributes:
         gain = g.attribute("flyaway_gain", "FLOAT", -720, -870)
         lift = g.math("MULTIPLY", 35, -680, lift, gain)
-    pos = g.node("GeometryNodeInputPosition", -610, -80).outputs["Position"]
-    outward = g.vector("NORMALIZE", -380, -60, pos)
+    outward = g.vector("NORMALIZE", -380, -60, g.attribute("surf_normal", "FLOAT_VECTOR", -610, -80))
     azimuth = g.vector("NORMALIZE", 60, -340, g.vector("CROSS_PRODUCT", -170, -350, (0., 0., 1.), outward))
     radial = g.vector("SCALE", 275, -55, outward, g.math("SINE", -375, -430, phase))
     sides = g.vector("SCALE", 275, -300, azimuth, g.math("COSINE", -165, -435, phase))
@@ -168,8 +167,7 @@ def _modifiers(groom, config, scale, created):
     amp = g.math("MULTIPLY", 805, -1150, shape, .014 * scale)
     halo = g.vector("SCALE", 1000, -950, g.vector("ADD", 610, -1400, lobe, loft), amp)
     total = g.vector("ADD", 1200, -170, center_shift, g.vector("SCALE", 1200, -950, halo, child))
-    enabled = g.math("MAXIMUM", 1010, -675, child, g.math("LESS_THAN", 800, -820, inp["Children"], 2.))
-    total = g.vector("SCALE", 1400, -170, total, enabled)
+    total = g.vector("SCALE", 1400, -170, total, child)
     if "ribbon_spread" in groom.data.attributes:
         sheet = g.attribute("ribbon_finish", "FLOAT", -1030, -1590)
         spread = g.attribute("ribbon_spread", "FLOAT_VECTOR", -1030, -1840)
@@ -201,7 +199,7 @@ def _modifiers(groom, config, scale, created):
         volume = g.vector("ADD", 875, -2320, transverse, loft)
         # Keep clump and flyaways on sheets too. Only the halo's cross-section
         # changes, and it blends into the old finish before the spiral tips.
-        drifted = g.vector("ADD", 860, -1640, volume, g.vector("SCALE", 640, -1640, center_shift, enabled))
+        drifted = g.vector("ADD", 860, -1640, volume, g.vector("SCALE", 640, -1640, center_shift, child))
         delta = g.vector("SUBTRACT", 1060, -1450, drifted, total)
         total = g.vector("ADD", 1320, -1630, total, g.vector("SCALE", 1170, -1450, delta, sheet))
         # Keep the parent radius where the satellites are still coincident.
@@ -232,17 +230,6 @@ def _modifiers(groom, config, scale, created):
     finish.node_group = group
     finish.show_in_editmode = True
 
-    group = _geometry_group("Mesh to Groom | UV Deform", created)
-    g = _Graph(group)
-    src = g.node("NodeGroupInput", -255, 0).outputs["Geometry"]
-    deform = g.node("GeometryNodeDeformCurvesOnSurface", 0, 0, "Native UV scalp attachment")
-    g.set(deform.inputs["Curves"], src)
-    g.set(g.node("NodeGroupOutput", 255, 0).inputs["Geometry"], deform.outputs["Curves"])
-    mod = groom.modifiers.new(f"Deform Curves on Surface | {UV_NAME}", "NODES")
-    mod.node_group = group
-    mod.show_in_editmode = True
-
-
 def _smooth_factor(g, fac, lo, hi, x, y):
     node = g.node("ShaderNodeMapRange", x, y)
     node.interpolation_type = "SMOOTHERSTEP"
@@ -260,173 +247,55 @@ def _mix_color(g, factor, a, b, x, y, label):
     return node.outputs["Color"]
 
 
-def _cavity_shadow(g, exterior, dark_shadow, scale, *, extend_nape=False):
-    """Darken the concave rear cranial cap when viewed through an empty anterior face opening."""
-    geom = g.node("ShaderNodeNewGeometry", -940, -680)
-    p_tr = g.node("ShaderNodeVectorTransform", -730, -640)
-    p_tr.vector_type, p_tr.convert_from, p_tr.convert_to = "POINT", "WORLD", "OBJECT"
-    g.set(p_tr.inputs["Vector"], geom.outputs["Position"])
-    v_tr = g.node("ShaderNodeVectorTransform", -730, -820)
-    v_tr.vector_type, v_tr.convert_from, v_tr.convert_to = "VECTOR", "WORLD", "OBJECT"
-    g.set(v_tr.inputs["Vector"], geom.outputs["Incoming"])
-    sep = g.node("ShaderNodeSeparateXYZ", -520, -620)
-    g.set(sep.inputs["Vector"], p_tr.outputs["Vector"])
-    outward = g.vector("NORMALIZE", -520, -820, p_tr.outputs["Vector"])
-    dot_node = g.node("ShaderNodeVectorMath", -310, -820)
-    dot_node.operation = "DOT_PRODUCT"
-    g.set(dot_node.inputs[0], outward)
-    g.set(dot_node.inputs[1], v_tr.outputs["Vector"])
-    through = _smooth_factor(g, g.math("MULTIPLY", -120, -820, dot_node.outputs["Value"], -1.), .24, .68, 70, -820)
-    rear = _smooth_factor(g, g.math("MULTIPLY", -310, -560, sep.outputs["X"], -1.), .02 * scale, .16 * scale, -110, -560)
-    z = sep.outputs["Z"]
-    upper = _smooth_factor(g, z, -.52 * scale, -.14 * scale, -110, -700)
-    if extend_nape:
-        lateral = g.math("ABSOLUTE", -530, -1080, sep.outputs["Y"])
-        edge = _smooth_factor(g, lateral, .10 * scale, .20 * scale, -320, -1080)
-        lower = _smooth_factor(g, z, -.62 * scale, -.16 * scale, -320, -1290)
-        upper = _mix_color(g, edge, lower, upper, -85, -1080, "Blend central nape shadow")
-    mask = g.math("MULTIPLY", 250, -680, g.math("MULTIPLY", 90, -620, rear, upper), through)
-    return _mix_color(g, mask, exterior, dark_shadow, 360, 40, "Hollow cranial shadow")
+def _native_cavity_mask(g, obj):
+    front = {'POS_X': (1, 0, 0), 'NEG_X': (-1, 0, 0), 'POS_Y': (0, 1, 0), 'NEG_Y': (0, -1, 0)}[obj['detected_front_axis']]
+    lateral = (-front[1], front[0], 0)
+    center = tuple(obj.get('groom_head_center', (0, 0, 0)))
+    radius = float(obj.get('groom_head_radius', .095))
+    geometry = g.node('ShaderNodeNewGeometry', -1220, -830)
 
+    def local_geometry(socket, vector_type, y):
+        node = g.node('ShaderNodeVectorTransform', -1010, y)
+        node.vector_type, node.convert_from, node.convert_to = vector_type, 'WORLD', 'OBJECT'
+        g.set(node.inputs['Vector'], geometry.outputs[socket])
+        return node.outputs['Vector']
 
-def _p2_cavity_mask(g, scale):
-    """Full-width cranial hollow mask strictly behind the open face aperture.
+    view = g.vector('NORMALIZE', -820, -830, local_geometry('Incoming', 'VECTOR', -830))
+    relative = g.vector('SUBTRACT', -810, -1200, local_geometry('Position', 'POINT', -1200), center)
+    front_view = g.vector('DOT_PRODUCT', -620, -830, view, front)
+    side_view = g.vector('DOT_PRODUCT', -620, -990, view, lateral)
+    abs_side = g.math('ABSOLUTE', -440, -990, side_view)
 
-    Uses camera-aligned Incoming.X [0.65, 0.88] so Front view gets uniform
-    full-height interior shadowing (down to z=-0.46*scale) across 100% of the
-    face opening width behind both cheek locks (zero vertical fog-strip edges),
-    while 90deg Side, Back, Roof, foreground bangs (X>0), and outer twin-tails
-    (|Y|>0.36*scale) stay strictly 0.000.
-    """
-    geom = g.node("ShaderNodeNewGeometry", -940, -680)
-    p_tr = g.node("ShaderNodeVectorTransform", -730, -640)
-    p_tr.vector_type, p_tr.convert_from, p_tr.convert_to = "POINT", "WORLD", "OBJECT"
-    g.set(p_tr.inputs["Vector"], geom.outputs["Position"])
-    v_tr = g.node("ShaderNodeVectorTransform", -730, -820)
-    v_tr.vector_type, v_tr.convert_from, v_tr.convert_to = "VECTOR", "WORLD", "OBJECT"
-    g.set(v_tr.inputs["Vector"], geom.outputs["Incoming"])
-    sep_p = g.node("ShaderNodeSeparateXYZ", -520, -620)
-    g.set(sep_p.inputs["Vector"], p_tr.outputs["Vector"])
-    sep_v = g.node("ShaderNodeSeparateXYZ", -520, -820)
-    g.set(sep_v.inputs["Vector"], v_tr.outputs["Vector"])
-    # Strictly Front/near-Front primary camera rays only (0.0 on bounce rays and in 90deg Side, Back, Roof!)
-    lpath = g.node("ShaderNodeLightPath", -520, -1040, "Primary camera ray only")
-    through = g.math("MULTIPLY", -110, -860,
-                     _smooth_factor(g, sep_v.outputs["X"], .66, .88, -260, -820),
-                     lpath.outputs["Is Camera Ray"])
-    # Strictly deep posterior interior wall (X < -0.075*scale; never touches foreground bangs or curved cheek locks!)
-    rear = _smooth_factor(g, g.math("MULTIPLY", -310, -560, sep_p.outputs["X"], -1.), .075 * scale, .155 * scale, -110, -560)
-    # Full face-opening height: flat 1.0 across [-0.46*scale, +0.11*scale] (covers tall center-part arches like ex11)
-    z = sep_p.outputs["Z"]
-    z_lo = _smooth_factor(g, z, -.58 * scale, -.44 * scale, -110, -700)
-    z_hi = g.math("SUBTRACT", 90, -760, 1.0, _smooth_factor(g, z, .11 * scale, .22 * scale, -110, -760))
-    z_band = g.math("MULTIPLY", 240, -730, z_lo, z_hi)
-    # Full face-opening width behind cheek locks (|Y| <= 0.25*scale -> 1.0, fades out by 0.34*scale before twin-tails)
-    abs_y = g.math("ABSOLUTE", -310, -960, sep_p.outputs["Y"])
-    y_keep = g.math("SUBTRACT", 90, -960, 1.0, _smooth_factor(g, abs_y, .25 * scale, .34 * scale, -110, -960))
-    xy = g.math("MULTIPLY", 240, -620, rear, y_keep)
-    return g.math("MULTIPLY", 380, -700, g.math("MULTIPLY", 310, -670, xy, z_band), through)
+    def mask(name, y):
+        node = g.node('ShaderNodeAttribute', -840, y, name)
+        node.attribute_name = name
+        return node.outputs['Fac']
+
+    rear = mask('cav_eligible', -1410)
+    cheek = mask('cav_3q', -1600)
+    front_gate = _smooth_factor(g, front_view, .80, .92, -430, -800)
+    front_shadow = g.math('MULTIPLY', 0, -800, front_gate, rear)
+
+    # Project onto the horizontal camera axis, mirrored for either side.
+    depth = g.vector('DOT_PRODUCT', -620, -1200, relative, front)
+    width = g.vector('DOT_PRODUCT', -620, -1380, relative, lateral)
+    signed_width = g.math('MULTIPLY', -260, -1320, width, g.math('SIGN', -440, -1150, side_view))
+    screen = g.math('SUBTRACT', -20, -1190, g.math('MULTIPLY', -260, -1180, abs_side, depth),
+                    g.math('MULTIPLY', -20, -1390, front_view, signed_width))
+    screen_gate = _smooth_factor(g, screen, -.55 * radius, -.15 * radius, 155, -1190)
+    oblique_gate = g.math('MULTIPLY', 0, -980,
+                         _smooth_factor(g, front_view, .49, .69, -220, -920),
+                         _smooth_factor(g, abs_side, .28, .57, -220, -1090))
+    union = g.math('MAXIMUM', 150, -1420, rear, cheek)
+    oblique_shadow = g.math('MULTIPLY', 350, -1000, oblique_gate,
+                           g.math('MULTIPLY', 330, -1180, screen_gate, union))
+    shadow = g.math('MAXIMUM', 540, -820, front_shadow, oblique_shadow)
+    return shadow, relative, radius
 
 
 def _srgb(hex_rgb):
     rgb = [int(hex_rgb[i:i+2], 16) / 255. for i in (0, 2, 4)]
     return tuple(c / 12.92 if c <= .04045 else ((c + .055) / 1.055)**2.4 for c in rgb) + (1.,)
-
-
-def _matte_mask(analysis):
-    """Limit the opaque fallback to the upper skull, not the binding rim behind the fringe."""
-    points = analysis.scalp.vertices / analysis.frame.scale_to_canon
-    theta, phi, radius = spherical(points)
-    front = quintic((np.cos(phi) - .35) / .42)
-    rim = polar_limit(phi) - .34 * front
-    opacity = 1. - front * quintic((theta - rim + .15) / .15)
-    survey = np.flatnonzero((front > .01) & (theta > .53) & (opacity > 0.))
-    for i in survey:
-        outward = points[i] / radius[i]
-        distance = analysis.hair_tree.ray_cast(points[i], outward, .18)[3]
-        support = 0. if distance is None else quintic((.18 - distance) / .10)
-        opacity[i] *= 1. - front[i] * quintic((theta[i] - .53) / .21) * (1. - support)
-    return np.asarray(opacity, np.float32)
-
-
-def _mask_scalp_output(tree):
-    if tree.nodes.get(_MATTE_MASK) is not None:
-        return
-    output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
-    if output is None or not output.inputs["Surface"].links:
-        return
-    material_surface = output.inputs["Surface"].links[0].from_socket
-    x, y = output.location
-    g = _Graph(tree)
-    mask = g.node("ShaderNodeAttribute", x - 210, y + 210, "Open the synthetic forehead")
-    mask.name = mask.attribute_name = _MATTE_MASK
-    clear = g.node("ShaderNodeBsdfTransparent", x - 210, y - 160)
-    mix = g.node("ShaderNodeMixShader", x, y)
-    output.location.x += 210
-    g.set(mix.inputs[0], mask.outputs["Fac"])
-    g.set(mix.inputs[1], clear.outputs["BSDF"])
-    g.set(mix.inputs[2], material_surface)
-    g.set(output.inputs["Surface"], mix.outputs["Shader"])
-
-
-def _apply_scalp_material(scalp_obj, config):
-    slots = scalp_obj.data.materials
-    previous = slots[0] if len(slots) else None
-    mode = config.shader_mode
-    if mode == "KEEP" and previous is not None:
-        if (_MATTE_MASK in scalp_obj.data.attributes and previous.node_tree is not None and
-                previous.node_tree.nodes.get(_MATTE_MASK) is None):
-            material = previous.copy()
-            material[_OWNED] = True
-            slots[0] = material
-            _mask_scalp_output(material.node_tree)
-        return
-    if mode == "SAPPHIRE_BLUE":
-        base, viewport = _srgb("0D1940"), _srgb("10204E")
-    elif mode == "GOLDEN_CHAMPAGNE":
-        base, viewport = _srgb("9A6D42"), _srgb("B78A5F")
-    elif mode == "MELANIN":
-        v = max(.012, .20 * (1. - config.melanin)**1.8)
-        base = viewport = (v, .78*v, .68*v, 1.)
-    elif mode == "SOURCE_TEXTURE":
-        source = scalp_obj.get("source_color_reference", config.root_color)
-        base = viewport = (*(0.36 * c for c in source), 1.)
-    elif mode == "CUSTOM_GRADIENT":
-        base = viewport = (*(0.45 * c for c in config.root_color), 1.)
-    else:
-        base, viewport = _srgb("120C0C"), (.10, .075, .067, 1.)
-
-    if previous is not None and previous.get(_OWNED) and previous.users == 1:
-        material = previous
-    else:
-        material = bpy.data.materials.new(_SCALP_MATERIAL)
-        material[_OWNED] = True
-        if len(slots):
-            slots[0] = material
-        else:
-            slots.append(material)
-    material.diffuse_color = scalp_obj.color = viewport
-
-    tree = material.node_tree
-    tree.nodes.clear()
-    g = _Graph(tree)
-    back = g.node("ShaderNodeNewGeometry", -580, 120).outputs["Backfacing"]
-    lining = (*(.50 * c for c in base[:3]), 1.)
-    color = _mix_color(g, back, base, lining, -330, 120, "Darken the inner cap")
-    specular = g.math("MULTIPLY_ADD", -330, -130, back, -.03, .03)
-    bsdf = g.node("ShaderNodeBsdfPrincipled", -70, 120)
-    g.set(bsdf.inputs["Base Color"], color)
-    g.set(bsdf.inputs["Roughness"], .94)
-    g.set(bsdf.inputs["Specular IOR Level"], specular)
-    g.set(bsdf.inputs["Alpha"], 1.)
-    if scalp_obj.get(_CASCADE_RIM, False):
-        camera_ray = g.node("ShaderNodeLightPath", -580, -310).outputs["Is Camera Ray"]
-        g.set(bsdf.inputs["Emission Color"], base)
-        g.set(bsdf.inputs["Emission Strength"], g.math("MULTIPLY", -90, -330, .50,
-                                                      g.math("MULTIPLY", -330, -320, back, camera_ray)))
-    g.set(g.node("ShaderNodeOutputMaterial", 220, 120).inputs["Surface"], bsdf.outputs["BSDF"])
-    if _MATTE_MASK in scalp_obj.data.attributes:
-        _mask_scalp_output(tree)
 
 
 def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.Material | None:
@@ -435,9 +304,6 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     mode = config.shader_mode
     if mode not in {"OMBRE", "SOURCE_TEXTURE", "SAPPHIRE_BLUE", "GOLDEN_CHAMPAGNE", "CUSTOM_GRADIENT", "MELANIN", "KEEP"}:
         raise ValueError(f"Unknown hair shader mode: {mode}")
-    parent = groom_obj.parent
-    if parent is not None and parent.get(_SCALP):
-        _apply_scalp_material(parent, config)
     if mode == "KEEP":
         return previous
     reuse = previous is not None and previous.get(_OWNED) and previous.users == 1
@@ -452,7 +318,9 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     tree = material.node_tree
     tree.nodes.clear()
     g = _Graph(tree)
-    scale = float(groom_obj.get("scale_to_canon", 1.0))
+    def cavity_tint(color, shadow):
+        cavity, _, _ = _native_cavity_mask(g, groom_obj)
+        return _mix_color(g, cavity, color, shadow, 360, 40, "Hollow cranial shadow")
     info = g.node("ShaderNodeHairInfo", -950, 170, "Fiber intercept and random")
     dye = g.node("ShaderNodeAttribute", -950, 425, "Spatial and lock-tip dye coordinate")
     dye.attribute_name = "ombre_factor"
@@ -491,66 +359,55 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         depth.attribute_name = "volume_depth"
         # Mesh albedo and Chiang's fiber reflectance are different quantities.
         # Modulate absorption without replacing the measured RGB or its gradients.
-        is_h35 = groom_obj.get("solver_profile") == "TRIPO_H35_HIGHPOLY"
-        if is_h35:
-            bsdf.inputs["Roughness"].default_value = 0.24
-            bsdf.inputs["Radial Roughness"].default_value = 0.28
-            bsdf.inputs["Coat"].default_value = 0.02
-            bsdf.inputs["IOR"].default_value = 1.55
-            # Compensate Chiang multiple-scattering highlight desaturation under 4-light studio
-            # without world-box cavity darkening (which smudges exterior +/-Y lateral sides in 3/4 & Side views).
-            hsv = g.node("ShaderNodeHueSaturation", -440, 380, "H35 Hue-Preserving Saturation")
-            hsv.inputs["Hue"].default_value = 0.5
-            hsv.inputs["Saturation"].default_value = 1.32
-            hsv.inputs["Value"].default_value = 0.96
-            g.set(hsv.inputs["Color"], shade)
-            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], .40, .50)
-            tint = g.vector("SCALE", 160, 225, hsv.outputs["Color"], g.math("MULTIPLY", -100, 25, brightness, absorption))
-            g.set(bsdf.inputs["Color"], tint)
-        else:
-            ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
-            ref_lum = 0.2126 * ref_r + 0.7152 * ref_g + 0.0722 * ref_b
-            warm_blonde = (ref_r > 1.06 * ref_b) and (ref_g > 0.94 * ref_b) and (ref_lum > 0.12)
-            pastel_pink_cool = (ref_r > 0.55) and (ref_b > 0.35) and (ref_lum > 0.25)
-            # Clamp isolated dark UV-crease texels on bright ivory/blonde P2 hair (e.g. ex07 mid-shaft creases)
-            # while leaving two-tone pink/indigo gradients (ex04/ex09) 100% untouched.
-            if warm_blonde and ref_lum > 0.28 and min(ref_r, ref_g, ref_b) > 0.14:
-                floor_node = g.node("ShaderNodeVectorMath", -440, 380, "Clamp dark UV crease texels")
-                floor_node.operation = "MAXIMUM"
-                g.set(floor_node.inputs[0], shade)
-                floor_node.inputs[1].default_value = (0.28 * ref_r, 0.28 * ref_g, 0.28 * ref_b)
-                shade = floor_node.outputs["Vector"]
-            elif pastel_pink_cool:
-                # Preserve vivid sakura-pink & galaxy-indigo saturation under Chiang multi-scatter
-                hsv_p2 = g.node("ShaderNodeHueSaturation", -440, 380, "P2 Pastel Hue-Preserving Saturation")
-                hsv_p2.inputs["Hue"].default_value = 0.5
-                hsv_p2.inputs["Saturation"].default_value = 1.24
-                hsv_p2.inputs["Value"].default_value = 1.0
-                g.set(hsv_p2.inputs["Color"], shade)
-                shade = hsv_p2.outputs["Color"]
-            # Compensate Chiang nonlinear multi-scatter darkening (R_sheet ~ C_fiber^0.58) on bright/pastel P2
-            # albedos (ex04 pearl-pink, ex10 platinum, ex07 ivory, ex08 blonde, ex09 pink-indigo, ex11 honey)
-            # while keeping rich undercoat-to-canopy depth contrast and dark-hair fidelity.
-            bright_lift = float(np.clip((ref_lum - 0.08) / 0.36, 0.0, 1.0))
-            base_abs = 0.140 + 0.300 * bright_lift
-            depth_gain = 0.150 + 0.290 * bright_lift
-            absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], depth_gain, base_abs)
-            tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness, absorption))
-            # Apply full-width cranial-hollow shadow strictly behind the open face aperture
-            # (Incoming.X in [0.66, 0.88], X < 0, |Y| <= 0.27..0.36, Z in [-0.46, +0.05])
-            # mixing both Color and specular/diffuse output so bright studio key-light
-            # cannot wash out or glare off the concave back wall through the face opening.
-            cav_mask = _p2_cavity_mask(g, scale)
-            cavity_dark = (0.012 * ref_r, 0.012 * ref_g, 0.012 * ref_b, 1.0)
-            g.set(bsdf.inputs["Color"], _mix_color(g, cav_mask, tint, cavity_dark, 360, 40, "Hollow cranial shadow"))
-            cav_matte = g.node("ShaderNodeBsdfDiffuse", 540, -160, "Matte cranial hollow shadow")
-            cav_matte.inputs["Color"].default_value = (0.012 * ref_r, 0.012 * ref_g, 0.012 * ref_b, 1.0)
-            cav_matte.inputs["Roughness"].default_value = 0.98
-            cav_mix = g.node("ShaderNodeMixShader", 680, 120, "Blend matte cranial hollow")
-            g.set(cav_mix.inputs[0], g.math("MULTIPLY", 520, -40, cav_mask, 0.96))
-            g.set(cav_mix.inputs[1], bsdf.outputs[0])
-            g.set(cav_mix.inputs[2], cav_matte.outputs["BSDF"])
-            p2_surface_out = cav_mix.outputs["Shader"]
+        ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
+        ref_lum = 0.2126 * ref_r + 0.7152 * ref_g + 0.0722 * ref_b
+        warm_blonde = (ref_r > 1.06 * ref_b) and (ref_g > 0.94 * ref_b) and (ref_lum > 0.12)
+        pastel_pink_cool = (ref_r > 0.55) and (ref_b > 0.35) and (ref_lum > 0.25)
+        # Clamp isolated dark UV-crease texels on bright ivory/blonde P2 hair (e.g. ex07 mid-shaft creases)
+        # while leaving two-tone pink/indigo gradients (ex04/ex09) 100% untouched.
+        if warm_blonde and ref_lum > 0.28 and min(ref_r, ref_g, ref_b) > 0.14:
+            floor_node = g.node("ShaderNodeVectorMath", -440, 380, "Clamp dark UV crease texels")
+            floor_node.operation = "MAXIMUM"
+            g.set(floor_node.inputs[0], shade)
+            floor_node.inputs[1].default_value = (0.28 * ref_r, 0.28 * ref_g, 0.28 * ref_b)
+            shade = floor_node.outputs["Vector"]
+        elif pastel_pink_cool:
+            # Preserve vivid sakura-pink & galaxy-indigo saturation under Chiang multi-scatter
+            hsv_p2 = g.node("ShaderNodeHueSaturation", -440, 380, "P2 Pastel Hue-Preserving Saturation")
+            hsv_p2.inputs["Hue"].default_value = 0.5
+            hsv_p2.inputs["Saturation"].default_value = 1.24
+            hsv_p2.inputs["Value"].default_value = 1.0
+            g.set(hsv_p2.inputs["Color"], shade)
+            shade = hsv_p2.outputs["Color"]
+        # Compensate Chiang nonlinear multi-scatter darkening (R_sheet ~ C_fiber^0.58) on bright/pastel P2
+        # albedos (ex04 pearl-pink, ex10 platinum, ex07 ivory, ex08 blonde, ex09 pink-indigo, ex11 honey)
+        # while keeping rich undercoat-to-canopy depth contrast and dark-hair fidelity.
+        bright_lift = float(np.clip((ref_lum - 0.08) / 0.36, 0.0, 1.0))
+        base_abs = 0.140 + 0.300 * bright_lift
+        depth_gain = 0.150 + 0.290 * bright_lift
+        absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], depth_gain, base_abs)
+        ao = g.node("ShaderNodeAttribute", -620, -260, "Interior occlusion")
+        ao.attribute_name = "inner_ao"
+        tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness,
+                       g.math("MULTIPLY", -250, -80, absorption, ao.outputs["Fac"])))
+        # Apply full-width cranial-hollow shadow strictly behind the open face aperture
+        # (Incoming.X in [0.66, 0.88], X < 0, |Y| <= 0.27..0.36, Z in [-0.46, +0.05])
+        # mixing both Color and specular/diffuse output so bright studio key-light
+        # cannot wash out or glare off the concave back wall through the face opening.
+        cav_mask, relative, head_radius = _native_cavity_mask(g, groom_obj)
+        height = g.vector('DOT_PRODUCT', -170, -1500, relative, (0, 0, 1))
+        vault = _smooth_factor(g, height, -1.45 * head_radius, -.45 * head_radius, 15, -1500)
+        shadow_gain = g.math('MULTIPLY_ADD', 210, -1530, vault, -.043, .065)
+        cavity_dark = g.vector('SCALE', 390, -1450, shade, shadow_gain)
+        g.set(bsdf.inputs["Color"], tint)
+        cav_matte = g.node("ShaderNodeBsdfDiffuse", 540, -160, "Matte cranial hollow shadow")
+        g.set(cav_matte.inputs["Color"], cavity_dark)
+        cav_matte.inputs["Roughness"].default_value = 0.98
+        cav_mix = g.node("ShaderNodeMixShader", 680, 120, "Blend matte cranial hollow")
+        g.set(cav_mix.inputs[0], cav_mask)
+        g.set(cav_mix.inputs[1], bsdf.outputs[0])
+        g.set(cav_mix.inputs[2], cav_matte.outputs["BSDF"])
+        p2_surface_out = cav_mix.outputs["Shader"]
         material.diffuse_color = (*reference, 1.)
     elif mode == "OMBRE":
         def _ramp(stops, fac, x, y, label):
@@ -580,7 +437,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         bright = g.math("MULTIPLY_ADD", 90, -110, info.outputs["Random"], .36 * config.color_variation,
                         1. - .18 * config.color_variation)
         shaded = g.vector("SCALE", 265, 180, shade, bright)
-        g.set(bsdf.inputs["Color"], _cavity_shadow(g, shaded, _srgb("090607"), scale))
+        g.set(bsdf.inputs["Color"], cavity_tint(shaded, _srgb("090607")))
         material.diffuse_color = (.24, .145, .109, 1.)
     elif mode == "GOLDEN_CHAMPAGNE":
         random = info.outputs["Random"]
@@ -600,10 +457,10 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             light = _smooth_factor(g, depth.outputs["Fac"], .12, .88, -500, -350)
             honey = g.vector("MULTIPLY", -90, -285, shade, (.62, .48, .33))
             shade = _mix_color(g, light, honey, shade, 245, -140, "Honey inner absorption")
-        g.set(bsdf.inputs["Color"], _cavity_shadow(g, shade, _srgb("836140"), scale, extend_nape=True))
+        g.set(bsdf.inputs["Color"], cavity_tint(shade, _srgb("836140")))
         material.diffuse_color = _srgb("D7AF7B")
     elif mode == "SAPPHIRE_BLUE":
-        cascade = parent is not None and parent.get(_CASCADE_RIM, False)
+        cascade = "volume_depth" in groom_obj.data.attributes
         palette = ("15275F", "2B4DA2", "87C5F6") if cascade else ("233D88", "385FB3", "8ECBF8")
         root, cobalt, cyan = map(_srgb, palette)
         random = info.outputs["Random"]
@@ -637,8 +494,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             absorb = g.math("MULTIPLY", 75, -1150, bright, depth_mix.outputs["Result"])
             shade = g.vector("SCALE", 310, -160, shade, absorb)
         lining_shadow = _srgb("0A1436" if cascade else "0D1942")
-        g.set(bsdf.inputs["Color"], _cavity_shadow(g, shade, lining_shadow, scale,
-                                                 extend_nape=cascade and not parent.hide_render))
+        g.set(bsdf.inputs["Color"], cavity_tint(shade, lining_shadow))
         material.diffuse_color = cobalt
     else:
         root, middle, tip = ((*color, 1.) for color in (config.root_color, config.mid_color, config.tip_color))
@@ -652,7 +508,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         mid = _mix_color(g, mid_f, root, middle, -80, 240, "Root to mid")
         shade = _mix_color(g, tip_f, mid, tip, 160, 170, "Mid to tip")
         dark = (*(0.10 * c for c in config.root_color), 1.)
-        g.set(bsdf.inputs["Color"], _cavity_shadow(g, shade, dark, scale))
+        g.set(bsdf.inputs["Color"], cavity_tint(shade, dark))
         material.diffuse_color = middle
 
     g.set(g.node("ShaderNodeOutputMaterial", 795, 180).inputs["Surface"],
@@ -710,1039 +566,6 @@ def find_groom_guides(groom):
     if is_guide_groom(guide) and guide.parent == groom.parent and guide.data.surface == groom.data.surface:
         return guide
     return None
-
-
-def _write_groom_tags(hair, is_guide, group, ids, uv):
-    for name, values in (("groom_guide", np.full(len(ids), int(is_guide), np.int32)),
-                         ("groom_group_id", group), ("groom_id", ids)):
-        hair.attributes.new(name, "INT", "CURVE").data.foreach_set("value", values)
-    hair.attributes.new("groom_root_uv", "FLOAT2", "CURVE").data.foreach_set("vector", uv.ravel())
-
-
-def _write_groom_color(hair, rgb):
-    rgba = np.ones((len(hair.position_data), 4), np.float32)
-    rgba[:, :3] = rgb.reshape(-1, 3)
-    hair.attributes.new("groom_color", "FLOAT_COLOR", "POINT").data.foreach_set("color", rgba.ravel())
-
-
-def _create_guides(guides, scalp, collection, objects, created, show):
-    hair = bpy.data.hair_curves.new("Mesh to Groom | XPBD Guides")
-    created.append((bpy.data.hair_curves, hair))
-    hair[_OWNED] = True
-    count, cv, _ = guides.positions.shape
-    hair.add_curves([cv] * count)
-    hair.set_types(type="POLY")
-    hair.position_data.foreach_set("vector", guides.positions.ravel())
-    _write_groom_tags(hair, True, guides.group_id, guides.guide_id, guides.root_uv)
-    _write_groom_color(hair, guides.color)
-    for name, values, dtype, domain, field in (
-        ("surface_uv_coordinate", guides.root_uv, "FLOAT2", "CURVE", "vector"),
-        ("radius", .5 * guides.width, "FLOAT", "POINT", "value"),
-        ("groom_width", guides.width, "FLOAT", "POINT", "value"),
-        ("xpbd_root_triangle", guides.root_triangle, "INT", "CURVE", "value"),
-        ("xpbd_root_barycentric", guides.root_barycentric, "FLOAT_VECTOR", "CURVE", "vector"),
-        ("xpbd_parent_index", guides.parent_index, "INT", "CURVE", "value"),
-    ):
-        hair.attributes.new(name, dtype, domain).data.foreach_set(field, values.ravel())
-    hair.surface, hair.surface_uv_map = scalp, UV_NAME
-    obj = bpy.data.objects.new(_GUIDES_NAME, hair)
-    objects.append(obj)
-    collection.objects.link(obj)
-    obj.parent = scalp
-    obj[_GUIDES] = True
-    obj["groom_group_names"] = list(guides.group_names)
-    obj.hide_render = True
-    obj.hide_viewport = not show
-    obj.display_type = "WIRE"
-    return obj
-
-
-def _write_curves(hair, strands, config, source_colors=None):
-    hair.add_curves([config.points_per_strand] * config.strand_count)
-    hair.set_types(type="CATMULL_ROM")
-    hair.position_data.foreach_set("vector", strands.positions.ravel())
-    for name, values, dtype, domain, field in (
-        ("radius", strands.radius, "FLOAT", "POINT", "value"),
-        ("surface_uv_coordinate", strands.root_uv, "FLOAT2", "CURVE", "vector"),
-        ("clump_offset", strands.clump_offset, "FLOAT_VECTOR", "POINT", "vector"),
-        ("finish_allowance", strands.finish_allowance, "FLOAT", "POINT", "value"),
-        ("volume_layer", strands.layer, "INT", "CURVE", "value"),
-        ("volume_depth", strands.depth, "FLOAT", "CURVE", "value"),
-        ("feather_tip", strands.feather, "BOOLEAN", "CURVE", "value"),
-        ("density_key", strands.density_key, "FLOAT", "CURVE", "value"),
-        ("flyaway_key", strands.flyaway_key, "FLOAT", "CURVE", "value"),
-        ("source_component", strands.component, "INT", "CURVE", "value"),
-        ("ombre_factor", strands.ombre_factor, "FLOAT", "POINT", "value"),
-    ):
-        hair.attributes.new(name, dtype, domain).data.foreach_set(field, values.ravel())
-    if source_colors is not None:
-        hair.attributes.new("source_color", "FLOAT_COLOR", "POINT").data.foreach_set("color", source_colors.ravel())
-    if strands.ribbon_spread is not None:
-        hair.attributes.new("ribbon_spread", "FLOAT_VECTOR", "POINT").data.foreach_set(
-            "vector", strands.ribbon_spread.ravel())
-        hair.attributes.new("ribbon_finish", "FLOAT", "POINT").data.foreach_set(
-            "value", strands.ribbon_finish.ravel())
-    if strands.ribbon_normal is not None:
-        hair.attributes.new("ribbon_normal", "FLOAT_VECTOR", "POINT").data.foreach_set(
-            "vector", strands.ribbon_normal.ravel())
-    if strands.outward_allowance is not None:
-        hair.attributes.new("outward_allowance", "FLOAT", "POINT").data.foreach_set(
-            "value", strands.outward_allowance.ravel())
-    if strands.attachment_component is not None:
-        hair.attributes.new("attachment_component", "INT", "CURVE").data.foreach_set(
-            "value", strands.attachment_component)
-    if strands.flyaway_gain is not None:
-        hair.attributes.new("flyaway_gain", "FLOAT", "POINT").data.foreach_set("value", strands.flyaway_gain.ravel())
-    if strands.foreground_tier is not None:
-        hair.attributes.new("foreground_tier", "INT", "CURVE").data.foreach_set("value", strands.foreground_tier)
-    for name, values in (("updo_region", strands.updo_region), ("braid_bundle", strands.braid_bundle)):
-        if values is not None:
-            hair.attributes.new(name, "INT", "CURVE").data.foreach_set("value", values)
-
-
-def _create_accessories(patches, scale, scalp, collection, objects, created, config):
-    points, faces, kinds, ventral, offset = [], [], [], [], 0
-    for patch in patches:
-        points.append(patch.vertices * scale)
-        faces.append(patch.indices + offset)
-        kinds.extend([patch.accessory_kind] * len(patch.indices))
-        z = patch.vertices[:, 2]
-        height = (z - z.min()) / np.ptp(z)
-        ventral.extend(1. - quintic((height - .23) / .12) if patch.accessory_kind == 1 else np.zeros(len(z)))
-        offset += len(patch.vertices)
-    mesh = bpy.data.meshes.new(_ACCESSORY_NAME)
-    created.append((bpy.data.meshes, mesh))
-    mesh[_OWNED] = True
-    mesh.from_pydata(np.concatenate(points).tolist(), [], np.concatenate(faces).tolist(), shade_flat=False)
-    kind = np.asarray(kinds, np.int32)
-    mesh.attributes.new("accessory_kind", "INT", "FACE").data.foreach_set("value", kind)
-    mesh.attributes.new("ear_ventral", "FLOAT", "POINT").data.foreach_set("value", np.asarray(ventral, np.float32))
-    white = _srgb("F4F6FB")
-    if config.shader_mode == "SAPPHIRE_BLUE":
-        dorsal, accent = _srgb("274078"), _srgb("4EA8E6")
-    elif config.shader_mode == "OMBRE":
-        dorsal, accent = _srgb("51332D"), _srgb("D58A43")
-    else:
-        dorsal, accent = (*config.mid_color, 1.), (*config.tip_color, 1.)
-    for i, (label, color, roughness) in enumerate((("Pearl Satin", white, .38), ("Two-tone Ears", dorsal, .65),
-                                                   ("Accent Ribbon", accent, .46))):
-        material = bpy.data.materials.new("Accessories | " + label)
-        created.append((bpy.data.materials, material))
-        material[_OWNED] = True
-        material.diffuse_color = color
-        tree = material.node_tree
-        tree.nodes.clear()
-        g = _Graph(tree)
-        bsdf = g.node("ShaderNodeBsdfPrincipled", 0, 0)
-        base = color
-        if i == 1:
-            attr = g.node("ShaderNodeAttribute", -460, 0)
-            attr.attribute_name = "ear_ventral"
-            base = _mix_color(g, attr.outputs["Fac"], color, _srgb("EEF3FA"), -230, 0, "Snow rim")
-        g.set(bsdf.inputs["Base Color"], base)
-        bsdf.inputs["Roughness"].default_value = roughness
-        g.set(g.node("ShaderNodeOutputMaterial", 300, 0).inputs["Surface"], bsdf.outputs["BSDF"])
-        mesh.materials.append(material)
-    mesh.polygons.foreach_set("material_index", kind)
-    accessory = bpy.data.objects.new(_ACCESSORY_NAME, mesh)
-    objects.append(accessory)
-    collection.objects.link(accessory)
-    accessory.parent = scalp
-    accessory.matrix_parent_inverse = Matrix.Identity(4)
-    accessory[_OWNED] = accessory[_ACCESSORY] = True
-    accessory.color = white
-    return accessory
-
-
-_H35_AUTO_TRI_THRESHOLD = 500_000
-_H35_FRONT_MAP = {"POS_X": "+X", "NEG_X": "-X", "POS_Y": "+Y", "NEG_Y": "-Y"}
-_H35_AXIS_ANGLE = {"POS_X": 0.0, "POS_Y": 0.5 * np.pi, "NEG_X": np.pi, "NEG_Y": -0.5 * np.pi}
-
-
-def _extract_source_mesh_and_basecolor(context, source_obj):
-    depsgraph = context.evaluated_depsgraph_get()
-    evaluated = source_obj.evaluated_get(depsgraph)
-    mesh = evaluated.data
-    mesh.calc_loop_triangles()
-    if not mesh.loop_triangles:
-        raise ValueError(f"{source_obj.name}: evaluated mesh has no triangles")
-    n_verts = len(mesh.vertices)
-    n_tris = len(mesh.loop_triangles)
-    verts = np.empty((n_verts, 3), dtype=np.float32)
-    tris = np.empty((n_tris, 3), dtype=np.int32)
-    mesh.vertices.foreach_get("co", verts.ravel())
-    mesh.loop_triangles.foreach_get("vertices", tris.ravel())
-    mw = np.asarray(evaluated.matrix_world, dtype=np.float64)
-    verts_w = verts.astype(np.float64) @ mw[:3, :3].T + mw[:3, 3]
-    if np.linalg.det(mw[:3, :3]) < 0.0:
-        tris = tris[:, ::-1].copy()
-
-    uv_faces = None
-    basecolor = None
-    uv_layer = mesh.uv_layers.active
-    if uv_layer is not None and len(uv_layer.data):
-        loop_ids = np.empty((n_tris, 3), dtype=np.int32)
-        mesh.loop_triangles.foreach_get("loops", loop_ids.ravel())
-        uv_all = np.empty((len(uv_layer.data), 2), dtype=np.float32)
-        uv_layer.data.foreach_get("uv", uv_all.ravel())
-        uv_faces = uv_all[loop_ids]
-
-    if uv_faces is not None:
-        img = None
-        for mat in mesh.materials:
-            if mat is None or not mat.use_nodes or mat.node_tree is None:
-                continue
-            for node in mat.node_tree.nodes:
-                if node.type == "BSDF_PRINCIPLED":
-                    bc = node.inputs.get("Base Color")
-                    if bc is not None and bc.is_linked:
-                        src_n = bc.links[0].from_node
-                        if src_n.type == "TEX_IMAGE" and src_n.image is not None:
-                            img = src_n.image
-                            break
-            if img is None:
-                for node in mat.node_tree.nodes:
-                    if node.type == "TEX_IMAGE" and node.image is not None:
-                        img = node.image
-                        break
-            if img is not None:
-                break
-        if img is not None and img.size[0] > 0 and img.size[1] > 0:
-            w, h = int(img.size[0]), int(img.size[1])
-            buf = np.empty(w * h * 4, dtype=np.float32)
-            img.pixels.foreach_get(buf)
-            rgba = buf.reshape(h, w, 4)
-            cs = getattr(getattr(img, "colorspace_settings", None), "name", "sRGB")
-            if cs == "sRGB":
-                c = np.clip(rgba[..., :3], 0.0, 1.0)
-                rgba[..., :3] = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
-            basecolor = rgba
-        else:
-            uv_faces = None
-    return verts_w, tris, uv_faces, basecolor
-
-
-def _front_vector_to_axis_name(front_vec: np.ndarray) -> str:
-    candidates = (("POS_X", (1.0, 0.0, 0.0)), ("NEG_X", (-1.0, 0.0, 0.0)),
-                  ("POS_Y", (0.0, 1.0, 0.0)), ("NEG_Y", (0.0, -1.0, 0.0)))
-    return max(candidates, key=lambda item: float(np.dot(front_vec, item[1])))[0]
-
-
-def _resample_polyline(pts: np.ndarray, m: int, col: np.ndarray | None = None):
-    if len(pts) == 1:
-        p_out = np.repeat(pts, m, axis=0)
-        c_out = None if col is None else np.repeat(col, m, axis=0)
-        return p_out, c_out
-    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-    arc = np.r_[0.0, np.cumsum(seg)]
-    total = float(arc[-1])
-    if total <= 1e-10:
-        u = np.linspace(0.0, 1.0, len(pts))
-    else:
-        u = arc / total
-    t = np.linspace(0.0, 1.0, m)
-    p_out = np.column_stack([np.interp(t, u, pts[:, k]) for k in range(3)])
-    if col is None:
-        return p_out, None
-    c_out = np.column_stack([np.interp(t, u, col[:, k]) for k in range(col.shape[1])])
-    return p_out, c_out
-
-
-def _run_highpoly_h35_pipeline(
-    context: bpy.types.Context,
-    source_obj: bpy.types.Object,
-    head_obj: bpy.types.Object | None,
-    config: GroomConfig,
-    progress_cb=None,
-) -> GroomResult:
-    from .highpoly_h35_solver import solve_highpoly_h35_groom
-
-    if progress_cb is not None:
-        progress_cb(5.0)
-    verts_w, tris, uv_faces, basecolor = _extract_source_mesh_and_basecolor(context, source_obj)
-    lo, hi = verts_w.min(axis=0), verts_w.max(axis=0)
-    extent = hi - lo
-    scale = max(float(np.max(extent)) * 0.55, 1e-4)
-    center = 0.5 * (lo + hi)
-    center[2] = hi[2] - min(0.28 * float(extent[2]), 0.45 * scale)
-
-    front_arg = _H35_FRONT_MAP.get(config.front_axis)
-    guide_budget_map = {"COARSE": 360, "STANDARD": 1150, "ULTRA_FINE": 2000}
-    max_guides = guide_budget_map.get(config.flow_precision, 1150)
-    step_m = max(0.003 * (scale / 0.25), 1e-4)
-    cov_m = max(0.008 * (scale / 0.25), 2.5 * step_m)
-
-    if progress_cb is not None:
-        progress_cb(25.0)
-    res = solve_highpoly_h35_groom(
-        verts_w,
-        tris,
-        front_axis=front_arg,
-        uv_faces=uv_faces,
-        basecolor=basecolor,
-        image_origin="BOTTOM_LEFT",
-        step_size=step_m,
-        max_guides=max_guides,
-        coverage_radius=cov_m,
-        seed=int(config.seed),
-    )
-    if not res.guides:
-        raise ValueError(f"{source_obj.name}: High-Poly H3.5 solver produced 0 valid guides")
-
-    if progress_cb is not None:
-        progress_cb(60.0)
-    from mathutils.kdtree import KDTree as _KDTree
-    from .flow_atlas import transport as _transport
-    from .highpoly_h35_solver import sample_point_basecolor as _sample_bc
-
-    front_name = _front_vector_to_axis_name(res.front_axis)
-    angle = _H35_AXIS_ANGLE[front_name]
-    c_ang, s_ang = np.cos(angle), np.sin(angle)
-    axes = np.array(((c_ang, -s_ang, 0.0), (s_ang, c_ang, 0.0), (0.0, 0.0, 1.0)), dtype=np.float64)
-
-    n_pts = int(config.points_per_strand)
-    n_guides = len(res.guides)
-    g_pts = np.empty((n_guides, n_pts, 3), dtype=np.float64)
-    g_nrm = np.empty((n_guides, n_pts, 3), dtype=np.float64)
-    g_cols = np.ones((n_guides, n_pts, 4), dtype=np.float32)
-    fallback_rgb = np.asarray(config.mid_color, dtype=np.float32)
-    has_gnrm = res.guide_normals is not None and len(res.guide_normals) == n_guides
-    for gi, poly in enumerate(res.guides):
-        src_col = None if res.source_color is None else res.source_color[gi]
-        rp, rc = _resample_polyline(poly, n_pts, src_col)
-        loc_p = (rp - center) @ axes
-        g_pts[gi] = loc_p
-        if has_gnrm:
-            rn, _ = _resample_polyline(res.guide_normals[gi], n_pts)
-            rn = rn @ axes
-            rn /= np.maximum(np.linalg.norm(rn, axis=-1, keepdims=True), 1e-12)
-            for _ in range(4):
-                rn[1:-1] = 0.5 * rn[1:-1] + 0.25 * (rn[:-2] + rn[2:])
-                rn /= np.maximum(np.linalg.norm(rn, axis=-1, keepdims=True), 1e-12)
-            g_nrm[gi] = rn
-        else:
-            tn, _ = _transport(loc_p)
-            g_nrm[gi] = tn
-        if rc is not None:
-            g_cols[gi, :, :rc.shape[1]] = np.clip(rc, 0.0, 1.0)
-        else:
-            g_cols[gi, :, :3] = fallback_rgb
-
-    # Build smooth surface-tangent orthonormal frames (Tang, Binorm, Normal) with ZERO axis-flip kinks
-    g_tang = np.gradient(g_pts, axis=1)
-    g_tang /= np.maximum(np.linalg.norm(g_tang, axis=-1, keepdims=True), 1e-12)
-    g_binorm = np.cross(g_tang, g_nrm)
-    bn_len = np.linalg.norm(g_binorm, axis=-1, keepdims=True)
-    # Fallback via parallel transport if a normal is nearly collinear with tangent
-    bad_bn = bn_len[..., 0] < 1e-4
-    if np.any(bad_bn):
-        for gi in np.flatnonzero(bad_bn.any(axis=1)):
-            tn, tb = _transport(g_pts[gi])
-            g_nrm[gi] = tn
-            g_binorm[gi] = tb
-        bn_len = np.linalg.norm(g_binorm, axis=-1, keepdims=True)
-    g_binorm /= np.maximum(bn_len, 1e-12)
-    g_nrm = np.cross(g_binorm, g_tang)
-    g_nrm /= np.maximum(np.linalg.norm(g_nrm, axis=-1, keepdims=True), 1e-12)
-
-    # Precompute co-directional neighbor guide table for continuous inter-guide interpolation (zero bald gaps!)
-    g_lens = np.sum(np.linalg.norm(np.diff(g_pts, axis=1), axis=2), axis=1)
-    g_mids = g_pts[:, n_pts // 2, :]
-    g_mid_t = g_tang[:, n_pts // 2, :]
-    g_tree = _KDTree(n_guides)
-    for gi in range(n_guides):
-        g_tree.insert(g_mids[gi], gi)
-    g_tree.balance()
-    max_nb_dist = 0.26 * scale
-    nb_idx = np.arange(n_guides, dtype=np.int32)
-    nb_ok = np.zeros(n_guides, dtype=bool)
-    for gi in range(n_guides):
-        t0 = g_mid_t[gi]
-        l0 = max(float(g_lens[gi]), 1e-6)
-        for _, cand_i, dist in g_tree.find_n(g_mids[gi], 10):
-            if cand_i == gi or dist > max_nb_dist:
-                continue
-            if float(np.dot(t0, g_mid_t[cand_i])) < 0.45:
-                continue
-            lr = float(g_lens[cand_i]) / l0
-            if 0.55 <= lr <= 1.80:
-                nb_idx[gi] = int(cand_i)
-                nb_ok[gi] = True
-                break
-
-    # Allocate parent curves proportional to sqrt(guide_length) for uniform, gap-free silky sheets
-    n_strands = int(config.strand_count)
-    rng = np.random.default_rng(int(config.seed))
-    g_weights = np.sqrt(np.maximum(g_lens, 0.02 * scale))
-    g_weights /= max(float(g_weights.sum()), 1e-12)
-    parents = rng.choice(n_guides, size=n_strands, replace=True, p=g_weights).astype(np.int32)
-    partners = nb_idx[parents]
-    has_partner = nb_ok[parents]
-    blend_alpha = np.where(has_partner, rng.uniform(0.0, 0.72, size=n_strands), 0.0).astype(np.float64)
-
-    s_t = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
-    # Continuous ribbon envelope: full width at crown roots & mid-shaft (overlapping neighboring guides -> 0 bald gaps),
-    # tapering cleanly to wispy points at distal tips, AND softly feathering proximal roots on lower disconnected sub-locks
-    # (guide[0, 2] < -0.10 * scale) so lower curls never show blunt square-cut top edges!
-    root_env_crown = np.clip(1.36 - 0.36 * (s_t / 0.16), 1.0, 1.36)
-    root_env_sub = 0.22 + 0.78 * np.clip(s_t / 0.14, 0.0, 1.0)
-    distal_env = np.clip(1.0 - np.power(s_t, 2.8), 0.0, 1.0) ** 0.72
-    lat_env_crown = (root_env_crown * distal_env)[None, :]
-    lat_env_sub = (root_env_sub * distal_env)[None, :]
-    is_lower_sub = g_pts[parents, 0, 2] < (-0.10 * scale)
-    dep_env = (1.0 - 0.65 * (s_t ** 2))[None, :]
-
-    u_lat = np.clip(rng.normal(0.0, 0.50, size=n_strands), -1.25, 1.25).astype(np.float64)
-    u_dep = (0.04 + 0.86 * rng.random(n_strands)).astype(np.float64)
-    # Coherent 3-sub-clump micro-clumping prevents grazing-angle cotton haze on +/-Y lateral silhouettes.
-    sub_clump_lat = rng.choice((-0.48, 0.0, 0.48), size=n_strands)
-    sub_clump_dep = rng.uniform(0.12, 0.65, size=n_strands)
-    clump_pull = (0.24 + 0.36 * (s_t ** 1.3))[None, :]
-    loft_s = float(config.volume_loft)
-    base_hw = 0.024 * scale * loft_s
-    skin_depth = 0.0065 * scale * loft_s
-
-    # Build local-space exterior surface BVH once for conformal cylindrical wrapping (zero flat tangent fins on +/-Y sides!).
-    ext_f_ids = np.flatnonzero(res.exterior_faces) if res.exterior_faces.any() else np.arange(len(tris), dtype=np.int32)
-    ext_tris_loc = ((verts_w[tris[ext_f_ids]] - center) @ axes).astype(np.float64)
-    from mathutils.bvhtree import BVHTree as _BVHTree
-    ext_bvh = _BVHTree.FromPolygons(
-        ext_tris_loc.reshape(-1, 3).tolist(),
-        np.arange(ext_tris_loc.shape[0] * 3, dtype=np.int32).reshape(-1, 3).tolist(),
-        all_triangles=True,
-    )
-    conformal_tol = 0.0015 * (scale / 0.25)
-    conformal_snap_max = 0.0055 * (scale / 0.25)
-    conformal_clamped = 0
-    conformal_total = 0
-    conformal_max_det_m = 0.0
-
-    g_phase = rng.uniform(0.0, 2.0 * np.pi, size=n_guides)
-    g_freq = rng.uniform(0.6, 1.1, size=n_guides)
-    phase = g_phase[parents] + rng.normal(0.0, 0.22, size=n_strands)
-    freq = g_freq[parents]
-    amp_lat = rng.uniform(0.00018, 0.00065, size=n_strands) * scale
-    amp_dep = rng.uniform(0.00008, 0.00035, size=n_strands) * scale
-    wave_env = np.sin(np.pi * s_t)[None, :]
-
-    positions = np.empty((n_strands, n_pts, 3), dtype=np.float32)
-    surface_positions_loc = np.empty((n_strands, n_pts, 3), dtype=np.float32)
-    clump_offset = np.empty((n_strands, n_pts, 3), dtype=np.float32)
-    wrap_knots = np.unique(np.r_[np.arange(0, n_pts, 4), n_pts - 1])
-    chunk_sz = 8192
-    for st_i in range(0, n_strands, chunk_sz):
-        ed_i = min(st_i + chunk_sz, n_strands)
-        p0 = parents[st_i:ed_i]
-        p1 = partners[st_i:ed_i]
-        al = blend_alpha[st_i:ed_i, None, None]
-        gp = (1.0 - al) * g_pts[p0] + al * g_pts[p1]
-        gn = (1.0 - al) * g_nrm[p0] + al * g_nrm[p1]
-        gn /= np.maximum(np.linalg.norm(gn, axis=-1, keepdims=True), 1e-12)
-        gt = np.gradient(gp, axis=1)
-        gt /= np.maximum(np.linalg.norm(gt, axis=-1, keepdims=True), 1e-12)
-        gb = np.cross(gt, gn)
-        gb /= np.maximum(np.linalg.norm(gb, axis=-1, keepdims=True), 1e-12)
-        gn = np.cross(gb, gt)
-        gn /= np.maximum(np.linalg.norm(gn, axis=-1, keepdims=True), 1e-12)
-
-        w_arg = freq[st_i:ed_i, None] * np.pi * s_t[None, :] + phase[st_i:ed_i, None]
-        lat_env_c = np.where(is_lower_sub[st_i:ed_i, None], lat_env_sub, lat_env_crown)
-        u_lat_c = (1.0 - clump_pull) * u_lat[st_i:ed_i, None] + clump_pull * sub_clump_lat[st_i:ed_i, None]
-        u_dep_c = (1.0 - 0.65 * clump_pull) * u_dep[st_i:ed_i, None] + (0.65 * clump_pull) * sub_clump_dep[st_i:ed_i, None]
-        lat_off = (u_lat_c * base_hw) * lat_env_c + amp_lat[st_i:ed_i, None] * np.sin(w_arg) * wave_env
-        dep_off = np.clip(
-            (u_dep_c * skin_depth) * dep_env + amp_dep[st_i:ed_i, None] * np.cos(w_arg) * wave_env,
-            0.0002 * scale,
-            skin_depth,
-        )
-        surf_p = gp + lat_off[..., None] * gb
-        # Conformal lateral wrapping onto same-sheet exterior mesh (n_hit . gn > 0.55) with <=1.5mm detachment clamp.
-        b_len = ed_i - st_i
-        delta_k = np.zeros((b_len, len(wrap_knots), 3), dtype=np.float64)
-        for wi, ki in enumerate(wrap_knots):
-            sp_k = surf_p[:, ki, :]
-            gp_k = gp[:, ki, :]
-            gn_k = gn[:, ki, :]
-            for bi in range(b_len):
-                hit, hit_n, _, dist = ext_bvh.find_nearest(tuple(sp_k[bi]), conformal_snap_max)
-                conformal_total += 1
-                if hit is not None and dist is not None:
-                    ndot = hit_n[0] * gn_k[bi, 0] + hit_n[1] * gn_k[bi, 1] + hit_n[2] * gn_k[bi, 2]
-                    if ndot > 0.55:
-                        if dist <= conformal_tol:
-                            delta_k[bi, wi, 0] = 0.78 * (hit[0] - sp_k[bi, 0])
-                            delta_k[bi, wi, 1] = 0.78 * (hit[1] - sp_k[bi, 1])
-                            delta_k[bi, wi, 2] = 0.78 * (hit[2] - sp_k[bi, 2])
-                            if dist > conformal_max_det_m:
-                                conformal_max_det_m = float(dist)
-                        else:
-                            # Pull tangent overshoot back toward guide curve + snapped surface
-                            pull = min(0.85, (dist - conformal_tol) / max(dist, 1e-9))
-                            tgt_x = (1.0 - pull) * hit[0] + pull * gp_k[bi, 0]
-                            tgt_y = (1.0 - pull) * hit[1] + pull * gp_k[bi, 1]
-                            tgt_z = (1.0 - pull) * hit[2] + pull * gp_k[bi, 2]
-                            delta_k[bi, wi, 0] = tgt_x - sp_k[bi, 0]
-                            delta_k[bi, wi, 1] = tgt_y - sp_k[bi, 1]
-                            delta_k[bi, wi, 2] = tgt_z - sp_k[bi, 2]
-                            conformal_clamped += 1
-                    else:
-                        # Crossed a sheet crease: pull laterally back toward parent guide
-                        delta_k[bi, wi] = 0.75 * (gp_k[bi] - sp_k[bi])
-                        conformal_clamped += 1
-                else:
-                    delta_k[bi, wi] = 0.75 * (gp_k[bi] - sp_k[bi])
-                    conformal_clamped += 1
-        all_k_idx = np.arange(n_pts, dtype=np.float64)
-        right_w = np.clip(np.searchsorted(wrap_knots, all_k_idx), 1, len(wrap_knots) - 1)
-        left_w = right_w - 1
-        t_w = (all_k_idx - wrap_knots[left_w]) / np.maximum(wrap_knots[right_w] - wrap_knots[left_w], 1.0)
-        delta_full = (1.0 - t_w[None, :, None]) * delta_k[:, left_w, :] + t_w[None, :, None] * delta_k[:, right_w, :]
-        surf_p = surf_p + delta_full
-        pos_c = surf_p - dep_off[..., None] * gn
-        surface_positions_loc[st_i:ed_i] = surf_p.astype(np.float32)
-        positions[st_i:ed_i] = pos_c.astype(np.float32)
-        clump_offset[st_i:ed_i] = (-(lat_off[..., None] * gb) * 0.30).astype(np.float32)
-
-    # Volume-preserving Taubin (lambda=+0.45, mu=-0.47) curve fairing for silky smooth strands
-    for _ in range(4):
-        positions[:, 1:-1] = positions[:, 1:-1] + 0.45 * (0.5 * (positions[:, :-2] + positions[:, 2:]) - positions[:, 1:-1])
-        positions[:, 1:-1] = positions[:, 1:-1] - 0.47 * (0.5 * (positions[:, :-2] + positions[:, 2:]) - positions[:, 1:-1])
-
-    # Sample true POINT-domain exterior BaseColor at EVERY strand's actual displaced exterior surface position
-    # (sample strided knots + linear interpolate to all n_pts for 2x faster high-poly solve!)
-    if basecolor is not None and uv_faces is not None and res.exterior_faces.any():
-        ext_f_ids = np.flatnonzero(res.exterior_faces)
-        ext_centers = verts_w[tris[ext_f_ids]].mean(axis=1)
-        f_tree = _KDTree(len(ext_f_ids))
-        for fi_local, fc in enumerate(ext_centers):
-            f_tree.insert(fc, fi_local)
-        f_tree.balance()
-        axes_t = axes.T
-        knot_idx = np.unique(np.r_[np.arange(0, n_pts, 2), n_pts - 1])
-        sub_surf_w = surface_positions_loc[:, knot_idx, :].reshape(-1, 3).astype(np.float64) @ axes_t + center
-        nearest_f = np.empty(len(sub_surf_w), dtype=np.int32)
-        for pi_idx, pt_w in enumerate(sub_surf_w):
-            _, fi_local, _ = f_tree.find(pt_w)
-            nearest_f[pi_idx] = ext_f_ids[fi_local]
-        bary_mid = np.full((len(sub_surf_w), 3), 1.0 / 3.0, dtype=np.float64)
-        sampled_sub = _sample_bc(basecolor, uv_faces, nearest_f, bary_mid, origin="BOTTOM_LEFT", wrap="REPEAT")
-        sampled_sub = np.clip(sampled_sub.reshape(n_strands, len(knot_idx), -1), 0.0, 1.0)
-        source_colors = np.ones((n_strands, n_pts, 4), dtype=np.float32)
-        ch = sampled_sub.shape[2]
-        if len(knot_idx) == n_pts:
-            source_colors[..., :ch] = sampled_sub
-        else:
-            all_k = np.arange(n_pts, dtype=np.float32)
-            right = np.clip(np.searchsorted(knot_idx, all_k), 1, len(knot_idx) - 1)
-            left = right - 1
-            t_k = (all_k - knot_idx[left]) / np.maximum(knot_idx[right] - knot_idx[left], 1.0)
-            source_colors[..., :ch] = (
-                (1.0 - t_k[None, :, None]) * sampled_sub[:, left, :] + t_k[None, :, None] * sampled_sub[:, right, :]
-            )
-        source_colors[:, 1:-1, :3] = (
-            0.70 * source_colors[:, 1:-1, :3] + 0.15 * (source_colors[:, :-2, :3] + source_colors[:, 2:, :3])
-        )
-    else:
-        source_colors = ((1.0 - blend_alpha[:, None, None]) * g_cols[parents] + blend_alpha[:, None, None] * g_cols[partners]).astype(np.float32)
-
-    # Calibrated silky fiber radii (matching verified H35 plushness; never chunky 3mm worms!)
-    r_scale = (scale / 0.25) if config.auto_scale_radius else 1.0
-    r_prof = np.interp(s_t, [0.0, 0.08, 0.72, 0.92, 1.0], [0.00056, 0.00060, 0.00048, 0.00024, 0.00009]) * r_scale
-    r_var = rng.uniform(0.85, 1.15, size=(n_strands, 1))
-    radii = (r_var * r_prof[None, :]).astype(np.float32)
-    ombre = np.broadcast_to(s_t[None, :].astype(np.float32), (n_strands, n_pts)).copy()
-    depth = np.clip(1.0 - u_dep, 0.0, 1.0).astype(np.float32)
-    density_key = rng.random(n_strands).astype(np.float32)
-    flyaway_key = rng.random(n_strands).astype(np.float32)
-    finish_allowance = np.full((n_strands, n_pts), 0.0032 * scale, dtype=np.float32)
-    # Compute true spherical scalp root UVs from each curve's root position for DeformCurvesOnSurface binding.
-    roots_loc = positions[:, 0, :].astype(np.float64)
-    r_len = np.maximum(np.linalg.norm(roots_loc, axis=1), 1e-8)
-    th_r = np.arccos(np.clip(roots_loc[:, 2] / r_len, -1.0, 1.0))
-    ph_r = np.arctan2(roots_loc[:, 1], roots_loc[:, 0])
-    uv_rad = np.clip(0.45 * (th_r / 1.65), 0.0, 0.48)
-    root_uv = np.column_stack((0.5 + uv_rad * np.cos(ph_r), 0.5 + uv_rad * np.sin(ph_r))).astype(np.float32)
-
-    if progress_cb is not None:
-        progress_cb(82.0)
-
-    new_objects, created = [], []
-    collection = _collection(context.scene, config.collection_name, created)
-    previous = [obj for obj in collection.objects if obj.get(_GROOM) or obj.get(_SCALP) or obj.get(_ACCESSORY)
-                or is_guide_groom(obj)]
-    previous.extend(g for g in map(find_groom_guides, tuple(previous)) if g is not None and g not in previous)
-    reference_color = np.median(source_colors[::max(1, n_strands // 1024), :, :3], axis=(0, 1)).tolist()
-
-    try:
-        # Lightweight spherical UV scalp centered on head frame
-        phi_g = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
-        th_g = np.linspace(0.08, 1.65, 12)
-        s_verts, s_uv, s_faces = [], [], []
-        r_cap = 0.24 * scale
-        for ti, th in enumerate(th_g):
-            for pi, ph in enumerate(phi_g):
-                s_verts.append((r_cap * np.sin(th) * np.cos(ph), r_cap * np.sin(th) * np.sin(ph), r_cap * np.cos(th)))
-                s_uv.append((0.5 + 0.45 * (th / 1.65) * np.cos(ph), 0.5 + 0.45 * (th / 1.65) * np.sin(ph)))
-        for ti in range(len(th_g) - 1):
-            for pi in range(len(phi_g)):
-                p_next = (pi + 1) % len(phi_g)
-                a = ti * len(phi_g) + pi
-                b = ti * len(phi_g) + p_next
-                c = (ti + 1) * len(phi_g) + p_next
-                d = (ti + 1) * len(phi_g) + pi
-                s_faces.append((a, b, c))
-                s_faces.append((a, c, d))
-        s_uv_arr = np.asarray(s_uv, dtype=np.float32)
-        s_faces_arr = np.asarray(s_faces, dtype=np.int32)
-        smesh = bpy.data.meshes.new("Mesh to Groom | UV Scalp")
-        created.append((bpy.data.meshes, smesh))
-        smesh[_OWNED] = True
-        smesh.from_pydata(s_verts, [], s_faces, shade_flat=False)
-        smesh.update()
-        uv = smesh.uv_layers.new(name=UV_NAME)
-        uv.uv.foreach_set("vector", np.ascontiguousarray(s_uv_arr[s_faces_arr]).ravel())
-        scalp = bpy.data.objects.new(_SCALP_NAME, smesh)
-        new_objects.append(scalp)
-        collection.objects.link(scalp)
-        scalp[_SCALP] = True
-        scalp["source_color_reference"] = reference_color
-        scalp.location = center.tolist()
-        scalp.rotation_euler.z = angle
-        scalp.add_rest_position_attribute = True
-        scalp.hide_render = True
-        scalp.hide_viewport = False
-        scalp.hide_select = True
-
-        hair = bpy.data.hair_curves.new("Mesh to Groom | Native Fibers (H3.5)")
-        created.append((bpy.data.hair_curves, hair))
-        hair[_OWNED] = True
-        hair.add_curves([n_pts] * n_strands)
-        hair.set_types(type="CATMULL_ROM")
-        hair.position_data.foreach_set("vector", positions.ravel())
-        for name, values, dtype, domain, field in (
-            ("radius", radii, "FLOAT", "POINT", "value"),
-            ("surface_uv_coordinate", root_uv, "FLOAT2", "CURVE", "vector"),
-            ("clump_offset", clump_offset, "FLOAT_VECTOR", "POINT", "vector"),
-            ("finish_allowance", finish_allowance, "FLOAT", "POINT", "value"),
-            ("volume_depth", depth, "FLOAT", "CURVE", "value"),
-            ("density_key", density_key, "FLOAT", "CURVE", "value"),
-            ("flyaway_key", flyaway_key, "FLOAT", "CURVE", "value"),
-            ("ombre_factor", ombre, "FLOAT", "POINT", "value"),
-            ("source_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
-            ("surface_color", source_colors, "FLOAT_COLOR", "POINT", "color"),
-        ):
-            hair.attributes.new(name, dtype, domain).data.foreach_set(field, values.ravel())
-
-        # Build scalp-pinned XPBD guides (150..450) & groom tags so UE5 Groom Alembic export works natively on H3.5!
-        guide = None
-        n_xpbd_guides = 0
-        group_names = ("Hair",)
-        if config.generate_guides:
-            from .types import GuideData as _GuideData
-            s_verts_arr = np.asarray(s_verts, dtype=np.float64)
-            s_bvh = _BVHTree.FromPolygons(s_verts_arr.tolist(), s_faces_arr.tolist(), all_triangles=True)
-            target_g = max(150, min(450, int(config.guide_count)))
-            g_cv = max(16, min(96, int(config.points_per_guide)))
-            # Pick evenly-spaced smooth candidate strands from positions
-            cand_order = np.linspace(0, n_strands - 1, min(n_strands, target_g * 3), dtype=np.int32)
-            sel_pts, sel_uv, sel_col, sel_w, sel_tri, sel_bary, sel_par = [], [], [], [], [], [], []
-            for si_g in cand_order.tolist():
-                raw_c = positions[si_g].astype(np.float64)
-                col_c = source_colors[si_g, :, :3].astype(np.float64)
-                if len(raw_c) != g_cv:
-                    raw_c, col_c = _resample_polyline(raw_c, g_cv, col_c)
-                hit, _, fi_s, _ = s_bvh.find_nearest(tuple(raw_c[0]))
-                if hit is None or fi_s is None:
-                    continue
-                tri_v = s_verts_arr[s_faces_arr[fi_s]]
-                p_hit = np.array((hit[0], hit[1], hit[2]), dtype=np.float64)
-                # Compute exact clamped barycentric coordinates on triangle (v0, v1, v2)
-                e0 = tri_v[1] - tri_v[0]
-                e1 = tri_v[2] - tri_v[0]
-                ep = p_hit - tri_v[0]
-                d00, d01, d11 = float(e0 @ e0), float(e0 @ e1), float(e1 @ e1)
-                d20, d21 = float(ep @ e0), float(ep @ e1)
-                denom = d00 * d11 - d01 * d01
-                if abs(denom) < 1e-12:
-                    bary = np.array((1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), dtype=np.float64)
-                else:
-                    bv = (d11 * d20 - d01 * d21) / denom
-                    bw = (d00 * d21 - d01 * d20) / denom
-                    bu = 1.0 - bv - bw
-                    bary = np.clip(np.array((bu, bv, bw), dtype=np.float64), 0.0, 1.0)
-                    bary /= max(float(bary.sum()), 1e-12)
-                p_pin = bary[0] * tri_v[0] + bary[1] * tri_v[1] + bary[2] * tri_v[2]
-                uv_pin = (bary[0] * s_uv_arr[s_faces_arr[fi_s, 0]] +
-                          bary[1] * s_uv_arr[s_faces_arr[fi_s, 1]] +
-                          bary[2] * s_uv_arr[s_faces_arr[fi_s, 2]])
-                # Smoothly anchor root onto p_pin without sharp <90deg reversals
-                g_curve = raw_c.copy()
-                shift_r = p_pin - g_curve[0]
-                blend_r = np.power(np.linspace(1.0, 0.0, g_cv), 2.5)[:, None]
-                g_curve = g_curve + blend_r * shift_r[None, :]
-                g_curve[0] = p_pin
-                # Light fairing on interior knots to guarantee strictly smooth <90deg turns for XPBD
-                for _ in range(3):
-                    g_curve[1:-1] = 0.50 * g_curve[1:-1] + 0.25 * (g_curve[:-2] + g_curve[2:])
-                g_curve[0] = p_pin
-                steps_g = np.diff(g_curve, axis=0)
-                rest_g = np.linalg.norm(steps_g, axis=1)
-                if float(rest_g.min()) <= 1e-6:
-                    continue
-                dirs_g = steps_g / rest_g[:, None]
-                if float(np.sum(dirs_g[1:] * dirs_g[:-1], axis=1).min()) <= 0.15:
-                    continue
-                w_prof = 2.0 * np.interp(np.linspace(0.0, 1.0, g_cv), s_t, radii[si_g]).astype(np.float32)
-                sel_pts.append(g_curve.astype(np.float32))
-                sel_uv.append(uv_pin.astype(np.float32))
-                sel_col.append(np.clip(col_c, 0.0, 1.0).astype(np.float32))
-                sel_w.append(np.maximum(w_prof, 1e-5))
-                sel_tri.append(int(fi_s))
-                sel_bary.append(bary.astype(np.float32))
-                sel_par.append(int(si_g))
-                if len(sel_pts) >= target_g:
-                    break
-            if len(sel_pts) >= 150:
-                n_xpbd_guides = len(sel_pts)
-                guide_data = _GuideData(
-                    positions=np.stack(sel_pts, axis=0),
-                    root_uv=np.stack(sel_uv, axis=0),
-                    group_id=np.zeros(n_xpbd_guides, dtype=np.int32),
-                    guide_id=np.arange(n_xpbd_guides, dtype=np.int32),
-                    width=np.stack(sel_w, axis=0),
-                    color=np.stack(sel_col, axis=0),
-                    root_triangle=np.asarray(sel_tri, dtype=np.int32),
-                    root_barycentric=np.stack(sel_bary, axis=0),
-                    parent_index=np.asarray(sel_par, dtype=np.int32),
-                    group_names=group_names,
-                )
-                guide = _create_guides(guide_data, scalp, collection, new_objects, created, config.show_guides)
-
-        _write_groom_tags(
-            hair,
-            False,
-            np.zeros(n_strands, dtype=np.int32),
-            np.arange(n_xpbd_guides, n_xpbd_guides + n_strands, dtype=np.int32),
-            root_uv,
-        )
-        _write_groom_color(hair, source_colors[..., :3])
-        hair.surface, hair.surface_uv_map = scalp, UV_NAME
-        groom = bpy.data.objects.new(_GROOM_NAME, hair)
-        new_objects.append(groom)
-        collection.objects.link(groom)
-        groom.parent = scalp
-        groom.matrix_parent_inverse = Matrix.Identity(4)
-        groom[_GROOM] = True
-        if guide is not None:
-            groom[_GUIDES_LINK] = guide
-        groom["groom_group_names"] = list(group_names)
-        groom["source_color_reference"] = reference_color
-        groom["detected_front_axis"] = front_name
-        groom["scale_to_canon"] = scale
-        groom["solver_profile"] = "TRIPO_H35_HIGHPOLY"
-        groom["h35_guide_count"] = n_guides
-        groom["h35_conformal_wrapped"] = True
-        build_or_update_hair_material(groom, config)
-        _modifiers(groom, config, scale, created)
-    except Exception:
-        owned_ids = {block for _, block in created}
-        materials = [(bpy.data.materials, m) for o in new_objects for m in o.data.materials
-                     if m is not None and m not in owned_ids]
-        for obj in reversed(new_objects):
-            bpy.data.objects.remove(obj, do_unlink=True)
-        if created and created[0][1] == collection:
-            context.scene.collection.children.unlink(collection)
-        _remove_owned((*created, *materials))
-        raise
-
-    _remove_generated(previous)
-    scalp.name, groom.name = _SCALP_NAME, _GROOM_NAME
-    for obj in bpy.data.objects:
-        obj.select_set(False)
-    if config.hide_source_mesh:
-        source_obj.hide_set(True)
-        source_obj.hide_render = True
-    groom.select_set(True)
-    context.view_layer.objects.active = groom
-    if progress_cb is not None:
-        progress_cb(100.0)
-    stats = {
-        **res.diagnostics,
-        "solver_profile": "TRIPO_H35_HIGHPOLY",
-        "input_triangles": int(len(tris)),
-        "source_ribbons": n_guides,
-        "guide_count": n_guides,
-        "point_domain_color": bool(res.source_color is not None),
-        "conformal_child_wrapped": True,
-        "conformal_child_clamped_fraction": round(conformal_clamped / max(conformal_total, 1), 4),
-        "conformal_child_max_detachment_mm": round(1000.0 * conformal_max_det_m, 4),
-        "scale_to_canon": scale,
-    }
-    return GroomResult(
-        groom_object_name=groom.name,
-        scalp_object_name=scalp.name,
-        collection_name=collection.name,
-        detected_front_axis=front_name,
-        curve_count=n_strands,
-        points_per_curve=n_pts,
-        source_ribbons=n_guides,
-        cavity_folds_excluded=int(res.diagnostics.get("cavity_faces", 0) + res.diagnostics.get("face_plug_faces", 0)),
-        stats=stats,
-    )
-
-
-def preview_certified_hair_flow(
-    context: bpy.types.Context,
-    source_obj: bpy.types.Object,
-    config: GroomConfig,
-):
-    """Build native Blender Curves '<Source>_FlowPreview' from certified Morse-branch flow."""
-    from .tip_reverse_ldf import build_intrinsic_hair_flow, sample_certified_flow_guides
-
-    analysis = analyze_source(context, source_obj, None, config)
-    flow = build_intrinsic_hair_flow(analysis)
-    guides, sample_diag = sample_certified_flow_guides(
-        flow,
-        precision=config.flow_precision,
-        max_guides=None,
-        seed=int(config.seed),
-    )
-    frame = analysis.frame
-    axes_t = frame.axes.T
-    origin = frame.origin_world
-    scale = float(frame.scale_to_canon)
-
-    preview_name = f"{source_obj.name}_FlowPreview"
-    collection = _collection(context.scene, config.collection_name)
-    existing = bpy.data.objects.get(preview_name)
-    if existing is not None:
-        old_data = existing.data
-        bpy.data.objects.remove(existing, do_unlink=True)
-        if old_data is not None and old_data.users == 0:
-            bpy.data.hair_curves.remove(old_data)
-
-    hair = bpy.data.hair_curves.new(preview_name)
-    hair[_OWNED] = True
-    if guides:
-        lengths = [len(poly) for poly in guides]
-        hair.add_curves(lengths)
-        hair.set_types(type="POLY")
-        pts_w = np.concatenate([(np.asarray(poly, dtype=np.float64) * scale) @ axes_t + origin for poly in guides], axis=0)
-        hair.position_data.foreach_set("vector", pts_w.astype(np.float32).ravel())
-        radii = np.full(len(pts_w), 0.0014 * scale, dtype=np.float32)
-        hair.attributes.new("radius", "FLOAT", "POINT").data.foreach_set("value", radii)
-
-    mat_name = "Mesh to Groom | Flow Preview"
-    mat = bpy.data.materials.get(mat_name)
-    if mat is None:
-        mat = bpy.data.materials.new(mat_name)
-        mat[_OWNED] = True
-        mat.use_nodes = True
-        tree = mat.node_tree
-        tree.nodes.clear()
-        g = _Graph(tree)
-        emit = g.node("ShaderNodeEmission", 0, 0)
-        emit.inputs["Color"].default_value = (0.12, 0.90, 0.85, 1.0)
-        emit.inputs["Strength"].default_value = 1.6
-        g.set(g.node("ShaderNodeOutputMaterial", 260, 0).inputs["Surface"], emit.outputs["Emission"])
-        mat.diffuse_color = (0.12, 0.90, 0.85, 1.0)
-    hair.materials.append(mat)
-
-    obj = bpy.data.objects.new(preview_name, hair)
-    collection.objects.link(obj)
-    obj[_OWNED] = True
-    obj["mesh_to_groom_flow_preview"] = True
-    obj["flow_precision"] = config.flow_precision
-    fdiag = dict(getattr(flow, "flow_diagnostics", {}))
-    combined = {**fdiag, **sample_diag, "flow_precision": config.flow_precision}
-    for k in ("closed_cycle_count", "min_cone_dot", "branch_count", "saddle_count",
-              "guide_count", "max_uncovered_radius_mm", "step_invariance_ratio"):
-        if k in combined and combined[k] is not None:
-            obj[k] = combined[k]
-    obj.color = (0.12, 0.90, 0.85, 1.0)
-    return obj, combined
-
-
-def run_groom_pipeline(
-    context: bpy.types.Context,
-    source_obj: bpy.types.Object,
-    head_obj: bpy.types.Object | None,
-    config: GroomConfig,
-    progress_cb=None,
-) -> GroomResult:
-    if config.source_profile == "TRIPO_H35_HIGHPOLY":
-        return _run_highpoly_h35_pipeline(context, source_obj, head_obj, config, progress_cb=progress_cb)
-    if config.source_profile == "AUTO":
-        eval_mesh = source_obj.evaluated_get(context.evaluated_depsgraph_get()).data
-        eval_mesh.calc_loop_triangles()
-        if len(eval_mesh.loop_triangles) >= _H35_AUTO_TRI_THRESHOLD:
-            return _run_highpoly_h35_pipeline(context, source_obj, head_obj, config, progress_cb=progress_cb)
-    if progress_cb is not None:
-        progress_cb(0.)
-    analysis = analyze_source(context, source_obj, head_obj, config)
-    effective = resolve_auto_budget(analysis, config)
-    if progress_cb is not None:
-        progress_cb(26.)
-    strands = synthesize_strands(analysis, effective)
-    # v4.2.0: 100% pure Hair Curves lateral/cheek + central-posterior undercoat refiner
-    # (strictly zero visible MESH lining objects; scalp remains hide_render=True).
-    strands, _ = refine_p2_lateral_and_cheek(analysis, strands, effective)
-    effective = replace(effective, strand_count=len(strands.positions))
-    stats = {**analysis.stats, **strands.stats}
-    source_colors, sampled_slots = sample_source_colors(context, source_obj, analysis.frame, strands.positions,
-                                                        effective.root_color, provenance=analysis.face_provenance)
-    stats["source_color_sampled_slots"] = list(sampled_slots)
-    reference_color = np.median(source_colors[::max(1, effective.strand_count // 2048), :, :3], axis=(0, 1)).tolist()
-    if progress_cb is not None:
-        progress_cb(80.)
-
-    new_objects, created = [], []
-    collection = _collection(context.scene, config.collection_name, created)
-    previous = [obj for obj in collection.objects if obj.get(_GROOM) or obj.get(_SCALP) or obj.get(_ACCESSORY)
-                or is_guide_groom(obj)]
-    previous.extend(g for g in map(find_groom_guides, tuple(previous)) if g is not None and g not in previous)
-    keep = next((tuple(obj.data.materials) for obj in previous if obj.get(_GROOM)), ()) if config.shader_mode == "KEEP" else ()
-    keep_cap = next((obj for obj in previous if obj.get(_SCALP)), None) if config.shader_mode == "KEEP" else None
-    frame = analysis.frame
-    proxy = analysis.scalp
-    accessory = guide = None
-    try:
-        mesh = bpy.data.meshes.new("Mesh to Groom | UV Scalp")
-        created.append((bpy.data.meshes, mesh))
-        mesh[_OWNED] = True
-        mesh.from_pydata(proxy.vertices.tolist(), [], proxy.faces.tolist(), shade_flat=False)
-        mesh.update()
-        uv = mesh.uv_layers.new(name=UV_NAME)
-        uv.uv.foreach_set("vector", np.ascontiguousarray(proxy.uv[proxy.faces]).ravel())
-        if head_obj is None and analysis.updo is None:
-            mesh.attributes.new(_MATTE_MASK, "FLOAT", "POINT").data.foreach_set("value", _matte_mask(analysis))
-        scalp = bpy.data.objects.new(_SCALP_NAME, mesh)
-        new_objects.append(scalp)
-        collection.objects.link(scalp)
-        scalp[_SCALP] = True
-        scalp["source_color_reference"] = reference_color
-        if analysis.cascade:
-            scalp[_CASCADE_RIM] = True
-        if head_obj is not None:
-            scalp["mesh_to_groom_fitted_head"] = head_obj
-        scalp.location = frame.origin_world.tolist()
-        scalp.rotation_euler.z = frame.angle
-        scalp.add_rest_position_attribute = True
-        # These grooms have a real fiber undercoat. The fitted UV cage is a
-        # binding surface, not a substitute head visible through the fringe.
-        scalp.hide_render = head_obj is not None or analysis.updo is not None or analysis.flow_mode == "CONNECTED"
-        scalp.hide_viewport = False
-        scalp.hide_select = True
-        if analysis.accessories:
-            accessory = _create_accessories(analysis.accessories, frame.scale_to_canon, scalp, collection,
-                                            new_objects, created, config)
-
-        hair = bpy.data.hair_curves.new("Mesh to Groom | Native Fibers")
-        created.append((bpy.data.hair_curves, hair))
-        hair[_OWNED] = True
-        _write_curves(hair, strands, effective, source_colors)
-        groups, group_names = _guide_regions(strands, analysis)
-        n_guides = 0 if strands.guides is None else len(strands.guides.positions)
-        _write_groom_tags(hair, False, groups, np.arange(n_guides, n_guides + len(groups), dtype=np.int32),
-                          strands.root_uv)
-        if config.shader_mode == "SOURCE_TEXTURE":
-            _write_groom_color(hair, source_colors[..., :3])
-        else:
-            palette = (config.root_color, config.mid_color, config.tip_color)
-            stops = (0., config.ombre_start, 1.)
-            _write_groom_color(hair, np.stack([np.interp(strands.ombre_factor, stops, rgb)
-                                              for rgb in zip(*palette)], axis=-1))
-        if strands.guides is not None:
-            guide = _create_guides(strands.guides, scalp, collection, new_objects, created, config.show_guides)
-        del strands
-        del source_colors
-        hair.surface = scalp
-        hair.surface_uv_map = UV_NAME
-        hair.use_sculpt_collision = True
-        hair.surface_collision_distance = config.head_clearance_mm * .001 * frame.scale_to_canon
-        hair.use_mirror_x = hair.use_mirror_y = hair.use_mirror_z = False
-        groom = bpy.data.objects.new(_GROOM_NAME, hair)
-        new_objects.append(groom)
-        collection.objects.link(groom)
-        groom.parent = scalp
-        groom.matrix_parent_inverse = Matrix.Identity(4)
-        groom[_GROOM] = True
-        if guide is not None:
-            groom[_GUIDES_LINK] = guide
-        groom["groom_group_names"] = list(group_names)
-        stats["guide_count"] = n_guides
-        groom["source_color_reference"] = reference_color
-        groom["detected_front_axis"] = frame.front_axis
-        groom["scale_to_canon"] = frame.scale_to_canon
-        groom["parting_mode"] = analysis.parting_profile.mode
-        groom["parting_detected_mode"] = analysis.parting_profile.detected_mode
-        groom["parting_confidence"] = analysis.parting_profile.confidence
-        groom["cranial_roof_fill"] = bool(analysis.roof_fill)
-        groom["source_ribbons"] = stats["source_ribbons"]
-        if stats.get("cranial_parents", 0):
-            groom["cranial_parents"] = stats["cranial_parents"]
-        if analysis.gathered_crown is not None:
-            groom["gathered_crown_components"] = analysis.stats["gathered_crown_components"]
-            groom["gathered_attachments"] = analysis.stats["gathered_attachments"]
-            groom["gathered_parents"] = stats["gathered_parents"]
-            groom["unrouted_shell_area_fraction"] = stats["unrouted_shell_area_fraction"]
-        if analysis.updo is not None:
-            groom["bun_style"] = stats.get("bun_style", config.bun_style)
-            groom["updo_bun_center"] = stats["updo_bun_center"]
-            groom["updo_bun_radii"] = stats["updo_bun_radii"]
-            groom["updo_bun_axis"] = stats["updo_bun_axis"]
-            braid = analysis.updo.hanging
-            if braid is not None:
-                groom["updo_braid_center"] = braid.center[2*len(braid.center)//3].tolist()
-                groom["updo_braid_outward"] = braid.outward[len(braid.outward)//2].tolist()
-        groom["cavity_folds_excluded"] = analysis.cavity_folds_excluded
-        groom["accessory_components_separated"] = len(analysis.accessories)
-        groom["face_trimmed_strands"] = stats["face_trimmed_strands"]
-        groom["volume_layer_counts"] = stats["layer_counts"]
-        for material in keep:
-            hair.materials.append(material)
-        if keep_cap is not None:
-            for material in keep_cap.data.materials:
-                mesh.materials.append(material)
-            scalp.color = keep_cap.color
-        build_or_update_hair_material(groom, config)
-        _modifiers(groom, config, frame.scale_to_canon, created)
-    except Exception:
-        owned_ids = {block for _, block in created}
-        materials = [(bpy.data.materials, m) for o in new_objects for m in o.data.materials
-                     if m is not None and m not in owned_ids]
-        for obj in reversed(new_objects):
-            bpy.data.objects.remove(obj, do_unlink=True)
-        if created and created[0][1] == collection:
-            context.scene.collection.children.unlink(collection)
-        _remove_owned((*created, *materials))
-        raise
-
-    _remove_generated(previous)
-    scalp.name, groom.name = _SCALP_NAME, _GROOM_NAME
-    if guide is not None:
-        guide.name = _GUIDES_NAME
-        stats["guide_object_name"] = guide.name
-    if config.shader_mode != "KEEP" and bpy.data.materials.get(_SCALP_MATERIAL) is None:
-        scalp.data.materials[0].name = _SCALP_MATERIAL
-    if accessory is not None:
-        accessory.name = _ACCESSORY_NAME
-    for obj in bpy.data.objects:
-        obj.select_set(False)
-    if config.hide_source_mesh:
-        source_obj.hide_set(True)
-        source_obj.hide_render = True
-    groom.select_set(True)
-    context.view_layer.objects.active = groom
-    if progress_cb is not None:
-        progress_cb(100.)
-    return GroomResult(
-        groom_object_name=groom.name, scalp_object_name=scalp.name, collection_name=collection.name,
-        detected_front_axis=frame.front_axis, curve_count=effective.strand_count, points_per_curve=effective.points_per_strand,
-        source_ribbons=stats["source_ribbons"], cavity_folds_excluded=analysis.cavity_folds_excluded,
-        accessory_components_separated=len(analysis.accessories), accessory_object_name=accessory.name if accessory else "",
-        face_trimmed_strands=stats["face_trimmed_strands"], stats=stats,
-    )
 
 
 def attach_scalp_shrinkwrap(scalp_obj, head_obj, offset_mm=.5) -> None:
@@ -1897,3 +720,83 @@ def setup_studio_lighting(context, target_obj) -> str:
         scene.cycles_curves.shape = "THICK"
     scene.view_settings.view_transform = "AgX"
     return collection.name
+
+
+def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
+    if source_obj is None or source_obj.type != 'MESH' or head_obj == source_obj:
+        raise ValueError('Choose a source hair mesh and an optional separate head mesh')
+    if progress_cb:
+        progress_cb(0)
+    created, objects = [], []
+    def create_object(registry, name, collection):
+        data = registry.new(name)
+        data[_OWNED] = True
+        created.append((registry, data))
+        obj = bpy.data.objects.new(name, data)
+        objects.append(obj)
+        collection.objects.link(obj)
+        obj['mesh_to_groom_source'] = source_obj
+        return obj
+
+    previous = [o for o in context.scene.objects if o.get('mesh_to_groom_source') == source_obj
+                and (is_render_groom(o) or is_guide_groom(o) or o.get(_SCALP))]
+    try:
+        with native_bridge.solve(context, source_obj, head_obj, config) as out:
+            if progress_cb:
+                progress_cb(70)
+            stats = json.loads(ctypes.string_at(out.stats_json, out.stats_json_byte_count))
+            stats.update({key: getattr(out.stats, key) for key, _ in out.stats._fields_})
+            axis = native_bridge.FRONTS[out.frame.front_axis]
+            scale = out.frame.world_units_per_canonical_unit
+            collection = _collection(context.scene, config.collection_name, created)
+            scalp = create_object(bpy.data.meshes, _SCALP_NAME, collection)
+            native_bridge.write_scalp(scalp.data, out.scalp)
+            scalp[_SCALP] = True
+            scalp.add_rest_position_attribute = True
+            scalp.hide_render = scalp.hide_viewport = True
+            if head_obj:
+                scalp['mesh_to_groom_fitted_head'] = head_obj
+            for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
+                obj = create_object(bpy.data.hair_curves, name, collection)
+                reference = native_bridge.write_curves(obj.data, out, guides=guides)
+                obj.parent = scalp  # Both contain world-space rest coordinates. Scalp transform is identity.
+                obj.data.surface, obj.data.surface_uv_map = scalp, UV_NAME
+                if guides:
+                    guide = obj
+                    guide[_GUIDES] = True
+                    guide.hide_render = guide.hide_viewport = True
+                else:
+                    groom = obj
+                    groom[_GROOM], groom[_GUIDES_LINK] = True, guide
+                    groom['source_color_reference'] = reference
+                    groom['detected_front_axis'], groom['scale_to_canon'] = axis, scale
+                    groom['groom_head_center'] = tuple(out.frame.origin_world)
+                    groom['groom_head_radius'] = stats.get('skull_radius_world', .095)
+        material = build_or_update_hair_material(groom, config)
+        if material is not None and material.get(_OWNED):
+            created.append((bpy.data.materials, material))
+        _modifiers(groom, config, scale, created)
+    except BaseException:
+        for obj in reversed(objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        # Release data before its material and modifier dependencies.
+        for registry, data in created:
+            if registry == bpy.data.collections:
+                bpy.data.collections.remove(data)
+            elif data.users == 0:
+                registry.remove(data)
+        raise
+    _remove_generated(previous)
+    scalp.name, guide.name, groom.name = _SCALP_NAME, _GUIDES_NAME, _GROOM_NAME
+    if head_obj is not None:
+        head_obj.hide_render = True  # The optional input head is a solve barrier.
+    source_obj.hide_render = True
+    source_obj.hide_set(True)
+    context.view_layer.objects.active = groom
+    groom.select_set(True)
+    stats.update(guide_object_name=guide.name, guide_count=stats['guide_curve_count'])
+    if progress_cb:
+        progress_cb(100)
+    return GroomResult(groom.name, scalp.name, collection.name, axis, stats['render_curve_count'],
+                       groom.data.curves[0].points_length, stats['macro_lock_count'], stats['cavity_triangle_count'],
+                       stats=stats)

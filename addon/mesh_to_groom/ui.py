@@ -46,21 +46,11 @@ class VIEW3D_PT_mesh_to_groom_main(bpy.types.Panel):
 
         box.prop(s, "head_mesh", text="角色头模")
         box.prop(s, "front_axis")
-        box.prop(s, "source_profile")
         box.prop(s, "parting_mode")
-        box.prop(s, "smart_uv_mode")
         box.prop(s, "flow_precision")
-        box.prop(s, "braid_style_override")
-        row = box.row(align=True)
-        row.prop(s, "exclude_cavity_lining", toggle=True)
-        row.prop(s, "separate_accessories", toggle=True)
-        box.prop(s, "hide_source_mesh", toggle=True)
-
         col = layout.column(align=True)
         col.scale_y = 1.45
         col.operator("mesh_to_groom.generate", icon="CURVES")
-        row = layout.row(align=True)
-        row.operator("mesh_to_groom.preview_flow", text="预览流场曲线 (Preview Hair Flow)", icon="FORCE_WIND")
 
         if s.last_summary:
             info = layout.box()
@@ -97,19 +87,15 @@ class VIEW3D_PT_mesh_to_groom_volume(bpy.types.Panel):
         layout.separator()
         col = layout.column(align=True)
         col.prop(s, "volume_loft")
-        csub = col.column(align=True)
-        csub.enabled = not s.auto_budget
-        csub.prop(s, "cranial_share", text="长发颅区铺发比例 (自动)" if s.auto_budget else "长发颅区铺发比例")
-        col.prop(s, "bun_style")
-        col.prop(s, "tip_feather_fraction")
-        col.prop(s, "halo_layer_fraction")
-        col.prop(s, "wander_strength")
+        col.prop(s, "max_macro_locks")
+        col.prop(s, "thread_count")
+        col.prop(s, "depth_step_mm")
+        col.prop(s, "gn_children")
         col.prop(s, "scalp_inset_ratio")
         col.prop(s, "head_clearance_mm")
 
         layout.separator()
         col = layout.column(align=True)
-        col.prop(s, "auto_scale_radius")
         row = col.row(align=True)
         row.prop(s, "root_radius_mm")
         row.prop(s, "tip_radius_mm")
@@ -213,15 +199,7 @@ class VIEW3D_PT_mesh_to_groom_guides(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.mesh_to_groom
         guide = find_groom_guides(resolve_active_groom(context))
-        layout.prop(settings, "generate_guides")
-        col = layout.column(align=True)
-        col.enabled = settings.generate_guides and not settings.auto_budget
-        col.prop(settings, "guide_count", text="导向曲线数量 (自动)" if settings.auto_budget else "导向曲线数量")
-        col.prop(settings, "guide_points", text="每根导向控制点数 (自动)" if settings.auto_budget else "每根导向控制点数")
-
         row = layout.row()
-        row.enabled = guide is not None
-        row.prop(settings, "show_guides")
         if guide is not None and len(guide.data.curves):
             row.label(text=f"{len(guide.data.curves)} × {guide.data.curves[0].points_length}", icon="CURVES_DATA")
 

@@ -12,7 +12,6 @@ from .core import (
     bind_scalp_to_head,
     create_preview_studio,
     generate_volumetric_groom,
-    preview_hair_flow,
 )
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
@@ -76,9 +75,6 @@ class MESH_TO_GROOM_OT_import_mesh(bpy.types.Operator, ImportHelper):
         chosen = imported_meshes[0]
         settings = context.scene.mesh_to_groom
         settings.source_mesh = chosen
-        low_name = path.stem.lower()
-        if "blue" in low_name or "蓝" in low_name or "cyan" in low_name:
-            settings.shader_mode = "SAPPHIRE_BLUE"
         for obj in bpy.data.objects:
             obj.select_set(False)
         chosen.select_set(True)
@@ -164,34 +160,9 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
         wm.progress_end()
 
         dt = time.perf_counter() - t0
-        acc_note = f" | 分离配饰 {result.accessory_components_separated}" if result.accessory_components_separated else ""
-        cranial = result.stats.get("cranial_parents", 0)
-        canopy_note = f" | 颅区铺发 {cranial:,}" if cranial else ""
-        if not cranial and config.cranial_share and result.stats.get("cranial_surface") is False:
-            canopy_note = " | 未检测到连续颅区"
-        style_labels = {
-            "TWISTED_CHIGNON": "Twisted Chignon",
-            "BRAIDED_BUN": "Braided Bun",
-            "SMOOTH_COIL": "Smooth Coil",
-            "MESSY_LOOP": "Messy Loop",
-        }
-        bun_note = ""
-        if bun_style := result.stats.get("bun_style"):
-            bun_note = f" | Bun {style_labels.get(bun_style, bun_style)}"
-        parting = result.stats.get("parting_detected_mode")
-        parting_note = f" | Part {parting}" if parting else ""
-        guide_count = result.stats.get("guide_count", 0)
-        guide_pts = result.stats.get("effective_guide_points", config.points_per_guide)
-        guide_note = f" | 导向曲线 {guide_count} × {guide_pts}" if guide_count else ""
-        summary = (
-            f"{result.curve_count:,} 根 × {result.points_per_curve} 点 | "
-            f"发束带 {result.source_ribbons}{canopy_note}{bun_note}{parting_note} | 剔除内壁 {result.cavity_folds_excluded}{acc_note} | "
-            f"朝向 {result.detected_front_axis}{guide_note} | {dt:.1f}s"
-        )
+        summary = (f"{result.curve_count:,} fibers | {result.stats['macro_lock_count']:,} locks | "
+                   f"{result.stats['elapsed_ms']:.0f} ms native | {dt:.2f} s total")
         settings.last_summary = summary
-        if fraction := result.stats.get("unrouted_shell_area_fraction"):
-            shells = ", ".join(map(str, result.stats["unresolved_components"]))
-            self.report({"WARNING"}, f"无连续发丝路径的细小发片：{fraction:.2%}（{shells}）")
         self.report({"INFO"}, f"体积 Groom 生成完成：{summary}")
         return {"FINISHED"}
 
@@ -329,42 +300,10 @@ class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
         return {"FINISHED"}
 
 
-class MESH_TO_GROOM_OT_preview_flow(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.preview_flow"
-    bl_label = "Preview Hair Flow Curves"
-    bl_description = "生成认证无旋离散 Morse 流场预览曲线 (<Source>_FlowPreview)，可随流场精度档位调节密度"
-    bl_options = {"REGISTER", "UNDO"}
-
-    @classmethod
-    def poll(cls, context: bpy.types.Context) -> bool:
-        return resolve_source_mesh(context) is not None
-
-    def execute(self, context: bpy.types.Context):
-        src = resolve_source_mesh(context)
-        if src is None:
-            self.report({"ERROR"}, "请先指定或选中一个源发片网格物体")
-            return {"CANCELLED"}
-        settings = context.scene.mesh_to_groom
-        config = settings.to_config()
-        try:
-            obj, diag = preview_hair_flow(context=context, source_obj=src, config=config)
-        except Exception as exc:
-            self.report({"ERROR"}, f"流场预览生成失败: {exc}")
-            return {"CANCELLED"}
-        cycles = diag.get("closed_cycle_count", 0)
-        count = diag.get("guide_count", len(obj.data.curves))
-        self.report(
-            {"INFO"},
-            f"已生成流场预览 {obj.name}: {count} 条曲线 ({config.flow_precision}, closed_cycles={cycles})",
-        )
-        return {"FINISHED"}
-
-
 CLASSES = (
     MESH_TO_GROOM_OT_import_mesh,
     MESH_TO_GROOM_OT_apply_preset,
     MESH_TO_GROOM_OT_generate,
-    MESH_TO_GROOM_OT_preview_flow,
     MESH_TO_GROOM_OT_update_shader,
     MESH_TO_GROOM_OT_toggle_sculpt,
     MESH_TO_GROOM_OT_bind_to_head,

@@ -240,7 +240,10 @@ def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
             raise ValueError(f"Negative {name} on {obj.name}")
         return values
 
-    flag, groups, ids = (integers(name) for name in ("groom_guide", "groom_group_id", "groom_id"))
+    flag = integers("groom_guide")
+    groups = integers("lock_id" if data.attributes.get("lock_id") else "groom_group_id")
+    # Assign export-only identifiers without partitioning live XPBD locks by strand.
+    ids = integers("groom_id") if data.attributes.get("groom_id") else np.arange(n, dtype="<i4")
     if not np.all(flag == int(is_guide)):
         raise ValueError(f"Incorrect groom_guide flags on {obj.name}")
     uv = _attribute(data, "groom_root_uv", "CURVE", "FLOAT2", "vector", n, 2)
@@ -261,8 +264,8 @@ def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
 
 def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix):
     n, cv = len(abc.cv), int(abc.cv[0])
-    if not 150 <= n <= 450 or not 16 <= cv <= 96 or not np.all(abc.cv == cv):
-        raise ValueError("XPBD export needs 150-450 guides with the same 16-96 CVs per guide")
+    if n < 1 or cv < 2 or not np.all(abc.cv == cv):
+        raise ValueError("The XPBD sidecar requires equal guide knot counts")
     if len(np.unique(abc.ids)) != n:
         raise ValueError("Guide IDs must be unique")
     steps = np.diff(abc.xyz.reshape(n, cv, 3).astype(np.float64), axis=1)

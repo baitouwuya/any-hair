@@ -1,0 +1,603 @@
+#ifndef MESH_TO_GROOM_INTERNAL_HPP
+#define MESH_TO_GROOM_INTERNAL_HPP
+
+#include "mesh_to_groom_c_api.h"
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+// Shared by the native solver TUs. Build them with one C++20 toolset and CRT.
+// Only the fixed C views in mesh_to_groom_c_api.h cross the DLL boundary.
+#pragma pack(push, 8)
+namespace mtg {
+
+using VertexId = std::int32_t;
+using FaceId = std::int32_t;
+using HalfEdgeId = std::int32_t;
+using ComponentId = std::int32_t;
+using FeatureId = std::int32_t;
+using CurveId = std::int32_t;
+using LockId = std::int32_t;
+using ScalpFaceId = std::int32_t; // Distinct index domain from FaceId.
+inline constexpr std::int32_t invalid_id = MTG_INVALID_ID;
+inline constexpr float no_parent_u = -1.0f;
+
+struct Vec2f { float x{}, y{}; };
+struct Vec3f { float x{}, y{}, z{}; };
+struct Vec3d { double x{}, y{}, z{}; };
+using Triangle = std::array<VertexId, 3>;
+using LinearRgb = std::array<float, 3>;
+
+struct Aabb {
+    Vec3f min;
+    Vec3f max;
+};
+
+struct CanonicalFrame {
+    Vec3d origin_world;
+    double world_units_per_canonical_unit{1.0};
+    double meters_per_world_unit{1.0};
+    MtgFrontAxis front_axis{MTG_FRONT_POS_X}; // Resolved before using the frame.
+    float front_confidence{1.0f};
+    double groom_meters_per_canonical_unit{1.0};
+
+    [[nodiscard]] constexpr Vec3f canonical_direction(Vec3f v) const noexcept {
+        switch (front_axis) {
+            case MTG_FRONT_POS_Y: return {v.y, -v.x, v.z};
+            case MTG_FRONT_NEG_X: return {-v.x, -v.y, v.z};
+            case MTG_FRONT_NEG_Y: return {-v.y, v.x, v.z};
+            default: return v;
+        }
+    }
+
+    [[nodiscard]] constexpr Vec3f world_direction(Vec3f v) const noexcept {
+        switch (front_axis) {
+            case MTG_FRONT_POS_Y: return {-v.y, v.x, v.z};
+            case MTG_FRONT_NEG_X: return {-v.x, -v.y, v.z};
+            case MTG_FRONT_NEG_Y: return {v.y, -v.x, v.z};
+            default: return v;
+        }
+    }
+
+    [[nodiscard]] constexpr Vec3f canonical_position(Vec3f p) const noexcept {
+        const double s = world_units_per_canonical_unit;
+        return canonical_direction({static_cast<float>((p.x - origin_world.x) / s),
+                                    static_cast<float>((p.y - origin_world.y) / s),
+                                    static_cast<float>((p.z - origin_world.z) / s)});
+    }
+
+    [[nodiscard]] constexpr Vec3f world_position(Vec3f p) const noexcept {
+        const Vec3f v = world_direction(p);
+        const double s = world_units_per_canonical_unit;
+        return {static_cast<float>(origin_world.x + s * v.x),
+                static_cast<float>(origin_world.y + s * v.y),
+                static_cast<float>(origin_world.z + s * v.z)};
+    }
+
+    [[nodiscard]] constexpr float world_length(float canonical) const noexcept {
+        return static_cast<float>(canonical * world_units_per_canonical_unit);
+    }
+
+    [[nodiscard]] constexpr float canonical_mm(double mm) const noexcept {
+        return static_cast<float>(0.001 * mm / groom_meters_per_canonical_unit);
+    }
+
+    [[nodiscard]] constexpr double millimeters(float canonical) const noexcept {
+        return 1000.0 * canonical * groom_meters_per_canonical_unit;
+    }
+};
+
+static_assert(CanonicalFrame{{}, 2.0, 1.0, MTG_FRONT_POS_Y}.canonical_position({0, 2, 0}).x == 1);
+static_assert(CanonicalFrame{{}, 2.0, 1.0, MTG_FRONT_POS_Y}.world_position({0, 1, 0}).x == -2);
+static_assert(CanonicalFrame{{}, 2.0, 1.0, MTG_FRONT_NEG_Y}.canonical_position({0, -2, 0}).x == 1);
+static_assert(CanonicalFrame{{}, 2.0, 1.0, MTG_FRONT_NEG_X}.canonical_position({-2, 0, 0}).x == 1);
+
+// c_api.cpp validates counts, index bounds and config ranges before dispatch.
+// Borrowed spans and texture pointers live only for a solve.
+// Use scalar loads, since caller buffers contain floats/indices, not Vec3f or Triangle objects.
+struct MeshView {
+    std::span<const float> world_positions_xyz;
+    std::span<const std::int32_t> triangle_indices;
+    std::span<const float> triangle_uv;
+    std::span<const float> normal_triangle_uv;
+    std::span<const float> colors_rgba;
+    std::span<const MtgMaterialView> materials;
+    std::span<const std::int32_t> triangle_material_slot;
+    MtgColorDomain color_domain{MTG_COLOR_NONE};
+};
+
+struct SolveOptions {
+    MtgFrontAxis front_axis{MTG_FRONT_AUTO};
+    MtgPartingMode parting_mode{MTG_PART_AUTO};
+    MtgFlowPrecision flow_precision{MTG_FLOW_AUTO};
+    std::uint32_t seed{519201};
+    std::uint32_t strand_count{};
+    std::uint32_t points_per_curve{32};
+    std::uint32_t max_macro_locks{MTG_MAX_MACRO_LOCKS}; // Hard cap, even in adaptive mode.
+    std::uint32_t thread_count{};
+    double meters_per_world_unit{1.0};
+    float root_radius_mm{0.38f};
+    float tip_radius_mm{0.042f};
+    float volume_loft{1.0f};
+    float scalp_inset_ratio{0.022f};
+    float head_clearance_mm{1.5f};
+    float depth_step_mm{2.5f};
+    LinearRgb fallback_color{0.0033f, 0.0024f, 0.0027f};
+};
+
+class SolveError final : public std::runtime_error {
+public:
+    SolveError(MtgStatus status, const char* message) : std::runtime_error(message), status_(status) {}
+    [[nodiscard]] MtgStatus status() const noexcept { return status_; }
+
+private:
+    MtgStatus status_;
+};
+
+// Native input topology in canonical units. Face and corner order are preserved
+// across analysis and tracing. BVHs index original faces. Geometric welding is
+// for connectivity only (via welded_vertex), leaving UV seams and colors intact.
+struct CanonicalMesh {
+    std::vector<Vec3f> vertices;
+    std::vector<Triangle> triangles;
+};
+
+struct SurfaceRef {
+    FaceId face{invalid_id};
+    Vec3f barycentric;
+};
+
+struct SurfaceHit {
+    SurfaceRef ref;
+    Vec3f position;
+    Vec3f normal; // Unit geometric normal, canonical. This is never NormalGL.
+    float distance{}; // Nonnegative canonical length along the ray or to the query.
+};
+
+struct BvhNode {
+    Aabb bounds;
+    std::uint32_t first{}; // Leaf: first primitive. Internal: left child, right = first + 1.
+    std::uint32_t count{}; // Zero for an internal node.
+};
+
+struct TriangleBvh {
+    std::vector<BvhNode> nodes; // Empty or rooted at node 0.
+    std::vector<FaceId> primitives;
+};
+
+// Exactly one face classification. Secondary appearance eligibility lives in
+// the cavity profile and point attributes, independent of topology exclusion.
+enum class FaceClass : std::uint8_t { exterior, degenerate, cavity, mannequin, neck_plug, accessory };
+
+struct FaceInfo {
+    Vec3f normal;
+    float twice_area{};
+    ComponentId component{invalid_id};
+    FaceClass classification{FaceClass::degenerate};
+    std::uint8_t reserved[3]{};
+};
+
+struct ManifoldTopology {
+    std::vector<VertexId> welded_vertex; // Idempotent representative of each input vertex.
+    // Slot 3*f+k is the edge opposite corner k, directed k+1 -> k+2 mod 3.
+    // Pair only reversed incidences with exactly two nondegenerate incident
+    // faces, both exterior. Cut boundaries, non-manifold and same-wound edges.
+    // A valid twin is reciprocal and identifies BOTH the next face and edge.
+    std::vector<HalfEdgeId> twin;
+};
+
+struct SurfaceSample {
+    Vec3f position;
+    Vec3f normal;
+    SurfaceRef ref;
+};
+
+struct KdNode {
+    std::uint32_t sample{};
+    std::int32_t left{invalid_id};
+    std::int32_t right{invalid_id};
+    std::uint32_t axis{};
+};
+
+struct SurfaceCloud {
+    std::vector<SurfaceSample> samples; // Bounded exterior samples, including thin feature support.
+    std::vector<KdNode> nodes;           // Empty or rooted at 0, split at samples[node.sample].
+};
+
+struct SurfaceFilter {
+    Vec3f normal;            // Unit expected normal if min_normal_dot > -1.
+    float min_normal_dot{-1.0f}; // -1 disables normal gating.
+    ComponentId component{invalid_id};
+    FeatureId feature{invalid_id};
+    std::span<const FeatureId> feature_by_face; // Required when feature is set.
+};
+
+struct PlaneSupport {
+    SurfaceRef ref; // Closest compatible sample's native provenance.
+    Vec3f foot;
+    Vec3f normal;
+    float signed_gap{}; // dot(query - foot, normal), in canonical units.
+    float confidence{}; // 0 means unsupported.
+};
+
+struct ScalpPin {
+    ScalpFaceId triangle{invalid_id};
+    Vec3f barycentric;
+    Vec2f uv{-1.0f, -1.0f};
+};
+
+struct ScalpSurface {
+    CanonicalMesh mesh;
+    std::vector<Vec2f> vertex_uv; // Nonoverlapping chart, same vertex order as mesh.
+    TriangleBvh bvh;
+};
+
+struct MeshBarrier {
+    CanonicalMesh mesh;
+    TriangleBvh bvh;
+    bool closed_oriented{};
+};
+
+struct NeckFit {
+    Vec2f center_xy;
+    Vec2f top_radii_xy;
+    Vec2f bottom_radii_xy;
+    float z_bottom{};
+    float z_top{};
+};
+
+struct CranialFit {
+    Vec3f head_center;
+    Vec3f head_radii; // Ellipsoidal core fit, canonical.
+    Vec3f crown_center;
+    float skull_radius{};
+    std::optional<NeckFit> neck;
+};
+
+struct RimKnot {
+    float y{}, z{}, x{}; // Measured 3D bang lip; y is strictly increasing within a run.
+};
+
+struct IndexRange {
+    std::uint32_t first{};
+    std::uint32_t count{};
+};
+
+struct BangRim {
+    std::vector<RimKnot> knots;
+    // Each run is supported on one sheet. Do not fit PCHIP across gaps or depth breaks.
+    std::vector<IndexRange> runs;
+};
+
+struct CurtainSlice {
+    float z{};
+    float y_min{}, y_max{}; // Continuous rear curtain, stopped at separate lobes/air gaps.
+};
+
+struct CavityProfile {
+    float z_min{}, z_max{};
+    float forehead_x{};
+    float aperture_x{}; // Depth of the outer fringe cut, from the measured forehead crest.
+    float brow_hem_z{};
+    std::vector<CurtainSlice> posterior_curtain; // Z-ordered; empty if no curtain was found.
+};
+
+struct PartingProfile {
+    MtgPartingMode mode{MTG_PART_CENTER};
+    Vec2f whorl_center;
+    float offset_y{}, slope{}, half_width{}, confidence{};
+    float x_min{}, x_max{}; // Supported length of a line part.
+};
+
+struct SourceAnalysis {
+    CanonicalFrame frame;
+    CanonicalMesh mesh;
+    std::vector<FaceInfo> faces; // Exactly mesh.triangles.size().
+    ManifoldTopology topology;
+    TriangleBvh exterior_bvh;
+    TriangleBvh cavity_barrier_bvh; // Open, peeled input sheets; use for intersection tests.
+    SurfaceCloud exterior_cloud;
+    std::optional<MeshBarrier> explicit_head;
+    CranialFit cranial;
+    CavityProfile cavity;
+    PartingProfile parting;
+    BangRim bang_rim;
+    ScalpSurface scalp;
+};
+
+enum class FeatureKind : std::uint8_t {
+    sheet, bang, cheek_petal, decorative_curl, drill, braid_lobe, thin_wisp, ahoge, posterior
+};
+
+struct FaceFlow {
+    Vec3f tangent_axis; // Unoriented, unit and tangent when usable. Zero on excluded faces.
+    float coherence{};  // Confidence in tangent_axis, [0,1].
+    std::uint8_t cut_edges{}; // Bits 0-2 use opposite-corner slots; cuts are reciprocal.
+    std::uint8_t reserved[3]{};
+};
+
+struct FeatureRegion {
+    FeatureKind kind{FeatureKind::sheet};
+    std::uint8_t reserved[3]{};
+    ComponentId component{invalid_id};
+    FaceId representative{invalid_id};
+    Aabb bounds;
+};
+
+enum class SeedKind : std::uint8_t { crown, lip, tip, feature };
+
+struct RouteSeed {
+    SurfaceRef surface;
+    SeedKind kind{SeedKind::crown};
+    std::uint8_t reserved[3]{};
+};
+
+struct RouteLink {
+    // Explicit nonlocal link at a measured join/tie. Require 3D clearance and
+    // a supported continuation at both ends before admitting one to the graph.
+    SurfaceRef a;
+    SurfaceRef b;
+    float cost{}; // Positive canonical length cost.
+};
+
+struct FlowAndFeatures {
+    std::vector<FaceFlow> flow;             // Native face domain, including excluded rows.
+    std::vector<FeatureId> feature_by_face; // Dense feature IDs or -1 for excluded faces.
+    std::vector<FeatureRegion> features;
+    std::vector<RouteSeed> seeds;
+    std::vector<RouteLink> links;
+};
+
+// Group 1, spatial_and_manifold.cpp. Builders own their arrays. Const queries
+// can run concurrently. Use binned SAH with bounded depth and compact leaves.
+[[nodiscard]] TriangleBvh build_sah_bvh(const CanonicalMesh&, std::span<const FaceId> faces);
+[[nodiscard]] SurfaceCloud build_surface_cloud(std::vector<SurfaceSample> samples);
+[[nodiscard]] ManifoldTopology build_manifold_topology(const CanonicalMesh&, std::span<const FaceInfo>);
+[[nodiscard]] std::optional<SurfaceHit> ray_cast(const CanonicalMesh&, const TriangleBvh&,
+    Vec3f origin, Vec3f unit_direction, float max_distance, FaceId ignore = invalid_id);
+[[nodiscard]] std::optional<SurfaceHit> nearest_exterior(const SourceAnalysis&, Vec3f point,
+    float max_distance, const SurfaceFilter& filter = {});
+// A compatible plane is a locally weighted fit of same-sheet samples. Reject
+// opposing normals even if the unsigned nearest surface is close.
+[[nodiscard]] PlaneSupport compatible_plane(const SourceAnalysis&, Vec3f point,
+    float max_distance, const SurfaceFilter&);
+[[nodiscard]] bool aperture_zone(const SourceAnalysis&, Vec3f) noexcept;
+[[nodiscard]] std::optional<ScalpPin> pin_to_scalp(const ScalpSurface&, Vec3f point);
+[[nodiscard]] Vec3f scalp_pin_position(const ScalpSurface&, const ScalpPin&) noexcept;
+// Clearance against the inferred head/finite neck and explicit head. Use signed
+// interior tests only for closed, oriented solids, and unsigned clearance for
+// open barriers. Peeled cavity sheets are tested separately along segments.
+[[nodiscard]] float solid_gap(const SourceAnalysis&, Vec3f point);
+[[nodiscard]] bool crosses_cavity(const SourceAnalysis&, Vec3f a, Vec3f b);
+[[nodiscard]] SourceAnalysis analyze_source(const MeshView& source, const MeshView* explicit_head,
+    const SolveOptions&, MtgSolveStats&);
+
+// Group 1, flow_and_features.cpp. Form per-channel Sobel outer products at
+// an adaptive resolution (2K for dense texture evidence). Convert rows to +V.
+// Normalize BaseColor and NormalGL tensor energy separately before smoothing
+// and blending. Use the signed UV-to-3D Jacobian to project the minor axis.
+// Blend the projected axis with the intrinsic minimum-curvature line using
+// coherence. At missing/degenerate UVs or low coherence, use geometric flow.
+// Use signed hinge rotation to align across true twins while keeping measured
+// depth and normal breaks cut.
+[[nodiscard]] Vec3f hinge_transport(const SourceAnalysis&, HalfEdgeId from, Vec3f tangent) noexcept;
+[[nodiscard]] FlowAndFeatures build_flow_and_features(const MeshView&, const SourceAnalysis&,
+    const SolveOptions&, MtgSolveStats&);
+// Shared by analysis/flow and final color bake. Sample using the native face
+// and its barycentrics. The caller supplies the fallback for a missing hit.
+[[nodiscard]] LinearRgb sample_base_color(const MeshView&, const SurfaceRef&, LinearRgb fallback) noexcept;
+
+struct GeodesicField {
+    std::vector<float> distance; // Native face domain. +infinity is unreachable.
+};
+
+struct PathSample {
+    Vec3f position;
+    Vec3f outward; // Unit support/reference normal. Remains available off the scan.
+    SurfaceRef support;
+};
+
+struct TracedPath {
+    IndexRange samples;
+    FeatureId feature{invalid_id};
+    ComponentId component{invalid_id};
+};
+
+struct TraceSet {
+    std::vector<TracedPath> paths;
+    std::vector<PathSample> samples; // Open, proximal first, owned by this set.
+    std::uint32_t refill_paths{};
+};
+
+enum class CurveKind : std::uint8_t { macro_guide, fiber, lateral_fill, posterior_undercoat, crown_bridge };
+
+struct DraftCurve {
+    IndexRange points;
+    LockId lock_id{invalid_id};
+    LockId parent_lock_id{invalid_id};
+    CurveId guide_curve_index{invalid_id};
+    float parent_u{no_parent_u};
+    ScalpPin pin;
+    FeatureId feature{invalid_id};
+    ComponentId source_component{invalid_id};
+    ComponentId attachment_component{invalid_id};
+    std::int32_t layer{MTG_LAYER_CANOPY};
+    std::int32_t foreground_tier{MTG_TIER_BODY};
+    std::int32_t updo_region{invalid_id};
+    std::int32_t braid_bundle{invalid_id};
+    float density_key{};
+    float flyaway_key{};
+    CurveKind kind{CurveKind::fiber};
+    std::uint8_t feather_tip{};
+    std::uint8_t reserved[2]{};
+};
+
+struct DraftPoint {
+    PathSample sample;
+    float radius{}; // Canonical radius, not diameter.
+    float volume_depth{};
+    float parent_u{no_parent_u};
+};
+
+struct GroomDraft {
+    // Dense LockId matches the prefix guide row. Render spans form a compact
+    // suffix, including any additions from the postpasses. Every emitted point
+    // has finite position and a strictly positive rest segment to its neighbor.
+    std::vector<DraftCurve> curves;
+    std::vector<DraftPoint> points;
+    std::uint32_t guide_curve_count{};
+};
+
+// Group 2, geodesic_and_clumps.cpp. Dijkstra starts from all eligible crown
+// seeds. Traverse the implicit manifold face graph with positive costs, gated
+// by reciprocal flow cuts, and explicit supported RouteLinks. Avoid a full
+// sparse-matrix copy. March within triangles with barycentrics and hinge
+// transport. Use the potential to orient independently seeded streamlines.
+[[nodiscard]] GeodesicField solve_geodesic(const SourceAnalysis&, const FlowAndFeatures&,
+    const SolveOptions&);
+[[nodiscard]] TraceSet trace_geodesic_paths(const SourceAnalysis&, const FlowAndFeatures&,
+    const GeodesicField&, const SolveOptions&);
+// Cluster over full paths with co-flow, normals and compatible cross-sections.
+// Preserve lobes and root-to-tip continuity. Emit one scalp-pinned representative
+// per lock plus stratified render curves. Budget lateral/cheek and posterior
+// fill here, including a reserve for crown-bridge curves added in postpass.
+[[nodiscard]] GroomDraft synthesize_clumps(const SourceAnalysis&, const FlowAndFeatures&,
+    const TraceSet&, const SolveOptions&, MtgSolveStats&);
+// After all geometry edits, recompute attachments against final guide arcs.
+// Keep details on the same lock with monotone station maps, or drop unsupported
+// curves. Never turn a mid-canopy launch into a scalp pin to satisfy a budget.
+void finalize_parent_bindings(const SourceAnalysis&, const FlowAndFeatures&,
+    const SolveOptions&, GroomDraft&);
+
+// Group 2, precision_postpass.cpp. All inputs/lengths are canonical; convert
+// physical thresholds through the frame. Preserve scalp pins. Keep geometry
+// edits on supported faces/sections and protect the aperture and lock volumes.
+void open_ahoge_tips(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&,
+    GroomDraft&, MtgSolveStats&);
+void snap_bang_rim(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&, GroomDraft&);
+void cohere_clumps(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&, GroomDraft&);
+void bridge_crown_gaps(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&,
+    GroomDraft&, MtgSolveStats&);
+
+// Flat owning arrays to back the C views. Final-stage pack writes native float
+// and int32 SoA directly. No reinterpretation of vector structs as float[3*N].
+struct CurveStorage {
+    std::vector<std::int32_t> offsets;
+    std::vector<float> root_uv;
+    std::vector<std::int32_t> root_triangle;
+    std::vector<float> root_barycentric;
+    std::vector<std::int32_t> groom_guide;
+    std::vector<std::int32_t> lock_id;
+    std::vector<std::int32_t> parent_lock_id;
+    std::vector<float> parent_u;
+    std::vector<std::int32_t> guide_curve_index;
+    std::vector<std::int32_t> volume_layer;
+    std::vector<float> volume_depth;
+    std::vector<std::uint8_t> feather_tip;
+    std::vector<float> density_key;
+    std::vector<float> flyaway_key;
+    std::vector<std::int32_t> source_component;
+    std::vector<std::int32_t> attachment_component;
+    std::vector<std::int32_t> foreground_tier;
+    std::vector<std::int32_t> updo_region;
+    std::vector<std::int32_t> braid_bundle;
+};
+
+struct PointStorage {
+    std::vector<float> positions_xyz;
+    std::vector<float> radius;
+    std::vector<float> source_color_rgba;
+    std::vector<float> clump_offset_xyz;
+    std::vector<float> finish_allowance;
+    std::vector<float> ombre_factor;
+    std::vector<float> ribbon_spread_xyz;
+    std::vector<float> ribbon_finish;
+    std::vector<float> ribbon_normal_xyz;
+    std::vector<float> outward_allowance;
+    std::vector<float> flyaway_gain;
+    std::vector<float> volume_depth;
+    std::vector<float> inner_ao;
+    std::vector<float> surf_normal_xyz;
+    std::vector<float> cav_eligible;
+    std::vector<float> cav_3q;
+    std::vector<float> parent_point_u;
+};
+
+struct ScalpStorage {
+    std::vector<float> positions_xyz;
+    std::vector<std::int32_t> triangle_indices;
+    std::vector<float> vertex_uv;
+};
+
+struct GroomStorage {
+    CurveStorage curves;
+    PointStorage points;
+    ScalpStorage scalp;
+    std::string stats_json;
+};
+
+// Bake only after all geometry and bindings are final. Refresh native surface
+// hits for moved points, sample linear colors, and bake point masks/normals and
+// GN allowances. Apply the canonical-to-world transform once. Use the emitted
+// float scalp vertices and final barycentrics to place each pinned first point.
+[[nodiscard]] GroomStorage bake_and_pack(const MeshView&, const SourceAnalysis&,
+    const FlowAndFeatures&, const SolveOptions&, const GroomDraft&, MtgSolveStats&);
+
+// Group 2, c_api.cpp owns validation, wall-clock times, status conversion,
+// TLS diagnostics and the single allocation token. Stage order is analysis,
+// flow, geodesics, trace, synthesis, ahoge trim, rim snap, coherence, crown
+// bridges, final parent bindings, then bake and pack. Hold temporary
+// data in RAII owners, serialize diagnostics and publish immutable C views only
+// after all stages succeed. Allocating stages may throw, C exports may not.
+//
+// Work is per solve. Cap thread fan-out across stages. Stable tie breaks by
+// input face/edge ID and stable seed/curve order make IDs independent of thread
+// scheduling. Keep raw full-resolution support even if trace work is adaptive.
+
+static_assert(std::endian::native == std::endian::little);
+#define MTG_INTERNAL_LAYOUT(type, bytes, alignment) \
+    static_assert(std::is_standard_layout_v<type> && std::is_trivially_copyable_v<type> && \
+                  sizeof(type) == (bytes) && alignof(type) == (alignment), #type " layout")
+MTG_INTERNAL_LAYOUT(Vec2f, 8, 4);
+MTG_INTERNAL_LAYOUT(Vec3f, 12, 4);
+MTG_INTERNAL_LAYOUT(Vec3d, 24, 8);
+MTG_INTERNAL_LAYOUT(Triangle, 12, 4);
+MTG_INTERNAL_LAYOUT(Aabb, 24, 4);
+MTG_INTERNAL_LAYOUT(CanonicalFrame, 56, 8);
+MTG_INTERNAL_LAYOUT(SurfaceRef, 16, 4);
+MTG_INTERNAL_LAYOUT(SurfaceHit, 44, 4);
+MTG_INTERNAL_LAYOUT(BvhNode, 32, 4);
+MTG_INTERNAL_LAYOUT(FaceInfo, 24, 4);
+MTG_INTERNAL_LAYOUT(SurfaceSample, 40, 4);
+MTG_INTERNAL_LAYOUT(KdNode, 16, 4);
+MTG_INTERNAL_LAYOUT(ScalpPin, 24, 4);
+MTG_INTERNAL_LAYOUT(PlaneSupport, 48, 4);
+MTG_INTERNAL_LAYOUT(FaceFlow, 20, 4);
+MTG_INTERNAL_LAYOUT(FeatureRegion, 36, 4);
+MTG_INTERNAL_LAYOUT(RouteSeed, 20, 4);
+MTG_INTERNAL_LAYOUT(RouteLink, 36, 4);
+MTG_INTERNAL_LAYOUT(IndexRange, 8, 4);
+MTG_INTERNAL_LAYOUT(PathSample, 40, 4);
+MTG_INTERNAL_LAYOUT(TracedPath, 16, 4);
+MTG_INTERNAL_LAYOUT(DraftCurve, 88, 4);
+MTG_INTERNAL_LAYOUT(DraftPoint, 52, 4);
+#undef MTG_INTERNAL_LAYOUT
+
+static_assert(offsetof(SurfaceRef, barycentric) == 4);
+static_assert(offsetof(FaceInfo, classification) == 20);
+static_assert(offsetof(BvhNode, first) == 24);
+static_assert(offsetof(DraftCurve, pin) == 24);
+static_assert(offsetof(DraftPoint, parent_u) == 48);
+
+} // namespace mtg
+#pragma pack(pop)
+
+#endif // MESH_TO_GROOM_INTERNAL_HPP

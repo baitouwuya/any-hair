@@ -87,6 +87,10 @@ class GroomConfig:
     points_per_strand: int = 32
     seed: int = 519201
 
+    max_macro_locks: int = 0
+    thread_count: int = 0
+    depth_step_mm: float = 2.5
+
     # Volumetric depth & shaping
     volume_loft: float = 1.0          # Multiplier on radial/local thickness band (0.3 .. 2.0)
     scalp_inset_ratio: float = 0.022  # Fraction of canonical head scale inset inside inner canopy
@@ -103,14 +107,14 @@ class GroomConfig:
     tip_radius_mm: float = 0.042
 
     # Initial Geometry Nodes finish modifier defaults
-    gn_children: int = 3
+    gn_children: int = 1
     gn_density: float = 1.0
     gn_radius_scale: float = 1.0
     gn_clump_factor: float = 0.35
     gn_flyaway_strength: float = 0.25
 
     # Shader / Material parameters (linear RGB)
-    shader_mode: str = "OMBRE"  # Also SOURCE_TEXTURE, SAPPHIRE_BLUE, GOLDEN_CHAMPAGNE, CUSTOM_GRADIENT, MELANIN, KEEP.
+    shader_mode: str = "SOURCE_TEXTURE"  # Also SOURCE_TEXTURE, SAPPHIRE_BLUE, GOLDEN_CHAMPAGNE, CUSTOM_GRADIENT, MELANIN, KEEP.
     root_color: tuple[float, float, float] = (0.0033, 0.0024, 0.0027)
     mid_color: tuple[float, float, float] = (0.0145, 0.0068, 0.0068)
     tip_color: tuple[float, float, float] = (0.680, 0.295, 0.038)

@@ -1,0 +1,1659 @@
+#include "groom_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <numeric>
+#include <numbers>
+#include <thread>
+#include <tuple>
+#include <unordered_set>
+
+namespace mtg {
+// The callback owns disjoint index ranges. Exceptions on workers are rethrown on
+// the calling thread, including when only part of a thread team can be started.
+namespace group1 {
+using RangeFn = void (*)(void *, std::size_t, std::size_t);
+void ranges(std::size_t n, std::size_t grain, unsigned requested, void *context, RangeFn run) {
+    if (!n)
+        return;
+    const auto budget = requested ? requested : std::max(1u, std::thread::hardware_concurrency());
+    const auto teams = std::min<std::size_t>({budget, (n + grain - 1) / grain, 64});
+    if (teams == 1) {
+        run(context, 0, n);
+        return;
+    }
+    std::mutex mutex;
+    std::exception_ptr error;
+    auto slice = [&](std::size_t t) {
+        try {
+            run(context, t * n / teams, (t + 1) * n / teams);
+        } catch (...) {
+            std::lock_guard guard(mutex);
+            if (!error)
+                error = std::current_exception();
+        }
+    };
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve(teams - 1);
+        for (std::size_t t = 1; t < teams; ++t)
+            threads.emplace_back(slice, t);
+        slice(0);
+    }
+    if (error)
+        std::rethrow_exception(error);
+}
+} // namespace group1
+namespace {
+template <class F> void parallel(std::size_t n, unsigned threads, F fn, std::size_t grain = 4096) {
+    group1::ranges(n, grain, threads, &fn, [](void *ctx, std::size_t a, std::size_t b) {
+        for (; a < b; ++a)
+            (*static_cast<F *>(ctx))(a);
+    });
+}
+constexpr float inf = std::numeric_limits<float>::infinity();
+constexpr float pi = std::numbers::pi_v<float>;
+constexpr Vec3f mid_bary{1.f / 3, 1.f / 3, 1.f / 3};
+Vec3f operator+(Vec3f a, Vec3f b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+Vec3f operator-(Vec3f a, Vec3f b) {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+Vec3f operator*(Vec3f a, float s) {
+    return {a.x * s, a.y * s, a.z * s};
+}
+float dot(Vec3f a, Vec3f b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+Vec3f cross(Vec3f a, Vec3f b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+float length(Vec3f a) {
+    return std::sqrt(dot(a, a));
+}
+Vec3f unit(Vec3f a) {
+    const float d = length(a);
+    return d > 0 ? a * (1 / d) : Vec3f{};
+}
+float axis(Vec3f a, int k) {
+    return k == 0 ? a.x : (k == 1 ? a.y : a.z);
+}
+float saturate(float x) {
+    return std::clamp(x, 0.f, 1.f);
+}
+Aabb empty_box() {
+    return {{inf, inf, inf}, {-inf, -inf, -inf}};
+}
+void include(Aabb &b, Vec3f v) {
+    b.min = {std::min(b.min.x, v.x), std::min(b.min.y, v.y), std::min(b.min.z, v.z)};
+    b.max = {std::max(b.max.x, v.x), std::max(b.max.y, v.y), std::max(b.max.z, v.z)};
+}
+void include(Aabb &b, const Aabb &rhs) {
+    if (rhs.min.x <= rhs.max.x) {
+        include(b, rhs.min);
+        include(b, rhs.max);
+    }
+}
+float area(const Aabb &b) {
+    if (b.min.x > b.max.x)
+        return 0;
+    const auto d = b.max - b.min;
+    return d.x * d.y + d.x * d.z + d.y * d.z;
+}
+float box_distance2(const Aabb &b, Vec3f p) {
+    const Vec3f v{std::max({b.min.x - p.x, p.x - b.max.x, 0.f}),
+                  std::max({b.min.y - p.y, p.y - b.max.y, 0.f}),
+                  std::max({b.min.z - p.z, p.z - b.max.z, 0.f})};
+    return dot(v, v);
+}
+Vec3f position(const CanonicalMesh &m, FaceId f, Vec3f w = mid_bary) {
+    const auto &t = m.triangles[f];
+    return m.vertices[t[0]] * w.x + m.vertices[t[1]] * w.y + m.vertices[t[2]] * w.z;
+}
+Vec3f face_cross(const CanonicalMesh &m, FaceId f) {
+    const auto &t = m.triangles[f];
+    return cross(m.vertices[t[1]] - m.vertices[t[0]], m.vertices[t[2]] - m.vertices[t[0]]);
+}
+struct Primitive {
+    Aabb bounds;
+    Vec3f center;
+    FaceId face;
+};
+struct SplitWork {
+    unsigned node, begin, end;
+};
+struct Bin {
+    Aabb bounds = empty_box();
+    unsigned count{};
+};
+
+// Breadth-first construction keeps siblings adjacent and lets each worker
+// partition an independent range. Limits on skew and depth bound query stacks.
+TriangleBvh make_bvh(const CanonicalMesh &m, std::span<const FaceId> faces, unsigned threads) {
+    TriangleBvh tree;
+    if (faces.empty())
+        return tree;
+    std::vector<Primitive> p(faces.size());
+    parallel(p.size(), threads, [&](std::size_t i) {
+        auto &q = p[i];
+        q.face = faces[i];
+        q.bounds = empty_box();
+        for (auto v : m.triangles[q.face])
+            include(q.bounds, m.vertices[v]);
+        q.center = (q.bounds.min + q.bounds.max) * .5f;
+    });
+    tree.nodes.resize(1);
+    std::vector<SplitWork> level{{0, 0, static_cast<unsigned>(p.size())}};
+    for (unsigned depth = 0; !level.empty(); ++depth) {
+        std::vector<unsigned> split(level.size());
+        parallel(
+            level.size(), threads,
+            [&](std::size_t i) {
+                const auto [node, begin, end] = level[i];
+                const unsigned count = end - begin;
+                Aabb box = empty_box(), centers = empty_box();
+                for (unsigned j = begin; j < end; ++j) {
+                    include(box, p[j].bounds);
+                    include(centers, p[j].center);
+                }
+                tree.nodes[node] = {box, begin, count};
+                if (count <= 6 || depth >= 56)
+                    return;
+                const auto ext = centers.max - centers.min;
+                const int k = ext.x >= ext.y && ext.x >= ext.z ? 0 : (ext.y >= ext.z ? 1 : 2);
+                const float lo = axis(centers.min, k), span = axis(ext, k);
+                constexpr int bins = 12;
+                auto bin = [&](const Primitive &q) {
+                    return std::clamp(static_cast<int>(((axis(q.center, k) - lo) / span) * bins), 0,
+                                      bins - 1);
+                };
+                unsigned pivot = begin;
+                if (span > 1e-15f) {
+                    std::array<Bin, bins> hist;
+                    for (unsigned j = begin; j < end; ++j) {
+                        auto &b = hist[bin(p[j])];
+                        ++b.count;
+                        include(b.bounds, p[j].bounds);
+                    }
+                    std::array<float, bins> cost{};
+                    Aabb right = empty_box();
+                    unsigned nr = 0;
+                    for (int j = bins - 1; j > 0; --j) {
+                        nr += hist[j].count;
+                        include(right, hist[j].bounds);
+                        cost[j] = area(right) * static_cast<float>(nr);
+                    }
+                    Aabb left = empty_box();
+                    unsigned nl = 0;
+                    float best = inf;
+                    int cut = 1;
+                    for (int j = 1; j < bins; ++j) {
+                        nl += hist[j - 1].count;
+                        include(left, hist[j - 1].bounds);
+                        const float c = cost[j] + area(left) * static_cast<float>(nl);
+                        if (nl && nl < count && c < best) {
+                            best = c;
+                            cut = j;
+                        }
+                    }
+                    if (count <= 12 && best >= area(box) * static_cast<float>(count - 1))
+                        return;
+                    pivot = static_cast<unsigned>(
+                        std::partition(p.begin() + begin, p.begin() + end,
+                                       [&](const Primitive &q) { return bin(q) < cut; }) -
+                        p.begin());
+                }
+                if (pivot == begin || pivot == end ||
+                    (depth > 24 && std::min(end - pivot, pivot - begin) < count / 8)) {
+                    pivot = begin + count / 2;
+                    std::nth_element(p.begin() + begin, p.begin() + pivot, p.begin() + end,
+                                     [&](const Primitive &a, const Primitive &b) {
+                                         return std::pair{axis(a.center, k), a.face} <
+                                                std::pair{axis(b.center, k), b.face};
+                                     });
+                }
+                split[i] = pivot;
+            },
+            2);
+        std::vector<SplitWork> next;
+        next.reserve(level.size() * 2);
+        auto first = static_cast<unsigned>(tree.nodes.size());
+        for (std::size_t i = 0; i < level.size(); ++i)
+            if (split[i]) {
+                auto [node, begin, end] = level[i];
+                auto child = first + static_cast<unsigned>(next.size());
+                tree.nodes[node].first = child;
+                tree.nodes[node].count = 0;
+                next.push_back({child, begin, split[i]});
+                next.push_back({child + 1, split[i], end});
+            }
+        tree.nodes.resize(tree.nodes.size() + next.size());
+        level.swap(next);
+    }
+    tree.primitives.resize(p.size());
+    parallel(p.size(), threads, [&](std::size_t i) { tree.primitives[i] = p[i].face; });
+    return tree;
+}
+
+// Reuse the partition after classification. Empty subtrees disappear, and
+// bounds stay tight even when a nested mannequin was spatially interleaved.
+template <class Keep> TriangleBvh filtered_tree(const TriangleBvh &in, const CanonicalMesh &mesh, Keep keep) {
+    TriangleBvh out;
+    if (in.nodes.empty())
+        return out;
+    std::vector<BvhNode> work(in.nodes.size());
+    for (std::size_t i = in.nodes.size(); i--;) {
+        const auto &n = in.nodes[i];
+        auto &v = work[i];
+        v.bounds = empty_box();
+        if (n.count) {
+            v.first = static_cast<unsigned>(out.primitives.size());
+            for (unsigned j = n.first; j < n.first + n.count; ++j) {
+                auto f = in.primitives[j];
+                if (!keep(f))
+                    continue;
+                out.primitives.push_back(f);
+                ++v.count;
+                for (auto id : mesh.triangles[f])
+                    include(v.bounds, mesh.vertices[id]);
+            }
+        } else {
+            v.first = n.first;
+            include(v.bounds, work[n.first].bounds);
+            include(v.bounds, work[n.first + 1].bounds);
+        }
+    }
+    if (work[0].bounds.min.x > work[0].bounds.max.x)
+        return out;
+    out.nodes.resize(1);
+    auto emit = [&](auto &&self, unsigned src, unsigned dst) -> void {
+        auto n = work[src];
+        while (!n.count) {
+            const auto &a = work[n.first].bounds;
+            const auto &b = work[n.first + 1].bounds;
+            if (a.min.x <= a.max.x && b.min.x <= b.max.x)
+                break;
+            n = work[n.first + (a.min.x > a.max.x ? 1 : 0)];
+        }
+        out.nodes[dst] = n;
+        if (!n.count) {
+            const auto child = static_cast<unsigned>(out.nodes.size());
+            out.nodes.resize(child + 2);
+            out.nodes[dst].first = child;
+            self(self, n.first, child);
+            self(self, n.first + 1, child + 1);
+        }
+    };
+    emit(emit, 0, 0);
+    return out;
+}
+
+// Closest point in the seven Voronoi regions, retaining original corner weights.
+Vec3f closest_weights(Vec3f a, Vec3f b, Vec3f c, Vec3f p) {
+    const auto ab = b - a, ac = c - a, ap = p - a;
+    const float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0)
+        return {1, 0, 0};
+    const auto bp = p - b;
+    const float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3)
+        return {0, 1, 0};
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+        float v = d1 / (d1 - d3);
+        return {1 - v, v, 0};
+    }
+    const auto cp = p - c;
+    const float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6)
+        return {0, 0, 1};
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+        float w = d2 / (d2 - d6);
+        return {1 - w, 0, w};
+    }
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0 && d4 >= d3 && d5 >= d6) {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return {0, 1 - w, w};
+    }
+    const float inv = 1 / (va + vb + vc);
+    float v = vb * inv, w = vc * inv;
+    return {1 - v - w, v, w};
+}
+template <class Distance, class Leaf>
+void traverse(const TriangleBvh &b, Distance distance, Leaf visit, float &limit) {
+    if (b.nodes.empty())
+        return;
+    struct Entry {
+        unsigned node;
+        float distance;
+    };
+    std::array<Entry, 64> stack{};
+    int top = 1;
+    stack[0] = {0, distance(b.nodes[0].bounds)};
+    while (top) {
+        const auto e = stack[--top];
+        if (e.distance > limit || !std::isfinite(e.distance))
+            continue;
+        const auto &n = b.nodes[e.node];
+        if (n.count) {
+            for (unsigned j = n.first; j < n.first + n.count; ++j)
+                visit(b.primitives[j]);
+            continue;
+        }
+        Entry a{n.first, distance(b.nodes[n.first].bounds)},
+            c{n.first + 1, distance(b.nodes[n.first + 1].bounds)};
+        if (a.distance < c.distance)
+            std::swap(a, c);
+        if (a.distance <= limit)
+            stack[top++] = a;
+        if (c.distance <= limit)
+            stack[top++] = c;
+    }
+}
+template <class Accept>
+std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float reach,
+                                  Accept accept) {
+    std::optional<SurfaceHit> hit;
+    if (!(reach >= 0))
+        return hit;
+    float limit = reach * reach;
+    traverse(
+        b, [&](const Aabb &box) { return box_distance2(box, p); },
+        [&](FaceId f) {
+            if (!accept(f))
+                return;
+            const auto &t = m.triangles[f];
+            auto w = closest_weights(m.vertices[t[0]], m.vertices[t[1]], m.vertices[t[2]], p);
+            auto q = position(m, f, w);
+            float d = dot(q - p, q - p);
+            if (d < limit || (d == limit && (!hit || f < hit->ref.face))) {
+                limit = d;
+                hit = SurfaceHit{{f, w}, q, {}, 0};
+            }
+        },
+        limit);
+    if (hit) {
+        hit->distance = std::sqrt(limit);
+        hit->normal = unit(face_cross(m, hit->ref.face));
+    }
+    return hit;
+}
+bool accepts(const FaceInfo &info, FaceId f, const SurfaceFilter &filter) {
+    return (filter.component < 0 || info.component == filter.component) &&
+           (filter.feature < 0 || (static_cast<std::size_t>(f) < filter.feature_by_face.size() &&
+                                   filter.feature_by_face[f] == filter.feature)) &&
+           (filter.min_normal_dot <= -1 || dot(info.normal, filter.normal) >= filter.min_normal_dot);
+}
+
+// Parallel sorted runs and disjoint merges; stable keys also make representative
+// selection independent of the worker count. No concurrent hash table per edge.
+template <class T, class Less> void sort_runs(std::vector<T> &v, Less less, unsigned threads) {
+    constexpr std::size_t run = 131072;
+    if (v.size() <= run || threads == 1) {
+        std::sort(v.begin(), v.end(), less);
+        return;
+    }
+    parallel((v.size() + run - 1) / run, threads,
+             [&](std::size_t k) {
+                 auto a = k * run;
+                 std::sort(v.begin() + a, v.begin() + std::min(a + run, v.size()), less);
+             },
+             1);
+    std::vector<T> scratch(v.size());
+    for (std::size_t w = run; w < v.size(); w *= 2) {
+        parallel((v.size() + 2 * w - 1) / (2 * w), threads,
+                 [&](std::size_t k) {
+                     auto a = k * 2 * w, b = std::min(a + w, v.size()), c = std::min(b + w, v.size());
+                     std::merge(v.begin() + a, v.begin() + b, v.begin() + b, v.begin() + c,
+                                scratch.begin() + a, less);
+                 },
+                 1);
+        v.swap(scratch);
+    }
+}
+ManifoldTopology topology(const CanonicalMesh &m, std::span<const FaceInfo> faces, unsigned threads) {
+    ManifoldTopology out;
+    out.welded_vertex.resize(m.vertices.size());
+    out.twin.assign(faces.size() * 3, -1);
+    // Exact geometric seams share representatives. Near-coincident petals keep their own vertices.
+    {
+        std::vector<VertexId> order(m.vertices.size());
+        std::iota(order.begin(), order.end(), 0);
+        sort_runs(
+            order,
+            [&](VertexId a, VertexId b) {
+                const auto p = m.vertices[a], q = m.vertices[b];
+                return std::tie(p.x, p.y, p.z, a) < std::tie(q.x, q.y, q.z, b);
+            },
+            threads);
+        VertexId rep = -1;
+        for (auto id : order) {
+            const auto p = m.vertices[id];
+            if (rep < 0 ||
+                std::tie(p.x, p.y, p.z) != std::tie(m.vertices[rep].x, m.vertices[rep].y, m.vertices[rep].z))
+                rep = id;
+            out.welded_vertex[id] = rep;
+        }
+    }
+    struct Edge {
+        VertexId lo, hi;
+        HalfEdgeId directed;
+    };
+    std::vector<Edge> edges(out.twin.size());
+    parallel(faces.size(), threads, [&](std::size_t i) {
+        const auto t = m.triangles[i];
+        for (int k = 0; k < 3; ++k) {
+            auto a = out.welded_vertex[t[(k + 1) % 3]], b = out.welded_vertex[t[(k + 2) % 3]];
+            auto h = static_cast<HalfEdgeId>(3 * i + k);
+            edges[h] = {std::min(a, b), std::max(a, b), a < b ? h : ~h};
+        }
+    });
+    sort_runs(
+        edges,
+        [](Edge a, Edge b) { return std::tie(a.lo, a.hi, a.directed) < std::tie(b.lo, b.hi, b.directed); },
+        threads);
+    for (std::size_t i = 0; i < edges.size();) {
+        const auto first = edges[i++];
+        auto e = first;
+        int used = 0;
+        HalfEdgeId a = 0, b = 0;
+        for (;;) {
+            const auto h = e.directed < 0 ? ~e.directed : e.directed;
+            if (faces[h / 3].classification != FaceClass::degenerate) {
+                if (!used)
+                    a = e.directed;
+                else
+                    b = e.directed;
+                ++used;
+            }
+            if (i == edges.size() || edges[i].lo != first.lo || edges[i].hi != first.hi)
+                break;
+            e = edges[i++];
+        }
+        if (used != 2 || (a < 0) == (b < 0))
+            continue;
+        if (a < 0)
+            a = ~a;
+        else
+            b = ~b;
+        if (faces[a / 3].classification == FaceClass::exterior &&
+            faces[b / 3].classification == FaceClass::exterior) {
+            out.twin[a] = b;
+            out.twin[b] = a;
+        }
+    }
+    return out;
+}
+} // namespace
+
+TriangleBvh build_sah_bvh(const CanonicalMesh &m, std::span<const FaceId> faces) {
+    return make_bvh(m, faces, 1);
+}
+ManifoldTopology build_manifold_topology(const CanonicalMesh &m, std::span<const FaceInfo> faces) {
+    return topology(m, faces, 1);
+}
+
+std::optional<SurfaceHit> ray_cast(const CanonicalMesh &m, const TriangleBvh &tree, Vec3f origin, Vec3f dir,
+                                   float max_distance, FaceId ignore) {
+    std::optional<SurfaceHit> hit;
+    float limit = max_distance;
+    if (!(limit >= 0))
+        return hit;
+    auto entry = [&](const Aabb &b) {
+        float lo = 0, hi = limit;
+        for (int k = 0; k < 3; ++k) {
+            float x = axis(origin, k), d = axis(dir, k), a = axis(b.min, k), c = axis(b.max, k);
+            if (d == 0) {
+                if (x < a || x > c)
+                    return inf;
+                continue;
+            }
+            float u = (a - x) / d, v = (c - x) / d;
+            if (u > v)
+                std::swap(u, v);
+            lo = std::max(lo, u);
+            hi = std::min(hi, v);
+            if (lo > hi)
+                return inf;
+        }
+        return lo;
+    };
+    traverse(
+        tree, entry,
+        [&](FaceId f) {
+            if (f == ignore)
+                return;
+            const auto t = m.triangles[f];
+            const auto a = m.vertices[t[0]], e1 = m.vertices[t[1]] - a, e2 = m.vertices[t[2]] - a,
+                       h = cross(dir, e2);
+            const float det = dot(e1, h);
+            if (std::abs(det) <= 1e-9f * length(cross(e1, e2)))
+                return;
+            const auto s = origin - a, q = cross(s, e1);
+            float u = dot(s, h) / det, v = dot(dir, q) / det, d = dot(e2, q) / det;
+            if (u < 0 || v < 0 || u + v > 1 || d < 0 || d > limit ||
+                (hit && d == limit && f >= hit->ref.face))
+                return;
+            limit = d;
+            hit = SurfaceHit{{f, {1 - u - v, u, v}}, origin + dir * d, unit(cross(e1, e2)), d};
+        },
+        limit);
+    return hit;
+}
+std::optional<SurfaceHit> nearest_exterior(const SourceAnalysis &s, Vec3f p, float d,
+                                           const SurfaceFilter &filter) {
+    return nearest(s.mesh, s.exterior_bvh, p, d, [&](FaceId f) { return accepts(s.faces[f], f, filter); });
+}
+std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p) {
+    auto h = nearest(s.mesh, s.bvh, p, inf, [](FaceId) { return true; });
+    if (!h)
+        return {};
+    const auto t = s.mesh.triangles[h->ref.face];
+    const auto w = h->ref.barycentric;
+    Vec2f uv{};
+    for (int k = 0; k < 3; ++k) {
+        uv.x += s.vertex_uv[t[k]].x * axis(w, k);
+        uv.y += s.vertex_uv[t[k]].y * axis(w, k);
+    }
+    return ScalpPin{h->ref.face, w, uv};
+}
+Vec3f scalp_pin_position(const ScalpSurface &s, const ScalpPin &pin) noexcept {
+    return pin.triangle >= 0 && static_cast<std::size_t>(pin.triangle) < s.mesh.triangles.size()
+               ? position(s.mesh, pin.triangle, pin.barycentric)
+               : Vec3f{};
+}
+bool aperture_zone(const SourceAnalysis &s, Vec3f p) noexcept {
+    const auto d = p - s.cranial.head_center;
+    const float r = s.cranial.skull_radius;
+    return d.x > .12f * r && std::abs(d.y) < .84f * r && d.z > -1.48f * r &&
+           p.z < s.cavity.brow_hem_z + .12f * r;
+}
+bool crosses_cavity(const SourceAnalysis &s, Vec3f a, Vec3f b) {
+    auto d = b - a;
+    float len = length(d);
+    if (len <= 1e-8f)
+        return false;
+    const float eps = std::min(len * .001f, 1e-6f);
+    d = d * (1 / len);
+    return ray_cast(s.mesh, s.cavity_barrier_bvh, a + d * eps, d, len - 2 * eps).has_value();
+}
+
+namespace {
+SurfaceCloud make_cloud(std::vector<SurfaceSample> samples, unsigned threads) {
+    SurfaceCloud cloud{std::move(samples), {}};
+    const auto n = cloud.samples.size();
+    cloud.nodes.resize(n);
+    if (!n)
+        return cloud;
+    std::vector<unsigned> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+    struct Task {
+        std::size_t begin, end, node;
+        int axis;
+    };
+    auto split = [&](Task t) {
+        const auto mid = (t.begin + t.end) / 2;
+        std::nth_element(order.begin() + t.begin, order.begin() + mid, order.begin() + t.end,
+                         [&](unsigned a, unsigned b) {
+                             return std::pair{axis(cloud.samples[a].position, t.axis), a} <
+                                    std::pair{axis(cloud.samples[b].position, t.axis), b};
+                         });
+        auto left = t.node + 1, right = left + mid - t.begin;
+        cloud.nodes[t.node] = {order[mid], mid > t.begin ? static_cast<int>(left) : -1,
+                               mid + 1 < t.end ? static_cast<int>(right) : -1, static_cast<unsigned>(t.axis)};
+        return std::array<Task, 2>{
+            {{t.begin, mid, left, (t.axis + 1) % 3}, {mid + 1, t.end, right, (t.axis + 1) % 3}}};
+    };
+    std::vector<Task> tasks{{0, n, 0, 0}};
+    while (tasks.size() < 32 && tasks.front().end - tasks.front().begin > 8192) {
+        std::vector<Task> next(tasks.size() * 2);
+        parallel(
+            tasks.size(), threads,
+            [&](std::size_t i) {
+                auto kids = split(tasks[i]);
+                next[2 * i] = kids[0];
+                next[2 * i + 1] = kids[1];
+            },
+            1);
+        tasks.swap(next);
+    }
+    auto descend = [&](auto &&self, Task t) -> void {
+        if (t.end > t.begin)
+            for (auto child : split(t))
+                self(self, child);
+    };
+    parallel(tasks.size(), threads, [&](std::size_t i) { descend(descend, tasks[i]); }, 1);
+    return cloud;
+}
+
+struct Component {
+    Aabb box = empty_box();
+    double area{}, round_area{}, rear_area{}, upper_area{}, upper_round_area{}, upper_back_area{};
+    Aabb upper = empty_box(), throat = empty_box(), shoulders = empty_box();
+    unsigned faces{};
+    bool closed{true};
+    int material{-2};
+};
+std::vector<Component> components(SourceAnalysis &s) {
+    for (auto &f : s.faces)
+        f.component = -1;
+    std::vector<Component> groups;
+    std::vector<FaceId> queue;
+    for (FaceId f = 0; f < static_cast<FaceId>(s.faces.size()); ++f) {
+        auto &face = s.faces[f];
+        if (face.classification != FaceClass::exterior || face.component >= 0)
+            continue;
+        auto id = static_cast<int>(groups.size());
+        auto &g = groups.emplace_back();
+        face.component = id;
+        queue.assign(1, f);
+        while (!queue.empty()) {
+            const auto here = queue.back();
+            queue.pop_back();
+            auto &info = s.faces[here];
+            ++g.faces;
+            g.area += info.twice_area;
+            const auto tri = s.mesh.triangles[here];
+            for (int k = 0; k < 3; ++k) {
+                include(g.box, s.mesh.vertices[tri[k]]);
+                auto twin = s.topology.twin[3 * here + k];
+                if (twin < 0) {
+                    g.closed = false;
+                    continue;
+                }
+                auto &neighbor = s.faces[twin / 3];
+                if (neighbor.component >= 0 || neighbor.classification != FaceClass::exterior)
+                    continue;
+                neighbor.component = id;
+                queue.push_back(twin / 3);
+            }
+        }
+    }
+    return groups;
+}
+float quantile(std::vector<float> values, float fraction) {
+    if (values.empty())
+        return 0;
+    auto at = values.begin() + static_cast<std::ptrdiff_t>(static_cast<double>(values.size() - 1) * fraction);
+    std::nth_element(values.begin(), at, values.end());
+    return *at;
+}
+CanonicalFrame rough_frame(const MeshView &source, const SolveOptions &o) {
+    const auto count = source.world_positions_xyz.size() / 3;
+    if (!count || source.triangle_indices.empty())
+        throw SolveError(MTG_NO_GROOM, "The source mesh has no triangles");
+    std::vector<Vec3f> sample;
+    std::array<std::vector<float>, 3> coord;
+    auto n = std::min<std::size_t>(count, 65536);
+    for (std::size_t i = 0; i < n; ++i) {
+        auto k = 3 * ((i * count) / n);
+        const auto p = source.world_positions_xyz.subspan(k, 3);
+        sample.push_back({p[0], p[1], p[2]});
+        for (int j = 0; j < 3; ++j)
+            coord[j].push_back(p[j]);
+    }
+    float top = quantile(coord[2], .995f);
+    float width = .5f * ((quantile(coord[0], .98f) - quantile(coord[0], .02f)) +
+                         (quantile(coord[1], .98f) - quantile(coord[1], .02f)));
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<float> x, y;
+        for (auto p : sample)
+            if (p.z >= top - .58f * width) {
+                x.push_back(p.x);
+                y.push_back(p.y);
+            }
+        if (x.size() < 6)
+            break;
+        auto wx = quantile(x, .98f) - quantile(x, .02f), wy = quantile(y, .98f) - quantile(y, .02f);
+        if (wx + wy <= 0 || wx + wy < .45f * width)
+            break;
+        width = .5f * (wx + wy);
+        coord[0].swap(x);
+        coord[1].swap(y);
+    }
+    if (!(width > 0))
+        throw SolveError(MTG_NO_GROOM, "The proximal crown has zero width");
+    double scale = static_cast<double>(width) / .68;
+    return {{{(static_cast<double>(quantile(coord[0], .02f)) + quantile(coord[0], .98f)) * .5},
+             (static_cast<double>(quantile(coord[1], .02f)) + quantile(coord[1], .98f)) * .5,
+             top - .328 * scale},
+            scale,
+            o.meters_per_world_unit,
+            o.front_axis == MTG_FRONT_AUTO ? MtgFrontAxis(MTG_FRONT_POS_X) : o.front_axis,
+            1.f};
+}
+CanonicalMesh canonical_mesh(const MeshView &input, const CanonicalFrame &frame, unsigned threads) {
+    CanonicalMesh out;
+    out.vertices.resize(input.world_positions_xyz.size() / 3);
+    out.triangles.resize(input.triangle_indices.size() / 3);
+    parallel(out.vertices.size(), threads, [&](std::size_t i) {
+        const auto p = input.world_positions_xyz.subspan(3 * i, 3);
+        out.vertices[i] = frame.canonical_position({p[0], p[1], p[2]});
+    });
+    parallel(out.triangles.size(), threads, [&](std::size_t i) {
+        std::copy_n(input.triangle_indices.data() + 3 * i, 3, out.triangles[i].begin());
+    });
+    return out;
+}
+std::vector<FaceId> measure_faces(const CanonicalMesh &mesh, std::vector<FaceInfo> &info, unsigned threads) {
+    info.resize(mesh.triangles.size());
+    parallel(info.size(), threads, [&](std::size_t i) {
+        const auto n = face_cross(mesh, static_cast<int>(i));
+        auto &f = info[i];
+        f.twice_area = length(n);
+        if (f.twice_area > 1e-16f) {
+            f.normal = n * (1 / f.twice_area);
+            f.classification = FaceClass::exterior;
+        }
+    });
+    std::vector<FaceId> ids;
+    ids.reserve(info.size());
+    for (std::size_t i = 0; i < info.size(); ++i)
+        if (info[i].classification == FaceClass::exterior)
+            ids.push_back(static_cast<int>(i));
+    return ids;
+}
+void resolve_front(SourceAnalysis &s, TriangleBvh &tree, unsigned threads) {
+    // Multiple interior origins suppress isolated flyaways. Beyond a solid insert,
+    // a second outward query can still see a genuine opening or a distant wall.
+    constexpr std::array<Vec3f, 4> fronts{{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}}};
+    constexpr std::array<MtgFrontAxis, 4> modes{MTG_FRONT_POS_X, MTG_FRONT_NEG_X, MTG_FRONT_POS_Y,
+                                                MTG_FRONT_NEG_Y};
+    std::array<float, 4> scores{};
+    for (int k = 0; k < 4; ++k) {
+        auto f = fronts[k], l = Vec3f{-f.y, f.x, 0};
+        float sum = 0, weights = 0;
+        for (int j = -6; j <= 6; ++j)
+            for (int h = 0; h < 16; ++h) {
+                float angle = static_cast<float>(j) * .082f, down = .02f + static_cast<float>(h) * .064f;
+                auto d = (f * std::cos(angle) + l * std::sin(angle)) * std::cos(down) +
+                         Vec3f{0, 0, -std::sin(down)};
+                float w = std::cos(angle) * (.4f + down);
+                std::array<float, 3> escape{};
+                for (int i = 0; i < 3; ++i) {
+                    Vec3f p = l * (static_cast<float>(i - 1) * .037f);
+                    auto hit = ray_cast(s.mesh, tree, p, d, 2.f);
+                    if (hit && hit->distance < .40f && dot(hit->normal, d) > .40f) {
+                        // Leaving a closed core: check for a separate shell past it.
+                        const auto beyond =
+                            ray_cast(s.mesh, tree, hit->position + d * .0008f, d, 1.6f, hit->ref.face);
+                        escape[i] = beyond ? .06f : .75f;
+                    } else
+                        escape[i] = hit ? .18f * saturate((hit->distance - .42f) / .22f) : 1.f;
+                }
+                std::sort(escape.begin(), escape.end());
+                sum += escape[1] * w;
+                weights += w;
+            }
+        scores[k] = sum / weights;
+    }
+    std::array<int, 4> ids{0, 1, 2, 3};
+    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return scores[a] > scores[b]; });
+    auto margin = scores[ids[0]] - scores[ids[1]];
+    if (margin < .065f)
+        throw SolveError(MTG_AMBIGUOUS_FRONT, "Facial aperture is ambiguous; select the world front axis");
+    s.frame.front_axis = modes[ids[0]];
+    s.frame.front_confidence = saturate(margin);
+    if (ids[0] == 0)
+        return;
+    parallel(s.mesh.vertices.size(), threads,
+             [&](std::size_t i) { s.mesh.vertices[i] = s.frame.canonical_direction(s.mesh.vertices[i]); });
+    parallel(s.faces.size(), threads,
+             [&](std::size_t i) { s.faces[i].normal = s.frame.canonical_direction(s.faces[i].normal); });
+    // Cardinal yaw preserves axis alignment exactly.
+    parallel(tree.nodes.size(), threads, [&](std::size_t i) {
+        auto &b = tree.nodes[i].bounds;
+        auto a = s.frame.canonical_direction(b.min), z = s.frame.canonical_direction(b.max);
+        b = empty_box();
+        include(b, a);
+        include(b, z);
+    });
+}
+void fit_head(SourceAnalysis &s, const TriangleBvh &shell) {
+    std::vector<float> rx, ry, rz;
+    for (int k = 0; k < 64; ++k) {
+        const float phi = 2 * pi * static_cast<float>(k) / 64;
+        for (float elevation : {.32f, .65f, 1.08f}) {
+            const Vec3f d{std::cos(phi) * std::cos(elevation), std::sin(phi) * std::cos(elevation),
+                          std::sin(elevation)};
+            const auto h = ray_cast(s.mesh, shell, {}, d, .65f);
+            if (!h || h->distance < .14f || (dot(h->normal, d) < -.95f && h->distance < .20f))
+                continue;
+            (elevation > 1 ? rz : (std::abs(d.x) > std::abs(d.y) ? rx : ry)).push_back(h->distance);
+        }
+    }
+    auto radius = [](const std::vector<float> &r, float fallback) {
+        return r.size() < 4 ? fallback : std::clamp(quantile(r, .35f) * .88f, .16f, .40f);
+    };
+    s.cranial.head_radii = {radius(rx, .26f), radius(ry, .245f), radius(rz, .29f)};
+    s.cranial.skull_radius = .5f * (s.cranial.head_radii.x + s.cranial.head_radii.y);
+    s.cranial.crown_center = {0, 0, s.cranial.head_radii.z};
+}
+
+// Sample in geometric space. A closed, approximately ellipsoidal component must
+// have a rear surface as well as a face. A dark texel alone cannot remove a bang.
+bool nested_in_canopy(const SourceAnalysis &s, const TriangleBvh &raw, const Component &g, int component) {
+    // A smooth external dome can satisfy the same ellipsoid fit as a mannequin.
+    // Look for a distinct outer sheet above and behind the proposed insert.
+    const auto center = (g.box.min + g.box.max) * .5f;
+    const auto radii = (g.box.max - g.box.min) * .5f;
+    unsigned enclosed = 0;
+    for (Vec3f axis_dir : std::array<Vec3f, 7>{{{0, 0, 1},
+                                                {-.5f, 0, 1},
+                                                {-1, 0, .3f},
+                                                {0, 1, .6f},
+                                                {0, -1, .6f},
+                                                {-.4f, 1, 0},
+                                                {-.4f, -1, 0}}}) {
+        const auto d = unit(axis_dir);
+        const float bound = std::abs(d.x) * radii.x + std::abs(d.y) * radii.y + std::abs(d.z) * radii.z;
+        const auto probe = center + d * (bound + .6f * s.cranial.skull_radius);
+        auto hit = ray_cast(s.mesh, raw, probe, d * (-1), bound + .6f * s.cranial.skull_radius);
+        if (hit && s.faces[hit->ref.face].component != component && dot(hit->normal, d) > .15f)
+            ++enclosed;
+    }
+    return enclosed >= 3;
+}
+void classify(const MeshView &view, SourceAnalysis &s, const SolveOptions &o, const TriangleBvh &raw,
+              std::vector<Component> &groups) {
+    const float r = s.cranial.skull_radius;
+    std::vector<double> material_area(view.materials.size());
+    // A bust often has an open crop at the shoulders. Fit its cranium separately
+    // from the throat and require a widening below the throat before removal.
+    for (std::size_t i = 0; i < s.faces.size(); ++i) {
+        const auto &f = s.faces[i];
+        if (f.component < 0)
+            continue;
+        auto p = position(s.mesh, static_cast<FaceId>(i));
+        auto &g = groups[f.component];
+        if (p.z > -.82f * r)
+            include(g.upper, p);
+        else if (p.z > -1.6f * r && p.z < -1.05f * r)
+            include(g.throat, p);
+        else if (p.z < -1.8f * r)
+            include(g.shoulders, p);
+    }
+    for (std::size_t i = 0; i < s.faces.size(); ++i) {
+        const auto &face = s.faces[i];
+        if (face.component < 0)
+            continue;
+        auto &g = groups[face.component];
+        const int mat = view.triangle_material_slot.empty() ? (view.materials.empty() ? -1 : 0)
+                                                            : view.triangle_material_slot[i];
+        if (mat >= 0)
+            material_area[mat] += face.twice_area;
+        if (g.material == -2)
+            g.material = mat;
+        else if (mat != g.material)
+            g.material = -1;
+        const auto point = position(s.mesh, static_cast<FaceId>(i));
+        if (point.z > -.82f * r && g.upper.min.x < g.upper.max.x) {
+            auto half = (g.upper.max - g.upper.min) * .5f;
+            auto offset = point - (g.upper.max + g.upper.min) * .5f;
+            if (std::min({half.x, half.y, half.z}) > .35f * r) {
+                g.upper_area += face.twice_area;
+                Vec3f ell{offset.x / half.x, offset.y / half.y, offset.z / half.z};
+                if (std::abs(length(ell) - 1) < .22f &&
+                    dot(face.normal, unit({ell.x / half.x, ell.y / half.y, ell.z / half.z})) > .72f) {
+                    g.upper_round_area += face.twice_area;
+                    if (ell.x < -.45f)
+                        g.upper_back_area += face.twice_area;
+                }
+            }
+        }
+        auto center = (g.box.min + g.box.max) * .5f, rad = (g.box.max - g.box.min) * .5f;
+        if (std::min({rad.x, rad.y, rad.z}) < .1f * r)
+            continue;
+        auto d = position(s.mesh, static_cast<int>(i)) - center;
+        Vec3f q{d.x / rad.x, d.y / rad.y, d.z / rad.z};
+        if (std::abs(length(q) - 1) < .16f &&
+            dot(face.normal, unit({q.x / rad.x, q.y / rad.y, q.z / rad.z})) > .78f) {
+            g.round_area += face.twice_area;
+            if (q.x < -.5f)
+                g.rear_area += face.twice_area;
+        }
+    }
+    int main_material = material_area.empty()
+                            ? -1
+                            : static_cast<int>(std::max_element(material_area.begin(), material_area.end()) -
+                                               material_area.begin());
+    std::vector<FaceClass> whole(groups.size(), FaceClass::exterior);
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto &g = groups[i];
+        auto c = (g.box.min + g.box.max) * .5f, d = g.box.max - g.box.min;
+        if (g.upper_area > r * r && g.upper.min.x < g.upper.max.x && g.throat.min.x < g.throat.max.x &&
+            g.shoulders.min.x < g.shoulders.max.x && g.upper_round_area > .68 * g.upper_area &&
+            g.upper_back_area > .08 * g.upper_area) {
+            auto u = g.upper.max - g.upper.min, t = g.throat.max - g.throat.min,
+                 b = g.shoulders.max - g.shoulders.min;
+            if (u.y > 1.1f * r && u.y < 2.8f * r && t.y < .77f * u.y && b.y > 1.45f * t.y &&
+                std::abs(g.upper.min.y + g.upper.max.y) < .65f * r) {
+                Component cap;
+                cap.box = g.upper;
+                if (nested_in_canopy(s, raw, cap, static_cast<int>(i))) {
+                    whole[i] = FaceClass::mannequin;
+                    continue;
+                }
+            }
+        }
+        if (g.closed && std::abs(c.y) < .36f * r && c.x > -.4f * r && c.x < 1.35f * r &&
+            std::abs(c.z) < .95f * r && std::min({d.x, d.y, d.z}) > r * .9f &&
+            std::max({d.x, d.y, d.z}) < 3.1f * r && g.round_area > .76 * g.area &&
+            g.rear_area > .09 * g.area && nested_in_canopy(s, raw, g, static_cast<int>(i)))
+            whole[i] = FaceClass::mannequin;
+        else if (g.closed && std::abs(c.y) < .4f * r && std::abs(c.x) < .65f * r && g.box.max.z < -.32f * r &&
+                 d.x < 1.42f * r && d.y < 1.42f * r && std::min(d.x, d.y) > .38f * r &&
+                 g.box.min.z < -1.15f * r)
+            whole[i] = FaceClass::neck_plug;
+        else if (g.closed && g.material >= 0 && g.material != main_material && d.z < .3f * r &&
+                 d.y > .55f * r && d.x > .55f * r && d.z < .32f * std::min(d.x, d.y) && c.z > .6f * r &&
+                 std::abs(c.y) < .35f * r && g.round_area < .48 * g.area)
+            whole[i] = FaceClass::accessory;
+    }
+    parallel(s.faces.size(), o.thread_count, [&](std::size_t i) {
+        auto &face = s.faces[i];
+        if (face.component < 0)
+            return;
+        face.classification = whole[face.component];
+        if (face.classification != FaceClass::exterior)
+            return;
+        const auto id = static_cast<int>(i);
+        const auto p = position(s.mesh, id), n = face.normal;
+        const float radius = length(p);
+        if (radius < 1e-6f || std::abs(p.y) > 1.10f * r || p.z > .72f * r || p.z < -2.3f * r)
+            return;
+        const auto radial = p * (1 / radius);
+        float facing = dot(radial, n);
+        const bool central = std::abs(p.y) < .72f * r && p.x > -.22f * r && p.x < 1.1f * r;
+        const auto piece_extent = groups[face.component].box.max - groups[face.component].box.min;
+        if (std::min(piece_extent.x, piece_extent.y) < .21f * r && piece_extent.z > .65f * r)
+            return;
+        if (p.z < -.70f * r && central && std::hypot(p.x, p.y) < .72f * r && std::abs(n.z) > .84f) {
+            const Vec3f origin{0, 0, p.z + .14f * r};
+            unsigned sides = 0;
+            for (Vec3f d : std::array<Vec3f, 4>{{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}}}) {
+                auto wall = ray_cast(s.mesh, raw, origin, d, .80f * r);
+                if (wall && wall->distance > .15f * r && dot(wall->normal, d) > .50f)
+                    ++sides;
+            }
+            if (sides >= 3) {
+                face.classification = FaceClass::neck_plug;
+                return;
+            }
+        }
+        if (facing < -.18f && (radius < 1.6f * r || (p.z < -r && std::hypot(p.x, p.y) < r))) {
+            float distance = 2.4f * r;
+            auto outer = ray_cast(s.mesh, raw, p + radial * distance, radial * (-1), distance - .003f, id);
+            const float gap = outer ? distance - outer->distance : 0;
+            if (gap > .085f * r && !(p.x < -.12f * r && p.z < -.8f * r && gap < .25f * r)) {
+                auto inner = ray_cast(s.mesh, raw, p - radial * .001f, radial * (-1),
+                                      std::min(radius * .9f, .34f * r), id);
+                if (!inner && (central || facing < -.36f)) {
+                    face.classification = FaceClass::cavity;
+                    return;
+                }
+            }
+        }
+        if (!central || p.z > .22f * r || p.x < .04f * r || n.x < .36f ||
+            (view.materials.empty() && view.colors_rgba.empty()))
+            return;
+        // Require measured pigment and an inset below an independently observed fringe.
+        auto rgb = sample_base_color(view, {id, mid_bary}, LinearRgb{1, 1, 1});
+        auto [lo, hi] = std::minmax_element(rgb.begin(), rgb.end());
+        if (.2126f * rgb[0] + .7152f * rgb[1] + .0722f * rgb[2] > .22f || *hi - *lo > .12f)
+            return;
+        auto brow = ray_cast(s.mesh, raw, {2 * r, p.y, p.z + .55f * r}, {-1, 0, 0}, 2 * r);
+        if (brow && brow->position.x > p.x + .25f * r && radius < .93f * r)
+            face.classification = FaceClass::cavity;
+    });
+}
+
+// The global head fit also encloses the attached part of a mannequin or wig
+// lining. Resolve the lower forehead separately, using frontal depth and the
+// contrast between the fringe and any matte anatomy within the aperture.
+void classify_aperture(const MeshView &view, SourceAnalysis &s, const TriangleBvh &raw, const SolveOptions &o) {
+    constexpr int columns = 96, rows = 96;
+    const float r = s.cranial.skull_radius;
+    auto &cav = s.cavity;
+    auto pigment = [&](SurfaceRef ref) {
+        auto rgb = sample_base_color(view, ref, LinearRgb{1.f, 1.f, 1.f});
+        return std::pair{.2126f * rgb[0] + .7152f * rgb[1] + .0722f * rgb[2],
+                         *std::max_element(rgb.begin(), rgb.end()) - *std::min_element(rgb.begin(), rgb.end())};
+    };
+    const auto bounds = raw.nodes.front().bounds;
+    auto front = [&](float y, float z) {
+        return ray_cast(s.mesh, raw, {bounds.max.x + .05f * r, y, z}, {-1, 0, 0},
+                        bounds.max.x + .23f * r);
+    };
+    std::vector<float> crest, pigment_samples;
+    for (int y = -8; y <= 8; ++y)
+        for (int z = 0; z <= 22; ++z) {
+            auto hit = front(r * float(y) / 15, r * (-.24f + .058f * float(z)));
+            if (hit && hit->normal.x > .26f && hit->position.x > .24f * r &&
+                s.faces[hit->ref.face].classification == FaceClass::exterior) {
+                crest.push_back(hit->position.x);
+                pigment_samples.push_back(pigment(hit->ref).first);
+            }
+        }
+    cav.forehead_x = crest.size() >= 12 ? quantile(std::move(crest), .84f) : r;
+    cav.aperture_x = std::max(.18f * r, cav.forehead_x - .46f * r);
+    if (pigment_samples.size() < 12)
+        return;
+    const auto hair_luma = quantile(std::move(pigment_samples), .72f);
+    const auto matte = [hair_luma](std::pair<float, float> color) {
+        return color.first < std::min(.22f, .38f * hair_luma) && color.second < .13f;
+    };
+    const float half_width = .96f * r;
+    auto y_at = [&](int col) { return std::lerp(-half_width, half_width, (float(col) + .5f) / columns); };
+    auto col_at = [&](float y) {
+        return std::clamp(int((y / half_width + 1) * (.5f * columns)), 0, columns - 1);
+    };
+    std::array<float, columns> lip, arch;
+    lip.fill(INFINITY);
+    parallel(lip.size(), o.thread_count, [&](std::size_t k) {
+        const auto y = y_at(int(k));
+        for (int i = 0; i < rows; ++i) {
+            const float z = r * std::lerp(-1.55f, .92f, float(i) / (rows - 1));
+            const auto hit = front(y, z);
+            if (hit && hit->position.x >= cav.aperture_x && hit->normal.x > .075f &&
+                s.faces[hit->ref.face].classification == FaceClass::exterior && !matte(pigment(hit->ref))) {
+                lip[k] = z;
+                break;
+            }
+        }
+    }, 4);
+    std::vector<float> seen;
+    for (auto z : lip)
+        if (std::isfinite(z))
+            seen.push_back(z);
+    if (seen.size() < columns / 4)
+        return;
+    cav.brow_hem_z = quantile(std::move(seen), .64f);
+    for (int k = 0; k < columns; ++k) {
+        std::vector<float> window;
+        for (int j = std::max(0, k - 6); j <= std::min(columns - 1, k + 6); ++j)
+            if (std::isfinite(lip[j]))
+                window.push_back(lip[j]);
+        arch[k] = window.size() >= 4 ? quantile(std::move(window), .76f) : cav.brow_hem_z;
+    }
+    parallel(s.faces.size(), o.thread_count, [&](std::size_t i) {
+        auto &face = s.faces[i];
+        if (face.classification != FaceClass::exterior)
+            return;
+        const auto p = position(s.mesh, FaceId(i));
+        if (std::abs(p.y) > 1.02f * r || p.x < -.30f * r || p.x > cav.forehead_x + .20f * r ||
+            p.z > cav.brow_hem_z + .45f * r || p.z < -1.92f * r)
+            return;
+        const int col = col_at(p.y);
+        if (p.z > arch[col] + .16f * r)
+            return;
+        const bool forward = face.normal.x > .07f && p.x > cav.aperture_x && p.z >= lip[col] - .045f * r;
+        const auto color = pigment({FaceId(i), mid_bary});
+        if (matte(color) && p.x > -.16f * r && p.z < arch[col] + .09f * r &&
+            (p.x < cav.aperture_x + .04f * r || p.z < lip[col] - .045f * r)) {
+            face.classification = face.normal.x >= -.12f ? FaceClass::mannequin : FaceClass::cavity;
+            return;
+        }
+        if (forward)
+            return;
+        const float inset = cav.aperture_x - p.x;
+        const float facing = dot(unit({p.x, p.y, 0}), face.normal);
+        const bool central = std::abs(p.y) < .64f * r;
+        const bool below_arch = p.z < arch[col] + .055f * r;
+        if (below_arch && inset > .025f * r &&
+            ((central && p.x > -.12f * r) || (facing < -.20f && p.x > -.26f * r)))
+            face.classification = FaceClass::cavity;
+    });
+}
+
+} // namespace
+
+SurfaceCloud build_surface_cloud(std::vector<SurfaceSample> samples) {
+    return make_cloud(std::move(samples), 1);
+}
+
+PlaneSupport compatible_plane(const SourceAnalysis &s, Vec3f p, float max_distance,
+                              const SurfaceFilter &filter) {
+    const auto &c = s.exterior_cloud;
+    PlaneSupport fit;
+    if (c.nodes.empty() || !(max_distance >= 0))
+        return fit;
+    struct Candidate {
+        float d2;
+        unsigned id;
+    };
+    std::array<Candidate, 12> best{};
+    std::size_t count = 0;
+    float limit = max_distance * max_distance;
+    auto search = [&](auto &&self, int node) -> void {
+        if (node < 0)
+            return;
+        const auto &kd = c.nodes[node];
+        const auto &q = c.samples[kd.sample];
+        auto delta = p - q.position;
+        float split = axis(delta, static_cast<int>(kd.axis));
+        const int near = split < 0 ? kd.left : kd.right, far = split < 0 ? kd.right : kd.left;
+        const float d2 = dot(delta, delta);
+        if (d2 <= limit && accepts(s.faces[q.ref.face], q.ref.face, filter) &&
+            (filter.min_normal_dot <= -1 || dot(q.normal, filter.normal) >= filter.min_normal_dot)) {
+            std::size_t k = 0;
+            while (k < count && std::pair{best[k].d2, best[k].id} < std::pair{d2, kd.sample})
+                ++k;
+            if (k < best.size()) {
+                count = std::min(count + 1, best.size());
+                std::move_backward(best.begin() + k, best.begin() + count - 1, best.begin() + count);
+                best[k] = {d2, kd.sample};
+                if (count == best.size())
+                    limit = best.back().d2;
+            }
+        }
+        self(self, near);
+        if (split * split <= limit)
+            self(self, far);
+    };
+    search(search, 0);
+    // Sparse coarse meshes can have a supported query far from any sampled
+    // centroid. Use the exact filtered triangle foot in that case.
+    auto exact_plane = [&]() {
+        PlaneSupport result;
+        auto hit = nearest_exterior(s, p, max_distance, filter);
+        if (hit) {
+            result.ref = hit->ref;
+            result.foot = hit->position;
+            result.normal = hit->normal;
+            result.signed_gap = dot(p - hit->position, hit->normal);
+            auto distance = hit->distance / std::max(s.frame.canonical_mm(5.5), 1e-9f);
+            result.confidence = std::exp(-distance * distance);
+        }
+        return result;
+    };
+    if (count == 0)
+        return exact_plane();
+    const auto &first = c.samples[best[0].id];
+    float d0 = std::sqrt(best[0].d2), sum = 0;
+    const auto expected = filter.min_normal_dot <= -1 ? first.normal : filter.normal;
+    const float local = std::max(1e-9f, s.frame.canonical_mm(.85)),
+                reach = std::max(1e-9f, s.frame.canonical_mm(5.5));
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto &q = c.samples[best[i].id];
+        if (s.faces[q.ref.face].component != s.faces[first.ref.face].component)
+            continue;
+        float facing = dot(q.normal, expected);
+        float rel = (std::sqrt(best[i].d2) - d0) / local;
+        float w = saturate((facing - .60f) / .28f) * std::exp(-rel * rel - best[i].d2 / (reach * reach));
+        fit.foot = fit.foot + q.position * w;
+        fit.normal = fit.normal + q.normal * w;
+        sum += w;
+    }
+    if (sum <= 1e-10f)
+        return exact_plane();
+    fit.ref = first.ref;
+    fit.foot = fit.foot * (1 / sum);
+    fit.normal = unit(fit.normal);
+    fit.signed_gap = dot(p - fit.foot, fit.normal);
+    const float u = saturate(sum / 1.25f);
+    fit.confidence = u * u * (3 - 2 * u);
+    return fit;
+}
+float solid_gap(const SourceAnalysis &s, Vec3f p) {
+    auto d = p - s.cranial.head_center, r = s.cranial.head_radii;
+    auto q = Vec3f{d.x / r.x, d.y / r.y, d.z / r.z};
+    float gap = (length(q) - 1) * std::min({r.x, r.y, r.z});
+    if (s.cranial.neck) {
+        const auto &neck = *s.cranial.neck;
+        float u = saturate((p.z - neck.z_bottom) / (neck.z_top - neck.z_bottom));
+        float rx = std::lerp(neck.bottom_radii_xy.x, neck.top_radii_xy.x, u),
+              ry = std::lerp(neck.bottom_radii_xy.y, neck.top_radii_xy.y, u);
+        float side =
+            (std::hypot((p.x - neck.center_xy.x) / rx, (p.y - neck.center_xy.y) / ry) - 1) * std::min(rx, ry);
+        float end = std::max(neck.z_bottom - p.z, p.z - neck.z_top);
+        gap = std::min(gap, std::min(std::max(side, end), 0.f) +
+                                std::hypot(std::max(side, 0.f), std::max(end, 0.f)));
+    }
+    if (s.explicit_head) {
+        const auto &h = *s.explicit_head;
+        auto hit = nearest(h.mesh, h.bvh, p, inf, [](FaceId) { return true; });
+        if (hit) {
+            float g = hit->distance;
+            if (h.closed_oriented) {
+                const Vec3f dir = unit({.37139f, .52473f, .76623f});
+                auto exit = ray_cast(h.mesh, h.bvh, p, dir, inf);
+                if (exit && dot(dir, exit->normal) > 0)
+                    g = -g;
+            }
+            gap = std::min(gap, g);
+        }
+    }
+    return gap;
+}
+namespace {
+// Follow actual manifold crossings inside a narrow 3D corridor between knots.
+// This rejects neighboring lips that only meet in the projected front view.
+bool connected_lip(const SourceAnalysis &s, const SurfaceHit &a, const SurfaceHit &b, float tolerance,
+                   float depth_step) {
+    if (a.ref.face == b.ref.face)
+        return true;
+    std::vector<FaceId> pending{a.ref.face};
+    std::unordered_set<FaceId> seen{a.ref.face};
+    auto edge = b.position - a.position;
+    const float l2 = dot(edge, edge);
+    if (l2 <= 0)
+        return false;
+    while (!pending.empty() && seen.size() < 4096) {
+        auto here = pending.back();
+        pending.pop_back();
+        for (int k = 0; k < 3; ++k) {
+            const auto twin = s.topology.twin[3 * here + k];
+            if (twin < 0)
+                continue;
+            auto next = twin / 3;
+            if (dot(s.faces[here].normal, s.faces[next].normal) < .40f || seen.contains(next))
+                continue;
+            const auto tri = s.mesh.triangles[here];
+            auto p = s.mesh.vertices[tri[(k + 1) % 3]], q = s.mesh.vertices[tri[(k + 2) % 3]];
+            // Clip the shared edge against an expanded swept segment AABB.
+            float lo = 0, hi = 1;
+            for (int j = 0; j < 3; ++j) {
+                const float pad = j == 0 ? std::min(tolerance, depth_step * .25f) : tolerance;
+                const float v = axis(p, j), dv = axis(q, j) - v;
+                const float mn = std::min(axis(a.position, j), axis(b.position, j)) - pad;
+                const float mx = std::max(axis(a.position, j), axis(b.position, j)) + pad;
+                if (dv == 0) {
+                    if (v < mn || v > mx) {
+                        lo = 1;
+                        hi = 0;
+                        break;
+                    }
+                } else {
+                    float u = (mn - v) / dv, w = (mx - v) / dv;
+                    if (w < u)
+                        std::swap(u, w);
+                    lo = std::max(lo, u);
+                    hi = std::min(hi, w);
+                }
+            }
+            if (lo > hi)
+                continue;
+            if (next == b.ref.face)
+                return true;
+            seen.insert(next);
+            pending.push_back(next);
+        }
+    }
+    return false;
+}
+void measure_profiles(SourceAnalysis &s, const SolveOptions &o) {
+    const auto &geom = s.mesh;
+    const float r = s.cranial.skull_radius;
+    const float step = o.depth_step_mm > 0 ? s.frame.canonical_mm(o.depth_step_mm) : .01f;
+    constexpr int cols = 96;
+    std::array<std::optional<SurfaceHit>, cols> rim{};
+    // Intersect only the outer fringe with constant-Y planes. Recessed ceiling
+    // geometry cannot provide a spline knot for the visible lip.
+    auto &cav = s.cavity;
+    auto y_at = [&](int k) { return r * ((static_cast<float>(k) + .5f) * 1.9f / cols - .95f); };
+    for (std::size_t i = 0; i < s.faces.size(); ++i) {
+        const auto &f = s.faces[i];
+        if (f.classification != FaceClass::exterior || f.normal.x < .12f)
+            continue;
+        const auto t = geom.triangles[i];
+        std::array<Vec3f, 3> v{geom.vertices[t[0]], geom.vertices[t[1]], geom.vertices[t[2]]};
+        for (int edge = 0; edge < 3; ++edge) {
+            auto a = v[edge], b = v[(edge + 1) % 3];
+            if (a.y > b.y)
+                std::swap(a, b);
+            if (a.y == b.y || b.y < y_at(0) || a.y > y_at(cols - 1))
+                continue;
+            int start = static_cast<int>(std::ceil((std::max(a.y, y_at(0)) / r + .95f) * cols / 1.9f - .5f));
+            for (int k = std::max(0, start); k < cols && y_at(k) <= b.y; ++k) {
+                auto p = a + (b - a) * saturate((y_at(k) - a.y) / (b.y - a.y));
+                if (p.x < cav.aperture_x || p.z < -1.5f * r || p.z > .85f * r)
+                    continue;
+                if (!rim[k] || p.z < rim[k]->position.z)
+                    rim[k] = SurfaceHit{{static_cast<int>(i), {}}, p, f.normal, 0};
+            }
+        }
+    }
+    unsigned begin = 0;
+    std::vector<float> hems;
+    auto finish = [&] {
+        unsigned end = static_cast<unsigned>(s.bang_rim.knots.size());
+        if (end - begin >= 2)
+            s.bang_rim.runs.push_back({begin, end - begin});
+        else
+            s.bang_rim.knots.resize(begin);
+        begin = static_cast<unsigned>(s.bang_rim.knots.size());
+    };
+    for (int k = 0; k < cols; ++k) {
+        if (!rim[k]) {
+            finish();
+            continue;
+        }
+        const auto h = *rim[k];
+        if (k && rim[k - 1]) {
+            auto prev = *rim[k - 1];
+            auto p = prev.position, q = h.position;
+            bool same = s.faces[h.ref.face].component == s.faces[prev.ref.face].component &&
+                        std::abs(q.x - p.x) <= step && dot(h.normal, prev.normal) > .40f;
+            SurfaceFilter filter{h.normal, .40f, s.faces[h.ref.face].component};
+            const float tol = std::min(step * .35f, .24f * (y_at(1) - y_at(0)));
+            for (float u : {.25f, .50f, .75f})
+                if (same)
+                    same = nearest_exterior(s, p + (q - p) * u, tol, filter).has_value();
+            if (same)
+                same = connected_lip(s, prev, h, tol, step);
+            if (!same)
+                finish();
+        }
+        s.bang_rim.knots.push_back({h.position.y, h.position.z, h.position.x});
+        hems.push_back(h.position.z);
+    }
+    finish();
+    if (!hems.empty())
+        cav.brow_hem_z = quantile(std::move(hems), .64f);
+    std::vector<float> plug_z, neck_x, neck_y;
+    for (std::size_t i = 0; i < s.faces.size(); ++i) {
+        const auto cl = s.faces[i].classification;
+        if (cl == FaceClass::exterior || cl == FaceClass::degenerate || cl == FaceClass::accessory)
+            continue;
+        const auto p = position(geom, static_cast<int>(i));
+        if (std::abs(p.y) < r)
+            plug_z.push_back(p.z);
+        if (cl == FaceClass::neck_plug) {
+            neck_x.push_back(p.x);
+            neck_y.push_back(p.y);
+        }
+    }
+    cav.z_min = plug_z.empty() ? -1.55f * r : std::min(-1.42f * r, quantile(plug_z, .01f));
+    cav.z_max = std::max(cav.z_min + .02f * r, cav.brow_hem_z + .36f * r);
+    if (!neck_x.empty()) {
+        float x = quantile(neck_x, .5f), y = quantile(neck_y, .5f);
+        float rx = std::clamp(.5f * (quantile(neck_x, .95f) - quantile(neck_x, .05f)), .18f * r, .68f * r);
+        float ry = std::clamp(.5f * (quantile(neck_y, .95f) - quantile(neck_y, .05f)), .18f * r, .68f * r);
+        s.cranial.neck =
+            NeckFit{{x, y}, {rx, ry}, {.89f * rx, .89f * ry}, std::min(cav.z_min, -1.1f * r), -.48f * r};
+    } else
+        s.cranial.neck =
+            NeckFit{{-.10f * r, 0}, {.42f * r, .40f * r}, {.33f * r, .32f * r}, -1.95f * r, -.66f * r};
+    const auto back_origin = s.exterior_bvh.nodes.front().bounds.min.x - .05f * r;
+    for (int h = 0; h < 48; ++h) {
+        float z = std::lerp(cav.z_min, cav.z_max, static_cast<float>(h) / 47);
+        auto probe = [&](float y) {
+            auto hit = ray_cast(geom, s.exterior_bvh, {back_origin, y, z}, {1, 0, 0},
+                                -back_origin - .055f * r);
+            return hit && hit->normal.x < -.22f ? hit : std::nullopt;
+        };
+        auto center = probe(0);
+        if (!center)
+            continue;
+        CurtainSlice slice{z, 0, 0};
+        for (int sign : {-1, 1}) {
+            auto last = *center;
+            for (int j = 1; j <= 36; ++j) {
+                float y = static_cast<float>(sign * j) * r / 25;
+                auto hit = probe(y);
+                if (!hit || std::abs(hit->position.x - last.position.x) > .18f * r ||
+                    s.faces[last.ref.face].component != s.faces[hit->ref.face].component)
+                    break;
+                (sign < 0 ? slice.y_min : slice.y_max) = y;
+                last = *hit;
+            }
+        }
+        if (slice.y_max - slice.y_min > .2f * r)
+            cav.posterior_curtain.push_back(slice);
+    }
+    // Regress coherent roof valleys across anterior/posterior rays. Isolated
+    // dents or missing columns give little evidence for a linear part.
+    std::vector<Vec2f> valleys;
+    float support = 0;
+    for (int row = 0; row < 25; ++row) {
+        float x = (-.75f + static_cast<float>(row) * 1.5f / 24) * r;
+        std::array<float, 41> z{};
+        for (int j = 0; j < 41; ++j) {
+            float y = static_cast<float>(j - 20) * r / 31;
+            auto hit = ray_cast(geom, s.exterior_bvh, {x, y, 2.1f * r}, {0, 0, -1}, 2 * r);
+            z[j] = hit && hit->normal.z > .35f ? hit->position.z : -inf;
+        }
+        float best = .006f * r;
+        int index = -1;
+        for (int j = 3; j < 38; ++j)
+            if (std::isfinite(z[j])) {
+                float relief = std::min(z[j - 3], z[j + 3]) - z[j];
+                if (relief > best) {
+                    best = relief;
+                    index = j;
+                }
+            }
+        if (index >= 0) {
+            valleys.push_back({x, static_cast<float>(index - 20) * r / 31});
+            support += saturate(best / (.045f * r));
+        }
+    }
+    auto &part = s.parting;
+    part.half_width = .047f * r;
+    part.x_min = -.65f * r;
+    part.x_max = .65f * r;
+    if (valleys.size() >= 3) {
+        Vec2f avg{};
+        for (auto v : valleys) {
+            avg.x += v.x;
+            avg.y += v.y;
+        }
+        const float num = static_cast<float>(valleys.size());
+        avg.x /= num;
+        avg.y /= num;
+        float xx = 0, xy = 0;
+        for (auto v : valleys) {
+            xx += (v.x - avg.x) * (v.x - avg.x);
+            xy += (v.x - avg.x) * (v.y - avg.y);
+        }
+        part.slope = std::clamp(xy / std::max(xx, 1e-8f), -.6f, .6f);
+        part.offset_y = avg.y - avg.x * part.slope;
+        float residual = 0;
+        for (auto v : valleys)
+            residual += std::abs(v.y - (part.offset_y + v.x * part.slope));
+        part.confidence = (support / 25) * saturate(1 - residual / (num * .30f * r));
+        part.whorl_center = avg;
+        part.x_min = valleys.front().x;
+        part.x_max = valleys.back().x;
+    }
+    part.mode = o.parting_mode;
+    if (part.mode == MTG_PART_AUTO)
+        part.mode = part.confidence < .13f ? MTG_PART_WHORL
+                                           : (std::abs(part.offset_y) < .14f * r
+                                                  ? MTG_PART_CENTER
+                                                  : (part.offset_y > 0 ? MTG_PART_LEFT : MTG_PART_RIGHT));
+    if (part.mode == MTG_PART_CENTER)
+        part.offset_y = 0;
+    if (part.mode == MTG_PART_LEFT)
+        part.offset_y = std::max(part.offset_y, .18f * r);
+    if (part.mode == MTG_PART_RIGHT)
+        part.offset_y = std::min(part.offset_y, -.18f * r);
+}
+ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
+    constexpr int rings = 24, segments = 96;
+    ScalpSurface scalp;
+    auto &m = scalp.mesh;
+    const auto r = s.cranial.head_radii;
+    const float inset = o.scalp_inset_ratio;
+    auto dir = [](int i, int j) {
+        float a = 2 * pi * static_cast<float>(j) / segments, c = std::cos(a);
+        float theta =
+            static_cast<float>(i) / rings *
+            (1.46f - .515f * std::pow(std::max(0.f, c), 4.f) + .36f * std::min(0.f, c) * std::min(0.f, c));
+        return Vec3f{std::sin(theta) * c, std::sin(theta) * std::sin(a), std::cos(theta)};
+    };
+    std::vector<float> radii((rings + 1) * segments);
+    for (int i = 0; i <= rings; ++i)
+        for (int j = 0; j < segments; ++j) {
+            auto d = dir(i, j);
+            auto hit =
+                ray_cast(s.mesh, s.exterior_bvh, s.cranial.head_center, d, 1.7f * s.cranial.skull_radius);
+            const float base = 1 / length({d.x / r.x, d.y / r.y, d.z / r.z});
+            float local = hit ? hit->distance : base;
+            radii[i * segments + j] =
+                std::max(.4f * base, std::clamp(local, .85f * base, 1.14f * base) - inset);
+        }
+    for (int pass = 0; pass < 4; ++pass) {
+        auto tmp = radii;
+        for (int i = 0; i <= rings; ++i)
+            for (int j = 0; j < segments; ++j)
+                radii[i * segments + j] =
+                    .5f * tmp[i * segments + j] +
+                    .125f * (tmp[i * segments + (j + segments - 1) % segments] +
+                             tmp[i * segments + (j + 1) % segments] + tmp[std::max(0, i - 1) * segments + j] +
+                             tmp[std::min(rings, i + 1) * segments + j]);
+    }
+    m.vertices.push_back(s.cranial.head_center + Vec3f{0, 0, radii[0]});
+    scalp.vertex_uv.push_back({.5f, .5f});
+    auto id = [](int i, int j) { return i == 0 ? 0 : 1 + (i - 1) * segments + j % segments; };
+    for (int i = 1; i <= rings; ++i)
+        for (int j = 0; j < segments; ++j) {
+            float a = 2 * pi * static_cast<float>(j) / segments, u = .48f * static_cast<float>(i) / rings;
+            scalp.vertex_uv.push_back({.5f + u * std::cos(a), .5f + u * std::sin(a)});
+            m.vertices.push_back(s.cranial.head_center + dir(i, j) * radii[i * segments + j]);
+            m.triangles.push_back({id(i - 1, j), id(i, j), id(i, j + 1)});
+            if (i > 1)
+                m.triangles.push_back({id(i - 1, j), id(i, j + 1), id(i - 1, j + 1)});
+        }
+    std::vector<FaceId> ids(m.triangles.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    scalp.bvh = make_bvh(m, ids, 1);
+    return scalp;
+}
+SurfaceCloud sample_shell(const SourceAnalysis &s, unsigned threads) {
+    // Stratify on the spatial BVH's leaf order, with one reserved representative
+    // per connected piece and extrema of each stratum to protect protrusions.
+    const auto &seq = s.exterior_bvh.primitives;
+    constexpr std::size_t budget = 360000;
+    std::vector<FaceId> preferred;
+    std::vector<bool> seen;
+    for (auto f : seq) {
+        auto c = static_cast<std::size_t>(s.faces[f].component);
+        if (seen.size() <= c)
+            seen.resize(c + 1);
+        if (!seen[c]) {
+            seen[c] = true;
+            preferred.push_back(f);
+        }
+    }
+    const auto reserved = std::min(preferred.size(), budget / 3);
+    std::vector<SurfaceSample> samples;
+    samples.reserve(std::min(seq.size() + reserved, budget));
+    auto add = [&](FaceId f) { samples.push_back({position(s.mesh, f), s.faces[f].normal, {f, mid_bary}}); };
+    if (seq.size() <= budget)
+        for (auto f : seq)
+            add(f);
+    else {
+        for (std::size_t i = 0; i < reserved; ++i)
+            add(preferred[i * preferred.size() / reserved]);
+        const auto bins = (budget - reserved) / 2;
+        for (std::size_t i = 0; i < bins; ++i) {
+            auto a = i * seq.size() / bins, b = (i + 1) * seq.size() / bins;
+            auto base = seq[(a + b) / 2], other = base;
+            auto p = position(s.mesh, base);
+            float best = -1;
+            for (auto j = a; j < b; ++j) {
+                auto f = seq[j];
+                auto v = position(s.mesh, f) - p;
+                float score = dot(v, v) * (1.3f - .3f * dot(s.faces[f].normal, s.faces[base].normal));
+                if (score > best) {
+                    best = score;
+                    other = f;
+                }
+            }
+            add(base);
+            if (other != base)
+                add(other);
+        }
+    }
+    return make_cloud(std::move(samples), threads);
+}
+} // namespace
+
+SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, const SolveOptions &o,
+                              MtgSolveStats &stats) {
+    SourceAnalysis s;
+    s.frame = rough_frame(source, o);
+    s.mesh = canonical_mesh(source, s.frame, o.thread_count);
+    auto ids = measure_faces(s.mesh, s.faces, o.thread_count);
+    if (ids.empty())
+        throw SolveError(MTG_NO_GROOM, "No nondegenerate source triangles");
+    auto raw = make_bvh(s.mesh, ids, o.thread_count);
+    if (o.front_axis == MTG_FRONT_AUTO)
+        resolve_front(s, raw, o.thread_count);
+    fit_head(s, raw);
+    auto &frame = s.frame;
+    frame.groom_meters_per_canonical_unit = frame.meters_per_world_unit * frame.world_units_per_canonical_unit;
+    if (o.meters_per_world_unit == 1.0 && s.cranial.skull_radius * frame.groom_meters_per_canonical_unit > .110)
+        frame.groom_meters_per_canonical_unit = .095 / s.cranial.skull_radius;
+    s.topology = topology(s.mesh, s.faces, o.thread_count);
+    auto groups = components(s);
+    classify(source, s, o, raw, groups);
+    classify_aperture(source, s, raw, o);
+    std::array<unsigned, 6> counts{};
+    for (const auto &f : s.faces)
+        ++counts[static_cast<unsigned>(f.classification)];
+    if (!counts[0])
+        throw SolveError(MTG_NO_GROOM, "The source has no exterior hair triangles");
+    for (std::size_t i = 0; i < s.topology.twin.size(); ++i) {
+        auto twin = s.topology.twin[i];
+        if (twin >= 0 && (s.faces[i / 3].classification != FaceClass::exterior ||
+                          s.faces[twin / 3].classification != FaceClass::exterior))
+            s.topology.twin[i] = -1;
+    }
+    if (counts[0] == ids.size())
+        s.exterior_bvh = std::move(raw);
+    else {
+        components(s);
+        s.exterior_bvh = filtered_tree(
+            raw, s.mesh, [&](FaceId f) { return s.faces[f].classification == FaceClass::exterior; });
+        s.cavity_barrier_bvh = filtered_tree(raw, s.mesh, [&](FaceId f) {
+            auto c = s.faces[f].classification;
+            return c == FaceClass::cavity || c == FaceClass::neck_plug || c == FaceClass::mannequin;
+        });
+        raw = {};
+    }
+    if (head) {
+        MeshBarrier h;
+        h.mesh = canonical_mesh(*head, s.frame, o.thread_count);
+        std::vector<FaceInfo> info;
+        auto usable = measure_faces(h.mesh, info, o.thread_count);
+        if (!usable.empty()) {
+            auto twins = topology(h.mesh, info, o.thread_count);
+            h.closed_oriented = true;
+            double volume = 0;
+            for (auto f : usable) {
+                const auto t = h.mesh.triangles[f];
+                volume += dot(h.mesh.vertices[t[0]], cross(h.mesh.vertices[t[1]], h.mesh.vertices[t[2]]));
+                for (int k = 0; k < 3; ++k)
+                    if (twins.twin[3 * f + k] < 0)
+                        h.closed_oriented = false;
+            }
+            if (h.closed_oriented && volume < 0)
+                for (auto &t : h.mesh.triangles)
+                    std::swap(t[1], t[2]);
+            h.bvh = make_bvh(h.mesh, usable, o.thread_count);
+            s.explicit_head = std::move(h);
+        }
+    }
+    measure_profiles(s, o);
+    s.scalp = fit_scalp(s, o);
+    s.exterior_cloud = sample_shell(s, o.thread_count);
+    stats.input_vertex_count = static_cast<unsigned>(s.mesh.vertices.size());
+    stats.input_triangle_count = static_cast<unsigned>(s.faces.size());
+    stats.active_triangle_count = counts[0];
+    stats.degenerate_triangle_count = counts[1];
+    stats.cavity_triangle_count = counts[2];
+    stats.mannequin_triangle_count = counts[3];
+    stats.neck_plug_triangle_count = counts[4];
+    stats.accessory_triangle_count = counts[5];
+    return s;
+}
+} // namespace mtg
