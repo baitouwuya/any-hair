@@ -361,8 +361,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             cv.offsets[i] = int(c.points.first);
             cv.groom_guide[i] = int(c.kind == CurveKind::macro_guide);
             cv.lock_id[i] = c.lock_id;
-            cv.parent_lock_id[i] = c.parent_lock_id;
-            cv.parent_u[i] = c.parent_u;
+            cv.parent_lock_id[i] = invalid_id;
+            cv.parent_u[i] = no_parent_u;
             cv.guide_curve_index[i] = c.guide_curve_index;
             cv.volume_layer[i] = c.layer;
             cv.feather_tip[i] = c.feather_tip;
@@ -422,7 +422,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                     pt.source_color_rgba[4 * k + ch] = std::max(0.f, rgb[ch]);
                 pt.source_color_rgba[4 * k + 3] = 1;
                 pt.ombre_factor[k] = std::clamp(u, 0.f, 1.f);
-                pt.parent_point_u[k] = p.parent_u;
+                pt.parent_point_u[k] = no_parent_u;
                 pt.volume_depth[k] = p.volume_depth;
                 depth_sum += p.volume_depth;
                 put(pt.surf_normal_xyz, k, a.frame.world_direction(normal));
@@ -433,29 +433,45 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 const auto side = unit(cross(normal, tangent));
                 float fade = ramp(u / .18f) * ramp((1 - u) / .12f);
                 float room = std::max(0.f, solid_gap(a, x) - mm * o.head_clearance_mm);
-                float finish = std::min(room, mm * (c.kind == CurveKind::lateral_fill ? 1.3f : .80f)) * fade;
-                if (c.kind == CurveKind::macro_guide || !hit || aperture_zone(a, x))
-                    finish = 0;
-                // Bound child offsets near a free rim, hard fold, or opposing sheet.
-                if (finish > 0) {
+                const float max_spread =
+                    mm * (c.kind == CurveKind::lateral_fill
+                              ? 1.3f
+                              : (f.has_updo_bun && c.updo_region != MTG_UPDO_PLAIT ? 1.48f : .80f));
+                float spread_finish = max_spread * fade;
+                if (a.explicit_head)
+                    spread_finish = std::min(spread_finish, (room + .25f * mm) * fade);
+                float normal_finish =
+                    std::min(room, mm * (c.kind == CurveKind::lateral_fill ? 1.3f : .80f)) * fade;
+                if (c.kind == CurveKind::macro_guide || !hit || aperture_zone(a, x)) {
+                    spread_finish = 0;
+                    normal_finish = 0;
+                }
+                // Bound child offsets near a free rim or opposing sheet; preserve tangential soft-ribbon width across shallow sculpted grooves.
+                if (spread_finish > 0) {
                     auto face = hit->ref.face;
                     auto t = a.mesh.triangles[face];
                     auto b = hit->ref.barycentric;
                     const std::array<float, 3> bary{b.x, b.y, b.z};
-                    for (int edge = 0; edge < 3; ++edge)
-                        if (a.topology.twin[3 * std::size_t(face) + edge] < 0 ||
-                            (f.flow[face].cut_edges & (1u << edge))) {
+                    for (int edge = 0; edge < 3; ++edge) {
+                        const auto twin = a.topology.twin[3 * std::size_t(face) + edge];
+                        if (twin < 0 || (f.flow[face].cut_edges & (1u << edge))) {
                             auto e = a.mesh.vertices[t[(edge + 2) % 3]] - a.mesh.vertices[t[(edge + 1) % 3]];
-                            finish = std::min(finish, .8f * bary[edge] * a.faces[face].twice_area /
-                                                          std::max(1e-20f, length(e)));
+                            const float edge_bound =
+                                .8f * bary[edge] * a.faces[face].twice_area / std::max(1e-20f, length(e));
+                            normal_finish = std::min(normal_finish, edge_bound);
+                            const bool hard_rim =
+                                twin < 0 || dot(a.faces[face].normal, a.faces[twin / 3].normal) < -.15f;
+                            spread_finish =
+                                std::min(spread_finish, hard_rim ? edge_bound : std::max(edge_bound, .62f * max_spread * fade));
                         }
+                    }
                 }
-                float amount = (2 * c.flyaway_key - 1) * .42f * finish;
+                float amount = (2 * c.flyaway_key - 1) * .42f * spread_finish;
                 put(pt.clump_offset_xyz, k, a.frame.world_direction(side) * (amount * scale));
-                put(pt.ribbon_spread_xyz, k, a.frame.world_direction(side) * (finish * scale));
-                put(pt.ribbon_normal_xyz, k, a.frame.world_direction(normal) * (-.55f * finish * scale));
-                pt.finish_allowance[k] = finish * scale;
-                pt.outward_allowance[k] = c.layer == MTG_LAYER_HALO ? std::min(finish, .30f * mm) * scale : 0;
+                put(pt.ribbon_spread_xyz, k, a.frame.world_direction(side) * (spread_finish * scale));
+                put(pt.ribbon_normal_xyz, k, a.frame.world_direction(normal) * (-.55f * normal_finish * scale));
+                pt.finish_allowance[k] = spread_finish * scale;
+                pt.outward_allowance[k] = c.layer == MTG_LAYER_HALO ? std::min(normal_finish, .30f * mm) * scale : 0;
                 pt.ribbon_finish[k] = fade;
                 pt.flyaway_gain[k] =
                     c.kind == CurveKind::posterior_undercoat ? 0.f : (.04f + .10f * p.volume_depth) * fade;
@@ -473,11 +489,11 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
     };
     stats.surface_support_p50_mm = quantile(.5);
     stats.surface_support_p90_mm = quantile(.9);
-    stats.macro_lock_count = stats.guide_curve_count = d.guide_curve_count;
+    stats.macro_lock_count = 1 + *std::max_element(cv.lock_id.begin(), cv.lock_id.end());
+    stats.guide_curve_count = d.guide_curve_count;
     stats.render_curve_count = std::uint32_t(n) - d.guide_curve_count;
     stats.attached_curve_count = stats.posterior_undercoat_curve_count = stats.crown_bridge_curve_count = 0;
     for (const auto &c : d.curves) {
-        stats.attached_curve_count += c.parent_lock_id >= 0;
         stats.posterior_undercoat_curve_count += c.kind == CurveKind::posterior_undercoat;
         stats.crown_bridge_curve_count += c.kind == CurveKind::crown_bridge;
     }
@@ -533,7 +549,8 @@ MtgOutputGroom views(GroomStorage &owner, const CanonicalFrame &frame, const Mtg
 struct FeatureCounts {
     std::size_t wisp_regions{}, emitted_wisp_regions{};
 };
-std::string make_stats_json(const MtgSolveStats &s, const FeatureCounts &features, double dijkstra_ms,
+std::string make_stats_json(const MtgSolveStats &s, std::uint32_t rejected_render, const FeatureCounts &features,
+                            const FlowAndFeatures &flow, double dijkstra_ms,
                             double tracing_ms, const SourceAnalysis &a, std::size_t paths, std::uint32_t refill) {
     std::ostringstream json;
     json.imbue(std::locale::classic());
@@ -571,7 +588,16 @@ std::string make_stats_json(const MtgSolveStats &s, const FeatureCounts &feature
          << ",\"surface_trace_count\":" << paths << ",\"coverage_refill_count\":" << refill
          << ",\"skull_radius_world\":" << a.frame.world_length(a.cranial.skull_radius)
          << ",\"groom_mm_world\":" << a.frame.world_length(a.frame.canonical_mm(1))
-         << ",\"fringe_depth_world\":" << a.frame.world_length(a.cavity.aperture_x) << '}';
+         << ",\"rejected_render_curves\":" << rejected_render
+         << ",\"cranial_center_world\":[" << a.frame.world_position(a.cranial.head_center).x
+         << ',' << a.frame.world_position(a.cranial.head_center).y
+         << ',' << a.frame.world_position(a.cranial.head_center).z << ']'
+         << ",\"fringe_depth_world\":" << a.frame.world_length(a.cavity.aperture_x);
+    if (flow.has_updo_bun) {
+        const auto mount = a.frame.world_position(flow.updo_gather);
+        json << ",\"updo_mount_world\":[" << mount.x << ',' << mount.y << ',' << mount.z << ']';
+    }
+    json << '}';
     return json.str();
 }
 void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGroom *out) {
@@ -620,10 +646,10 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     double dijkstra_ms{}, tracing_ms{};
     std::size_t path_count{};
     std::uint32_t refill_count{};
+    auto field = solve_geodesic(a, f, o);
+    dijkstra_ms = elapsed(stage);
     auto draft = [&] {
         auto trace = [&] {
-            auto field = solve_geodesic(a, f, o);
-            dijkstra_ms = elapsed(stage);
             auto t = Clock::now();
             auto result = trace_geodesic_paths(a, f, field, o);
             tracing_ms = elapsed(t);
@@ -631,7 +657,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
             refill_count = result.refill_paths;
             return result;
         }();
-        return synthesize_clumps(a, f, trace, o, stats);
+        return synthesize_clumps(a, f, field, trace, o, stats);
     }();
     stats.trace_emit_ms = elapsed(stage);
     stage = Clock::now();
@@ -639,7 +665,8 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     snap_bang_rim(a, f, o, draft);
     cohere_clumps(a, f, o, draft);
     bridge_crown_gaps(a, f, o, draft, stats);
-    finalize_parent_bindings(a, f, o, draft);
+    root_groom(a, field, o, draft);
+    field = {};
     stats.postpass_ms = elapsed(stage);
     stage = Clock::now();
     auto storage = std::make_unique<GroomStorage>(bake_and_pack(mesh, a, f, o, draft, stats));
@@ -655,7 +682,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
         }
     stats.bake_pack_ms = elapsed(stage);
     stats.elapsed_ms = elapsed(start);
-    storage->stats_json = make_stats_json(stats, features, dijkstra_ms, tracing_ms, a, path_count, refill_count);
+    storage->stats_json = make_stats_json(stats, draft.rejected_render_curves, features, f, dijkstra_ms, tracing_ms, a, path_count, refill_count);
     *out = views(*storage, a.frame, stats);
     storage.release();
 }

@@ -314,7 +314,7 @@ struct SourceAnalysis {
 };
 
 enum class FeatureKind : std::uint8_t {
-    sheet, bang, cheek_petal, decorative_curl, drill, braid_lobe, thin_wisp, ahoge, posterior
+    sheet, bang, cheek_petal, decorative_curl, drill, braid_lobe, thin_wisp, ahoge, posterior, updo_coil
 };
 
 struct FaceFlow {
@@ -354,6 +354,8 @@ struct FlowAndFeatures {
     std::vector<FeatureRegion> features;
     std::vector<RouteSeed> seeds;
     std::vector<RouteLink> links;
+    Vec3f updo_gather{};
+    bool has_updo_bun{};
 };
 
 // Group 1, spatial_and_manifold.cpp. Builders own their arrays. Const queries
@@ -397,6 +399,7 @@ struct FlowAndFeatures {
 
 struct GeodesicField {
     std::vector<float> distance; // Native face domain. +infinity is unreachable.
+    std::vector<FaceId> upstream; // Self at a launch, invalid if disconnected.
 };
 
 struct PathSample {
@@ -422,9 +425,7 @@ enum class CurveKind : std::uint8_t { macro_guide, fiber, lateral_fill, posterio
 struct DraftCurve {
     IndexRange points;
     LockId lock_id{invalid_id};
-    LockId parent_lock_id{invalid_id};
     CurveId guide_curve_index{invalid_id};
-    float parent_u{no_parent_u};
     ScalpPin pin;
     FeatureId feature{invalid_id};
     ComponentId source_component{invalid_id};
@@ -437,23 +438,29 @@ struct DraftCurve {
     float flyaway_key{};
     CurveKind kind{CurveKind::fiber};
     std::uint8_t feather_tip{};
-    std::uint8_t reserved[2]{};
+    std::uint32_t scalp_route{}; // Lane route, shared by fibers with the same exterior patch.
 };
 
 struct DraftPoint {
     PathSample sample;
     float radius{}; // Canonical radius, not diameter.
     float volume_depth{};
-    float parent_u{no_parent_u};
+};
+
+struct ScalpRoute {
+    ScalpPin pin;
+    std::vector<Vec3f> core; // Proximal to distal. Exact scalp point first.
 };
 
 struct GroomDraft {
-    // Dense LockId matches the prefix guide row. Render spans form a compact
+    // Guide rows form the prefix. Render spans form a compact
     // suffix, including any additions from the postpasses. Every emitted point
     // has finite position and a strictly positive rest segment to its neighbor.
     std::vector<DraftCurve> curves;
     std::vector<DraftPoint> points;
+    std::vector<ScalpRoute> scalp_routes;
     std::uint32_t guide_curve_count{};
+    std::uint32_t rejected_render_curves{};
 };
 
 // Group 2, geodesic_and_clumps.cpp. Dijkstra starts from all eligible crown
@@ -470,12 +477,9 @@ struct GroomDraft {
 // per lock plus stratified render curves. Budget lateral/cheek and posterior
 // fill here, including a reserve for crown-bridge curves added in postpass.
 [[nodiscard]] GroomDraft synthesize_clumps(const SourceAnalysis&, const FlowAndFeatures&,
-    const TraceSet&, const SolveOptions&, MtgSolveStats&);
-// After all geometry edits, recompute attachments against final guide arcs.
-// Keep details on the same lock with monotone station maps, or drop unsupported
-// curves. Never turn a mid-canopy launch into a scalp pin to satisfy a budget.
-void finalize_parent_bindings(const SourceAnalysis&, const FlowAndFeatures&,
-    const SolveOptions&, GroomDraft&);
+    const GeodesicField&, const TraceSet&, const SolveOptions&, MtgSolveStats&);
+// After exterior edits, repair unsafe spans and add a scalp-bound control prefix.
+void root_groom(const SourceAnalysis&, const GeodesicField&, const SolveOptions&, GroomDraft&);
 
 // Group 2, precision_postpass.cpp. All inputs/lengths are canonical; convert
 // physical thresholds through the frame. Preserve scalp pins. Keep geometry
@@ -587,15 +591,14 @@ MTG_INTERNAL_LAYOUT(RouteLink, 36, 4);
 MTG_INTERNAL_LAYOUT(IndexRange, 8, 4);
 MTG_INTERNAL_LAYOUT(PathSample, 40, 4);
 MTG_INTERNAL_LAYOUT(TracedPath, 16, 4);
-MTG_INTERNAL_LAYOUT(DraftCurve, 88, 4);
-MTG_INTERNAL_LAYOUT(DraftPoint, 52, 4);
+MTG_INTERNAL_LAYOUT(DraftCurve, 84, 4);
+MTG_INTERNAL_LAYOUT(DraftPoint, 48, 4);
 #undef MTG_INTERNAL_LAYOUT
 
 static_assert(offsetof(SurfaceRef, barycentric) == 4);
 static_assert(offsetof(FaceInfo, classification) == 20);
 static_assert(offsetof(BvhNode, first) == 24);
-static_assert(offsetof(DraftCurve, pin) == 24);
-static_assert(offsetof(DraftPoint, parent_u) == 48);
+static_assert(offsetof(DraftCurve, pin) == 16);
 
 } // namespace mtg
 #pragma pack(pop)

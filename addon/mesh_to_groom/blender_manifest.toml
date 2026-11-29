@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "mesh_to_groom"
-version = "0.1.0"
+version = "0.3.1"
 name = "Volumetric Mesh Groom"
 tagline = "Convert hair meshes into volumetric native Blender Hair Curves"
 maintainer = "DSH Studio"

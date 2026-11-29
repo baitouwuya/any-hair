@@ -87,7 +87,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     )
     points_per_strand: IntProperty(
         name="每根控制点数",
-        description="每根毛发曲线的采样控制点数量",
+        description="每根毛发曲线的外层控制点数量，头皮连接段自适应加点",
         default=32,
         min=12,
         max=64,

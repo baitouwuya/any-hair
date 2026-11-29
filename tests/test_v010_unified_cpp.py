@@ -1,6 +1,6 @@
 """Host checks: python tests/test_v010_unified_cpp.py
 Full integration: blender -b -noaudio --factory-startup --python-exit-code 1 -P tests/test_v010_unified_cpp.py
-Override fixtures with MTG_P2_GLB and MTG_H35_GLB. Inside Blender missing fixtures/binary fail the suite.
+Override fixtures with MTG_P2_GLB, MTG_P2_BRAID_GLB and MTG_H35_GLB. Inside Blender missing fixtures/binary fail the suite.
 """
 import ctypes as C
 import json
@@ -18,7 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'addon'))
 import mesh_to_groom as addon
 from mesh_to_groom.core import native_bridge as abi
-from mesh_to_groom.core.xpbd_conformal_adapter import ConformalBinding, bind_blender, macro_guides
+from mesh_to_groom.core.xpbd_conformal_adapter import (
+    ConformalBinding, bind_blender, macro_guides, _column, _geometry,
+)
 
 try:
     import bpy
@@ -43,8 +45,8 @@ class ContractTests(unittest.TestCase):
 
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / 'addon/mesh_to_groom/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (0, 1, 0))
-        self.assertEqual(manifest['version'], '0.1.0')
+        self.assertEqual(addon.bl_info['version'], (0, 3, 1))
+        self.assertEqual(manifest['version'], '0.3.1')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 
@@ -66,6 +68,47 @@ class ContractTests(unittest.TestCase):
             ConformalBinding.bind({7:g,41:g}, points, offsets, ids, ids, [.25,.25], [.25,.7,.6,.25,.75])
         with self.assertRaises(ValueError):
             ConformalBinding.bind({7:g,41:g}, points, offsets, ids, [41,7], [.25,.25], u)
+
+
+    def test_free_hair_pin_phase_is_sparse(self):
+        arc = np.tile(np.linspace(0.0, 1.0, 8, dtype=np.float32), 2)
+        positions = np.zeros((16, 3), dtype=np.float32)
+        positions[:, 2] = np.tile(np.linspace(0.0, -1.0, 8, dtype=np.float32), 2)
+        offsets = np.array([0, 8, 16], dtype=np.int32)
+        regions = np.full(2, -1, dtype=np.int32)
+        station, hold = abi.dynamics_fields(arc, offsets, regions, has_mount=False)
+        np.testing.assert_allclose(station, arc)
+        self.assertEqual(int(np.count_nonzero(hold >= 0.99)), 4)
+        free_mask = np.ones_like(hold, dtype=bool)
+        free_mask[[0, 1, 8, 9]] = False
+        self.assertEqual(int(np.count_nonzero(hold[free_mask] >= 0.99)), 0)
+
+    def test_rooted_arc_binding(self):
+        # The guide emerges at 75% of its rest arc, the fiber at 25%.
+        guide = np.array([[0,0,0], [3,0,0], [4,0,0]], dtype=float)
+        fiber = np.array([[2,0,.1], [2.5,0,.1], [4,0,.1]], dtype=float)
+        binding = ConformalBinding.bind({5:guide}, fiber, [0,3], [5], [-1], [-1], [-1]*3,
+                                        render_core_counts=[1], guide_core_counts={5:1})
+        np.testing.assert_allclose(binding.locks[5].u, [0., .75, 1.])
+        np.testing.assert_allclose(binding.deform({5:guide}), fiber, atol=1e-6)
+        posed = np.array([[0,0,0], [0,3,0], [-1,3,0]], dtype=float)
+        np.testing.assert_allclose(binding.deform({5:posed})[0], fiber[0], atol=1e-6)
+        roots = np.array([[2., .2, .5]])
+        np.testing.assert_allclose(binding.deform({5:posed}, root_positions=roots)[0], roots[0], atol=1e-6)
+
+    def test_xpbd_solver_grid_keeps_endpoints(self):
+        from mesh_to_groom.core.ue_groom_export import _Strands, _solver_grid
+        xyz = np.array([[0,0,0],[1,0,0],[.12,.5,0], [0,1,0],[1,1,0],[2,1,0],[3,1,0]], np.float32)
+        data = _Strands(np.array([3,4]), xyz, np.arange(2), np.arange(2), np.ones(2),
+                        np.zeros((2,2)), np.ones(7), np.ones((7,3)))
+        out = _solver_grid(data)
+        n = out.cv[0]
+        self.assertEqual(out.cv.tolist(), [n,n])
+        paths = out.xyz.reshape(2,n,3)
+        np.testing.assert_array_equal(paths[:,0], xyz[[0,3]])
+        np.testing.assert_array_equal(paths[:,-1], xyz[[2,6]])
+        segments = np.diff(paths,axis=1)
+        self.assertTrue(np.all(np.sum(segments[:,1:] * segments[:,:-1],axis=2) > 0.))
 
 
 @unittest.skipUnless(bpy, 'Blender background integration')
@@ -149,8 +192,9 @@ class BlenderTests(unittest.TestCase):
         buffer(out.scalp, 'positions_xyz', abi.PF, [0,0,0,1,0,0,0,1,0])
         buffer(out.scalp, 'triangle_indices', abi.PI, [0,1,2])
         buffer(out.scalp, 'vertex_uv', abi.PF, [0,0,1,0,0,1])
-        buffer(out, 'stats_json', C.POINTER(C.c_char), b'{}\x00')
-        out.stats_json_byte_count = 2
+        stats_json = b'{"cranial_center_world":[0.0,0.0,0.0]}'
+        buffer(out, 'stats_json', C.POINTER(C.c_char), stats_json + b'\x00')
+        out.stats_json_byte_count = len(stats_json)
         out.stats.guide_curve_count = out.stats.render_curve_count = out.stats.macro_lock_count = 1
         out.frame.front_axis, out.frame.world_units_per_canonical_unit = 1, 1.
         bpy.ops.mesh.primitive_cube_add()
@@ -174,6 +218,34 @@ class BlenderTests(unittest.TestCase):
         bpy.context.view_layer.update()
         evaluated = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
         self.assertEqual(len(evaluated.data.curves), 3)
+
+    def _assert_rooted(self, obj, scalp):
+        data = obj.data
+        self.assertIs(data.surface, scalp)
+        xyz, offsets = _geometry(data)
+        starts = offsets[:-1]
+        edges = offsets[1:-1] - 1
+        segments = np.diff(xyz, axis=0)
+        length = np.linalg.norm(segments, axis=1)
+        consecutive = np.ones(len(segments), dtype=bool)
+        consecutive[edges] = False
+        self.assertTrue(np.all(length[consecutive] > 0.))
+        segments /= np.maximum(length[:, None], 1e-15)
+        turn = np.sum(segments[1:] * segments[:-1], axis=1)
+        self.assertTrue(np.all(turn[consecutive[1:] & consecutive[:-1]] > -.94))
+        self.assertTrue(np.all(_column(data, 'parent_lock_id', 'CURVE', np.int32) == -1))
+        self.assertTrue(np.all(_column(data, 'parent_point_u', 'POINT', np.float32) == -1))
+        face_ids = _column(data, 'xpbd_root_triangle', 'CURVE', np.int32)
+        face = abi._read(scalp.data.polygons, 'vertices', 3, np.int32)
+        self.assertTrue(np.all((face_ids >= 0) & (face_ids < len(face))))
+        points = abi._read(scalp.data.vertices, 'co', 3, np.float32)
+        bary = abi._read(data.attributes['xpbd_root_barycentric'].data, 'vector', 3, np.float32)
+        np.testing.assert_allclose(bary.sum(axis=1), 1., atol=1e-6)
+        self.assertTrue(np.all(bary >= 0.))
+        np.testing.assert_allclose(xyz[starts], np.einsum('ij,ijk->ik', bary, points[face[face_ids]]), atol=1e-6)
+        uv = abi._read(scalp.data.uv_layers[data.surface_uv_map].uv, 'vector', 2, np.float32).reshape(-1,3,2)
+        root_uv = abi._read(data.attributes['groom_root_uv'].data, 'vector', 2, np.float32)
+        np.testing.assert_allclose(root_uv, np.einsum('ij,ijk->ik', bary, uv[face_ids]), atol=1e-6)
 
     def _fixture(self, env, default, interval):
         from mesh_to_groom.core import GroomConfig, generate_volumetric_groom
@@ -201,21 +273,38 @@ class BlenderTests(unittest.TestCase):
         self.assertGreater(result.stats['coverage_refill_count'], 0)
         self.assertGreater(len(guides.data.curves), 0)
         self.assertEqual(len(groom.data.curves), result.stats['render_curve_count'])
-        self.assertEqual(len(guides.data.curves), result.stats['macro_lock_count'])
+        self.assertEqual(len(guides.data.curves), result.stats['guide_curve_count'])
+        self.assertEqual(result.stats['macro_lock_count'], len(np.unique(_column(guides.data, 'lock_id', 'CURVE', np.int32))))
+        self.assertLessEqual(result.stats['macro_lock_count'], 768)
+        np.testing.assert_array_equal(_column(groom.data,'lock_id','CURVE',np.int32), _column(guides.data,
+            'lock_id','CURVE',np.int32)[_column(groom.data,'guide_curve_index','CURVE',np.int32)])
+        self.assertTrue(all(np.all(_column(obj.data, 'radius', 'POINT', np.float32) > 0) for obj in (groom, guides)))
+        evaluated = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        self.assertTrue(np.all(_column(evaluated.data, 'radius','POINT',np.float32) > 0))
         for obj in (groom, guides):
+            self._assert_rooted(obj, scalp)
             data = obj.data
             self.assertNotIn('groom_id', data.attributes)
             xyz = abi._read(data.position_data, 'vector', 3, np.float32)
             self.assertTrue(np.isfinite(xyz).all())
-            for name in ('surf_normal','cav_eligible','cav_3q','inner_ao','volume_depth','source_color','parent_point_u'):
+            for name in ('surf_normal','cav_eligible','cav_3q','inner_ao','volume_depth','source_color','parent_point_u','xpbd_bind_u'):
                 attr = data.attributes[name]
                 self.assertEqual(attr.domain, 'POINT')
                 kind = attr.data_type
                 k, field = {'FLOAT_VECTOR': (3,'vector'), 'FLOAT_COLOR': (4,'color'), 'FLOAT': (1,'value')}[kind]
                 values = abi._read(attr.data, field, k, np.float32)
                 self.assertTrue(np.isfinite(values).all(), name)
-                if name in {'cav_eligible','cav_3q','volume_depth','inner_ao'}:
+                if name in {'cav_eligible','cav_3q','volume_depth','inner_ao','xpbd_bind_u'}:
                     self.assertTrue((values.min() >= 0) and (values.max() <= 1), name)
+                if name == 'xpbd_bind_u':
+                    _, off_u = _geometry(data)
+                    u1 = values.ravel()
+                    self.assertNotIn('groom_core', data.attributes)
+                    delta = np.diff(u1)
+                    delta[off_u[1:-1] - 1] = 1
+                    self.assertTrue(np.all(delta > 0.0))
+                    self.assertTrue(np.all(u1[off_u[:-1]] == 0.0))
+                    self.assertTrue(np.all(u1[off_u[1:] - 1] == 1.0))
                 if name == 'source_color':
                     np.testing.assert_allclose(values[:,3], 1)
             for name in ('parent_lock_id','parent_u','lock_id','groom_guide','density_key'):
@@ -255,6 +344,29 @@ class BlenderTests(unittest.TestCase):
         self.assertAlmostEqual(normalized['groom_mm_world'], normalized['skull_radius_world'] / 95, places=7)
         self.assertAlmostEqual(normalized_radius / metric_radius, 4.5, delta=.22)
 
+    def test_p2_both_braids_survive_rooting(self):
+        from mesh_to_groom.core import GroomConfig
+
+        path = Path(os.environ.get('MTG_P2_BRAID_GLB',
+            'D:/Staging/mesh-to-groom/tripo-smart-uv-eval/ex08/tripo-out/uv-3-aaa0da32/model.glb'))
+        self.assertTrue(path.is_file(), f'Set MTG_P2_BRAID_GLB to the ex08 P2 fixture: {path}')
+        bpy.ops.import_scene.gltf(filepath=str(path))
+        source, = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+        config = GroomConfig(front_axis='POS_X', auto_budget=False, strand_count=17000, points_per_strand=24)
+        with abi.solve(bpy.context, source, None, config) as out:
+            rows = slice(out.stats.guide_curve_count, out.curve_count)
+            offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+            xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+            tips = xyz[(offsets[1:] - 1)[rows]]
+            canonical = (tips - np.asarray(out.frame.origin_world)) / out.frame.world_units_per_canonical_unit
+            distal = canonical[:, 2] < -.46
+            # The obstruction at one mount used to erase the whole braid even
+            # when the total render budget and root assertions looked healthy.
+            self.assertGreater(np.count_nonzero(distal & (canonical[:, 1] > .25)), 50)
+            self.assertGreater(np.count_nonzero(distal & (canonical[:, 1] < -.25)), 50)
+            roots = abi._view(out.curves.root_triangle, out.curve_count).ravel()[rows]
+            self.assertTrue(np.all(roots >= 0))
+
     def test_h35_5m(self):
         self._fixture('MTG_H35_GLB', 'D:/Staging/mesh-to-groom/tripo-h35-eval/signature_5m/ex07/model_5m.glb',
                       (4000000,6000000))
@@ -265,4 +377,4 @@ if __name__ == '__main__':
     argv = sys.argv[sys.argv.index('--')+1:] if '--' in sys.argv else ([] if bpy else sys.argv[1:])
     result = unittest.main(argv=[__file__, *argv], exit=False, verbosity=2)
     if not result.result.wasSuccessful():
-        raise RuntimeError('v0.1.0 tests failed')
+        raise RuntimeError('Unified C++ tests failed')

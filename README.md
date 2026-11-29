@@ -16,9 +16,8 @@ Blender 5.3+ 原生扩展插件（Extension）：将雕刻或 AI 生成的多边
 
 ## 打包与安装
 
-```powershell
-python D:\Projects\Blender\mesh-to-groom\build_extension.py --sync-deliverables
-& "C:\Programs\Blender\blender-5.3.0-windows-x64\blender.exe" --command extension install-file -r user_default -e "D:\Projects\Blender\mesh-to-groom\dist\mesh_to_groom-1.5.0.zip"
-```
+在项目目录运行 `python build.py`，Windows 安装包为 `dist/mesh_to_groom-0.3.1-windows-x64.zip`。在 Blender 5.3 的 Extensions 中选择 Install from Disk 安装。
 
-旧式插件安装使用 `mesh_to_groom-1.5.0-legacy.zip`。两个安装包任选其一启用，避免重复注册。
+v0.3.1 保留原生 ABI 100，并将自由毛发的动力学绑定收窄到双根点。导发曲线和渲染发丝都使用 UV 头皮根点和全长正半径。材质沿发丝采样源纹理，布料模拟绑定使用独立的 `xpbd_bind_u`。
+
+原生烘焙需要 GPU XPBD Cloth 1.0.3。启用两个扩展，生成新发型并在 Groom 面板添加 GPU Hair Dynamics。默认使用 1,536 根导发、16 个采样点、2 个硬固定点及 0.10 的形状保持系数。修改器按 Finish → UV Deform → GPU Hair Dynamics 排列。将帧段和碰撞体设好后，在 GPU XPBD 中运行 Bake GPU Cache。

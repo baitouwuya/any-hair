@@ -35,7 +35,7 @@ class ExportResult:
     pins_path: Path | None
     guide_count: int
     render_curve_count: int
-    guide_cv_count: int
+    guide_cv_count: int  # Zero for a variable station count.
 
 
 @dataclass(frozen=True)
@@ -196,7 +196,7 @@ def _attribute(data, name, domain, kind, field, count, extent=1):
     if attr is None or (attr.domain, attr.data_type, len(attr.data)) != (domain, kind, count):
         raise ValueError(f"Missing or invalid {name} on {data.name}; regenerate the v2 groom")
     shape = (count,) if extent == 1 else (count, extent)
-    values = np.empty(shape, "<i4" if kind == "INT" else "<f4")
+    values = np.empty(shape, {"INT": "<i4", "BOOLEAN": bool}.get(kind, "<f4"))
     attr.data.foreach_get(field, values.ravel())
     if kind != "INT" and not np.isfinite(values).all():
         raise ValueError(f"Nonfinite {name} on {data.name}")
@@ -255,6 +255,13 @@ def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
     for block in range(0, m, 262144):
         p = xyz[block:block + 262144]
         p[:] = p @ linear.T + offset
+    if not is_guide and 'groom_core' in data.attributes:
+        core = _attribute(data, 'groom_core', 'POINT', 'BOOLEAN', 'value', m)
+        # Blender hides these controls with zero evaluated radius. The export
+        # retains a positive sub-filament diameter and the scalp-to-tip path.
+        core_width = width[offsets[1:] - 1] * .001
+        hidden = core & (width == 0.)
+        width[hidden] = np.repeat(core_width, cv)[hidden]
     np.multiply(width, scale * (1. if is_guide else 2.), out=width, dtype=np.float64)
     if (not np.isfinite(xyz).all() or not np.isfinite(width).all() or np.any(width < 0.) or
             np.any(width[offsets[:-1]] <= 0.)):
@@ -262,19 +269,77 @@ def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
     return _Strands(cv, xyz, groups, ids, flag, uv, width, rgb)
 
 
-def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix):
+def _round_solver_guide(controls):
+    """Bevel sharp solver corners within a quarter of the shorter adjacent segment."""
+    directions = np.diff(controls[:, :3], axis=0)
+    lengths = np.linalg.norm(directions, axis=1)
+    if np.any(lengths <= 1e-7):
+        raise ValueError('Guide export has zero-length rest spans (check scene scale and origin)')
+    direction = directions / lengths[:, None]
+    sharp = np.flatnonzero(np.sum(direction[:-1] * direction[1:], axis=1) < .13) + 1
+    if not len(sharp):
+        return controls
+    if np.any(np.sum(direction[sharp - 1] * direction[sharp], axis=1) < -.91):
+        raise ValueError('Guide export has a near reversal. Regenerate the guides.')
+    samples = []
+    previous = 0
+    t = np.array([0., .25, .42, .5, .58, .75, 1.])[:, None]
+    for i in sharp:
+        vertex = controls[i]
+        reach = .22 * min(lengths[i - 1], lengths[i])
+        a = vertex + (controls[i - 1] - vertex) * (reach / lengths[i - 1])
+        b = vertex + (controls[i + 1] - vertex) * (reach / lengths[i])
+        samples.extend((controls[previous:i], a * (1. - t)**2 + vertex * (2. * t * (1. - t)) + b * t**2))
+        previous = i + 1
+    samples.append(controls[previous:])
+    return np.concatenate(samples)
+
+
+def _solver_grid(guides):
+    # The sidecar consumer uses a rectangular array. Subdivide existing spans
+    # instead of replacing the guide by uniformly spaced chords across loops.
+    from heapq import heapify, heappop, heappush
+
+    authored = np.column_stack((guides.xyz, guides.width, guides.rgb)).astype(np.float64)
+    offsets = np.r_[0, np.cumsum(guides.cv, dtype=np.int64)]
+    paths = [_round_solver_guide(authored[i:j]) for i, j in zip(offsets[:-1], offsets[1:])]
+    count = max(map(len, paths))
+    samples = np.empty((len(paths) * count, authored.shape[1]), dtype='<f4')
+    for row, path in enumerate(paths):
+        lengths = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
+        steps = np.ones(len(lengths), dtype=np.int32)
+        queue = [(-v, i) for i, v in enumerate(lengths)]
+        heapify(queue)
+        for _ in range(count - len(path)):
+            _, i = heappop(queue)
+            steps[i] += 1
+            heappush(queue, (-lengths[i] / steps[i], i))
+        end = np.cumsum(steps)
+        start = end - steps
+        indexes = np.repeat(np.arange(len(steps)), steps)
+        t = ((np.arange(count - 1) - start[indexes]) / steps[indexes])[:, None]
+        out = samples[row * count:(row + 1) * count]
+        out[:-1] = path[indexes] + (path[indexes + 1] - path[indexes]) * t
+        out[-1] = path[-1]
+    return replace(guides, cv=np.full(len(paths), count, '<i4'), xyz=np.ascontiguousarray(samples[:, :3]),
+                   width=np.ascontiguousarray(samples[:, 3]), rgb=np.ascontiguousarray(samples[:, 4:]))
+
+
+def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True):
     n, cv = len(abc.cv), int(abc.cv[0])
-    if n < 1 or cv < 2 or not np.all(abc.cv == cv):
-        raise ValueError("The XPBD sidecar requires equal guide knot counts")
     if len(np.unique(abc.ids)) != n:
         raise ValueError("Guide IDs must be unique")
-    steps = np.diff(abc.xyz.reshape(n, cv, 3).astype(np.float64), axis=1)
-    rest = np.linalg.norm(steps, axis=-1)
-    if np.any(rest <= 1e-7):
-        raise ValueError("Guide export has zero-length rest spans (check scene scale and origin)")
-    direction = steps / rest[..., None]
-    if np.any(np.sum(direction[:, 1:] * direction[:, :-1], axis=-1) <= 0.):
-        raise ValueError("Guide export has a 90-degree kink or reversal; regenerate the guides")
+    curve_starts = np.r_[0, np.cumsum(abc.cv[:-1], dtype=np.int64)]
+    if sidecar:
+        if cv < 2 or not np.all(abc.cv == cv):
+            raise ValueError("The XPBD sidecar requires equal guide knot counts")
+        steps = np.diff(abc.xyz.reshape(n, cv, 3).astype(np.float64), axis=1)
+        rest = np.linalg.norm(steps, axis=-1)
+        if np.any(rest <= 1e-7):
+            raise ValueError("Guide export has zero-length rest spans (check scene scale and origin)")
+        direction = steps / rest[..., None]
+        if np.any(np.sum(direction[:, 1:] * direction[:, :-1], axis=-1) <= 0.):
+            raise ValueError("Guide export has a 90-degree kink or reversal. Regenerate the guides.")
 
     mesh = scalp.data  # Pins refer to the unmodified binding/rest topology.
     starts = np.empty(len(mesh.polygons), "<i4")
@@ -300,9 +365,11 @@ def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix):
     linear, offset, _ = _world_to_ue(scalp_matrix, cm_per_unit)
     root = np.einsum("ij,ijk->ik", bary, xyz[faces[index]].astype(np.float64)) @ linear.T + offset
     root_uv = np.einsum("ij,ijk->ik", bary, uv[corner[index]])
-    if not (np.allclose(abc.xyz[::cv], root, atol=2e-5, rtol=2e-7) and
+    if not (np.allclose(abc.xyz[curve_starts], root, atol=2e-5, rtol=2e-7) and
             np.allclose(abc.uv, root_uv, atol=2e-6, rtol=0.)):
         raise ValueError("Guide roots or UVs moved off their pinned rest triangles; regenerate the groom")
+    if not sidecar:
+        return None
     return {
         "schema": "mesh_to_groom.xpbd_pins.v1", "units": "cm", "space": "UE world (X forward, Z up)",
         "guide_count": n, "cv_count": cv, "guide_ids": abc.ids.tolist(), "group_ids": abc.groups.tolist(),
@@ -332,8 +399,11 @@ def export_ue_groom_alembic(filepath, groom_obj, *, profile=UE_GROOM_FULL, expor
     guide = find_groom_guides(groom_obj)
     if guide is None:
         raise ValueError("Generate or regenerate the groom with physics guides enabled before exporting")
-    if guide.modifiers or guide.constraints:
-        raise ValueError("XPBD guides must not have modifiers or constraints")
+    if guide.constraints or any(
+        mod.type != 'NODES' or mod.node_group is None or not mod.node_group.get('mesh_to_groom_surface_deform')
+        for mod in guide.modifiers
+    ):
+        raise ValueError("Only the authored UV surface deformation is supported on exported guides")
     path = Path(bpy.path.abspath(str(filepath)))
     if path.suffix.lower() != ".abc":
         raise ValueError("UE Groom export requires an .abc filename")
@@ -346,7 +416,9 @@ def export_ue_groom_alembic(filepath, groom_obj, *, profile=UE_GROOM_FULL, expor
     scalp_matrix = scalp.evaluated_get(deps).matrix_world
     guide_matrix = scalp_matrix @ guide.matrix_parent_inverse @ guide.matrix_basis
     guides = _read_curves(guide, guide_matrix, cm, is_guide=True)
-    pins = _pin_payload(guide, guides, scalp, cm, scalp_matrix)
+    if export_xpbd_pins:
+        guides = _solver_grid(guides)
+    pins = _pin_payload(guide, guides, scalp, cm, scalp_matrix, sidecar=export_xpbd_pins)
     render = None
     if profile == UE_GROOM_FULL:
         evaluated = groom_obj.evaluated_get(deps)
@@ -386,4 +458,5 @@ def export_ue_groom_alembic(filepath, groom_obj, *, profile=UE_GROOM_FULL, expor
         for temp in (abc_tmp, pins_tmp):
             if temp is not None:
                 temp.unlink(missing_ok=True)
-    return ExportResult(path, pins_path, len(guides.cv), len(render.cv) if render is not None else 0, int(guides.cv[0]))
+    cv_count = int(guides.cv[0]) if np.all(guides.cv == guides.cv[0]) else 0
+    return ExportResult(path, pins_path, len(guides.cv), len(render.cv) if render is not None else 0, cv_count)

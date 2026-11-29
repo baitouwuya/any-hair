@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MTG_ABI_VERSION 100u  /* mesh_to_groom v0.1.0, 64-bit little-endian ABI */
+#define MTG_ABI_VERSION 100u  /* 64-bit little-endian ABI */
 #define MTG_INVALID_ID (-1)
 #define MTG_MAX_MACRO_LOCKS 32768u
 
@@ -166,7 +166,7 @@ typedef struct MtgSolveConfig {
     MtgPartingMode parting_mode;   /* default AUTO */
     uint32_t seed;                 /* default 519201 */
     uint32_t strand_count;         /* render curve budget including fills, excluding guides. 0 = adaptive. */
-    uint32_t points_per_curve;     /* default 32. 0 = default, otherwise at least 3. */
+    uint32_t points_per_curve;     /* exterior station budget, default 32. 0 = default, or >= 3. */
     uint32_t max_macro_locks;      /* 0 = adaptive, bounded by MTG_MAX_MACRO_LOCKS. */
     uint32_t thread_count;        /* 0 = automatic. 1 = serial. */
     MtgFlowPrecision flow_precision; /* default AUTO */
@@ -256,7 +256,8 @@ typedef struct MtgScalpBuffers {
  *
  * A scalp root uses the indexed triangle in MtgScalpBuffers and barycentrics
  * in its original corner order, summing to one. Its first control and root_uv
- * are the barycentric interpolants of scalp position and UV. root_uv backs
+ * are the barycentric interpolants of scalp position and UV. Since v0.2,
+ * every emitted curve is scalp-pinned and uses the no-parent sentinels. root_uv backs
  * both surface_uv_coordinate and groom_root_uv. */
 typedef struct MtgCurveBuffers {
     const int32_t* offsets;          /* curve_count + 1, starts at 0 and ends at point_count */
@@ -264,10 +265,10 @@ typedef struct MtgCurveBuffers {
     const int32_t* root_triangle;     /* xpbd_root_triangle */
     const float* root_barycentric;    /* 3 * curve_count, xpbd_root_barycentric */
     const int32_t* groom_guide;       /* 0 or 1 */
-    const int32_t* lock_id;
+    const int32_t* lock_id;          /* dense motion group; may include several guides */
     const int32_t* parent_lock_id;
     const float* parent_u;
-    const int32_t* guide_curve_index;
+    const int32_t* guide_curve_index; /* authored representative row in the guide prefix */
     const int32_t* volume_layer;      /* MTG_LAYER_* */
     const float* volume_depth;        /* [0,1], mean point depth. Legacy CURVE summary. */
     const uint8_t* feather_tip;       /* 0 or 1, Blender BOOLEAN */
@@ -289,7 +290,8 @@ typedef struct MtgCurveBuffers {
  * depth is 0 at the interior and 1 at the outer side of the measured slab. */
 typedef struct MtgPointBuffers {
     const float* positions_xyz;
-    const float* radius;               /* strictly positive radius, groom_width = 2*radius */
+    const float* radius;               /* strictly positive radius, groom_width = 2*radius.
+                                          v0.2 core prefix: radius < 0.01 * tip radius. */
     const float* source_color_rgba;    /* scene-linear RGBA, alpha 1. surface_color alias if needed. */
     const float* clump_offset_xyz;
     const float* finish_allowance;     /* nonnegative clearance budget */

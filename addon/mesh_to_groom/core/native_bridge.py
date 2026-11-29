@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 MTG_ABI_VERSION = 100
+ATTR_XPBD_BIND_U = 'xpbd_bind_u'
 U32, I32, U64, F32, F64 = C.c_uint32, C.c_int32, C.c_uint64, C.c_float, C.c_double
 PF, PI = C.POINTER(F32), C.POINTER(I32)
 
@@ -667,6 +668,30 @@ def _attribute(hair, name, domain, kind, values):
     attr.data.foreach_set(prop, values.reshape(-1))
 
 
+def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_length):
+    """Separate the guide station from the physical footprint of the surface attachment."""
+    import numpy as np
+
+    first, tip = offsets[:-1], offsets[1:] - 1
+    station = np.clip(arc, 0.0, 1.0).astype(np.float32, copy=True)
+    station[first], station[tip] = 0.0, 1.0
+    # A crown bridge can reach several centimeters by its second knot. The
+    # mesh already describes that route, so only its first millimeters are held.
+    edge = np.empty(len(points), dtype=np.float32)
+    edge[0] = 0.0
+    edge[1:] = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    edge[first] = 0.0
+    distance = np.cumsum(edge, dtype=np.float64)
+    distance -= np.repeat(distance[first], np.diff(offsets))
+    t = np.minimum(distance / emergence_length, 1.0)
+    hold = (1.0 - t * t * (3.0 - 2.0 * t)).astype(np.float32)
+    if has_mount:
+        # MTG_UPDO_CAP and MTG_UPDO_COIL describe the gathered surface and knot.
+        mounted = np.isin(regions, (0, 1))
+        hold[np.repeat(mounted, np.diff(offsets))] = 1.0
+    return station, hold
+
+
 def write_curves(hair, out, *, guides):
     import numpy as np
     split, total = out.stats.guide_curve_count, out.curve_count
@@ -691,17 +716,73 @@ def write_curves(hair, out, *, guides):
         if field == 'root_uv':
             _attribute(hair, 'groom_root_uv', 'CURVE', kind, values)
     reference = None
+    ombre_vals = None
+    core_mask = None
+    xyz_local = None
+    local = off[a:b + 1] - start
     for field, _ in MtgPointBuffers._fields_:
         if field == 'positions_xyz':
-            xyz = _view(out.points.positions_xyz, out.point_count, 3)[start:stop]
-            hair.position_data.foreach_set('vector', xyz.ravel())
+            xyz_local = _view(out.points.positions_xyz, out.point_count, 3)[start:stop]
+            hair.position_data.foreach_set('vector', xyz_local.ravel())
             continue
         name, kind, width = _POINT_FORMAT.get(field, (field, 'FLOAT', 1))
         values = _view(getattr(out.points, field), out.point_count, width)[start:stop]
         _attribute(hair, name, 'POINT', kind, values)
+        if field == 'ombre_factor':
+            ombre_vals = values.reshape(-1)
         if field == 'source_color_rgba':
             _attribute(hair, 'groom_color', 'POINT', kind, values)
             reference = np.median(values[::max(1, len(values)//4096), :3], axis=0).tolist()
-        if field == 'radius' and guides:
-            _attribute(hair, 'groom_width', 'POINT', 'FLOAT', values * 2)
+        if field == 'radius':
+            if guides:
+                _attribute(hair, 'groom_width', 'POINT', 'FLOAT', values * 2)
+            # ABI 100 v0.2 uses a positive sub-filament radius for the core.
+            # Older ABI 100 buffers have no such prefix.
+            threshold = values[local[1:] - 1, 0] * .01
+            if np.any(values[local[:-1], 0] < threshold):
+                core_mask = values[:, 0] < np.repeat(threshold, lengths)
+                _attribute(hair, 'groom_core', 'POINT', 'BOOLEAN', core_mask)
+    if xyz_local is not None:
+        roots_i, tips_i = local[:-1], local[1:] - 1
+        if ombre_vals is not None and np.any(ombre_vals[tips_i] > 0.0):
+            bind_u = np.clip(ombre_vals.astype(np.float32, copy=True), 0.0, 1.0)
+            bind_u[roots_i] = 0.0
+            if core_mask is not None:
+                bind_u[core_mask] = 0.0
+            has_span = bind_u[tips_i] > 0.0
+            bind_u[tips_i[has_span]] = 1.0
+        else:
+            edge = np.zeros(len(xyz_local), dtype=np.float32)
+            if len(xyz_local) > 1:
+                edge[1:] = np.linalg.norm(np.diff(xyz_local, axis=0), axis=1)
+            edge[roots_i] = 0.0
+            if core_mask is not None:
+                edge[core_mask] = 0.0
+                trans = np.flatnonzero((~core_mask[1:]) & core_mask[:-1]) + 1
+                trans = trans[~np.isin(trans, roots_i)]
+                edge[trans] = 0.0
+            bind_u = np.empty(len(xyz_local), dtype=np.float32)
+            if np.all(lengths == lengths[0]):
+                m_len = int(lengths[0])
+                cum = np.cumsum(edge.reshape(-1, m_len), axis=1, dtype=np.float64)
+                tot = cum[:, -1:]
+                idx = np.broadcast_to(np.linspace(0.0, 1.0, m_len, dtype=np.float64), cum.shape)
+                bind_u[:] = np.divide(cum, tot, out=idx.copy(), where=tot > 0.0).ravel().astype(np.float32)
+            else:
+                for r_i, t_i in zip(roots_i, tips_i):
+                    c_seg = np.cumsum(edge[r_i:t_i + 1], dtype=np.float64)
+                    tot_s = float(c_seg[-1])
+                    bind_u[r_i:t_i + 1] = (c_seg / tot_s if tot_s > 0.0 else np.linspace(0.0, 1.0, t_i - r_i + 1)).astype(np.float32)
+            bind_u[roots_i] = 0.0
+            bind_u[tips_i[lengths > 1]] = 1.0
+        if core_mask is None:
+            import json
+            info = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count)) if out.stats_json_byte_count else {}
+            regions = _view(out.curves.updo_region, total)[a:b, 0]
+            bind_u, hold = dynamics_fields(
+                bind_u, local, regions, xyz_local, has_mount='updo_mount_world' in info,
+                emergence_length=max(1e-6, info.get('skull_radius_world', .095) * .05),
+            )
+            _attribute(hair, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
+        _attribute(hair, ATTR_XPBD_BIND_U, 'POINT', 'FLOAT', bind_u)
     return reference

@@ -197,14 +197,8 @@ void fit_tip(const SourceAnalysis &a, const FlowAndFeatures &f, const DraftCurve
             crosses_cavity(a, candidate[j - 1].position, candidate[j].position))
             return;
     }
-    for (std::size_t j = n - 1; j > 0; --j) {
-        if (trim > 0 && c.parent_lock_id >= 0) {
-            const float station = float(j) - trim * ease((float(j) / float(n - 1) - .55f) / .45f);
-            const auto k = std::min(n - 2, std::size_t(station));
-            p[j].parent_u = std::lerp(p[k].parent_u, p[k + 1].parent_u, station - float(k));
-        }
+    for (std::size_t j = 1; j < n; ++j)
         p[j].sample = candidate[j];
-    }
 }
 } // namespace
 
@@ -233,10 +227,6 @@ void open_ahoge_tips(const SourceAnalysis &a, const FlowAndFeatures &f, const So
         for (std::size_t j = n - 1; j > 0; --j) {
             const float station = float(j) * cut / float(n - 1);
             p[j].sample = at_index(p, station);
-            if (c.parent_lock_id >= 0) {
-                const auto k = std::min(n - 2, std::size_t(station));
-                p[j].parent_u = std::lerp(p[k].parent_u, p[k + 1].parent_u, station - float(k));
-            }
         }
         ++stats.opened_ahoge_count;
     }
@@ -439,9 +429,6 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
         }
         if (!(lo < knot && knot < hi))
             continue;
-        std::vector<float> arc(parent.size());
-        for (std::size_t j = 1; j < parent.size(); ++j)
-            arc[j] = arc[j - 1] + length(parent[j].sample.position - parent[j - 1].sample.position);
         bool safe = true;
         for (std::size_t j = 0; j < bridge.size(); ++j) {
             float u = float(j) / float(bridge.size() - 1);
@@ -461,21 +448,15 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
                 safe = false;
                 break;
             }
-            const auto segment = std::min(std::size_t(index), arc.size() - 2);
-            const float u_on_parent = std::lerp(arc[segment], arc[segment + 1], index - float(segment)) / arc.back();
             bridge[j] = {{x, hit->normal, hit->ref},
                          std::clamp(parent[std::size_t(index)].radius * .8f, .24f * mm, .52f * mm) *
                              (.24f + .76f * ease(std::min(u, 1 - u) / .22f)),
-                         .62f,
-                         index / float(parent.size() - 1)};
+                         .62f};
         }
         if (!safe || !existing.nearest(bridge.front().sample.position, 3 * mm, id) ||
             !existing.nearest(bridge.back().sample.position, 3 * mm, id))
             continue;
         c.kind = CurveKind::crown_bridge;
-        c.parent_lock_id = c.lock_id;
-        c.pin = {};
-        c.parent_u = bridge.front().parent_u;
         c.layer = MTG_LAYER_BODY;
         c.points = {std::uint32_t(d.points.size()), std::uint32_t(bridge.size())};
         for (auto &p : bridge)

@@ -203,6 +203,10 @@ class VIEW3D_PT_mesh_to_groom_guides(bpy.types.Panel):
         if guide is not None and len(guide.data.curves):
             row.label(text=f"{len(guide.data.curves)} × {guide.data.curves[0].points_length}", icon="CURVES_DATA")
 
+        xpbd_row = layout.row(align=True)
+        xpbd_row.enabled = hasattr(bpy.types.Object, "gpuxpbd") and resolve_active_groom(context) is not None
+        xpbd_row.operator("mesh_to_groom.attach_xpbd", text="一键挂载 GPU XPBD 毛发物理", icon="PHYSICS")
+
         layout.separator()
         layout.prop(settings, "ue_export_profile", expand=True)
         if settings.ue_export_profile == UE_GUIDES_ONLY:

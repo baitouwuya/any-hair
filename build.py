@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+VERSION = '0.3.1'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'mesh_to_groom'
 SOURCES = ('spatial_and_manifold', 'flow_and_features', 'geodesic_and_clumps', 'precision_postpass', 'c_api')
@@ -67,7 +68,7 @@ def build(work, binary):
 def package(binary, tag, dest):
     manifest = (ADDON / 'blender_manifest.toml').read_text(encoding='utf-8')
     parsed = tomllib.loads(manifest)
-    if parsed['version'] != '0.1.0' or tag not in parsed['platforms']:
+    if parsed['version'] != VERSION or tag not in parsed['platforms']:
         raise ValueError('Manifest disagrees with build version/platform')
     with ZipFile(dest, 'w', ZIP_DEFLATED) as archive:
         for path in sorted(ADDON.rglob('*')):
@@ -93,13 +94,13 @@ def main():
     tag = host_platform()
     dist = ROOT / 'dist'
     dist.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dist) as scratch:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('MTG_BUILD_SCRATCH', dist)) as scratch:
         work = Path(scratch)
         binary = work / library_filename()
         build(work, binary)
         # The verifier releases its DLL mapping on process exit (required on Windows).
         subprocess.run([sys.executable, __file__, '--verify', binary], check=True)
-        archive = work / f'mesh_to_groom-0.1.0-{tag}.zip'
+        archive = work / f'mesh_to_groom-{VERSION}-{tag}.zip'
         package(binary, tag, archive)
         (ADDON / 'bin').mkdir(exist_ok=True)
         binary.replace(ADDON / 'bin' / binary.name)

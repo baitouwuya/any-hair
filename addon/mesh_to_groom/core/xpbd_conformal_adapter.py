@@ -4,6 +4,8 @@ Build once from the split Blender objects before GN Finish. On each XPBD update
 supply the posed macro polylines by lock_id. For resampled solver particles also
 supply their original normalized rest stations. A root normal can carry twist
 from the scalp or rig. With positions alone, the root uses minimum swing.
+For native v0.2 grooms, map the internal and exterior arc lengths separately so
+their common emergence stays together on a posed lock.
 """
 from dataclasses import dataclass
 
@@ -63,6 +65,14 @@ def _stations(points, knots, frames, u):
 
 
 @dataclass
+class _RootBinding:
+    curve_rows: np.ndarray
+    points: np.ndarray
+    local_rows: np.ndarray
+    influence: np.ndarray
+
+
+@dataclass
 class _Lock:
     guide: np.ndarray
     knots: np.ndarray
@@ -70,15 +80,18 @@ class _Lock:
     rows: np.ndarray
     u: np.ndarray
     offsets_local: np.ndarray
+    roots: _RootBinding | None = None
 
 
 @dataclass
 class ConformalBinding:
     locks: dict
     point_count: int
+    rooted_curve_count: int = 0
 
     @classmethod
-    def bind(cls, guides, points, offsets, lock_id, parent_lock_id, parent_u, parent_point_u, *, root_normals=None):
+    def bind(cls, guides, points, offsets, lock_id, parent_lock_id, parent_u, parent_point_u, *,
+             root_normals=None, render_core_counts=None, guide_core_counts=None):
         """Bind render rows. guides maps each authored lock ID to its root-first guide."""
         points = np.asarray(points, dtype=np.float64)
         offsets, ids, parents = map(np.asarray, (offsets, lock_id, parent_lock_id))
@@ -103,11 +116,31 @@ class ConformalBinding:
                 not np.allclose(roots[attached], stations[offsets[:-1][attached]], atol=1e-6, rtol=0)):
             raise ValueError('Invalid or nonmonotone parent rest stations')
         u = stations.astype(np.float64, copy=True)
-        # Scalp-pinned render fibers cover their parent from root to tip. Restart
-        # their own length table at each root. Attached details keep native u.
+        guide_knots = {}
+        if (render_core_counts is None) != (guide_core_counts is None):
+            raise ValueError('Supply both guide and render core counts')
+        if render_core_counts is not None:
+            render_core_counts = np.asarray(render_core_counts)
+            if render_core_counts.shape != ids.shape or np.any(attached):
+                raise ValueError('Core prefixes require scalp-pinned strands')
+            for key, guide in guides.items():
+                k = guide_core_counts[key]
+                if not 0 < k < len(guide) - 1:
+                    raise ValueError(f'Lock {key} lacks the core/exterior transition')
+                guide_knots[key] = _arc(np.asarray(guide, dtype=np.float64))
         for c in np.flatnonzero(~attached):
             sl = slice(offsets[c], offsets[c+1])
-            u[sl] = _arc(points[sl])
+            arc = _arc(points[sl])
+            if render_core_counts is not None:
+                k = render_core_counts[c]
+                if not 0 < k < len(arc) - 1:
+                    raise ValueError(f'Render curve {c} lacks the core/exterior transition')
+                key = int(ids[c])
+                if key not in guide_knots:
+                    raise ValueError(f'Missing authored macro guide for lock {key}')
+                split = guide_knots[key][guide_core_counts[key]]
+                arc = np.interp(arc, [0., arc[k], 1.], [0., split, 1.])
+            u[sl] = arc
         point_ids = np.repeat(ids, counts)
         order = np.argsort(point_ids, kind='stable')
         keys, starts = np.unique(point_ids[order], return_index=True)
@@ -116,14 +149,35 @@ class ConformalBinding:
             if key not in guides:
                 raise ValueError(f'Missing authored macro guide for lock {key}')
             guide = np.array(guides[key], dtype=np.float64, copy=True)
-            knots = _arc(guide)
+            knots = guide_knots.get(int(key))
+            if knots is None:
+                knots = _arc(guide)
             frame = _frames(guide, (root_normals or {}).get(key))
             ref, axes = _stations(guide, knots, frame, u[rows])
             rest = np.einsum('nij,nj->ni', axes, points[rows] - ref)
-            locks[int(key)] = _Lock(guide, knots, (frame[0][0], frame[1][0]), rows, u[rows], rest)
-        return cls(locks, len(points))
+            roots_binding = None
+            if render_core_counts is not None:
+                local_roots = np.flatnonzero(u[rows] == 0.)
+                global_roots = rows[local_roots]
+                root_curves = np.searchsorted(offsets[:-1], global_roots)
+                split = knots[guide_core_counts[key]]
+                falloff = np.clip(u[rows] / (.25 * split), 0., 1.)
+                weights = 1. - falloff**2 * (3. - 2. * falloff)
+                roots_binding = _RootBinding(root_curves, points[global_roots].copy(), local_roots, weights)
+            locks[int(key)] = _Lock(guide, knots, (frame[0][0], frame[1][0]), rows, u[rows], rest, roots_binding)
+        return cls(locks, len(points), len(ids) if render_core_counts is not None else 0)
 
-    def deform(self, posed_guides, *, rest_stations=None, root_normals=None):
+    def deform(self, posed_guides, *, rest_stations=None, root_normals=None, root_positions=None):
+        """Pass exact render roots in curve order for a deforming scalp.
+
+        With a static scalp, roots keep their rest positions plus the guide's
+        root translation. The correction fades out inside the control prefix.
+        """
+        if root_positions is not None:
+            root_positions = np.asarray(root_positions)
+            if (not self.rooted_curve_count or root_positions.shape != (self.rooted_curve_count, 3) or
+                    not np.isfinite(root_positions).all()):
+                raise ValueError('Expected one posed scalp position per rooted render curve')
         result = np.empty((self.point_count, 3), np.float32)
         for key, lock in self.locks.items():
             p = np.asarray(posed_guides[key], dtype=np.float64)
@@ -134,7 +188,15 @@ class ConformalBinding:
                 raise ValueError(f'Lock {key}: provide ordered rest stations for each posed guide control')
             frame = _frames(p, (root_normals or {}).get(key), lock.root_frame)
             center, axes = _stations(p, knots, frame, lock.u)
-            result[lock.rows] = center + np.einsum('nij,ni->nj', axes, lock.offsets_local)
+            positions = center + np.einsum('nij,ni->nj', axes, lock.offsets_local)
+            if roots := lock.roots:
+                anchor = (roots.points + (p[0] - lock.guide[0]) if root_positions is None else
+                          root_positions[roots.curve_rows])
+                correction = anchor - positions[roots.local_rows]
+                root_for_point = np.searchsorted(roots.local_rows, np.arange(len(positions)), side='right') - 1
+                positions += correction[root_for_point] * roots.influence[:, None]
+                positions[roots.local_rows] = anchor
+            result[lock.rows] = positions
         return result
 
 
@@ -158,17 +220,30 @@ def _geometry(data):
 
 
 def macro_guides(data):
-    """Extract only authored guides. A lock must have exactly one donor."""
+    """Extract authored guide rows, including multiple rows per v0.3 motion lock."""
     xyz, off = _geometry(data)
-    ids = _column(data, 'lock_id', 'CURVE', np.int32)
+    name = 'guide_curve_index' if 'guide_curve_index' in data.attributes else 'lock_id'
+    ids = _column(data, name, 'CURVE', np.int32)
     flags = _column(data, 'groom_guide', 'CURVE', np.int32)
     guides = {}
     for i in np.flatnonzero(flags == 1):
         key = int(ids[i])
         if key in guides:
-            raise ValueError(f'Duplicate guide for lock {key}')
+            raise ValueError(f'Duplicate authored guide identifier {key}')
         guides[key] = xyz[off[i]:off[i+1]]
     return guides
+
+
+def _core_counts(data, offsets):
+    core = _column(data, 'groom_core', 'POINT', bool)
+    starts = offsets[:-1]
+    if not np.all(core[starts]) or np.any(core[offsets[1:] - 1]):
+        raise ValueError('Expected a contiguous internal prefix on each strand')
+    changes = np.flatnonzero(core[1:] != core[:-1]) + 1
+    transitions = changes[~core[changes]]
+    if len(transitions) != len(starts) or np.any(transitions >= offsets[1:]):
+        raise ValueError('Found an internal control after the exterior emergence')
+    return transitions - starts
 
 
 def bind_blender(render_obj, guides_obj=None):
@@ -179,6 +254,247 @@ def bind_blender(render_obj, guides_obj=None):
     guides = {k: p @ transform[:3,:3].T + transform[:3,3] for k,p in macro_guides(guides_obj.data).items()}
     data = render_obj.data
     points, offsets = _geometry(data)
-    return ConformalBinding.bind(guides, points, offsets, _column(data, 'lock_id', 'CURVE', np.int32),
+    core = None
+    guide_core = None
+    indexed = 'guide_curve_index' in data.attributes and 'guide_curve_index' in guides_obj.data.attributes
+    guide_key = 'guide_curve_index' if indexed else 'lock_id'
+    if 'groom_core' in data.attributes and 'groom_core' in guides_obj.data.attributes:
+        core = _core_counts(data, offsets)
+        _, goff = _geometry(guides_obj.data)
+        gids = _column(guides_obj.data, guide_key, 'CURVE', np.int32)
+        guide_core = dict(zip(gids, _core_counts(guides_obj.data, goff), strict=True))
+    return ConformalBinding.bind(guides, points, offsets, _column(data, guide_key, 'CURVE', np.int32),
         _column(data, 'parent_lock_id', 'CURVE', np.int32), _column(data, 'parent_u', 'CURVE', np.float32),
-        _column(data, 'parent_point_u', 'POINT', np.float32))
+        _column(data, 'parent_point_u', 'POINT', np.float32),
+        render_core_counts=core, guide_core_counts=guide_core)
+
+
+ATTR_XPBD_BIND_U = 'xpbd_bind_u'
+
+
+ATTR_COHERENT_GROUP = 'xpbd_coherent_group'
+
+
+def _braid_partition(points, offsets, regions, center, radius, front, updo, side_braids):
+    """Select the hanging portion of an authored updo or twin-braid style."""
+    axis, sign = {'POS_X': (0, 1), 'NEG_X': (0, -1), 'POS_Y': (1, 1), 'NEG_Y': (1, -1)}[front]
+    tip = (points[offsets[1:] - 1] - center) / radius
+    groups = np.zeros(len(tip), dtype=np.int32)
+    if updo:
+        # The native lobe classification is local. Require the hanging rear
+        # segment and leave temple curls and every gathered mount independent.
+        plait = (regions == 2) & (tip[:, axis] * sign < -.25) & (tip[:, 2] < -.95)
+        groups[plait] = 1
+    if side_braids:
+        tail = (tip[:, 2] < -1.35) & (tip[:, axis] * sign < .40) & ~np.isin(regions, (0, 1))
+        lateral = tip[:, 1 - axis]
+        groups[tail & (lateral < -.69)] = 2
+        groups[tail & (lateral > .69)] = 3
+    return groups
+
+
+def _axial_stations(points, offsets, arc, groups, bounds):
+    """Both sides of an interlaced cross section address the same donor station."""
+    phase = arc.copy()
+    for group, (top, bottom) in bounds.items():
+        for row in np.flatnonzero(groups == group):
+            a, b = offsets[row:row + 2]
+            depth = np.maximum.accumulate(top - points[a:b, 2])
+            axial = np.clip(depth / (top - bottom), 0.0, 1.0)
+            phase[a:b] = axial
+            phase[a] = 0.0
+    return phase
+
+
+def _configure_motion_fields(groom, guide, side_braids):
+    from .native_bridge import _attribute, dynamics_fields
+
+    if guide is not None and guide.data == groom.data:
+        raise ValueError('The guide and the groom must have separate Curves data')
+    objects = (groom, guide) if guide is not None else (groom,)
+    required = {'updo_region', 'lock_id', 'ombre_factor'}
+    if any(not required.issubset(obj.data.attributes.keys()) or 'groom_core' in obj.data.attributes
+           for obj in objects):
+        return
+    center = groom.get('mesh_to_groom_cranial_center')
+    if center is None:
+        scalp = groom.data.surface
+        if scalp is None or scalp.type != 'MESH' or not scalp.data.vertices:
+            raise ValueError('The groom requires its generated scalp to bind braided mounts')
+        center = np.mean([vertex.co[:] for vertex in scalp.data.vertices], axis=0)
+    center = np.asarray(center, dtype=np.float32)
+    radius = max(float(groom.get('groom_head_radius', .095)), 1e-6)
+    front = groom.get('detected_front_axis', 'POS_X')
+    records = []
+    for obj in objects:
+        points, offsets = _geometry(obj.data)
+        regions = _column(obj.data, 'updo_region', 'CURVE', np.int32)
+        arc = _column(obj.data, 'ombre_factor', 'POINT', np.float32)
+        records.append((obj.data, points, offsets, regions, arc))
+    updo = groom.get('mesh_to_groom_updo_mount') is not None or np.any(records[-1][3] == 1)
+    groups = [_braid_partition(p, off, regions, center, radius, front, updo, side_braids)
+              for _, p, off, regions, _ in records]
+    # Make the partition on whole native locks. Splitting a lock on fiber
+    # tips alone can move every matching donor into a different group.
+    locks = [_column(data, 'lock_id', 'CURVE', np.int32) for data, *_ in records]
+    donor_locks = locks[-1]
+    key, inverse = np.unique(locks[0], return_inverse=True)
+    votes = np.zeros((len(key), 4), dtype=np.int64)
+    np.add.at(votes, (inverse, groups[0]), 1)
+    assignment = np.argmax(votes, axis=1).astype(np.int32)
+    groups[0] = assignment[inverse]
+    if len(records) == 2:
+        donor_key = np.searchsorted(key, donor_locks).clip(0, len(key) - 1)
+        groups[1] = np.where(key[donor_key] == donor_locks, assignment[donor_key], 0)
+    bounds = {}
+    _, donor, offsets, _, _ = records[-1]
+    for group in np.unique(groups[0][groups[0] > 0]):
+        rows = np.flatnonzero(groups[-1] == group)
+        if not rows.size:
+            for labels in groups:
+                labels[labels == group] = 0
+            continue
+        top = float(np.quantile(donor[offsets[rows], 2], .90)) + .02 * radius
+        bottom = float(np.quantile(donor[offsets[rows + 1] - 1, 2], .35))
+        if top - bottom < .40 * radius:
+            for labels in groups:
+                labels[labels == group] = 0
+            continue
+        bounds[group] = top, bottom
+    for (data, points, offsets, regions, arc), labels in zip(records, groups, strict=True):
+        station, hold = dynamics_fields(
+            arc, offsets, regions, points, has_mount=updo, emergence_length=.05 * radius,
+        )
+        station = _axial_stations(points, offsets, station, labels, bounds)
+        _attribute(data, ATTR_XPBD_BIND_U, 'POINT', 'FLOAT', station)
+        _attribute(data, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
+        _attribute(data, ATTR_COHERENT_GROUP, 'CURVE', 'INT', labels)
+
+
+def attach_xpbd_hair_dynamics(
+    groom_obj,
+    *,
+    use_external_guides: bool = True,
+    max_guide_curves: int = 1536,
+    guide_points: int = 16,
+    root_pin_points: int = 2,
+    spine_smoothing: float = 0.18,
+    shape_retention: float = 0.12,
+    preset: str = 'WAVY_LOCKS',
+    collider_collection=None,
+    deform_on_surface: bool = False,
+    self_collision: bool = False,
+    constraint_damping: float = 0.02,
+    linear_damping: float = 1.25,
+    side_braids: bool = False,
+):
+    """Configure generic gpu_xpbd_cloth (Schema 11+) Hair Dynamics on a generated groom.
+
+    Communicates exclusively via producer-agnostic contracts (`xpbd_bind_u`, `lock_id`,
+    `guide_curves_object`, and `hair_guide_spine_smoothing`).
+    """
+    if groom_obj is None or getattr(groom_obj, 'type', None) != 'CURVES':
+        raise ValueError('Expected a Blender CURVES groom object')
+    if not hasattr(groom_obj, 'gpuxpbd'):
+        raise RuntimeError('gpu_xpbd_cloth extension is not registered in Blender')
+
+    import importlib
+    import bpy
+
+    registered = [name for name in bpy.context.preferences.addons.keys()
+                  if name.rsplit('.', 1)[-1] == 'gpu_xpbd_cloth']
+    package = importlib.import_module(registered[0] if registered else 'gpu_xpbd_cloth')
+    if getattr(package, 'HAIR_GUIDE_BAKE_ABI', 0) < 2:
+        raise RuntimeError('Install the GPU XPBD Cloth 1.0.3 companion for native guide-proxy baking')
+    xpbd_gn = importlib.import_module(package.__name__ + '.geonodes')
+
+    if not 64 <= max_guide_curves <= 32768 or not 4 <= guide_points <= 64:
+        raise ValueError('XPBD supports 64–32768 guides and 4–64 points per guide')
+    if not 1 <= root_pin_points < guide_points:
+        raise ValueError('Pinned root points must leave at least one free guide point')
+    if not 0 <= shape_retention <= 1 or not 0 <= spine_smoothing <= 1:
+        raise ValueError('Shape retention and guide smoothing must be in [0, 1]')
+    if not 0 <= constraint_damping <= 10:
+        raise ValueError('Constraint damping must be in [0, 10]')
+    if not 0 <= linear_damping <= 20:
+        raise ValueError('Linear damping must be in [0, 20]')
+
+    guides_obj = groom_obj.get('mesh_to_groom_guide_object') if use_external_guides else None
+    if use_external_guides and guides_obj is None:
+        raise ValueError('This groom has no authored guide object')
+    stage = xpbd_gn.find_hair_stage(groom_obj, include_disabled=True)
+    if stage is not None and xpbd_gn.is_hair_cache_bridge_tree(stage.cloth_group):
+        xpbd_gn.remove_curves_cache_modifier(groom_obj)
+        stage = xpbd_gn.find_hair_stage(groom_obj, include_disabled=True)
+    if stage is None:
+        mod = groom_obj.modifiers.new(xpbd_gn.NG_HAIR_DYNAMICS, 'NODES')
+        mod.node_group = xpbd_gn.ensure_gpu_hair_dynamics_group()
+        stage = xpbd_gn.find_hair_stage(groom_obj, include_disabled=True)
+    if stage is None or not stage.is_top_level_modifier:
+        raise RuntimeError('Hair Dynamics requires a top-level GPU XPBD modifier')
+    xpbd_gn.ensure_gpu_hair_dynamics_group(stage.cloth_group)
+    if stage.has_baked_pc2_modifier():
+        xpbd_gn.retire_hair_cache(stage, delete_file=False)
+    _configure_motion_fields(groom_obj, guides_obj, side_braids)
+    from .groom_setup import ensure_matte_scalp
+    ensure_matte_scalp(groom_obj)
+    # The cache must see the exact render topology after density and UV deform.
+    stack = groom_obj.modifiers
+    stack.move(list(stack).index(stage.modifier), len(stack) - 1)
+    stage.modifier.show_viewport = stage.modifier.show_render = True
+    surface_deform = bool(deform_on_surface) and not xpbd_gn.has_upstream_surface_deform(groom_obj, stage.modifier)
+
+    cfg = groom_obj.gpuxpbd
+    cfg.role = 'HAIR'
+    cfg.hair_guide_stage = 'POST'
+    cfg.hair_preset = preset
+    cfg.hair_use_guide_proxy = True
+    cfg.hair_max_guide_curves = int(max_guide_curves)
+    cfg.hair_guide_points = int(guide_points)
+    cfg.hair_root_pin_points = int(root_pin_points)
+    cfg.hair_guide_spine_smoothing = float(spine_smoothing)
+    cfg.hair_root_stiffness = 0.85
+    cfg.hair_shape_retention = float(shape_retention)
+    cfg.hair_tip_taper = 0.58
+    cfg.enable_self_collision = bool(self_collision)
+    cfg.damping = float(linear_damping)
+    cfg.constraint_damping = float(constraint_damping)
+    cfg.hair_deform_on_surface = surface_deform
+    cfg.guide_curves_object = guides_obj
+    if collider_collection is not None:
+        cfg.collider_collection = collider_collection
+        stage.set_value('Effectors Collection', collider_collection)
+
+    for socket, value in (
+        ('Guide Proxy', True),
+        ('Max Guide Curves', int(max_guide_curves)),
+        ('Points per Guide', int(guide_points)),
+        ('Pinned Root Points', int(root_pin_points)),
+        ('Substeps', 12),
+        ('Constraint Steps', 4),
+        ('Root Stiffness', cfg.hair_root_stiffness),
+        ('Shape Retention', cfg.hair_shape_retention),
+        ('Tip Taper', cfg.hair_tip_taper),
+        ('Self Collision', bool(self_collision)),
+        ('Linear Damping', float(linear_damping)),
+        ('Constraint Damping', float(constraint_damping)),
+        (xpbd_gn.HAIR_SPINE_SMOOTHING, float(spine_smoothing)),
+        ('Deform on Surface', surface_deform),
+        (xpbd_gn.HAIR_SOURCE, guides_obj),
+    ):
+        stage.set_value(socket, value)
+        actual = stage.get_value(socket)
+        if actual is None and value is None:
+            continue
+        if isinstance(value, float) and actual is not None and abs(actual - value) < 1e-6:
+            continue
+        if actual != value:
+            raise RuntimeError(f'GPU Hair Dynamics could not set the {socket!r} input')
+    pin_source = guides_obj if guides_obj is not None else groom_obj
+    if 'xpbd_surface_hold' in pin_source.data.attributes:
+        stage.set_attribute_binding('Pin Group', 'xpbd_surface_hold')
+        if stage.get_attribute_binding('Pin Group') != 'xpbd_surface_hold':
+            raise RuntimeError('GPU Hair Dynamics could not bind the mount field')
+    stage.ensure_cache_active(False)
+    groom_obj.update_tag()
+    return stage

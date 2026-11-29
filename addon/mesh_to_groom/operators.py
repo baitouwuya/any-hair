@@ -12,6 +12,7 @@ from .core import (
     bind_scalp_to_head,
     create_preview_studio,
     generate_volumetric_groom,
+    setup_xpbd_hair_dynamics,
 )
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
@@ -300,6 +301,34 @@ class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
         return {"FINISHED"}
 
 
+class MESH_TO_GROOM_OT_attach_xpbd(bpy.types.Operator):
+    bl_idname = "mesh_to_groom.attach_xpbd"
+    bl_label = "一键绑定 GPU XPBD 毛发解算"
+    bl_description = "基于通用 xpbd_bind_u 弧长参数、外部导向曲线与脊线平滑，为当前 Groom 挂载 GPU Hair Dynamics"
+    bl_options = {"REGISTER", "UNDO"}
+    side_braids: BoolProperty(
+        name="双侧编发",
+        description="为真实双侧编发分别使用共享的动态导向曲线",
+        default=False,
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return hasattr(bpy.types.Object, "gpuxpbd") and resolve_active_groom(context) is not None
+
+    def execute(self, context: bpy.types.Context):
+        groom = resolve_active_groom(context)
+        if groom is None:
+            return {"CANCELLED"}
+        try:
+            setup_xpbd_hair_dynamics(groom, side_braids=self.side_braids)
+        except Exception as exc:
+            self.report({"ERROR"}, f"GPU XPBD 绑定失败: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"已为 {groom.name} 挂载 GPU Hair Dynamics (xpbd_bind_u + 外部导向脊线平滑)")
+        return {"FINISHED"}
+
+
 CLASSES = (
     MESH_TO_GROOM_OT_import_mesh,
     MESH_TO_GROOM_OT_apply_preset,
@@ -309,6 +338,7 @@ CLASSES = (
     MESH_TO_GROOM_OT_bind_to_head,
     MESH_TO_GROOM_OT_create_studio,
     MESH_TO_GROOM_OT_export_alembic,
+    MESH_TO_GROOM_OT_attach_xpbd,
 )
 
 

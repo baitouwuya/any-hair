@@ -46,6 +46,12 @@ def create_preview_studio(context: bpy.types.Context, target_obj: bpy.types.Obje
     return setup_studio_lighting(context, target_obj)
 
 
+def setup_xpbd_hair_dynamics(groom_obj: bpy.types.Object, **kwargs):
+    from .xpbd_conformal_adapter import attach_xpbd_hair_dynamics
+
+    return attach_xpbd_hair_dynamics(groom_obj, **kwargs)
+
+
 __all__ = [
     "GroomConfig",
     "GroomResult",
@@ -53,4 +59,5 @@ __all__ = [
     "apply_hair_shader",
     "bind_scalp_to_head",
     "create_preview_studio",
+    "setup_xpbd_hair_dynamics",
 ]

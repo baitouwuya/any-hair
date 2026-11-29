@@ -135,7 +135,9 @@ def _modifiers(groom, config, scale, created):
 
     lanes = g.attribute("clump_offset", "FLOAT_VECTOR", -1100, 35)
     clump = g.vector("SCALE", -820, 40, lanes, inp["Clump"])
-    t = g.node("GeometryNodeSplineParameter", -1100, -200).outputs["Factor"]
+    rooted = "groom_core" in groom.data.attributes
+    t = (g.attribute("ombre_factor", "FLOAT", -1100, -200) if rooted else
+         g.node("GeometryNodeSplineParameter", -1100, -200).outputs["Factor"])
     seed = g.attribute("flyaway_key", "FLOAT", -1100, -435)
     phase = g.math("MULTIPLY_ADD", -610, -425, t, 7.4, g.math("MULTIPLY", -830, -420, seed, 6.283185307))
     chance = g.math("MULTIPLY", -1080, -680, inp["Flyaways"], .043)
@@ -215,7 +217,14 @@ def _modifiers(groom, config, scale, created):
         density_radius = g.math("MULTIPLY_ADD", -750, -200, sheet,
                                g.math("SUBTRACT", -925, -205, sheet_radius, density_radius), density_radius)
     radius_scale = g.math("MULTIPLY", -550, 125, density_radius, inp["Radius Scale"])
-    g.set(radius.inputs["Radius"], g.math("MULTIPLY", -400, 320, rad, radius_scale))
+    authored_radius = g.math("MULTIPLY", -400, 320, rad, radius_scale)
+    if rooted:
+        core = g.attribute("groom_core", "BOOLEAN", -825, 485)
+        hide_core = g.node("GeometryNodeSetCurveRadius", 10, 620, "Hide internal root controls")
+        g.set(hide_core.inputs["Curve"], radius.outputs["Curve"])
+        g.set(hide_core.inputs["Selection"], core)
+        hide_core.inputs["Radius"].default_value = 0.
+    g.set(radius.inputs["Radius"], authored_radius)
     gap = g.attribute("finish_allowance", "FLOAT", 935, -620)
     magnitude = g.math("MINIMUM", 1360, -415, gap, g.vector("LENGTH", 1155, -415, total))
     offset = g.vector("SCALE", 1575, -170, g.vector("NORMALIZE", 1155, -160, total), magnitude)
@@ -223,12 +232,30 @@ def _modifiers(groom, config, scale, created):
         offset = _outward_finish(g, total, offset, outward, t, seed, child, child_idx, inp["Flyaways"], scale,
                                  airy="ribbon_normal" in groom.data.attributes)
     position = g.node("GeometryNodeSetPosition", 1575, 620, "Preserve roots and clearance")
-    g.set(position.inputs["Geometry"], radius.outputs["Curve"])
+    g.set(position.inputs["Geometry"], (hide_core if rooted else radius).outputs["Curve"])
     g.set(position.inputs["Offset"], offset)
     g.set(g.node("NodeGroupOutput", 1810, 620).inputs["Geometry"], position.outputs["Geometry"])
     finish = groom.modifiers.new("Finish | Density, Radius, Clump, Flyaways", "NODES")
     finish.node_group = group
     finish.show_in_editmode = True
+
+def _add_surface_deform(obj, created):
+    group = bpy.data.node_groups.new("Deform Curves on Surface | UVMap", "GeometryNodeTree")
+    group[_OWNED] = True
+    group["mesh_to_groom_surface_deform"] = True
+    created.append((bpy.data.node_groups, group))
+    group.is_modifier = True
+    for direction in ("INPUT", "OUTPUT"):
+        group.interface.new_socket(name="Geometry", in_out=direction, socket_type="NodeSocketGeometry")
+    inputs = group.nodes.new("NodeGroupInput")
+    deform = group.nodes.new("GeometryNodeDeformCurvesOnSurface")
+    outputs = group.nodes.new("NodeGroupOutput")
+    group.links.new(inputs.outputs[0], deform.inputs[0])
+    group.links.new(deform.outputs[0], outputs.inputs[0])
+    mod = obj.modifiers.new("Deform Curves on Surface | UVMap", "NODES")
+    mod.node_group = group
+    return group
+
 
 def _smooth_factor(g, fac, lo, hi, x, y):
     node = g.node("ShaderNodeMapRange", x, y)
@@ -593,7 +620,30 @@ def attach_scalp_shrinkwrap(scalp_obj, head_obj, offset_mm=.5) -> None:
     # Do not pull an already collision-fitted cap inward and invalidate its rest clearance.
     mod.wrap_mode = "OUTSIDE" if scalp_obj.get("mesh_to_groom_fitted_head") == head_obj else "OUTSIDE_SURFACE"
     mod.offset = offset_mm * .001 / scale
-    scalp_obj.hide_render = True
+
+
+def ensure_matte_scalp(groom, created=None):
+    """Render the same surface mesh that owns the UV attachment."""
+    scalp = groom.data.surface
+    if scalp is None or scalp.type != 'MESH' or not scalp.get(_SCALP):
+        return
+    if not scalp.data.materials:
+        material = bpy.data.materials.new('Groom | Matte Scalp')
+        if created is not None:
+            created.append((bpy.data.materials, material))
+        hair_mat = next((mat for mat in groom.data.materials if mat is not None), None)
+        rgb = hair_mat.diffuse_color[:3] if hair_mat else (0.10, 0.055, 0.036)
+        # Recessed backing should read as the shadow tone at the roots.
+        color = (*(max(.018, .38 * channel) for channel in rgb), 1.0)
+        material.diffuse_color = color
+        material.use_nodes = True
+        shader = next(node for node in material.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+        shader.inputs['Base Color'].default_value = color
+        shader.inputs['Roughness'].default_value = .92
+        shader.inputs['Specular IOR Level'].default_value = .18
+        scalp.data.materials.append(material)
+        scalp.data.polygons.foreach_set('use_smooth', [True] * len(scalp.data.polygons))
+    scalp.hide_render = False
 
 
 _STUDIO_BACKGROUND = _srgb("787B7F")
@@ -617,6 +667,8 @@ def setup_studio_lighting(context, target_obj) -> str:
     groom = target_obj.get(_GROOM)
     updo = "updo_bun_center" in target_obj
     scalp = target_obj.data.surface if groom else None
+    if groom:
+        ensure_matte_scalp(target_obj)
     if groom:
         subjects.extend(o.evaluated_get(depsgraph) for o in scalp.children if o.get(_ACCESSORY))
     frame = world.to_quaternion() if groom else Matrix.Identity(3).to_quaternion()
@@ -753,7 +805,7 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
             native_bridge.write_scalp(scalp.data, out.scalp)
             scalp[_SCALP] = True
             scalp.add_rest_position_attribute = True
-            scalp.hide_render = scalp.hide_viewport = True
+            scalp.hide_viewport = True
             if head_obj:
                 scalp['mesh_to_groom_fitted_head'] = head_obj
             for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
@@ -772,10 +824,16 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
                     groom['detected_front_axis'], groom['scale_to_canon'] = axis, scale
                     groom['groom_head_center'] = tuple(out.frame.origin_world)
                     groom['groom_head_radius'] = stats.get('skull_radius_world', .095)
+                    groom['mesh_to_groom_cranial_center'] = stats['cranial_center_world']
+                    if 'updo_mount_world' in stats:
+                        groom['mesh_to_groom_updo_mount'] = stats['updo_mount_world']
         material = build_or_update_hair_material(groom, config)
         if material is not None and material.get(_OWNED):
             created.append((bpy.data.materials, material))
+        ensure_matte_scalp(groom, created)
         _modifiers(groom, config, scale, created)
+        deform = _add_surface_deform(groom, created)
+        guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform
     except BaseException:
         for obj in reversed(objects):
             bpy.data.objects.remove(obj, do_unlink=True)

@@ -491,7 +491,12 @@ void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveO
             roof.x = s.parting.whorl_center.x;
             roof.y = s.parting.whorl_center.y;
         }
-        auto fallback = unit(project(p - roof + Vec3f{0, 0, -.30f * r}, n));
+        const bool pulled_to_bun =
+            out.has_updo_bun && p.x < s.cranial.head_center.x + .42f * r &&
+            p.z > s.cranial.head_center.z - 1.32f * r && norm(p - out.updo_gather) > .36f * r;
+        auto fallback = pulled_to_bun
+                            ? unit(project(out.updo_gather - p, n))
+                            : unit(project(p - roof + Vec3f{0, 0, -.30f * r}, n));
         if (norm(fallback) < .1f)
             fallback = basis.u;
         auto line = blend_lines(basis, {curv, tex, {fallback, .13f}});
@@ -617,13 +622,47 @@ std::vector<Piece> describe_pieces(const SourceAnalysis &s, const FlowAndFeature
     }
     return pieces;
 }
+void detect_updo_bun(const SourceAnalysis &s, FlowAndFeatures &out) {
+    const float r = s.cranial.skull_radius;
+    const auto hc = s.cranial.head_center;
+    double protrude_area = 0, overhang_area = 0, gather_weight = 0;
+    Vec3f sum{};
+    for (std::size_t i = 0; i < s.faces.size(); ++i) {
+        const auto &f = s.faces[i];
+        if (f.classification != FaceClass::exterior)
+            continue;
+        const auto p = center(s.mesh, static_cast<int>(i));
+        const auto rel = p - hc;
+        const float dist = norm(rel);
+        if (rel.x > -.55f * r || std::abs(rel.y) > 1.48f * r || rel.z < .25f * r || dist < 1.40f * r)
+            continue;
+        protrude_area += f.twice_area;
+        if (f.normal.z < -.22f && dot(f.normal, unit(rel)) > .05f)
+            overhang_area += f.twice_area;
+        const float w = f.twice_area * (dist < 1.75f * r ? 1.5f : .8f);
+        sum = sum + p * w;
+        gather_weight += w;
+    }
+    if (protrude_area > 6.5 * r * r && overhang_area > .65 * r * r && gather_weight > 0) {
+        const auto centroid = sum * static_cast<float>(1.0 / gather_weight);
+        const auto rel_c = centroid - hc;
+        out.has_updo_bun = true;
+        out.updo_gather = hc + rel_c * .78f;
+    }
+}
 FeatureKind classify_feature(Vec3f p, Vec3f n, const FaceFlow &flow, const Piece &piece,
-                             const SourceAnalysis &s) {
+                             const SourceAnalysis &s, const FlowAndFeatures &out) {
     const float r = s.cranial.skull_radius;
     const auto ext = piece.box.max - piece.box.min, mid = (piece.box.max + piece.box.min) * .5f;
     const auto line = flow.tangent_axis;
     float width = std::min(ext.x, ext.y);
     bool appendage = std::abs(mid.y) > .62f * r && ext.z > .70f * r && width < 1.6f * r;
+    if (out.has_updo_bun) {
+        const auto rel = p - s.cranial.head_center;
+        if (rel.x < -.50f * r && std::abs(rel.y) < 1.52f * r && rel.z > .20f * r &&
+            norm(rel) > 1.38f * r && norm(p - out.updo_gather) < .95f * r)
+            return FeatureKind::updo_coil;
+    }
     if (p.z > s.cranial.crown_center.z + .12f * r && std::hypot(p.x, p.y) < .9f * r)
         return FeatureKind::ahoge;
     if (appendage && width < .21f * r && std::max({ext.x, ext.y, ext.z}) > 3.8f * width)
@@ -787,7 +826,7 @@ SegmentResult segment(const SourceAnalysis &s, const SolveOptions &options, Flow
         const auto &f = s.faces[i];
         if (f.classification == FaceClass::exterior)
             kind[i] = classify_feature(center(s.mesh, static_cast<int>(i)), f.normal, out.flow[i],
-                                       pieces[f.component], s);
+                                       pieces[f.component], s, out);
     });
     classify_branches(s, out, options.thread_count, false, kind);
     classify_branches(s, out, options.thread_count, true, kind);
@@ -1128,6 +1167,7 @@ void link_islands(const SourceAnalysis &s, const SegmentResult &seg, FlowAndFeat
 FlowAndFeatures build_flow_and_features(const MeshView &input, const SourceAnalysis &analysis,
                                         const SolveOptions &options, MtgSolveStats &stats) {
     FlowAndFeatures out;
+    detect_updo_bun(analysis, out);
     initialize_flow(analysis, input, options, out);
     const auto pieces = describe_pieces(analysis, out);
     auto segmentation = segment(analysis, options, out, pieces);
