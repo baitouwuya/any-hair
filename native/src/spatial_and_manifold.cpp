@@ -1490,6 +1490,7 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
         return Vec3f{std::sin(theta) * c, std::sin(theta) * std::sin(a), std::cos(theta)};
     };
     std::vector<float> radii((rings + 1) * segments);
+    std::vector<float> ceiling(radii.size(), INFINITY);
     for (int i = 0; i <= rings; ++i)
         for (int j = 0; j < segments; ++j) {
             auto d = dir(i, j);
@@ -1497,6 +1498,8 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
                 ray_cast(s.mesh, s.exterior_bvh, s.cranial.head_center, d, 1.7f * s.cranial.skull_radius);
             const float base = 1 / length({d.x / r.x, d.y / r.y, d.z / r.z});
             float local = hit ? hit->distance : base;
+            if (hit)
+                ceiling[i * segments + j] = hit->distance - o.root_radius_mm * s.frame.canonical_mm(2.f);
             radii[i * segments + j] =
                 std::max(.4f * base, std::clamp(local, .85f * base, 1.14f * base) - inset);
         }
@@ -1510,6 +1513,8 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
                              tmp[i * segments + (j + 1) % segments] + tmp[std::max(0, i - 1) * segments + j] +
                              tmp[std::min(rings, i + 1) * segments + j]);
     }
+    for (std::size_t i = 0; i < radii.size(); ++i)
+        radii[i] = std::min(radii[i], ceiling[i]);
     m.vertices.push_back(s.cranial.head_center + Vec3f{0, 0, radii[0]});
     scalp.vertex_uv.push_back({.5f, .5f});
     auto id = [](int i, int j) { return i == 0 ? 0 : 1 + (i - 1) * segments + j % segments; };
@@ -1524,6 +1529,14 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
         }
     std::vector<FaceId> ids(m.triangles.size());
     std::iota(ids.begin(), ids.end(), 0);
+    scalp.vertex_normals.resize(m.vertices.size());
+    for (const auto t : m.triangles) {
+        const auto normal = cross(m.vertices[t[1]] - m.vertices[t[0]], m.vertices[t[2]] - m.vertices[t[0]]);
+        for (const auto i : t)
+            scalp.vertex_normals[i] = scalp.vertex_normals[i] + normal;
+    }
+    for (auto &normal : scalp.vertex_normals)
+        normal = unit(normal);
     scalp.bvh = make_bvh(m, ids, 1);
     return scalp;
 }

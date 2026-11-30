@@ -1,4 +1,5 @@
 #include "groom_internal.hpp"
+#include <numbers>
 
 #include <algorithm>
 #include <cmath>
@@ -715,6 +716,21 @@ TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f,
 }
 
 namespace {
+struct StreamFrame {
+    Vec3f normal, binormal, tangent;
+
+    Vec3f coordinates(Vec3f v) const { return {dot(v, normal), dot(v, binormal), dot(v, tangent)}; }
+    Vec3f offset(Vec3f v) const { return normal * v.x + binormal * v.y + tangent * v.z; }
+};
+
+Vec3f transport_section(Vec3f vector, Vec3f from, Vec3f to) {
+    const auto axis = cross(from, to);
+    const float cosine = dot(from, to);
+    if (cosine < -.999f)
+        return unit(vector - to * dot(vector, to));
+    return unit(vector + cross(axis, vector) + cross(axis, cross(axis, vector)) * (1.f / (1.f + cosine)));
+}
+
 struct Lane {
     FeatureId feature;
     ComponentId component;
@@ -723,6 +739,27 @@ struct Lane {
     LockId lock{-1};
     bool posterior{};
 };
+
+struct StreamSection {
+    StreamFrame frame;
+    Vec3f outward, lateral; // Measured cross-section directions in the transported frame.
+};
+
+std::vector<StreamSection> stream_sections(const Lane &lane) {
+    std::vector<StreamSection> sections;
+    sections.reserve(lane.points.size());
+    for (std::size_t i = 0; i < lane.points.size(); ++i) {
+        const auto &p = lane.points[i];
+        const auto tangent = unit(lane.points[std::min(i + 1, lane.points.size() - 1)].position -
+                                  lane.points[i > 0 ? i - 1 : i].position);
+        const auto side = unit(cross(p.outward, tangent));
+        const auto normal = i == 0 ? unit(cross(tangent, side)) :
+                            transport_section(sections.back().frame.normal, sections.back().frame.tangent, tangent);
+        const StreamFrame frame{normal, unit(cross(tangent, normal)), tangent};
+        sections.push_back({frame, frame.coordinates(p.outward), frame.coordinates(side)});
+    }
+    return sections;
+}
 
 bool visible_rim(const SourceAnalysis &a, Vec3f point) {
     const auto relative = point - a.cranial.head_center;
@@ -1240,97 +1277,177 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
     return {*pin, std::move(reduced)};
 }
 
-bool append_launch(const SourceAnalysis &a, const ScalpRoute &route, std::span<const DraftPoint> surface,
-                   float radius, std::vector<DraftPoint> &out) {
-    const float mm = a.frame.canonical_mm(1), r = a.cranial.skull_radius;
-    const auto &front = surface.front().sample;
-    const auto first = surface[1].sample.position - front.position;
-    const auto dir = unit(first);
-    const auto x = front.position;
-    auto add = [&](Vec3f p) {
-        out.push_back({{p, front.outward, {}}, radius, surface.front().volume_depth});
-    };
+// Each jet is differentiated with respect to the same physical station, so
+// adjacent pieces share position, tangent and curvature. Sampling is deliberately
+// independent of the number and spacing of the authored exterior controls.
+struct FollicleJet {
+    Vec3f position, tangent, curvature;
+};
 
-    // Terminate with a tangent handle on the same line as the first exterior
-    // segment. Fit the approach from inside, so the two one-sided directions
-    // agree exactly even when a flow line started at a tie or crease.
-    const float handle = std::clamp(.40f * length(first), .12f * mm, 1.2f * mm);
-    const auto side = unit(cross(dir, front.outward));
-    const auto diag_up = unit(front.outward * -1.f + Vec3f{0, 0, 1});
-    std::array<Vec3f, 6> best_entry{};
-    std::size_t best_keep = 0;
-    float best_score = -INFINITY;
-    for (float scale : {1.f, .45f, .22f}) {
-        if (scale * handle < .08f * mm && scale < 1.f)
+Vec3f follicle_section(const FollicleJet &a, const FollicleJet &b, float length, float t) {
+    const float u = 1.f - t;
+    const float t2 = t * t, t3 = t2 * t, u2 = u * u, u3 = u2 * u;
+    const auto da = a.tangent * length, db = b.tangent * length;
+    const auto dda = a.curvature * (length * length), ddb = b.curvature * (length * length);
+    return mix(a.position, b.position, t3 * (10.f + t * (-15.f + 6.f * t))) +
+           da * (t * u3 * (1.f + 3.f * t)) - db * (u * t3 * (1.f + 3.f * u)) +
+           dda * (.5f * t2 * u3) + ddb * (.5f * t3 * u2);
+}
+
+Vec3f scalp_normal(const SourceAnalysis &a, ScalpPin pin) {
+    const auto t = a.scalp.mesh.triangles[pin.triangle];
+    const auto &n = a.scalp.vertex_normals;
+    return unit(n[t[0]] * pin.barycentric.x + n[t[1]] * pin.barycentric.y + n[t[2]] * pin.barycentric.z);
+}
+
+Vec3f scalp_flow(const SourceAnalysis &a, Vec3f p, Vec3f n) {
+    const auto &part = a.parting;
+    Vec3f direction;
+    if (part.mode == MTG_PART_WHORL) {
+        const Vec3f radial{p.x - part.whorl_center.x, p.y - part.whorl_center.y, 0.f};
+        direction = radial + cross(Vec3f{0.f, 0.f, 1.f}, radial) * .55f;
+    } else {
+        const float side = std::copysign(1.f, p.y - part.offset_y - part.slope * p.x);
+        direction = {-.23f - side * part.slope, side, 0.f};
+    }
+    return unit(direction - n * dot(direction, n));
+}
+
+// Extend a stream spine over the scalp. The last scalp section meets the
+// supported exterior spine with the same position, tangent, and curvature.
+std::optional<ScalpPin> grow_master_from_scalp(const SourceAnalysis &a, const ScalpRoute &route,
+                                      std::span<const DraftPoint> surface, const DraftCurve &curve,
+                                      std::vector<DraftPoint> &out) {
+    if (route.core.size() < 2)
+        return {};
+    const float mm = a.frame.canonical_mm(1), r = a.cranial.skull_radius;
+    const auto takeoff = route.core[0];
+    const auto normal = scalp_normal(a, route.pin);
+    const auto advance = route.core[1] - takeoff;
+    const auto projected = advance - normal * dot(advance, normal);
+    const auto flow = unit(projected + scalp_flow(a, takeoff, normal) * (4.f * mm));
+    const auto cross_flow = unit(cross(normal, flow));
+    const auto &front = surface.front();
+    const auto edge = surface[1].sample.position - front.sample.position;
+    const auto tangent = unit(edge);
+    Vec3f curvature{};
+    if (surface.size() > 2) {
+        const auto next = surface[2].sample.position - surface[1].sample.position;
+        const auto turn = unit(next) - tangent;
+        curvature = (turn - tangent * dot(turn, tangent)) * (2.f / (length(edge) + length(next)));
+    }
+    const FollicleJet end{front.sample.position, tangent, curvature};
+    const float entry_distance = length(advance);
+    const bool tied = curve.braid_bundle >= 0 || curve.updo_region >= 0 || curve.attachment_component >= 0;
+    const float gather = std::clamp(.55f * entry_distance, (tied ? .14f : .065f) * r,
+                                    (tied ? .35f : .26f) * r);
+    const float width = std::clamp(.48f * gather, 1.2f * mm, .10f * r);
+    const float stagger = .75f + .55f * curve.density_key;
+    const auto radius = front.radius;
+    std::vector<Vec3f> knots, samples;
+    std::vector<FollicleJet> jets;
+    knots.reserve(route.core.size() + 4);
+    jets.reserve(route.core.size() + 4);
+    samples.reserve(route.core.size() * 3 + 12);
+    // The scalp boundary and cavity restrict which side of the takeoff a root
+    // can occupy. Search the local patch for a valid flow line.
+    for (float reach : {1.f, .55f, -.55f}) {
+        const auto guess = takeoff - flow * (reach * gather * stagger) +
+                           cross_flow * ((2.f * curve.flyaway_key - 1.f) * width);
+        const auto root_pin = pin_to_scalp(a.scalp, guess);
+        if (!root_pin)
             continue;
-        const auto end = x - dir * (scale * handle);
-        if (crosses_cavity(a, end, x))
+        const auto root = scalp_pin_position(a.scalp, *root_pin);
+        if (length(takeoff - root) < .8f * mm)
             continue;
-        for (auto keep = route.core.size(); keep; --keep) {
-            const auto b = route.core[keep - 1];
-            const auto d = length(end - b);
-            if (d > (best_keep ? .29f : .54f) * r && keep != route.core.size())
+        const auto rn = scalp_normal(a, *root_pin);
+        const auto scalp_center = a.cranial.head_center;
+        const auto start_direction = unit(root - scalp_center);
+        const auto end_direction = unit(takeoff - scalp_center);
+        const auto along = unit(takeoff - root);
+        // A tributary follows the curved scalp from its own root. Its
+        // tangential parting bias tapers before the shared takeoff at the tie.
+        const auto part = scalp_flow(a, root, rn);
+        const auto comb_side = part - along * dot(part, along);
+        const auto loft = std::min(.018f * r, .3f * entry_distance);
+        std::array<Vec3f, 2> comb;
+        bool combed = true;
+        for (std::size_t k = 0; k < comb.size(); ++k) {
+            const float t = float(k + 1) / float(comb.size() + 1);
+            const auto dir = unit(mix(start_direction, end_direction, t));
+            const float elevation = std::lerp(length(root - scalp_center), length(takeoff - scalp_center), t);
+            const auto probe = scalp_center + dir * elevation + comb_side * (.12f * gather * std::sin(std::numbers::pi_v<float> * t));
+            const auto pin = pin_to_scalp(a.scalp, probe);
+            if (!pin) {
+                combed = false;
                 break;
-            const auto into = keep > 1 ? unit(b - route.core[keep - 2]) : unit(end - b);
-            const auto h0 = into * (.63f * d), h1 = dir * (.81f * d);
-            // Give an opposed approach room to bend in the normal plane.
-            // A symmetric Hermite alone retraces itself at a front-facing tie.
-            for (auto bow : {Vec3f{}, front.outward * -1.f, side, side * -1.f, diag_up}) {
-                std::array<Vec3f, 6> entry;
-                const float bow_amp = length(bow) > 0.f ? std::clamp(.35f * d, .45f * mm, 4.5f * mm) : 0.f;
-                const auto lift = bow * bow_amp;
-                for (std::size_t k = 0; k < entry.size(); ++k) {
-                    const float t = float(k + 1) / float(entry.size());
-                    const float v = 1 - t;
-                    entry[k] = mix(b, end, smooth(t)) + h0 * (t * v * v) - h1 * (t * t * v) +
-                               lift * (16 * t * t * v * v);
-                }
-                auto left = keep > 1 ? route.core[keep - 2] : b - into * std::max(d, .2f * mm);
-                auto mid = b;
-                float score = turn_cos(entry[entry.size() - 2], end, x);
-                bool clear = turn_cos(end, x, surface[1].sample.position) > .999f;
-                for (std::size_t k = 1; k + 1 < keep && clear; ++k)
-                    clear = turn_cos(route.core[k - 1], route.core[k], route.core[k + 1]) >= -.89f;
-                for (const auto q : entry) {
-                    if (!clear || length(q - mid) <= .035f * mm) {
-                        clear = false;
-                        break;
-                    }
-                    score = std::min(score, turn_cos(left, mid, q));
-                    left = mid;
-                    mid = q;
-                }
-                if (!clear || score < -.89f || score <= best_score)
-                    continue;
-                auto prev = b;
-                // Keep early transition stations inside. The last stations
-                // straddle the sub-mm emergence from the source sheet.
-                for (std::size_t k = 0; k < entry.size() && clear; ++k) {
-                    clear = cavity_clear(a, prev, entry[k]);
-                    prev = entry[k];
-                }
-                if (!clear)
-                    continue;
-                best_score = score;
-                best_keep = keep;
-                best_entry = entry;
-                if (score > .48f)
-                    break;
             }
-            if (best_score > .48f)
-                break;
+            comb[k] = scalp_pin_position(a.scalp, *pin) + scalp_normal(a, *pin) * (loft * smooth(t));
         }
-        if (best_score > .48f)
-            break;
+        if (!combed)
+            continue;
+        const auto departure = takeoff + normal * loft;
+        const auto emergence = unit(unit(comb.front() - root) + rn * .24f);
+        // Keep the supported inland route through folds and knots. The last
+        // section can start at any of the terminal knots in the same channel.
+        for (std::size_t keep = route.core.size(); keep >= 1; --keep) {
+            knots.assign({root, comb[0], comb[1], departure});
+            for (std::size_t k = 1; k < keep; ++k) {
+                if (length(route.core[k] - knots.back()) > .75f * mm)
+                    knots.push_back(route.core[k]);
+            }
+            while (knots.size() > 4 && length(end.position - knots.back()) < 1.25f * mm)
+                knots.pop_back();
+            const float transition_length = length(end.position - knots.back());
+            if (transition_length < .15f * mm || transition_length > .62f * r)
+                continue;
+            knots.push_back(end.position);
+            jets.clear();
+            jets.push_back({root, emergence, {}});
+            for (std::size_t k = 1; k + 1 < knots.size(); ++k) {
+                const auto in = unit(knots[k] - knots[k - 1]);
+                const auto out = unit(knots[k + 1] - knots[k]);
+                jets.push_back({knots[k], (in + out) * .5f, {}});
+            }
+            jets.push_back(end);
+            samples.assign(1, root);
+            bool clear = true;
+            for (std::size_t k = 1; k < jets.size() && clear; ++k) {
+                const auto &left = jets[k - 1], &right = jets[k];
+                const float chord = length(right.position - left.position);
+                // Invert a sampled arc-length map, then check the actual
+                // emitted chords against the cavity and for backwards turns.
+                constexpr int table_count = 16;
+                std::array<float, table_count + 1> arc{};
+                auto previous = left.position;
+                for (int j = 1; j <= table_count; ++j) {
+                    const auto p = follicle_section(left, right, chord, float(j) / table_count);
+                    arc[j] = arc[j - 1] + length(p - previous);
+                    previous = p;
+                }
+                const int steps = std::max(2, int(std::ceil(arc.back() / std::max(3.0f * mm, .042f * r))));
+                int hi = 1;
+                for (int j = 1; j <= steps && clear; ++j) {
+                    const float distance = arc.back() * (float(j) / steps);
+                    while (hi < table_count && arc[hi] < distance)
+                        ++hi;
+                    const float t = (float(hi - 1) + (distance - arc[hi - 1]) /
+                                     std::max(1e-12f, arc[hi] - arc[hi - 1])) / table_count;
+                    const auto p = j == steps ? right.position : follicle_section(left, right, chord, t);
+                    clear = length(p - samples.back()) > .035f * mm && cavity_clear(a, samples.back(), p) &&
+                            (samples.size() < 2 || turn_cos(samples[samples.size() - 2], samples.back(), p) > -.80f);
+                    if (clear)
+                        samples.push_back(p);
+                }
+            }
+            if (!clear || turn_cos(samples[samples.size() - 2], end.position, surface[1].sample.position) < -.80f)
+                continue;
+            for (std::size_t k = 0; k + 1 < samples.size(); ++k)
+                out.push_back({{samples[k], front.sample.outward, {}}, radius, front.volume_depth});
+            return root_pin;
+        }
     }
-    if (best_keep && best_score >= -.89f) {
-        for (std::size_t j = 0; j < best_keep; ++j)
-            add(route.core[j]);
-        for (auto q : best_entry)
-            add(q);
-        return true;
-    }
-    return false;
+    return {};
 }
 
 // Repair the span in place by adding projected stations. This avoids moving
@@ -1413,14 +1530,7 @@ bool repair_surface_turns(const SourceAnalysis &a, std::vector<DraftPoint> &poin
     return true;
 }
 
-bool safe_core_turns(std::span<const DraftPoint> controls, Vec3f emergence) {
-    for (std::size_t j = 1; j < controls.size(); ++j) {
-        const auto next = j + 1 < controls.size() ? controls[j + 1].sample.position : emergence;
-        if (turn_cos(controls[j - 1].sample.position, controls[j].sample.position, next) < -.90f)
-            return false;
-    }
-    return true;
-}
+
 } // namespace
 
 namespace {
@@ -1731,6 +1841,11 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
     }
     draft.points.resize(point_count);
     const float mm = a.frame.canonical_mm(1);
+    std::vector<std::vector<StreamSection>> sections(lanes.size());
+    parallel_ranges(lanes.size(), o.thread_count, 16, [&](std::size_t first, std::size_t last) {
+        for (std::size_t i = first; i < last; ++i)
+            sections[i] = stream_sections(lanes[i]);
+    });
     parallel_ranges(draft.curves.size(), o.thread_count, 48, [&](auto first, auto last) {
         for (auto row = first; row < last; ++row) {
             const bool guide = row < draft.guide_curve_count;
@@ -1786,15 +1901,21 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
                 const auto t = s - float(k0);
                 auto p = blend(lane.points[k0], lane.points[k0 + 1], t);
                 if (!guide) {
-                    const auto side = unit(cross(p.outward, lane.points[k0 + 1].position - lane.points[k0].position));
+                    const auto &left = sections[lane_row][k0], &right = sections[lane_row][k0 + 1];
+                    const auto tangent = unit(mix(left.frame.tangent, right.frame.tangent, t));
+                    const auto normal = transport_section(left.frame.normal, left.frame.tangent, tangent);
+                    const StreamFrame frame{normal, unit(cross(tangent, normal)), tangent};
                     const bool aperture = aperture_zone(a, p.position);
                     const float envelope = .25f + .75f * smooth(u / .16f) * (1 - smooth((u - .80f) / .20f));
                     const float slab = std::lerp(lane.depth[k0], lane.depth[k0 + 1], t);
                     const float layer = std::min(slab * (1 - depth) * o.volume_loft,
                                                  std::max(0.f, solid_gap(a, p.position) - o.head_clearance_mm * mm));
                     const float weave = width * (.90f + .10f * std::sin(phase + 4 * v)) * envelope;
-                    p.position = p.position + side * (weave * (aperture ? .36f : 1.f)) -
-                                 p.outward * (aperture ? std::min(layer, mm * .6f) : layer);
+                    const auto lateral = unit(mix(left.lateral, right.lateral, t));
+                    const auto inward = unit(mix(left.outward, right.outward, t)) * -1.f;
+                    const auto local = lateral * (weave * (aperture ? .36f : 1.f)) +
+                                       inward * (aperture ? std::min(layer, mm * .6f) : layer);
+                    p.position = p.position + frame.offset(local);
                 }
                 auto &out = draft.points[c.points.first + j];
                 out.sample = p;
@@ -1891,126 +2012,298 @@ void group_motion_locks(const SourceAnalysis &a, GroomDraft &draft) {
 }
 } // namespace
 
+namespace {
+
+struct MasterStream {
+    DraftCurve curve;
+    std::vector<DraftPoint> points;
+    std::vector<float> arc;
+    std::vector<FollicleJet> jets;
+    std::vector<StreamFrame> frames;
+
+    std::pair<Vec3f, StreamFrame> evaluate(float distance) const {
+        auto hi = std::lower_bound(arc.begin() + 1, arc.end(), distance);
+        const auto j = std::min<std::size_t>(hi - arc.begin(), arc.size() - 1);
+        const auto h = arc[j] - arc[j - 1];
+        const auto t = std::clamp((distance - arc[j - 1]) / h, 0.f, 1.f);
+        const auto p = follicle_section(jets[j - 1], jets[j], h, t);
+        // Interpolate the rotation-minimizing frames with a C2 basis. The
+        // frame at every control is the parallel transport of its predecessor.
+        const auto w = t * t * t * (10.f + t * (-15.f + 6.f * t));
+        const auto &left = frames[j - 1], &right = frames[j];
+        const auto tangent = unit(mix(left.tangent, right.tangent, w));
+        const auto normal = mix(left.normal, right.normal, w);
+        const auto binormal = unit(cross(tangent, normal));
+        return {p, {unit(cross(binormal, tangent)), binormal, tangent}};
+    }
+};
+
+bool repair_stream(const SourceAnalysis &a, std::span<const DraftPoint> input,
+                   std::vector<DraftPoint> &output) {
+    output.assign(1, input.front());
+    for (std::size_t j = 1; j < input.size(); ++j)
+        if (!append_surface(a, input[j - 1], input[j], 3, output))
+            return false;
+    return output.size() > 1 && repair_surface_turns(a, output);
+}
+
+void initialize_master(const SourceAnalysis &a, MasterStream &stream) {
+    auto &points = stream.points;
+    stream.arc.resize(points.size());
+    stream.jets.reserve(points.size());
+    stream.frames.reserve(points.size());
+    for (std::size_t j = 1; j < points.size(); ++j)
+        stream.arc[j] = stream.arc[j - 1] + length(points[j].sample.position - points[j - 1].sample.position);
+    for (std::size_t j = 0; j < points.size(); ++j) {
+        const auto p = points[j].sample.position;
+        const auto before = j > 0 ? j - 1 : j;
+        const auto after = std::min(j + 1, points.size() - 1);
+        const auto left = unit(p - points[before].sample.position);
+        const auto right = unit(points[after].sample.position - p);
+        const auto tangent = unit(left + right);
+        const auto normal = j == 0 ? scalp_normal(a, stream.curve.pin) :
+            transport_section(stream.frames.back().normal, stream.frames.back().tangent, tangent);
+        const auto binormal = unit(cross(tangent, normal));
+        stream.frames.push_back({unit(cross(binormal, tangent)), binormal, tangent});
+        const auto change = right - left;
+        const auto curvature = before == j || after == j ? Vec3f{} :
+            (change - tangent * dot(tangent, change)) * (2.f / (stream.arc[after] - stream.arc[before]));
+        stream.jets.push_back({p, tangent, curvature});
+        points[j].stream_u = stream.arc[j] / stream.arc.back();
+    }
+    points.back().stream_u = 1.f;
+}
+
+// Evaluate a full-span offset field on a master stream. Source witnesses fix
+// the exterior sections, while the UV pin fixes the section at the scalp.
+// Both are constraints on the same field, with one station from root to tip.
+std::optional<ScalpPin> grow_with_stream(const SourceAnalysis &a, const MasterStream &stream,
+                                        std::span<const DraftPoint> exterior, DraftCurve &curve,
+                                        std::vector<DraftPoint> &result) {
+    const auto &root = stream.points.front().sample.position;
+    const auto &frame = stream.frames.front();
+    const auto up = scalp_normal(a, stream.curve.pin);
+    const auto along = unit(frame.tangent - up * dot(up, frame.tangent));
+    const auto across = unit(cross(up, along));
+    const float radius = a.cranial.skull_radius;
+    const auto seed = root + along * ((curve.density_key - .5f) * .065f * radius) +
+                            across * ((curve.flyaway_key - .5f) * .043f * radius);
+    const auto pin = pin_to_scalp(a.scalp, seed);
+    if (!pin)
+        return {};
+    const auto pinned = scalp_pin_position(a.scalp, *pin);
+    const auto gather = stream.curve.scalp_gather_end;
+    const auto full_length = stream.arc.back();
+    // A feathered render fiber can start farther along the exterior than its
+    // master. Locate its first supported witness in the same part of the
+    // master stream, rather than sliding it longitudinally through the frame.
+    auto gather_count = gather;
+    const auto front = exterior.front().sample.position;
+    auto takeoff = stream.arc[gather];
+    auto best = length(front - stream.points[gather].sample.position);
+    for (std::size_t j = gather + 1; j + 1 < stream.points.size() &&
+         stream.arc[j] - stream.arc[gather] < .14f * (full_length - stream.arc[gather]); ++j) {
+        const auto distance = length(front - stream.points[j].sample.position);
+        if (distance < best) {
+            best = distance;
+            takeoff = stream.arc[j];
+            gather_count = j;
+        }
+    }
+    const auto sweep = full_length - takeoff;
+    std::vector<float> stations(exterior.size());
+    for (std::size_t k = 1; k < exterior.size(); ++k)
+        stations[k] = stations[k - 1] + length(exterior[k].sample.position - exterior[k - 1].sample.position);
+    const auto source_length = stations.back();
+    if (!(source_length > 0.f && sweep > 0.f))
+        return {};
+    for (auto &s : stations)
+        s = takeoff + (s / source_length) * sweep;
+    stations.back() = full_length;
+    std::vector<FollicleJet> offsets;
+    offsets.reserve(1 + exterior.size());
+    offsets.push_back({frame.coordinates(pinned - root), {}, {}});
+    for (std::size_t j = 0; j < exterior.size(); ++j) {
+        const auto [p, section] = stream.evaluate(stations[j]);
+        offsets.push_back({section.coordinates(exterior[j].sample.position - p), {}, {}});
+    }
+    // Chord-limited derivatives of the local offset field retain supported
+    // source controls and avoid extrapolating one micro-knot across the scalp.
+    std::vector<float> knots;
+    knots.reserve(stations.size() + 1);
+    knots.push_back(0.f);
+    knots.insert(knots.end(), stations.begin(), stations.end());
+    for (std::size_t k = 1; k + 1 < offsets.size(); ++k) {
+        const auto before = knots[k] - knots[k - 1], after = knots[k + 1] - knots[k];
+        if (!(before > 0.f && after > 0.f))
+            return {};
+        const auto left = (offsets[k].position - offsets[k - 1].position) * (1.f / before);
+        const auto right = (offsets[k + 1].position - offsets[k].position) * (1.f / after);
+        for (auto axis : {&Vec3f::x, &Vec3f::y, &Vec3f::z}) {
+            const auto l = left.*axis, r = right.*axis;
+            if (l * r > 0.f)
+                offsets[k].tangent.*axis = 2.f * l * r / (l + r);
+        }
+    }
+    const auto start = result.size();
+    curve.scalp_gather_end = std::uint32_t(gather_count);
+    auto interval = std::size_t{1};
+    for (std::size_t k = 0; k < gather_count + exterior.size(); ++k) {
+        const float distance = k < gather_count ? stream.arc[k] : stations[k - gather_count];
+        while (interval + 1 < knots.size() && knots[interval] < distance)
+            ++interval;
+        const auto span = knots[interval] - knots[interval - 1];
+        const auto local = follicle_section(offsets[interval - 1], offsets[interval], span,
+                                            (distance - knots[interval - 1]) / span);
+        const auto [center, section] = stream.evaluate(distance);
+        auto point = exterior[k < gather_count ? 0 : k - gather_count];
+        point.sample.position = k == 0 ? pinned : center + section.offset(local);
+        if (k > 0) {
+            const auto p = point.sample.position, previous = result.back().sample.position;
+            const bool reversed = k > 1 && turn_cos(result[result.size() - 2].sample.position, previous, p) < -.92f;
+            if (reversed || length(p - previous) < a.frame.canonical_mm(.015f) ||
+                (k <= gather_count && !cavity_clear(a, previous, p))) {
+                result.resize(start);
+                return {};
+            }
+        }
+        if (k < gather_count) {
+            point.sample.support = {};
+            if (auto hit = nearest_exterior(a, point.sample.position, .34f * radius)) {
+                point.sample.support = hit->ref;
+                point.sample.outward = hit->normal;
+            }
+        }
+        point.stream_u = distance / full_length;
+        result.push_back(point);
+    }
+    result.back().stream_u = 1.f;
+    return pin;
+}
+
+} // namespace
+
 void root_groom(const SourceAnalysis &a, const GeodesicField &g, const SolveOptions &o, GroomDraft &d) {
-    // Build per-curve append lists in parallel, then assemble once. This keeps
-    // the original surface station budget and permits a longer prefix for a
-    // distal helix without using up points on its visible turns.
     const auto n = d.curves.size();
     const auto render_candidates = n - d.guide_curve_count;
+    const auto bridge_offset = d.scalp_routes.size();
+    auto stream_of = [bridge_offset](const DraftCurve &curve) {
+        return curve.kind == CurveKind::crown_bridge ? bridge_offset + std::size_t(curve.guide_curve_index) :
+            std::size_t(curve.scalp_route);
+    };
+    std::vector<std::vector<std::size_t>> lanes(bridge_offset + d.guide_curve_count);
+    for (std::size_t i = 0; i < n; ++i)
+        lanes[stream_of(d.curves[i])].push_back(i);
+    std::vector<MasterStream> streams(lanes.size());
+    parallel_ranges(streams.size(), o.thread_count, 8, [&](std::size_t first, std::size_t last) {
+        std::vector<DraftPoint> exterior;
+        for (std::size_t i = first; i < last; ++i) {
+            auto &stream = streams[i];
+            for (const auto index : lanes[i]) {
+                const auto &candidate = d.curves[index];
+                const auto input = std::span(d.points).subspan(candidate.points.first, candidate.points.count);
+                if (!repair_stream(a, input, exterior) || exterior.size() < 2)
+                    continue;
+                ScalpRoute bridge;
+                if (i >= bridge_offset)
+                    bridge = scalp_route(a, g, exterior.front().sample);
+                const auto &route = i < bridge_offset ? d.scalp_routes[i] : bridge;
+                auto pin = grow_master_from_scalp(a, route, exterior, candidate, stream.points);
+                if (!pin && i < bridge_offset) {
+                    bridge = scalp_route(a, g, exterior.front().sample);
+                    pin = grow_master_from_scalp(a, bridge, exterior, candidate, stream.points);
+                }
+                if (!pin)
+                    continue;
+                stream.curve = candidate;
+                stream.curve.kind = CurveKind::macro_guide;
+                stream.curve.pin = *pin;
+                stream.curve.scalp_gather_end = std::uint32_t(stream.points.size());
+                for (auto &point : stream.points) {
+                    if (auto hit = nearest_exterior(a, point.sample.position, .34f * a.cranial.skull_radius)) {
+                        point.sample.support = hit->ref;
+                        point.sample.outward = hit->normal;
+                    }
+                }
+                stream.points.insert(stream.points.end(), exterior.begin(), exterior.end());
+                initialize_master(a, stream);
+                break;
+            }
+        }
+    });
+
     constexpr std::size_t batch_size = 256;
     struct Batch {
         std::vector<DraftCurve> curves;
         std::vector<DraftPoint> points;
     };
-    std::vector<Batch> batches((n + batch_size - 1) / batch_size);
+    std::vector<Batch> batches((render_candidates + batch_size - 1) / batch_size);
     parallel_ranges(batches.size(), o.thread_count, 1, [&](std::size_t begin, std::size_t end) {
-        std::vector<DraftPoint> repaired;
+        std::vector<DraftPoint> exterior;
         for (auto batch = begin; batch < end; ++batch) {
             auto &b = batches[batch];
-            const auto first = batch * batch_size, last = std::min(first + batch_size, n);
+            const auto first = d.guide_curve_count + batch * batch_size;
+            const auto last = std::min(first + batch_size, n);
             b.curves.reserve(last - first);
             b.points.reserve((last - first) * (o.points_per_curve + 12));
             for (auto i = first; i < last; ++i) {
-                auto c = d.curves[i];
-                const auto p = std::span(d.points).subspan(c.points.first, c.points.count);
-                repaired.clear();
-                repaired.push_back(p.front());
-                bool safe = true;
-                for (std::size_t j = 1; j < p.size() && safe; ++j)
-                    safe = append_surface(a, p[j - 1], p[j], 3, repaired);
-                if (!safe || repaired.size() < 2 || !repair_surface_turns(a, repaired))
+                auto curve = d.curves[i];
+                const auto stream = stream_of(curve);
+                if (streams[stream].points.empty())
                     continue;
-                const auto first_point = b.points.size();
-                ScalpRoute bridge;
-                if (c.kind == CurveKind::crown_bridge)
-                    bridge = scalp_route(a, g, repaired.front().sample);
-                const auto *route_ptr = c.kind == CurveKind::crown_bridge ? &bridge : &d.scalp_routes[c.scalp_route];
-                const float root_radius = repaired.front().radius;
-                bool launched = !route_ptr->core.empty() && append_launch(a, *route_ptr, repaired, root_radius, b.points);
-                if (!launched && route_ptr != &bridge) {
-                    bridge = scalp_route(a, g, repaired.front().sample);
-                    if (!bridge.core.empty()) {
-                        b.points.resize(first_point);
-                        route_ptr = &bridge;
-                        launched = append_launch(a, *route_ptr, repaired, root_radius, b.points);
-                    }
-                }
-                if (!launched)
+                const auto input = std::span(d.points).subspan(curve.points.first, curve.points.count);
+                if (!repair_stream(a, input, exterior))
                     continue;
-                if (!safe_core_turns(std::span(b.points).subspan(first_point), repaired.front().sample.position)) {
-                    b.points.resize(first_point);
+                const auto start = b.points.size();
+                const auto pin = grow_with_stream(a, streams[stream], exterior, curve, b.points);
+                if (!pin)
                     continue;
-                }
-                c.pin = route_ptr->pin;
-                // Forelock and tie entries remain visible. Recover distinct local
-                // source witnesses along the route for the root-to-tip ombr茅.
-                for (auto j = first_point; j < b.points.size(); ++j) {
-                    auto &p = b.points[j];
-                    p.radius = root_radius;
-                    p.volume_depth = repaired.front().volume_depth;
-                    if (auto hit = nearest_exterior(a, p.sample.position, .34f * a.cranial.skull_radius)) {
-                        p.sample.support = hit->ref;
-                        p.sample.outward = hit->normal;
-                    }
-                }
-                b.points.insert(b.points.end(), repaired.begin(), repaired.end());
-                c.points = {std::uint32_t(first_point), std::uint32_t(b.points.size() - first_point)};
-                b.curves.push_back(c);
+                curve.pin = *pin;
+                curve.guide_curve_index = LockId(stream);
+                curve.points = {std::uint32_t(start), std::uint32_t(b.points.size() - start)};
+                b.curves.push_back(curve);
             }
         }
     });
     d.scalp_routes.clear();
     std::vector<DraftPoint>().swap(d.points);
     d.curves.clear();
-    struct Candidate {
-        const Batch *batch{};
-        const DraftCurve *curve{};
-    };
-    std::vector<Candidate> guides(d.guide_curve_count);
+    std::vector<bool> used_stream(streams.size());
     std::size_t point_count = 0;
     for (const auto &batch : batches) {
         point_count += batch.points.size();
-        for (const auto &curve : batch.curves) {
-            auto &guide = guides[curve.lock_id];
-            if (!guide.curve || curve.kind == CurveKind::macro_guide)
-                guide = {&batch, &curve};
-        }
+        for (const auto &curve : batch.curves)
+            used_stream[curve.guide_curve_index] = true;
     }
-    // A guide's original local lane can fail clearance even when another fiber
-    // in its lock succeeds. Use that vetted trajectory as the guide and keep
-    // the render density and exterior geometry of the surviving lock.
-    for (const auto &guide : guides)
-        if (guide.curve && guide.curve->kind != CurveKind::macro_guide)
-            point_count += guide.curve->points.count;
+    for (std::size_t i = 0; i < streams.size(); ++i)
+        if (used_stream[i])
+            point_count += streams[i].points.size();
     if (point_count > INT32_MAX)
         throw SolveError(MTG_LIMIT_EXCEEDED, "Rooted groom exceeds Blender's point domain");
     d.points.reserve(point_count);
     d.curves.reserve(n);
-    auto append = [&](const Batch &batch, DraftCurve curve, LockId id, CurveKind kind) {
-        curve.kind = kind;
-        curve.guide_curve_index = curve.lock_id = id;
-        const auto first = batch.points.begin() + curve.points.first;
-        curve.points.first = std::uint32_t(d.points.size());
-        d.points.insert(d.points.end(), first, first + curve.points.count);
+    auto emit = [&](DraftCurve curve, LockId guide, std::span<const DraftPoint> points) {
+        curve.lock_id = curve.guide_curve_index = guide;
+        curve.points = {std::uint32_t(d.points.size()), std::uint32_t(points.size())};
+        d.points.insert(d.points.end(), points.begin(), points.end());
         d.curves.push_back(curve);
     };
-    std::vector<LockId> remap(guides.size(), invalid_id);
+    std::vector<LockId> remap(streams.size(), invalid_id);
     d.guide_curve_count = 0;
-    for (std::size_t lock = 0; lock < guides.size(); ++lock) {
-        const auto &guide = guides[lock];
-        if (!guide.curve)
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        if (!used_stream[i])
             continue;
         const auto id = LockId(d.guide_curve_count++);
-        remap[lock] = id;
-        append(*guide.batch, *guide.curve, id, CurveKind::macro_guide);
+        remap[i] = id;
+        emit(streams[i].curve, id, streams[i].points);
     }
     for (const auto &batch : batches)
         for (const auto &curve : batch.curves)
-            if (curve.kind != CurveKind::macro_guide)
-                append(batch, curve, remap[curve.lock_id], curve.kind);
+            emit(curve, remap[curve.guide_curve_index], std::span(batch.points).subspan(curve.points.first, curve.points.count));
     if (!d.guide_curve_count || d.curves.size() == d.guide_curve_count)
-        throw SolveError(MTG_NO_GROOM, "No complete scalp routes with cavity clearance");
+        throw SolveError(MTG_NO_GROOM, "No complete scalp-to-tip streams with cavity clearance");
     group_motion_locks(a, d);
     d.rejected_render_curves = std::uint32_t(render_candidates - (d.curves.size() - d.guide_curve_count));
 }
+
 } // namespace mtg

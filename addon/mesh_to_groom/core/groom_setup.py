@@ -24,7 +24,7 @@ _BIND = "Head Fit | Shrinkwrap"
 _HEAD_FOLLOW = "Head Fit | Rigid Follow"
 _GROOM_NAME = "Groom | Volumetric Hair"
 _GUIDES_NAME = "Groom | Guides"
-_SCALP_NAME = "Scalp | UV Surface"
+_SCALP_NAME = "Groom | Scalp"
 _SCALP_MATERIAL = "Scalp | Matte Root Cap"
 _MATTE_MASK = "groom_matte_opacity"
 _ACCESSORY = "mesh_to_groom_accessories"
@@ -628,7 +628,7 @@ def ensure_matte_scalp(groom, created=None):
     if scalp is None or scalp.type != 'MESH' or not scalp.get(_SCALP):
         return
     if not scalp.data.materials:
-        material = bpy.data.materials.new('Groom | Matte Scalp')
+        material = bpy.data.materials.new(_SCALP_MATERIAL)
         if created is not None:
             created.append((bpy.data.materials, material))
         hair_mat = next((mat for mat in groom.data.materials if mat is not None), None)
@@ -827,6 +827,8 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
                     groom['mesh_to_groom_cranial_center'] = stats['cranial_center_world']
                     if 'updo_mount_world' in stats:
                         groom['mesh_to_groom_updo_mount'] = stats['updo_mount_world']
+        from .xpbd_conformal_adapter import author_gathered_throats
+        author_gathered_throats(groom, guide)
         material = build_or_update_hair_material(groom, config)
         if material is not None and material.get(_OWNED):
             created.append((bpy.data.materials, material))

@@ -49,9 +49,21 @@ def _frames(p, normal=None, rest_root=None):
     else:
         v = np.eye(3)[np.argmin(abs(t[0]))] if normal is None else np.asarray(normal, dtype=float)
         n[0] = _unit(v - np.dot(v, t[0]) * t[0])
-    for i in range(1, len(p)):
-        n[i] = _transport(n[i-1], t[i-1], t[i])
-    return t, n
+    # Build the minimal rotations in bulk. Only the prefix product is serial.
+    axis = np.cross(t[:-1], t[1:])
+    cosine = np.einsum('ij,ij->i', t[:-1], t[1:])
+    skew = np.zeros((len(axis), 3, 3), dtype=t.dtype)
+    skew[:, (0, 1, 2), (1, 2, 0)] = -axis[:, (2, 0, 1)]
+    skew[:, (1, 2, 0), (0, 1, 2)] = axis[:, (2, 0, 1)]
+    identity = np.eye(3, dtype=t.dtype)
+    rotation = identity + skew + (skew @ skew) / np.maximum(1 + cosine[:, None, None], 1e-9)
+    reversal = cosine < -1 + 1e-9
+    rotation[reversal] = identity
+    for i, matrix in enumerate(rotation, 1):
+        n[i] = matrix @ n[i-1]
+        if reversal[i-1]:
+            n[i] = _unit(n[i] - np.dot(n[i], t[i]) * t[i])
+    return t, _unit(n - np.einsum('ij,ij->i', n, t)[:, None] * t)
 
 
 def _stations(points, knots, frames, u):
@@ -91,7 +103,8 @@ class ConformalBinding:
 
     @classmethod
     def bind(cls, guides, points, offsets, lock_id, parent_lock_id, parent_u, parent_point_u, *,
-             root_normals=None, render_core_counts=None, guide_core_counts=None):
+             root_normals=None, render_core_counts=None, guide_core_counts=None,
+             render_stations=None, guide_stations=None):
         """Bind render rows. guides maps each authored lock ID to its root-first guide."""
         points = np.asarray(points, dtype=np.float64)
         offsets, ids, parents = map(np.asarray, (offsets, lock_id, parent_lock_id))
@@ -117,6 +130,20 @@ class ConformalBinding:
             raise ValueError('Invalid or nonmonotone parent rest stations')
         u = stations.astype(np.float64, copy=True)
         guide_knots = {}
+        if render_stations is not None or guide_stations is not None:
+            render_stations = np.asarray(render_stations, dtype=np.float64)
+            if (render_stations.shape != u.shape or not np.isfinite(render_stations).all() or
+                    np.any(render_stations[offsets[:-1]] != 0.) or
+                    np.any(render_stations[offsets[1:] - 1] != 1.) or
+                    np.any(np.diff(render_stations)[same_curve] <= 0.) or np.any(attached) or
+                    render_core_counts is not None or guide_stations is None):
+                raise ValueError('Invalid authored scalp-to-tip stations')
+            for key, guide in guides.items():
+                knots = np.asarray(guide_stations[key], dtype=np.float64)
+                if (knots.shape != (len(guide),) or not np.isfinite(knots).all() or
+                        knots[0] != 0. or knots[-1] != 1. or np.any(np.diff(knots) <= 0.)):
+                    raise ValueError(f'Lock {key}: invalid authored scalp-to-tip stations')
+                guide_knots[key] = knots
         if (render_core_counts is None) != (guide_core_counts is None):
             raise ValueError('Supply both guide and render core counts')
         if render_core_counts is not None:
@@ -130,7 +157,7 @@ class ConformalBinding:
                 guide_knots[key] = _arc(np.asarray(guide, dtype=np.float64))
         for c in np.flatnonzero(~attached):
             sl = slice(offsets[c], offsets[c+1])
-            arc = _arc(points[sl])
+            arc = _arc(points[sl]) if render_stations is None else render_stations[sl]
             if render_core_counts is not None:
                 k = render_core_counts[c]
                 if not 0 < k < len(arc) - 1:
@@ -263,10 +290,18 @@ def bind_blender(render_obj, guides_obj=None):
         _, goff = _geometry(guides_obj.data)
         gids = _column(guides_obj.data, guide_key, 'CURVE', np.int32)
         guide_core = dict(zip(gids, _core_counts(guides_obj.data, goff), strict=True))
+    stations = knots = None
+    if 'scalp_gather_end' in data.attributes:
+        _, goff = _geometry(guides_obj.data)
+        gids = _column(guides_obj.data, guide_key, 'CURVE', np.int32)
+        values = _column(guides_obj.data, ATTR_XPBD_BIND_U, 'POINT', np.float32)
+        knots = dict(zip(gids, np.split(values, goff[1:-1]), strict=True))
+        stations = _column(data, ATTR_XPBD_BIND_U, 'POINT', np.float32)
     return ConformalBinding.bind(guides, points, offsets, _column(data, guide_key, 'CURVE', np.int32),
         _column(data, 'parent_lock_id', 'CURVE', np.int32), _column(data, 'parent_u', 'CURVE', np.float32),
         _column(data, 'parent_point_u', 'POINT', np.float32),
-        render_core_counts=core, guide_core_counts=guide_core)
+        render_core_counts=core, guide_core_counts=guide_core,
+        render_stations=stations, guide_stations=knots)
 
 
 ATTR_XPBD_BIND_U = 'xpbd_bind_u'
@@ -306,6 +341,81 @@ def _axial_stations(points, offsets, arc, groups, bounds):
     return phase
 
 
+def author_gathered_throats(groom, guide):
+    """Populate the shared collar contract on native render and guide Curves."""
+    from .gathered_throats import (
+        ATTR_MOTION_LOCK, ATTR_TAIL_BIND_U, ATTR_TIE_GROUP, ATTR_TIE_INDEX,
+        Paths, apply_cinch, find_collars, label_collars, motion_locks,
+    )
+    from .native_bridge import _attribute
+
+    objects = (groom, guide) if guide is not None else (groom,)
+    if any('scalp_gather_end' not in obj.data.attributes for obj in objects):
+        return
+    existing = [(ATTR_TIE_GROUP in obj.data.attributes, ATTR_TIE_INDEX in obj.data.attributes) for obj in objects]
+    if all(group and index for group, index in existing):
+        return
+    if any(group or index for group, index in existing):
+        raise ValueError('Incomplete gathered-throat fields on the render and guide grooms')
+    center = np.asarray(groom['mesh_to_groom_cranial_center'], dtype=np.float32)
+    radius = float(groom['groom_head_radius'])
+    if not np.isfinite(radius) or radius <= 0:
+        raise ValueError('Invalid skull radius for gathered-throat detection')
+    axis, sign = {'POS_X': (0, 1), 'NEG_X': (0, -1), 'POS_Y': (1, 1), 'NEG_Y': (1, -1)}[groom['detected_front_axis']]
+
+    def cranial(points):
+        local = (np.asarray(points, dtype=np.float32) - center) / radius
+        return local[..., [axis, 1 - axis, 2]] * np.array([sign, sign if axis == 0 else -sign, 1], np.float32)
+
+    def geometry(obj):
+        data = obj.data
+        points, offsets = _geometry(data)
+        if obj != groom:
+            relative = np.asarray(groom.matrix_world.inverted() @ obj.matrix_world, dtype=np.float32)
+            points = points @ relative[:3, :3].T + relative[:3, 3]
+        return Paths(cranial(points), offsets), _column(data, 'updo_region', 'CURVE', np.int32)
+
+    master, regions = geometry(objects[-1])
+    mount = groom.get('mesh_to_groom_updo_mount')
+    collars = find_collars(master, regions, None if mount is None else cranial(mount))
+    guide_labels, guide_indices = label_collars(master, regions, collars)
+    # Only sections represented by donors are bindable. Qualify the same
+    # sections on the render fibers using their actual rest geometry.
+    if collars:
+        counts = np.bincount(guide_labels, minlength=len(collars) + 1)
+        collars = [collar for i, collar in enumerate(collars, 1) if counts[i] >= 2]
+        guide_labels, guide_indices = label_collars(master, regions, collars)
+    render_paths = render_labels = render_indices = render_locks = donor_locks = None
+    if guide is not None and collars:
+        render_paths, render_regions = geometry(groom)
+        render_labels, render_indices = label_collars(render_paths, render_regions, collars)
+        donor_locks = _column(guide.data, 'lock_id', 'CURVE', np.int32)
+        render_locks = motion_locks(
+            render_paths, master, render_labels, guide_labels,
+            _column(groom.data, 'lock_id', 'CURVE', np.int32), donor_locks,
+            _column(groom.data, 'foreground_tier', 'CURVE', np.int32),
+            _column(guide.data, 'foreground_tier', 'CURVE', np.int32),
+        )
+    for obj in reversed(objects):
+        if obj == objects[-1]:
+            paths, labels, index = master, guide_labels, guide_indices
+        elif render_paths is not None:
+            paths, labels, index = render_paths, render_labels, render_indices
+        else:
+            labels = np.zeros(len(obj.data.curves), dtype=np.int32)
+            index = np.full_like(labels, -1)
+        if np.any(labels):
+            station = _column(obj.data, ATTR_XPBD_BIND_U, 'POINT', np.float32)
+            hold = _column(obj.data, 'xpbd_surface_hold', 'POINT', np.float32)
+            apply_cinch(paths, labels, index, station, hold)
+            _attribute(obj.data, ATTR_TAIL_BIND_U, 'POINT', 'FLOAT', station)
+            _attribute(obj.data, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
+        _attribute(obj.data, ATTR_TIE_GROUP, 'CURVE', 'INT', labels)
+        _attribute(obj.data, ATTR_TIE_INDEX, 'CURVE', 'INT', index)
+        if render_locks is not None:
+            _attribute(obj.data, ATTR_MOTION_LOCK, 'CURVE', 'INT', render_locks if obj == groom else donor_locks)
+
+
 def _configure_motion_fields(groom, guide, side_braids):
     from .native_bridge import _attribute, dynamics_fields
 
@@ -333,7 +443,7 @@ def _configure_motion_fields(groom, guide, side_braids):
         records.append((obj.data, points, offsets, regions, arc))
     updo = groom.get('mesh_to_groom_updo_mount') is not None or np.any(records[-1][3] == 1)
     groups = [_braid_partition(p, off, regions, center, radius, front, updo, side_braids)
-              for _, p, off, regions, _ in records]
+              for data, p, off, regions, _ in records]
     # Make the partition on whole native locks. Splitting a lock on fiber
     # tips alone can move every matching donor into a different group.
     locks = [_column(data, 'lock_id', 'CURVE', np.int32) for data, *_ in records]
@@ -346,7 +456,6 @@ def _configure_motion_fields(groom, guide, side_braids):
     if len(records) == 2:
         donor_key = np.searchsorted(key, donor_locks).clip(0, len(key) - 1)
         groups[1] = np.where(key[donor_key] == donor_locks, assignment[donor_key], 0)
-    bounds = {}
     _, donor, offsets, _, _ = records[-1]
     for group in np.unique(groups[0][groups[0] > 0]):
         rows = np.flatnonzero(groups[-1] == group)
@@ -359,33 +468,325 @@ def _configure_motion_fields(groom, guide, side_braids):
         if top - bottom < .40 * radius:
             for labels in groups:
                 labels[labels == group] = 0
-            continue
-        bounds[group] = top, bottom
     for (data, points, offsets, regions, arc), labels in zip(records, groups, strict=True):
-        station, hold = dynamics_fields(
-            arc, offsets, regions, points, has_mount=updo, emergence_length=.05 * radius,
-        )
-        station = _axial_stations(points, offsets, station, labels, bounds)
-        _attribute(data, ATTR_XPBD_BIND_U, 'POINT', 'FLOAT', station)
-        _attribute(data, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
+        if 'scalp_gather_end' not in data.attributes:
+            station, hold = dynamics_fields(arc, offsets, regions, points, has_mount=updo, emergence_length=.05 * radius)
+            _attribute(data, ATTR_XPBD_BIND_U, 'POINT', 'FLOAT', station)
+            _attribute(data, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
         _attribute(data, ATTR_COHERENT_GROUP, 'CURVE', 'INT', labels)
+
+
+def _fit_tail_sections(paths, rows, collars):
+    """Find a shared longitudinal coordinate through registered collar exits."""
+    start = paths.roots[rows] + collars[rows]
+    # Long fibers determine the axis. Short wrap ends and the return of a J
+    # hook are skin detail and cannot define what a downstream section means.
+    free_length = paths.arc[paths.tips[rows]] - paths.arc[start]
+    long = free_length >= np.quantile(free_length, .60)
+    origin = np.median(paths.points[start], axis=0)
+    step = paths.sample(rows[long], paths.arc[start[long], None] + free_length[long, None] * .65)[:, 0]
+    direction = _unit(np.median(step, axis=0) - origin)
+    if not np.any(direction):
+        raise ValueError('A gathered structure needs a nondegenerate free-tail axis')
+    depth = paths.points @ direction
+    reach = np.asarray([depth[a:b + 1].max() - depth[a] for a, b in zip(start, paths.tips[rows])])
+    extent = float(np.quantile(reach, .85))
+    if extent <= 1e-6:
+        raise ValueError('A gathered structure needs a positive longitudinal span')
+    return direction, extent
+
+
+def _tail_section_stations(paths, rows, collars, direction, extent, stations):
+    """Assign the same frame to fibers occupying the same section of a tail."""
+    depth = paths.points @ direction
+    for row in rows:
+        start = paths.roots[row] + collars[row]
+        end = paths.tips[row] + 1
+        # A folded-back detail stays at the section it has already reached.
+        # Keep the collar as the last zero even for a backward-facing exit.
+        projected = (depth[start + 1:end] - depth[start]) / extent
+        stations[start + 1:end] = np.clip(np.maximum.accumulate(projected), 1e-7, 1.)
+
+
+def _tail_support(paths, ties, collars, radius, forward_axis, lateral_axis, head_center):
+    """Sample the rest envelope of the free fibers that actually cross a collar."""
+    from mathutils.kdtree import KDTree
+
+    support = {}
+    for tie in np.unique(ties[ties > 0]):
+        rows = np.flatnonzero(ties == tie)
+        start = paths.arc[paths.roots[rows] + collars[rows]]
+        length = paths.arc[paths.tips[rows]] - start
+        steps = max(16, int(np.quantile(length, .85) / (.12 * radius)))
+        samples = paths.sample(rows, start[:, None] + length[:, None] * np.linspace(0., 1., steps))
+        points = samples.reshape(-1, 3)
+        tree = KDTree(len(points))
+        for i, point in enumerate(points):
+            tree.insert(point, i)
+        tree.balance()
+        collar = np.median(paths.points[paths.roots[rows] + collars[rows]], axis=0)
+        side = np.sign(collar[lateral_axis] - head_center[lateral_axis])
+        lateral = side * (points[:, lateral_axis] - head_center[lateral_axis])
+        forward = points[:, forward_axis]
+        extent = collar[2] - float(np.quantile(points[:, 2], .10))
+        support[int(tie)] = (tree, collar, side, np.quantile(lateral, .03),
+                             np.quantile(forward, [.01, .99]), extent)
+    return support
+
+
+def _tail_followers(paths, ties, support, radius, forward_axis, lateral_axis, head_center):
+    """Attach loose layers that trace the same distal volume over several sections."""
+    domains = ties.copy()
+    if not support:
+        return domains
+    rows = np.flatnonzero(ties == 0)
+    lengths = paths.arc[paths.tips[rows]]
+    samples = paths.sample(rows, lengths[:, None] * np.array([.54, .66, .78, .90, 1.]))
+    limit = .24 * radius
+    best = np.full(len(rows), limit)
+    branch = np.zeros_like(domains)
+    sides = {entry[2] for entry in support.values()}
+    for tie, (tree, collar, side, lateral_min, forward_range, extent) in support.items():
+        if sides == {-1, 1}:
+            # A hollow lock can have separated layers that are absent from
+            # the collar samples. Below the bifurcation, include layers that
+            # stay on the same side and run down the same branch corridor.
+            lateral = side * (samples[..., lateral_axis] - head_center[lateral_axis])
+            depth = collar[2] - samples[..., 2]
+            forward = samples[..., forward_axis]
+            inside = ((lateral > max(.55 * radius, lateral_min - .15 * radius)) &
+                      (depth > max(.55 * radius, .27 * extent)) &
+                      (forward > forward_range[0] - .32 * radius) &
+                      (forward < forward_range[1] + .32 * radius))
+            if extent > 2.65 * radius:
+                # Far below a high collar, opposing tails define disjoint
+                # lateral branches even when an outer turn misses the sampled
+                # core in the fore/aft direction.
+                distal = ((depth > max(1.35 * radius, .30 * extent)) &
+                          (lateral > max(.65 * radius, .56 * abs(collar[lateral_axis] - head_center[lateral_axis]))))
+                inside |= distal
+            covered = inside[:, -1] & (inside.sum(axis=1) >= 3)
+            branch[rows[covered]] = tie
+        # A tip near another lock is insufficient. The distal path must run
+        # through that lock's envelope, and the tip must end there as well.
+        for row, (a, b, c, d, tip) in enumerate(samples):
+            _, _, terminal = tree.find(tip)
+            if .60 * terminal >= best[row]:
+                continue
+            locations = (a, b, c, d)
+            distances = sorted((terminal, *(tree.find(point)[2] for point in locations)))
+            score = distances[2] + .60 * terminal
+            if score < best[row]:
+                best[row] = score
+                domains[rows[row]] = tie
+    return np.where(domains > 0, domains, branch)
+
+
+def _free_curve_lengths(paths, stations, domains, mounts):
+    roots, tips = paths.roots, paths.tips
+    lo, hi = roots.copy(), tips.copy()
+    while np.any(lo < hi):
+        mid = lo + (hi - lo + 1) // 2
+        zero = stations[mid] == 0.0
+        lo, hi = np.where(zero, mid, lo), np.where(zero, hi, mid - 1)
+    emerg = np.where(stations[tips] > 0.0, lo, roots)
+    tied = (domains > 0) & (mounts >= 0)
+    emerg = np.where(tied, np.minimum(roots + np.maximum(mounts, 0), tips), emerg)
+    return np.maximum(paths.arc[tips] - paths.arc[emerg], 0.0)
+
+
+def _stratify_locks_by_length(
+    target_paths,
+    donor_paths,
+    target_stations,
+    donor_stations,
+    target_dom,
+    donor_dom,
+    target_plaits,
+    donor_plaits,
+    target_locks,
+    donor_locks,
+    target_mounts,
+    donor_mounts,
+    radius: float,
+):
+    t_len = _free_curve_lengths(target_paths, target_stations, target_dom, target_mounts)
+    d_len = _free_curve_lengths(donor_paths, donor_stations, donor_dom, donor_mounts)
+
+    def _tiers(lengths, dom, plaits):
+        structured = (dom > 0) | (plaits > 0)
+        step = np.where(structured, 0.32 * radius, 0.24 * radius)
+        cap = np.where(structured, 5, 9)
+        return np.minimum((lengths / np.maximum(step, 1e-4)).astype(np.int32), cap)
+
+    t_tier = _tiers(t_len, target_dom, target_plaits)
+    d_tier = _tiers(d_len, donor_dom, donor_plaits)
+
+    usable = (donor_stations[donor_paths.tips] >= 1.0 - 1e-6) & (d_len > 1e-6)
+    usable_rows = np.flatnonzero(usable)
+    if usable_rows.size == 0:
+        return t_tier.astype(np.int32), d_tier.astype(np.int32)
+
+    # Stratify purely by (domain, plait, physical_length_tier) rather than trapping child fibers
+    # inside sparse legacy lock_id buckets up to 8-13cm away from their nearest donor guide!
+    part_tiers: dict[tuple[int, int], list[int]] = {}
+    for r in usable_rows:
+        pk = (int(donor_dom[r]), int(donor_plaits[r]))
+        part_tiers.setdefault(pk, []).append(int(d_tier[r]))
+    part_tier_arr = {k: np.unique(np.asarray(v, dtype=np.int32)) for k, v in part_tiers.items()}
+
+    out_t_tier = t_tier.copy()
+    for pk in np.unique(np.column_stack((target_dom, target_plaits)), axis=0):
+        pk_t = (int(pk[0]), int(pk[1]))
+        avail = part_tier_arr.get(pk_t)
+        if avail is None or avail.size == 0:
+            avail = part_tier_arr.get((0, 0))
+        if avail is not None and avail.size > 0:
+            mask = (target_dom == pk_t[0]) & (target_plaits == pk_t[1])
+            vals = t_tier[mask]
+            idx = np.abs(vals[:, None] - avail[None, :]).argmin(axis=1)
+            out_t_tier[mask] = avail[idx]
+
+    return out_t_tier.astype(np.int32), d_tier.astype(np.int32)
+
+
+def _author_sculpted_structures(groom, guide):
+    from .gathered_throats import (
+        ATTR_MOTION_LOCK, ATTR_TAIL_BIND_U, ATTR_TIE_GROUP, ATTR_TIE_INDEX, Paths, apply_cinch, motion_locks,
+    )
+    from .native_bridge import _attribute
+
+    objects = (groom,) if guide is None else (groom, guide)
+    if 'groom_head_radius' not in groom or 'mesh_to_groom_cranial_center' not in groom:
+        return
+    records = []
+    for obj in objects:
+        data = obj.data
+        points, offsets = _geometry(data)
+        if obj != groom:
+            transform = np.asarray(groom.matrix_world.inverted() @ obj.matrix_world, dtype=np.float32)
+            points = points @ transform[:3, :3].T + transform[:3, 3]
+        n_c = len(offsets) - 1
+        ties = _column(data, ATTR_TIE_GROUP, 'CURVE', np.int32) if ATTR_TIE_GROUP in data.attributes else np.zeros(n_c, dtype=np.int32)
+        collars = _column(data, ATTR_TIE_INDEX, 'CURVE', np.int32) if ATTR_TIE_INDEX in data.attributes else np.full(n_c, -1, dtype=np.int32)
+        lock_name = ATTR_MOTION_LOCK if ATTR_MOTION_LOCK in data.attributes else 'lock_id'
+        locks = _column(data, lock_name, 'CURVE', np.int32)
+        plaits = (_column(data, ATTR_COHERENT_GROUP, 'CURVE', np.int32)
+                  if ATTR_COHERENT_GROUP in data.attributes else np.zeros(n_c, dtype=np.int32))
+        records.append((data, Paths(points, offsets), ties, collars, locks, plaits))
+
+    _, paths, ties, collars, donor_locks, _ = records[-1]
+    radius = float(groom['groom_head_radius'])
+    forward_axis = 0 if groom['detected_front_axis'].endswith('X') else 1
+    head_center = np.asarray(groom['mesh_to_groom_cranial_center'], dtype=np.float32)
+    coordinates = (radius, forward_axis, 1 - forward_axis, head_center)
+    support = _tail_support(paths, ties, collars, *coordinates) if np.any(ties > 0) else {}
+    domains = [_tail_followers(path, labels, support, *coordinates) if support else labels.copy()
+               for _, path, labels, *_ in records]
+    mounts_list = []
+    for (_, path, t_labels, t_collars, _, _), dom in zip(records, domains, strict=True):
+        mnt = t_collars.copy()
+        for row in np.flatnonzero((t_labels == 0) & (dom > 0)):
+            first_knot, tip = path.roots[row], path.tips[row]
+            z_root = (path.points[first_knot, 2] - head_center[2]) / max(radius, 1e-6)
+            end = np.searchsorted(path.arc[first_knot:tip + 1], path.arc[tip] * .52, side='right')
+            end = min(end, tip - first_knot)
+            collar = support[dom[row]][1]
+            relative = path.points[first_knot:first_knot + end] - collar
+            max_r = (.22 * radius) if z_root > 0.58 else (.32 * radius)
+            if len(relative):
+                distance2 = np.einsum('ij,ij->i', relative, relative)
+                closest = int(np.argmin(distance2))
+                if closest >= 2 and closest < (tip - first_knot - 2) and distance2[closest] < max_r**2:
+                    mnt[row] = closest
+                else:
+                    dom[row] = 0
+            else:
+                dom[row] = 0
+        mounts_list.append(mnt)
+
+    if len(records) == 2 and support and 'foreground_tier' in records[0][0].attributes and 'foreground_tier' in records[1][0].attributes:
+        data, target, _, _, locks, _ = records[0]
+        locks = motion_locks(
+            target, paths, domains[0], domains[1], locks, donor_locks,
+            _column(data, 'foreground_tier', 'CURVE', np.int32),
+            _column(records[1][0], 'foreground_tier', 'CURVE', np.int32),
+        )
+        records[0] = (*records[0][:4], locks, records[0][-1])
+
+    final_stations = []
+    for (data, p_obj, _, _, _, plaits), domain, mounts in zip(records, domains, mounts_list, strict=True):
+        # Keep multi-guide resolution for both braids and tied tails (no single-spine noodle collapse).
+        _attribute(data, 'xpbd_structure_id', 'CURVE', 'INT', np.zeros(len(domain), dtype=np.int32))
+        _attribute(data, 'xpbd_structure_mount', 'CURVE', 'INT', mounts)
+        hold = _column(data, 'xpbd_surface_hold', 'POINT', np.float32)
+        loose_rows = np.flatnonzero((domain == 0) & (plaits == 0))
+        if len(loose_rows):
+            for row in loose_rows:
+                a, b = p_obj.roots[row], p_obj.tips[row] + 1
+                z_rel = (p_obj.points[a:b, 2] - head_center[2]) / max(radius, 1e-6)
+                c_len = float(p_obj.arc[b - 1])
+                is_ahoge = (z_rel.max() >= 1.18) and (z_rel[-1] > z_rel[0] + 0.08)
+                if is_ahoge:
+                    continue
+                if c_len < 0.36 * radius:
+                    hold[a:b] = 1.0
+                    continue
+                arc_frac = p_obj.arc[a:b] / max(c_len, 1e-6)
+                if c_len < 0.58 * radius:
+                    wisp_t = np.clip((arc_frac - 0.38) / 0.52, 0.0, 1.0)
+                    wisp_hold = (1.0 - 0.55 * (wisp_t**2 * (3.0 - 2.0 * wisp_t))).astype(np.float32)
+                    hold[a:b] = np.maximum(hold[a:b], wisp_hold)
+                if z_rel.max() < 1.22 and z_rel[0] > 0.48 and c_len > 0.45 * radius:
+                    crown_t = np.clip((0.64 - z_rel) / 0.28, 0.0, 1.0)
+                    span_t = np.clip((arc_frac - 0.16) / 0.18, 0.0, 1.0)
+                    t_comb = np.maximum(crown_t, span_t)
+                    crown_hold = (1.0 - t_comb**3 * (10.0 + t_comb * (-15.0 + 6.0 * t_comb))).astype(np.float32)
+                    hold[a:b] = np.maximum(hold[a:b], crown_hold)
+        stations = _column(data, ATTR_XPBD_BIND_U, 'POINT', np.float32)
+        if np.any(domain > 0):
+            _attribute(data, ATTR_TIE_GROUP, 'CURVE', 'INT', domain)
+            _attribute(data, ATTR_TIE_INDEX, 'CURVE', 'INT', mounts)
+            apply_cinch(p_obj, domain, mounts, stations, hold)
+            _attribute(data, ATTR_TAIL_BIND_U, 'POINT', 'FLOAT', stations)
+        _attribute(data, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
+        final_stations.append(stations)
+
+    if len(records) == 2:
+        t_locks, d_locks = _stratify_locks_by_length(
+            records[0][1],
+            records[1][1],
+            final_stations[0],
+            final_stations[1],
+            domains[0],
+            domains[1],
+            records[0][5],
+            records[1][5],
+            records[0][4],
+            records[1][4],
+            mounts_list[0],
+            mounts_list[1],
+            radius,
+        )
+        _attribute(records[0][0], ATTR_MOTION_LOCK, 'CURVE', 'INT', t_locks)
+        _attribute(records[1][0], ATTR_MOTION_LOCK, 'CURVE', 'INT', d_locks)
 
 
 def attach_xpbd_hair_dynamics(
     groom_obj,
     *,
     use_external_guides: bool = True,
-    max_guide_curves: int = 1536,
+    max_guide_curves: int = 1800,
     guide_points: int = 16,
     root_pin_points: int = 2,
     spine_smoothing: float = 0.18,
-    shape_retention: float = 0.12,
+    shape_retention: float = 0.85,
     preset: str = 'WAVY_LOCKS',
     collider_collection=None,
     deform_on_surface: bool = False,
     self_collision: bool = False,
-    constraint_damping: float = 0.02,
-    linear_damping: float = 1.25,
+    constraint_damping: float = 0.58,
+    linear_damping: float = 0.28,
     side_braids: bool = False,
 ):
     """Configure generic gpu_xpbd_cloth (Schema 11+) Hair Dynamics on a generated groom.
@@ -404,8 +805,12 @@ def attach_xpbd_hair_dynamics(
     registered = [name for name in bpy.context.preferences.addons.keys()
                   if name.rsplit('.', 1)[-1] == 'gpu_xpbd_cloth']
     package = importlib.import_module(registered[0] if registered else 'gpu_xpbd_cloth')
-    if getattr(package, 'HAIR_GUIDE_BAKE_ABI', 0) < 2:
+    bake_abi = getattr(package, 'HAIR_GUIDE_BAKE_ABI', 0)
+    if bake_abi < 2:
         raise RuntimeError('Install the GPU XPBD Cloth 1.0.3 companion for native guide-proxy baking')
+    sculpted = 'scalp_gather_end' in groom_obj.data.attributes
+    if sculpted and bake_abi < 4:
+        raise RuntimeError('Install the GPU XPBD Cloth companion with sculpted structure support')
     xpbd_gn = importlib.import_module(package.__name__ + '.geonodes')
 
     if not 64 <= max_guide_curves <= 32768 or not 4 <= guide_points <= 64:
@@ -422,6 +827,19 @@ def attach_xpbd_hair_dynamics(
     guides_obj = groom_obj.get('mesh_to_groom_guide_object') if use_external_guides else None
     if use_external_guides and guides_obj is None:
         raise ValueError('This groom has no authored guide object')
+    if side_braids:
+        for ob in (groom_obj, guides_obj):
+            if ob is None:
+                continue
+            for aname in ('xpbd_tie_group', 'xpbd_tie_index', 'xpbd_tail_u'):
+                if aname in ob.data.attributes:
+                    ob.data.attributes.remove(ob.data.attributes[aname])
+    else:
+        author_gathered_throats(groom_obj, groom_obj.get('mesh_to_groom_guide_object'))
+    tie_attr = groom_obj.data.attributes.get('xpbd_tie_group')
+    if tie_attr is not None and bake_abi < 3:
+        if np.any(_column(groom_obj.data, tie_attr.name, 'CURVE', np.int32) > 0):
+            raise RuntimeError('Install the GPU XPBD Cloth companion with gathered-tail support')
     stage = xpbd_gn.find_hair_stage(groom_obj, include_disabled=True)
     if stage is not None and xpbd_gn.is_hair_cache_bridge_tree(stage.cloth_group):
         xpbd_gn.remove_curves_cache_modifier(groom_obj)
@@ -435,7 +853,9 @@ def attach_xpbd_hair_dynamics(
     xpbd_gn.ensure_gpu_hair_dynamics_group(stage.cloth_group)
     if stage.has_baked_pc2_modifier():
         xpbd_gn.retire_hair_cache(stage, delete_file=False)
-    _configure_motion_fields(groom_obj, guides_obj, side_braids)
+    motion_guide = groom_obj.get('mesh_to_groom_guide_object')
+    _configure_motion_fields(groom_obj, motion_guide, side_braids)
+    _author_sculpted_structures(groom_obj, motion_guide)
     from .groom_setup import ensure_matte_scalp
     ensure_matte_scalp(groom_obj)
     # The cache must see the exact render topology after density and UV deform.

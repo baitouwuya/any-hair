@@ -11,7 +11,7 @@ import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-VERSION = '0.3.1'
+VERSION = '0.4.0'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'mesh_to_groom'
 SOURCES = ('spatial_and_manifold', 'flow_and_features', 'geodesic_and_clumps', 'precision_postpass', 'c_api')

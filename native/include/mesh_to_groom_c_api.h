@@ -5,12 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MTG_ABI_VERSION 100u  /* 64-bit little-endian ABI */
+#define MTG_ABI_VERSION 101u  /* 64-bit little-endian ABI */
 #define MTG_INVALID_ID (-1)
 #define MTG_MAX_MACRO_LOCKS 32768u
 
 #if UINTPTR_MAX != UINT64_MAX
-#  error "mesh_to_groom ABI 100 requires 64-bit pointers"
+#  error "mesh_to_groom ABI 101 requires 64-bit pointers"
 #endif
 
 #if defined(_WIN32)
@@ -279,6 +279,7 @@ typedef struct MtgCurveBuffers {
     const int32_t* foreground_tier;    /* MTG_TIER_* */
     const int32_t* updo_region;        /* MTG_UPDO_* or -1 */
     const int32_t* braid_bundle;       /* bundle ID or -1 */
+    const int32_t* scalp_gather_end;    /* local index where the scalp gather departs */
 } MtgCurveBuffers;
 
 /* Consecutive root-to-tip points. Every curve has >= 2 distinct consecutive
@@ -307,6 +308,7 @@ typedef struct MtgPointBuffers {
     const float* cav_eligible;         /* [0,1], posterior/cavity shader eligibility */
     const float* cav_3q;               /* [0,1], oblique inner cheek eligibility */
     const float* parent_point_u;      /* monotone on attached details, first == parent_u. Else -1. */
+    const float* xpbd_bind_u;          /* [0,1] full-span master arc station */
 } MtgPointBuffers;
 
 typedef struct MtgOutputGroom {
@@ -374,7 +376,7 @@ MTG_LAYOUT(float, 4, 4);
 MTG_LAYOUT(double, 8, 8);
 MTG_LAYOUT(void*, 8, 8);
 MTG_STATIC_ASSERT(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&
-                  DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024, "ABI 100 requires binary32/binary64");
+                  DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024, "ABI 101 requires binary32/binary64");
 
 MTG_LAYOUT(MtgTextureView, 56, 8);
 MTG_OFFSET(MtgTextureView, struct_size, 0);
@@ -471,7 +473,7 @@ MTG_OFFSET(MtgScalpBuffers, positions_xyz, 8);
 MTG_OFFSET(MtgScalpBuffers, triangle_indices, 16);
 MTG_OFFSET(MtgScalpBuffers, vertex_uv, 24);
 
-MTG_LAYOUT(MtgCurveBuffers, 152, 8);
+MTG_LAYOUT(MtgCurveBuffers, 160, 8);
 MTG_OFFSET(MtgCurveBuffers, offsets, 0);
 MTG_OFFSET(MtgCurveBuffers, root_uv, 8);
 MTG_OFFSET(MtgCurveBuffers, root_triangle, 16);
@@ -491,8 +493,9 @@ MTG_OFFSET(MtgCurveBuffers, attachment_component, 120);
 MTG_OFFSET(MtgCurveBuffers, foreground_tier, 128);
 MTG_OFFSET(MtgCurveBuffers, updo_region, 136);
 MTG_OFFSET(MtgCurveBuffers, braid_bundle, 144);
+MTG_OFFSET(MtgCurveBuffers, scalp_gather_end, 152);
 
-MTG_LAYOUT(MtgPointBuffers, 136, 8);
+MTG_LAYOUT(MtgPointBuffers, 144, 8);
 MTG_OFFSET(MtgPointBuffers, positions_xyz, 0);
 MTG_OFFSET(MtgPointBuffers, radius, 8);
 MTG_OFFSET(MtgPointBuffers, source_color_rgba, 16);
@@ -510,21 +513,22 @@ MTG_OFFSET(MtgPointBuffers, surf_normal_xyz, 104);
 MTG_OFFSET(MtgPointBuffers, cav_eligible, 112);
 MTG_OFFSET(MtgPointBuffers, cav_3q, 120);
 MTG_OFFSET(MtgPointBuffers, parent_point_u, 128);
+MTG_OFFSET(MtgPointBuffers, xpbd_bind_u, 136);
 
-MTG_LAYOUT(MtgOutputGroom, 528, 8);
+MTG_LAYOUT(MtgOutputGroom, 544, 8);
 MTG_OFFSET(MtgOutputGroom, struct_size, 0);
 MTG_OFFSET(MtgOutputGroom, abi_version, 4);
 MTG_OFFSET(MtgOutputGroom, curve_count, 8);
 MTG_OFFSET(MtgOutputGroom, point_count, 12);
 MTG_OFFSET(MtgOutputGroom, owner, 16);
 MTG_OFFSET(MtgOutputGroom, curves, 24);
-MTG_OFFSET(MtgOutputGroom, points, 176);
-MTG_OFFSET(MtgOutputGroom, scalp, 312);
-MTG_OFFSET(MtgOutputGroom, frame, 344);
-MTG_OFFSET(MtgOutputGroom, stats, 384);
-MTG_OFFSET(MtgOutputGroom, stats_json, 512);
-MTG_OFFSET(MtgOutputGroom, stats_json_byte_count, 520);
-MTG_OFFSET(MtgOutputGroom, reserved, 524);
+MTG_OFFSET(MtgOutputGroom, points, 184);
+MTG_OFFSET(MtgOutputGroom, scalp, 328);
+MTG_OFFSET(MtgOutputGroom, frame, 360);
+MTG_OFFSET(MtgOutputGroom, stats, 400);
+MTG_OFFSET(MtgOutputGroom, stats_json, 528);
+MTG_OFFSET(MtgOutputGroom, stats_json_byte_count, 536);
+MTG_OFFSET(MtgOutputGroom, reserved, 540);
 
 #undef MTG_OFFSET
 #undef MTG_LAYOUT

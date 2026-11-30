@@ -31,8 +31,8 @@ except ImportError:
 class ContractTests(unittest.TestCase):
     def test_c_header(self):
         header = (ROOT / 'native/include/mesh_to_groom_c_api.h').read_text(encoding='utf-8')
-        self.assertEqual(abi.verify_layout(), 100)
-        self.assertRegex(header, r'#define MTG_ABI_VERSION 100u\b')
+        self.assertEqual(abi.verify_layout(), 101)
+        self.assertRegex(header, r'#define MTG_ABI_VERSION 101u\b')
         primitives = {'int32_t': abi.I32, 'uint32_t': abi.U32, 'uint64_t': abi.U64,
                       'float': abi.F32, 'double': abi.F64, 'void*': C.c_void_p}
         checked = {}
@@ -45,8 +45,8 @@ class ContractTests(unittest.TestCase):
 
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / 'addon/mesh_to_groom/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (0, 3, 1))
-        self.assertEqual(manifest['version'], '0.3.1')
+        self.assertEqual(addon.bl_info['version'], (0, 4, 0))
+        self.assertEqual(manifest['version'], '0.4.0')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 
@@ -70,18 +70,63 @@ class ContractTests(unittest.TestCase):
             ConformalBinding.bind({7:g,41:g}, points, offsets, ids, [41,7], [.25,.25], u)
 
 
-    def test_free_hair_pin_phase_is_sparse(self):
-        arc = np.tile(np.linspace(0.0, 1.0, 8, dtype=np.float32), 2)
-        positions = np.zeros((16, 3), dtype=np.float32)
-        positions[:, 2] = np.tile(np.linspace(0.0, -1.0, 8, dtype=np.float32), 2)
-        offsets = np.array([0, 8, 16], dtype=np.int32)
+    def test_follicle_skin_preserves_authored_stations_and_uses_physical_hold(self):
+        offsets = np.array([0, 5, 10], dtype=np.int32)
         regions = np.full(2, -1, dtype=np.int32)
-        station, hold = abi.dynamics_fields(arc, offsets, regions, has_mount=False)
-        np.testing.assert_allclose(station, arc)
-        self.assertEqual(int(np.count_nonzero(hold >= 0.99)), 4)
-        free_mask = np.ones_like(hold, dtype=bool)
-        free_mask[[0, 1, 8, 9]] = False
-        self.assertEqual(int(np.count_nonzero(hold[free_mask] >= 0.99)), 0)
+        points = np.zeros((10, 3), dtype=np.float32)
+        points[:, 2] = [0, .002, .012, .016, .050, 0, .010, .032, .042, .090]
+        arc = np.tile(np.array([0., .04, .16, .25, 1.], dtype=np.float32), 2)
+        station, hold = abi.dynamics_fields(arc, offsets, regions, points, has_mount=False,
+                                            emergence_length=.004, scalp_gather_end=[3, 3])
+        np.testing.assert_equal(station[[0, 3, 4, 5, 8, 9]], [0., .25, 1., 0., .25, 1.])
+        np.testing.assert_equal(hold[[0, 1, 4, 5, 6, 9]], [1., 1., 0., 1., 1., 0.])
+        self.assertTrue(np.all((hold[[2, 3, 7, 8]] > 0.0) & (hold[[2, 3, 7, 8]] < 1.0)))
+        # A sparse legacy bridge whose second knot is already far from skin.
+        _, legacy = abi.dynamics_fields(arc, offsets, regions, points, has_mount=False, emergence_length=.004)
+        self.assertEqual(legacy[6], 0.0)
+
+    def test_gathered_throat_uses_its_own_crossing_and_nozzle(self):
+        from mesh_to_groom.core.gathered_throats import Collar, Paths, apply_cinch, label_collars
+
+        normal = np.array([0., 0., -1.])
+        collar = Collar(np.array([0., 1., .2]), normal, .26, 1, -.6)
+        lengths = np.array([12, 14, 12])
+        offsets = np.r_[0, np.cumsum(lengths)]
+        z = [np.linspace(.55, -.96, lengths[0]), np.linspace(1., -.96, lengths[1]),
+             np.linspace(.5, -.96, lengths[2])]
+        points = np.concatenate([np.column_stack((np.zeros(len(d)), np.full(len(d), y), d))
+                                 for d, y in zip(z, (1., 1.1, .55), strict=True)])
+        paths = Paths(points, offsets)
+        labels, indices = label_collars(paths, np.zeros(3), [collar])
+        np.testing.assert_array_equal(labels, [1, 1, 0])
+        self.assertNotEqual(indices[0], indices[1])
+        station = np.concatenate([np.linspace(0., 1., n) for n in lengths])
+        hold = np.linspace(1., 0., len(points))
+        loose_station, loose_hold = station[offsets[2]:].copy(), hold[offsets[2]:].copy()
+        apply_cinch(paths, labels, indices, station, hold)
+        for start, stop, index in zip(offsets[:2], offsets[1:3], indices[:2], strict=True):
+            pinned = slice(start, start + index + 1)
+            np.testing.assert_array_equal(station[pinned], 0.)
+            np.testing.assert_array_equal(hold[pinned], 1.)
+            self.assertEqual(station[stop - 1], 1.)
+            self.assertEqual(hold[stop - 1], 0.)
+            self.assertTrue(np.all(np.diff(station[start + index:stop]) > 0.))
+            self.assertTrue(0. < hold[start + index + 1] < 1.)
+        np.testing.assert_array_equal(station[offsets[2]:], loose_station)
+        np.testing.assert_array_equal(hold[offsets[2]:], loose_hold)
+
+    def test_tail_sections_use_physical_depth_for_short_wraps(self):
+        from mesh_to_groom.core.gathered_throats import Paths
+        from mesh_to_groom.core.xpbd_conformal_adapter import _tail_section_stations
+
+        points = np.asarray([
+            (0, 0, 1), (0, 0, 0), (0, 0, -.4), (1, 0, -.8), (1, 0, -.6),
+            (0, 1, 1), (0, 1, 0), (1, 1, -.4), (0, 1, -.5),
+        ], np.float32)
+        paths = Paths(points, np.asarray([0, 5, 9]))
+        station = np.zeros(len(points), np.float32)
+        _tail_section_stations(paths, [0, 1], [1, 1], np.asarray([0., 0., -1.]), .8, station)
+        np.testing.assert_allclose(station, [0, 0, .5, 1, 1, 0, 0, .5, .625], atol=1e-6)
 
     def test_rooted_arc_binding(self):
         # The guide emerges at 75% of its rest arc, the fiber at 25%.
@@ -170,29 +215,29 @@ class BlenderTests(unittest.TestCase):
         from contextlib import nullcontext
         from unittest.mock import patch
         from mesh_to_groom.core import GroomConfig, generate_volumetric_groom
-        out = abi.MtgOutputGroom(curve_count=2, point_count=6)
+        out = abi.MtgOutputGroom(curve_count=2, point_count=8)
         keep = []
         def buffer(owner, field, ptr_type, values):
             array = (ptr_type._type_ * len(values))(*values)
             keep.append(array)
             setattr(owner, field, C.cast(array, ptr_type))
         for field, ty in abi.MtgCurveBuffers._fields_:
-            values = dict(offsets=[0,3,6], root_uv=[0,0,-1,-1], root_triangle=[0,-1],
+            values = dict(offsets=[0,4,8], root_uv=[0,0,-1,-1], root_triangle=[0,-1],
                           root_barycentric=[1,0,0,0,0,0], groom_guide=[1,0],
-                          parent_lock_id=[-1,0], parent_u=[-1,.5]).get(field, [0,0])
+                          parent_lock_id=[-1,0], parent_u=[-1,.5], scalp_gather_end=[2,2]).get(field, [0,0])
             buffer(out.curves, field, ty, values)
         for field, ty in abi.MtgPointBuffers._fields_:
             width = 4 if field.endswith('rgba') else (3 if field.endswith('xyz') else 1)
-            values = dict(positions_xyz=[0,0,0,1,0,0,2,0,0,1,.1,0,1.5,.1,0,2,.1,0],
-                          radius=[.01]*6, surf_normal_xyz=[0,0,1]*6,
-                          source_color_rgba=[.8,.6,.4,1]*6,
-                          parent_point_u=[-1,-1,-1,.5,.75,1]).get(field, [0.]*(6*width))
+            values = dict(positions_xyz=[0,0,0,.5,0,0,1,0,0,2,0,0,1,.1,0,1.25,.1,0,1.5,.1,0,2,.1,0],
+                          radius=[.01]*8, surf_normal_xyz=[0,0,1]*8,
+                          source_color_rgba=[.8,.6,.4,1]*8, xpbd_bind_u=[0,.25,.5,1]*2,
+                          parent_point_u=[-1,-1,-1,-1,.5,.625,.75,1]).get(field, [0.]*(8*width))
             buffer(out.points, field, ty, values)
         out.scalp.vertex_count, out.scalp.triangle_count = 3, 1
         buffer(out.scalp, 'positions_xyz', abi.PF, [0,0,0,1,0,0,0,1,0])
         buffer(out.scalp, 'triangle_indices', abi.PI, [0,1,2])
         buffer(out.scalp, 'vertex_uv', abi.PF, [0,0,1,0,0,1])
-        stats_json = b'{"cranial_center_world":[0.0,0.0,0.0]}'
+        stats_json = b'{"cranial_center_world":[0.0,0.0,0.0],"skull_radius_world":1.0}'
         buffer(out, 'stats_json', C.POINTER(C.c_char), stats_json + b'\x00')
         out.stats_json_byte_count = len(stats_json)
         out.stats.guide_curve_count = out.stats.render_curve_count = out.stats.macro_lock_count = 1
@@ -201,11 +246,14 @@ class BlenderTests(unittest.TestCase):
         with patch.object(abi, 'solve', return_value=nullcontext(out)):
             result = generate_volumetric_groom(bpy.context, bpy.context.object, None, GroomConfig())
         groom = bpy.data.objects[result.groom_object_name]
+        np.testing.assert_equal(_column(groom.data, 'xpbd_bind_u', 'POINT', np.float32), [0., .25, .5, 1.])
+        groom.data.attributes.remove(groom.data.attributes['scalp_gather_end'])
         bind = bind_blender(groom)
         target = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
         np.testing.assert_allclose(abi._read(target.data.position_data, 'vector', 3, np.float32),
-                                   bind.deform({0:np.array([[0,0,0],[1,0,0],[2,0,0]])}), atol=1e-6)
-        self.assertFalse(any(o.type == 'MESH' and not o.hide_render for o in bpy.context.scene.objects))
+                                   bind.deform({0:np.array([[0,0,0],[.5,0,0],[1,0,0],[2,0,0]])}), atol=1e-6)
+        self.assertEqual([o for o in bpy.context.scene.objects if o.type == 'MESH' and not o.hide_render],
+                         [groom.data.surface])
         self.assertIn('ShaderNodeBsdfHairPrincipled', {n.bl_idname for n in groom.data.materials[0].node_tree.nodes})
         finish = groom.modifiers[0]
         children = next(s for s in finish.node_group.interface.items_tree if s.name == 'Children')
@@ -264,7 +312,7 @@ class BlenderTests(unittest.TestCase):
         groom = scene.objects[result.groom_object_name]
         guides = scene.objects[result.stats['guide_object_name']]
         scalp = scene.objects[result.scalp_object_name]
-        self.assertEqual([o.name for o in scene.objects if o.type == 'MESH' and not o.hide_render], [])
+        self.assertEqual([o for o in scene.objects if o.type == 'MESH' and not o.hide_render], [scalp])
         self.assertTrue(scalp.hide_viewport and guides.hide_viewport and guides.hide_render)
         self.assertEqual((groom.type, guides.type), ('CURVES', 'CURVES'))
         self.assertFalse(groom.hide_render)
@@ -314,7 +362,7 @@ class BlenderTests(unittest.TestCase):
         rest = macro_guides(guides.data)
         np.testing.assert_allclose(adapter.deform(rest), abi._read(groom.data.position_data, 'vector', 3, np.float32), atol=2e-5)
         print(json.dumps(dict(fixture=path.name, triangles=tri, curves=result.curve_count,
-            native_ms=result.stats['elapsed_ms'], end_to_end_ms=1000*wall, visible_meshes_in_render=0)), flush=True)
+            native_ms=result.stats['elapsed_ms'], end_to_end_ms=1000*wall, visible_meshes_in_render=1)), flush=True)
         return source, groom['detected_front_axis'], result.stats['skull_radius_world']
 
     def test_p2_50k(self):

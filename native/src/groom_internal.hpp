@@ -237,6 +237,7 @@ struct ScalpPin {
 struct ScalpSurface {
     CanonicalMesh mesh;
     std::vector<Vec2f> vertex_uv; // Nonoverlapping chart, same vertex order as mesh.
+    std::vector<Vec3f> vertex_normals;
     TriangleBvh bvh;
 };
 
@@ -438,6 +439,7 @@ struct DraftCurve {
     float flyaway_key{};
     CurveKind kind{CurveKind::fiber};
     std::uint8_t feather_tip{};
+    std::uint32_t scalp_gather_end{}; // Local index of the departure from the scalp gather.
     std::uint32_t scalp_route{}; // Lane route, shared by fibers with the same exterior patch.
 };
 
@@ -445,6 +447,7 @@ struct DraftPoint {
     PathSample sample;
     float radius{}; // Canonical radius, not diameter.
     float volume_depth{};
+    float stream_u{}; // Full-span master arc station.
 };
 
 struct ScalpRoute {
@@ -513,6 +516,7 @@ struct CurveStorage {
     std::vector<std::int32_t> foreground_tier;
     std::vector<std::int32_t> updo_region;
     std::vector<std::int32_t> braid_bundle;
+    std::vector<std::int32_t> scalp_gather_end;
 };
 
 struct PointStorage {
@@ -533,6 +537,7 @@ struct PointStorage {
     std::vector<float> cav_eligible;
     std::vector<float> cav_3q;
     std::vector<float> parent_point_u;
+    std::vector<float> xpbd_bind_u;
 };
 
 struct ScalpStorage {
@@ -591,8 +596,8 @@ MTG_INTERNAL_LAYOUT(RouteLink, 36, 4);
 MTG_INTERNAL_LAYOUT(IndexRange, 8, 4);
 MTG_INTERNAL_LAYOUT(PathSample, 40, 4);
 MTG_INTERNAL_LAYOUT(TracedPath, 16, 4);
-MTG_INTERNAL_LAYOUT(DraftCurve, 84, 4);
-MTG_INTERNAL_LAYOUT(DraftPoint, 48, 4);
+MTG_INTERNAL_LAYOUT(DraftCurve, 88, 4);
+MTG_INTERNAL_LAYOUT(DraftPoint, 52, 4);
 #undef MTG_INTERNAL_LAYOUT
 
 static_assert(offsetof(SurfaceRef, barycentric) == 4);

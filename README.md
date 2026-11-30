@@ -16,8 +16,10 @@ Blender 5.3+ 原生扩展插件（Extension）：将雕刻或 AI 生成的多边
 
 ## 打包与安装
 
-在项目目录运行 `python build.py`，Windows 安装包为 `dist/mesh_to_groom-0.3.1-windows-x64.zip`。在 Blender 5.3 的 Extensions 中选择 Install from Disk 安装。
+在项目目录运行 `python build.py`，Windows 安装包为 `dist/mesh_to_groom-0.4.0-windows-x64.zip`。在 Blender 5.3 的 Extensions 中选择 Install from Disk 安装。
 
-v0.3.1 保留原生 ABI 100，并将自由毛发的动力学绑定收窄到双根点。导发曲线和渲染发丝都使用 UV 头皮根点和全长正半径。材质沿发丝采样源纹理，布料模拟绑定使用独立的 `xpbd_bind_u`。
+v0.4.0 使用原生 ABI 101。先在 `Groom | Scalp` 到发梢之间建立完整导发，再沿平行传输的导发截面采样每根发丝的三维偏移。发丝的 `xpbd_bind_u` 保留同一条导发的弧长坐标。独立的 `xpbd_surface_hold` 按实际长度平滑退出贴头皮区域。默认渲染带根色的哑光 UV 头皮。
 
-原生烘焙需要 GPU XPBD Cloth 1.0.3。启用两个扩展，生成新发型并在 Groom 面板添加 GPU Hair Dynamics。默认使用 1,536 根导发、16 个采样点、2 个硬固定点及 0.10 的形状保持系数。修改器按 Finish → UV Deform → GPU Hair Dynamics 排列。将帧段和碰撞体设好后，在 GPU XPBD 中运行 Bake GPU Cache。
+扎发的三维收束位置使用曲线域的 `xpbd_tie_group` 和 `xpbd_tie_index`，分别记录束组和最后一个贴头控制点。`xpbd_tail_u` 按束的共同纵向截面对齐不同长度的发丝。`xpbd_structure_id` 将雕塑发绺、辫股及发尾外层绑定到各自的单条宏观导发。`xpbd_structure_mount` 记录额外的局部附着点。烘焙时保留 `xpbd_surface_hold` 完全固定的前缀，释放段以实际弧长过渡到随导发动摆的局部造型。为旧版文件重新添加 Hair Dynamics 时，会从已有的导发和渲染发丝生成这些字段。
+
+原生烘焙需要支持雕塑发绺与真实重力摆锤模式的 GPU XPBD Cloth 1.0.4（`HAIR_GUIDE_BAKE_ABI = 4`）。启用两个扩展，生成新发型并在 Groom 面板添加 GPU Hair Dynamics。默认使用 1,536 根导发、16 个采样点、2 个硬固定点及 0.85 的内禀曲率保持系数（配合 `XPBD_HAIR_FLAG_REST_CHORDS` 与向量化成束平行输运稳定器 `HairBundleStabilizer`）。修改器按 Finish → UV Deform → GPU Hair Dynamics 排列。将帧段和碰撞体设好后，在 GPU XPBD 中运行 Bake GPU Cache。

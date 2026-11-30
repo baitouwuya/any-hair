@@ -105,7 +105,7 @@ template <class T> void header(const T *p) {
     if (!p || !aligned(p))
         invalid("Missing or misaligned ABI descriptor");
     if (p->struct_size != sizeof(T) || p->abi_version != MTG_ABI_VERSION)
-        throw SolveError(MTG_ABI_MISMATCH, "ABI 100 descriptor size/version mismatch");
+        throw SolveError(MTG_ABI_MISMATCH, "Native descriptor size or ABI version mismatch");
 }
 template <class T> std::span<const T> buffer(const T *p, std::size_t n, bool optional = false) {
     if (!p) {
@@ -258,6 +258,7 @@ void allocate(GroomStorage &g, std::size_t n, std::size_t p) {
     c.foreground_tier.resize(n);
     c.updo_region.resize(n);
     c.braid_bundle.resize(n);
+    c.scalp_gather_end.resize(n);
     auto &q = g.points;
     q.positions_xyz.resize(3 * p);
     q.radius.resize(p);
@@ -276,6 +277,7 @@ void allocate(GroomStorage &g, std::size_t n, std::size_t p) {
     q.cav_eligible.resize(p);
     q.cav_3q.resize(p);
     q.parent_point_u.resize(p);
+    q.xpbd_bind_u.resize(p);
 }
 std::pair<float, float> cavity_masks(const SourceAnalysis &a, Vec3f p, Vec3f normal, bool undercoat) {
     const auto &c = a.cavity;
@@ -373,6 +375,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             cv.foreground_tier[i] = c.foreground_tier;
             cv.updo_region[i] = c.updo_region;
             cv.braid_bundle[i] = c.braid_bundle;
+            cv.scalp_gather_end[i] = std::int32_t(c.scalp_gather_end);
             cv.root_triangle[i] = c.pin.triangle;
             put(cv.root_barycentric, i, c.pin.barycentric);
             cv.root_uv[2 * i] = c.pin.uv.x;
@@ -423,6 +426,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 pt.source_color_rgba[4 * k + 3] = 1;
                 pt.ombre_factor[k] = std::clamp(u, 0.f, 1.f);
                 pt.parent_point_u[k] = no_parent_u;
+                pt.xpbd_bind_u[k] = p.stream_u;
                 pt.volume_depth[k] = p.volume_depth;
                 depth_sum += p.volume_depth;
                 put(pt.surf_normal_xyz, k, a.frame.world_direction(normal));
@@ -525,7 +529,7 @@ MtgOutputGroom views(GroomStorage &owner, const CanonicalFrame &frame, const Mtg
                      c.density_key.data(),       c.flyaway_key.data(),
                      c.source_component.data(),  c.attachment_component.data(),
                      c.foreground_tier.data(),   c.updo_region.data(),
-                     c.braid_bundle.data()};
+                     c.braid_bundle.data(),      c.scalp_gather_end.data()};
     result.points = {p.positions_xyz.data(),     p.radius.data(),
                      p.source_color_rgba.data(), p.clump_offset_xyz.data(),
                      p.finish_allowance.data(),  p.ombre_factor.data(),
@@ -534,7 +538,7 @@ MtgOutputGroom views(GroomStorage &owner, const CanonicalFrame &frame, const Mtg
                      p.flyaway_gain.data(),      p.volume_depth.data(),
                      p.inner_ao.data(),          p.surf_normal_xyz.data(),
                      p.cav_eligible.data(),      p.cav_3q.data(),
-                     p.parent_point_u.data()};
+                     p.parent_point_u.data(),   p.xpbd_bind_u.data()};
     result.scalp = {std::uint32_t(s.vertex_uv.size() / 2), std::uint32_t(s.triangle_indices.size() / 3),
                     s.positions_xyz.data(), s.triangle_indices.data(), s.vertex_uv.data()};
     result.frame = {{frame.origin_world.x, frame.origin_world.y, frame.origin_world.z},
@@ -605,7 +609,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     header(out);
     const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(MtgOutputGroom, curve_count));
     if (std::any_of(payload.begin(), payload.end(), [](std::byte x) { return x != std::byte{}; }))
-        invalid("Destination must be an empty ABI 100 result");
+        invalid("Destination must be an empty native result");
     auto o = validate_options(config);
     auto mesh = validate_mesh(source);
     const std::uint64_t renders =
