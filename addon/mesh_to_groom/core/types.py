@@ -83,7 +83,7 @@ class GroomConfig:
 
     # Strand budget & geometry
     auto_budget: bool = AUTO_BUDGET_DEFAULT
-    strand_count: int = 62000
+    strand_count: int = 64000
     points_per_strand: int = 32
     seed: int = 519201
 
@@ -103,11 +103,11 @@ class GroomConfig:
 
     # Fiber radius (auto-scaled to mesh head size when auto_scale_radius=True)
     auto_scale_radius: bool = True
-    root_radius_mm: float = 0.38
-    tip_radius_mm: float = 0.042
+    root_radius_mm: float = 0.108
+    tip_radius_mm: float = 0.028
 
     # Initial Geometry Nodes finish modifier defaults
-    gn_children: int = 1
+    gn_children: int = 3
     gn_density: float = 1.0
     gn_radius_scale: float = 1.0
     gn_clump_factor: float = 0.35
@@ -120,12 +120,12 @@ class GroomConfig:
     tip_color: tuple[float, float, float] = (0.680, 0.295, 0.038)
     ombre_start: float = 0.56
     ombre_softness: float = 0.36
-    color_variation: float = 0.30
+    color_variation: float = 0.38
     melanin: float = 0.78
     melanin_redness: float = 0.32
-    roughness: float = 0.30
-    radial_roughness: float = 0.40
-    coat: float = 0.04
+    roughness: float = 0.28
+    radial_roughness: float = 0.34
+    coat: float = 0.10
 
     # Naming & Collection
     collection_name: str = "Groom · 体积毛发"

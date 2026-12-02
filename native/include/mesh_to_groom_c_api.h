@@ -9,7 +9,7 @@
 #define MTG_INVALID_ID (-1)
 #define MTG_MAX_MACRO_LOCKS 32768u
 
-#if UINTPTR_MAX != UINT64_MAX
+#if UINTPTR_MAX != UINT64_MAX && !defined(__EMSCRIPTEN__)
 #  error "mesh_to_groom ABI 101 requires 64-bit pointers"
 #endif
 
@@ -165,14 +165,14 @@ typedef struct MtgSolveConfig {
     MtgFrontAxis front_axis;       /* default AUTO. An ambiguous fit returns MTG_AMBIGUOUS_FRONT. */
     MtgPartingMode parting_mode;   /* default AUTO */
     uint32_t seed;                 /* default 519201 */
-    uint32_t strand_count;         /* render curve budget including fills, excluding guides. 0 = adaptive. */
+    uint32_t strand_count;         /* render curve budget including fills, excluding guides. 0 = default 64000. */
     uint32_t points_per_curve;     /* exterior station budget, default 32. 0 = default, or >= 3. */
     uint32_t max_macro_locks;      /* 0 = adaptive, bounded by MTG_MAX_MACRO_LOCKS. */
     uint32_t thread_count;        /* 0 = automatic. 1 = serial. */
     MtgFlowPrecision flow_precision; /* default AUTO */
     double meters_per_world_unit; /* > 0, default 1.0 */
-    float root_radius_mm;         /* > 0, default 0.38 */
-    float tip_radius_mm;          /* > 0 and <= root_radius_mm, default 0.042 */
+    float root_radius_mm;         /* > 0, default 0.108 */
+    float tip_radius_mm;          /* > 0 and <= root_radius_mm, default 0.028 */
     float volume_loft;            /* [0.3, 2], default 1.0 */
     float scalp_inset_ratio;      /* [0, 1), default 0.022, fraction of fitted head scale */
     float head_clearance_mm;      /* >= 0, default 1.5, at non-pin points subject to clearance */
@@ -286,8 +286,9 @@ typedef struct MtgCurveBuffers {
  * controls and is open. *_xyz fields are point_count * 3. Other fields hold
  * point_count values, except source_color_rgba (point_count * 4). Distances
  * and displacements use BU. XYZ vectors use world axes. surf_normal_xyz is
- * a unit geometric support normal. ribbon_normal_xyz is a signed loft
- * displacement used by GN. The scalar
+ * the unit normal of the geometric support frame. On volumetric ribbons
+ * this frame is transported from the measured source cross-section.
+ * ribbon_normal_xyz is a signed loft displacement used by GN. The scalar
  * depth is 0 at the interior and 1 at the outer side of the measured slab. */
 typedef struct MtgPointBuffers {
     const float* positions_xyz;
@@ -374,9 +375,11 @@ MTG_LAYOUT(uint32_t, 4, 4);
 MTG_LAYOUT(uint64_t, 8, 8);
 MTG_LAYOUT(float, 4, 4);
 MTG_LAYOUT(double, 8, 8);
-MTG_LAYOUT(void*, 8, 8);
 MTG_STATIC_ASSERT(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&
                   DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024, "ABI 101 requires binary32/binary64");
+
+#if !defined(__EMSCRIPTEN__)
+MTG_LAYOUT(void*, 8, 8);
 
 MTG_LAYOUT(MtgTextureView, 56, 8);
 MTG_OFFSET(MtgTextureView, struct_size, 0);
@@ -529,6 +532,7 @@ MTG_OFFSET(MtgOutputGroom, stats, 400);
 MTG_OFFSET(MtgOutputGroom, stats_json, 528);
 MTG_OFFSET(MtgOutputGroom, stats_json_byte_count, 536);
 MTG_OFFSET(MtgOutputGroom, reserved, 540);
+#endif /* !defined(__EMSCRIPTEN__) */
 
 #undef MTG_OFFSET
 #undef MTG_LAYOUT

@@ -15,6 +15,7 @@ from .core import (
     setup_xpbd_hair_dynamics,
 )
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
+from .core.types import GroomConfig
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
 from .properties import UE_EXPORT_PROFILES
 
@@ -94,7 +95,7 @@ class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
         items=[
             ("LIGHT", "轻量 20k", "适合快速预览与交互调参"),
             ("STANDARD", "标准 42k", "兼顾丰盈层次与流畅雕刻"),
-            ("HERO", "影视 62k", "完整四层丰盈体积与细腻空气碎发"),
+            ("HERO", "影视 64k", "完整四层丰盈体积与细腻空气碎发"),
         ],
         default="HERO",
     )
@@ -102,18 +103,20 @@ class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
     def execute(self, context: bpy.types.Context):
         s = context.scene.mesh_to_groom
         s.auto_budget = False
+        s.root_radius_mm = GroomConfig.root_radius_mm
+        s.tip_radius_mm = GroomConfig.tip_radius_mm
         if self.preset == "LIGHT":
             s.strand_count = 20000
             s.points_per_strand = 24
-            s.root_radius_mm = 0.52
+            s.gn_children = 2
         elif self.preset == "STANDARD":
             s.strand_count = 42000
             s.points_per_strand = 28
-            s.root_radius_mm = 0.43
+            s.gn_children = GroomConfig.gn_children
         else:
-            s.strand_count = 62000
+            s.strand_count = GroomConfig.strand_count
             s.points_per_strand = 32
-            s.root_radius_mm = 0.38
+            s.gn_children = GroomConfig.gn_children
         return {"FINISHED"}
 
 

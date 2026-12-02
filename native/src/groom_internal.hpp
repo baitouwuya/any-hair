@@ -36,6 +36,9 @@ struct Vec3d { double x{}, y{}, z{}; };
 using Triangle = std::array<VertexId, 3>;
 using LinearRgb = std::array<float, 3>;
 
+// Parallel transport between unit tangents, with reprojection at a half turn.
+[[nodiscard]] Vec3f transport_section(Vec3f vector, Vec3f from, Vec3f to);
+
 struct Aabb {
     Vec3f min;
     Vec3f max;
@@ -90,6 +93,12 @@ struct CanonicalFrame {
         return static_cast<float>(0.001 * mm / groom_meters_per_canonical_unit);
     }
 
+    // Scalp seating and the visible crease follow scene geometry, even when
+    // the optically calibrated fiber gauge uses a normalized groom scale.
+    [[nodiscard]] constexpr float scene_mm(double mm) const noexcept {
+        return static_cast<float>(0.001 * mm / (world_units_per_canonical_unit * meters_per_world_unit));
+    }
+
     [[nodiscard]] constexpr double millimeters(float canonical) const noexcept {
         return 1000.0 * canonical * groom_meters_per_canonical_unit;
     }
@@ -124,13 +133,17 @@ struct SolveOptions {
     std::uint32_t max_macro_locks{MTG_MAX_MACRO_LOCKS}; // Hard cap, even in adaptive mode.
     std::uint32_t thread_count{};
     double meters_per_world_unit{1.0};
-    float root_radius_mm{0.38f};
-    float tip_radius_mm{0.042f};
+    float root_radius_mm{0.108f};
+    float tip_radius_mm{0.028f};
     float volume_loft{1.0f};
     float scalp_inset_ratio{0.022f};
     float head_clearance_mm{1.5f};
     float depth_step_mm{2.5f};
     LinearRgb fallback_color{0.0033f, 0.0024f, 0.0027f};
+
+    [[nodiscard]] std::uint32_t render_budget() const noexcept {
+        return strand_count ? strand_count : 64000u;
+    }
 };
 
 class SolveError final : public std::runtime_error {
@@ -291,11 +304,19 @@ struct CavityProfile {
     std::vector<CurtainSlice> posterior_curtain; // Z-ordered; empty if no curtain was found.
 };
 
+struct CrownPartKnot {
+    float x{}, y{}, z{}; // Fore/aft station, transverse groove offset, outer roof height.
+};
+
 struct PartingProfile {
     MtgPartingMode mode{MTG_PART_CENTER};
     Vec2f whorl_center;
-    float offset_y{}, slope{}, half_width{}, confidence{};
-    float x_min{}, x_max{}; // Supported length of a line part.
+    float offset_y{}, slope{};
+    std::vector<CrownPartKnot> knots; // Increasing X, including interpolated short occlusions.
+
+    [[nodiscard]] bool split() const noexcept { return mode != MTG_PART_WHORL && knots.size() >= 2; }
+    [[nodiscard]] CrownPartKnot at(float x) const noexcept;
+    [[nodiscard]] float distance(Vec3f p) const noexcept { return p.y - at(p.x).y; }
 };
 
 struct SourceAnalysis {
@@ -355,9 +376,24 @@ struct FlowAndFeatures {
     std::vector<FeatureRegion> features;
     std::vector<RouteSeed> seeds;
     std::vector<RouteLink> links;
+    // Whole raised components use their component ID. A crest welded into a
+    // larger cap has its own region restricted to the projecting appendage.
+    std::vector<FaceId> raised_stems;
+    std::vector<std::int32_t> raised_region_by_face;
     Vec3f updo_gather{};
     bool has_updo_bun{};
 };
+
+[[nodiscard]] inline std::int32_t raised_region(const SourceAnalysis &a, const FlowAndFeatures &f,
+                                                FaceId face) noexcept {
+    if (face < 0)
+        return invalid_id;
+    if (!f.raised_region_by_face.empty() && f.raised_region_by_face[face] >= 0)
+        return f.raised_region_by_face[face];
+    const auto component = a.faces[face].component;
+    return component >= 0 && std::size_t(component) < f.raised_stems.size() &&
+        f.raised_stems[component] >= 0 ? component : invalid_id;
+}
 
 // Group 1, spatial_and_manifold.cpp. Builders own their arrays. Const queries
 // can run concurrently. Use binned SAH with bounded depth and compact leaves.
@@ -372,6 +408,13 @@ struct FlowAndFeatures {
 // opposing normals even if the unsigned nearest surface is close.
 [[nodiscard]] PlaneSupport compatible_plane(const SourceAnalysis&, Vec3f point,
     float max_distance, const SurfaceFilter&);
+// Shared by tracing, nonlocal joins, root construction and crown refill.
+// Midpoint and, on longer spans, quarter-point witnesses on the same local shell.
+[[nodiscard]] bool source_span_supported(const SourceAnalysis&, Vec3f, Vec3f, float reach,
+    ComponentId component = invalid_id);
+[[nodiscard]] bool scalp_approach_supported(const SourceAnalysis&, Vec3f, Vec3f);
+[[nodiscard]] bool on_part(const SourceAnalysis&, Vec3f) noexcept;
+[[nodiscard]] bool crosses_part(const SourceAnalysis&, Vec3f, Vec3f) noexcept;
 [[nodiscard]] bool aperture_zone(const SourceAnalysis&, Vec3f) noexcept;
 [[nodiscard]] std::optional<ScalpPin> pin_to_scalp(const ScalpSurface&, Vec3f point);
 [[nodiscard]] Vec3f scalp_pin_position(const ScalpSurface&, const ScalpPin&) noexcept;
@@ -413,6 +456,7 @@ struct TracedPath {
     IndexRange samples;
     FeatureId feature{invalid_id};
     ComponentId component{invalid_id};
+    std::int32_t raised_region{invalid_id};
 };
 
 struct TraceSet {
@@ -439,6 +483,8 @@ struct DraftCurve {
     float flyaway_key{};
     CurveKind kind{CurveKind::fiber};
     std::uint8_t feather_tip{};
+    bool stem_routed{};
+    Vec3f plume_width_axis{}; // Measured lateral axis at the stem exit, zero for ordinary lanes.
     std::uint32_t scalp_gather_end{}; // Local index of the departure from the scalp gather.
     std::uint32_t scalp_route{}; // Lane route, shared by fibers with the same exterior patch.
 };
@@ -466,6 +512,21 @@ struct GroomDraft {
     std::uint32_t rejected_render_curves{};
 };
 
+struct ExteriorLaneLimits {
+    float upper_scalp_z, order_tolerance, min_return_rise;
+};
+
+struct ExteriorLaneRange {
+    std::size_t first, count;
+    bool reverse;
+};
+
+[[nodiscard]] ExteriorLaneLimits exterior_lane_limits(const SourceAnalysis&);
+[[nodiscard]] ExteriorLaneRange exterior_lane_range(const ExteriorLaneLimits&, std::span<const PathSample>);
+[[nodiscard]] ExteriorLaneRange exterior_lane_range(const ExteriorLaneLimits&, std::span<const DraftPoint>,
+    bool fixed_launch = false);
+[[nodiscard]] bool allows_ascending_tip(const SourceAnalysis&, const FlowAndFeatures&, FeatureId, Vec3f);
+
 // Group 2, geodesic_and_clumps.cpp. Dijkstra starts from all eligible crown
 // seeds. Traverse the implicit manifold face graph with positive costs, gated
 // by reciprocal flow cuts, and explicit supported RouteLinks. Avoid a full
@@ -473,6 +534,7 @@ struct GroomDraft {
 // transport. Use the potential to orient independently seeded streamlines.
 [[nodiscard]] GeodesicField solve_geodesic(const SourceAnalysis&, const FlowAndFeatures&,
     const SolveOptions&);
+void rectify_directed_flow(const SourceAnalysis&, FlowAndFeatures&, const GeodesicField&, const SolveOptions&);
 [[nodiscard]] TraceSet trace_geodesic_paths(const SourceAnalysis&, const FlowAndFeatures&,
     const GeodesicField&, const SolveOptions&);
 // Cluster over full paths with co-flow, normals and compatible cross-sections.
@@ -482,7 +544,7 @@ struct GroomDraft {
 [[nodiscard]] GroomDraft synthesize_clumps(const SourceAnalysis&, const FlowAndFeatures&,
     const GeodesicField&, const TraceSet&, const SolveOptions&, MtgSolveStats&);
 // After exterior edits, repair unsafe spans and add a scalp-bound control prefix.
-void root_groom(const SourceAnalysis&, const GeodesicField&, const SolveOptions&, GroomDraft&);
+void root_groom(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicField&, const SolveOptions&, GroomDraft&);
 
 // Group 2, precision_postpass.cpp. All inputs/lengths are canonical; convert
 // physical thresholds through the frame. Preserve scalp pins. Keep geometry
@@ -490,9 +552,12 @@ void root_groom(const SourceAnalysis&, const GeodesicField&, const SolveOptions&
 void open_ahoge_tips(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&,
     GroomDraft&, MtgSolveStats&);
 void snap_bang_rim(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&, GroomDraft&);
-void cohere_clumps(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&, GroomDraft&);
 void bridge_crown_gaps(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&,
     GroomDraft&, MtgSolveStats&);
+
+// Refine rooted rest geometry while preserving curve order, lock IDs and scalp pins.
+[[nodiscard]] double refine_rooted_curves(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicField&,
+    const SolveOptions&, GroomDraft&);
 
 // Flat owning arrays to back the C views. Final-stage pack writes native float
 // and int32 SoA directly. No reinterpretation of vector structs as float[3*N].
@@ -595,8 +660,8 @@ MTG_INTERNAL_LAYOUT(RouteSeed, 20, 4);
 MTG_INTERNAL_LAYOUT(RouteLink, 36, 4);
 MTG_INTERNAL_LAYOUT(IndexRange, 8, 4);
 MTG_INTERNAL_LAYOUT(PathSample, 40, 4);
-MTG_INTERNAL_LAYOUT(TracedPath, 16, 4);
-MTG_INTERNAL_LAYOUT(DraftCurve, 88, 4);
+MTG_INTERNAL_LAYOUT(TracedPath, 20, 4);
+MTG_INTERNAL_LAYOUT(DraftCurve, 100, 4);
 MTG_INTERNAL_LAYOUT(DraftPoint, 52, 4);
 #undef MTG_INTERNAL_LAYOUT
 

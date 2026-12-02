@@ -672,7 +672,8 @@ def _attribute(hair, name, domain, kind, values):
     attr.data.foreach_set(prop, values.reshape(-1))
 
 
-def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_length, scalp_gather_end=None):
+def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_length, scalp_gather_end=None,
+                    hold_through_emergence=False):
     """Build a physical attachment envelope independently of guide station and color."""
     import numpy as np
 
@@ -680,29 +681,45 @@ def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_lengt
     station = np.clip(arc, 0.0, 1.0).astype(np.float32, copy=True)
     station[first], station[tip] = 0.0, 1.0
     lengths = np.diff(offsets)
-    edge = np.zeros(len(points), dtype=np.float32)
-    edge[1:] = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    edge = np.empty(len(points), dtype=np.float32)
+    delta = np.diff(points, axis=0)
+    np.sqrt(np.einsum('ij,ij->i', delta, delta), out=edge[1:])
     edge[first] = 0.0
+    del delta
+    # Keep one absolute arc accumulator. Subtract the selected origin once
+    # per curve when evaluating the hold, without allocating a second dense
+    # arc just to find the emergence station.
     distance = np.cumsum(edge, dtype=np.float64)
-    distance -= np.repeat(distance[first], lengths)
     if scalp_gather_end is None:
-        # Legacy curves use the same physical envelope with a short emergence.
-        t = np.clip(distance / emergence_length, 0.0, 1.0)
+        start = distance[first]
+        width = emergence_length
     else:
         end = np.asarray(scalp_gather_end, dtype=np.int64)
         if end.shape != first.shape or np.any(end < 2) or np.any(end >= lengths - 1):
             raise ValueError('Invalid scalp gather boundaries')
         gather = distance[first + end]
-        # Baseline envelope for loose fibers. Synthetic gather boundaries
-        # locate the bridge to the exterior, independently of any 3D collar.
-        start = np.repeat(.52 * gather, lengths)
-        width = np.repeat(np.maximum(emergence_length, .68 * gather), lengths)
-        t = np.clip((distance - start) / width, 0.0, 1.0)
+        if hold_through_emergence:
+            start = gather
+            width = np.maximum(1e-8, np.minimum(emergence_length, .4 * (distance[tip] - gather)))
+        else:
+            origin = distance[first]
+            prefix = gather - origin
+            start = origin + .52 * prefix
+            width = np.maximum(emergence_length, .68 * prefix)
+    distance -= np.repeat(start, lengths)
+    distance /= np.repeat(width, lengths) if scalp_gather_end is not None else width
+    t = np.clip(distance, 0.0, 1.0, out=distance)
     hold = (1.0 - t**3 * (10.0 + t * (-15.0 + 6.0 * t))).astype(np.float32)
     if has_mount:
         mounted = np.isin(regions, (0, 1))
         hold[np.repeat(mounted, lengths)] = 1.0
     return station, hold
+
+
+# Reserved compatibility buffers remain in the ABI. The current Finish
+# graph uses surf_normal and finish_allowance for its cross-section.
+_LEGACY_FINISH_FIELDS = frozenset(('ribbon_spread_xyz', 'ribbon_normal_xyz', 'ribbon_finish', 'flyaway_gain'))
+_GUIDE_RENDER_FIELDS = frozenset(('clump_offset_xyz', 'finish_allowance', 'outward_allowance'))
 
 
 def write_curves(hair, out, *, guides):
@@ -739,13 +756,14 @@ def write_curves(hair, out, *, guides):
     xyz_local = _view(out.points.positions_xyz, out.point_count, 3)[start:stop]
     hair.position_data.foreach_set('vector', xyz_local.ravel())
     for field, _ in MtgPointBuffers._fields_:
-        if field in ('positions_xyz', 'xpbd_bind_u'):
+        if field in ('positions_xyz', 'xpbd_bind_u') or field in _LEGACY_FINISH_FIELDS:
+            continue
+        if guides and field in _GUIDE_RENDER_FIELDS:
             continue
         name, kind, width = _POINT_FORMAT.get(field, (field, 'FLOAT', 1))
         values = _view(getattr(out.points, field), out.point_count, width)[start:stop]
         _attribute(hair, name, 'POINT', kind, values)
         if field == 'source_color_rgba':
-            _attribute(hair, 'groom_color', 'POINT', kind, values)
             reference = np.median(values[::max(1, len(values) // 4096), :3], axis=0).tolist()
         if field == 'radius' and guides:
             _attribute(hair, 'groom_width', 'POINT', 'FLOAT', values * 2)
@@ -757,6 +775,7 @@ def write_curves(hair, out, *, guides):
     bind_u, hold = dynamics_fields(
         station, local, regions, xyz_local, has_mount='updo_mount_world' in info,
         emergence_length=info['skull_radius_world'] * .05, scalp_gather_end=gather_end,
+        hold_through_emergence=True,
     )
     _attribute(hair, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
     _attribute(hair, ATTR_XPBD_BIND_U, 'POINT', 'FLOAT', bind_u)

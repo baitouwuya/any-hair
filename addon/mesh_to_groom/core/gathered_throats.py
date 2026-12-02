@@ -21,17 +21,43 @@ class Collar:
     region: int | None = None
 
 
+def _packed_indices(starts, sizes):
+    """Expand contiguous ranges, omitting curves that failed the broad phase."""
+    end = np.cumsum(sizes, dtype=starts.dtype)
+    if not end.size:
+        return np.empty(0, dtype=starts.dtype)
+    return np.arange(end[-1], dtype=starts.dtype) + np.repeat(starts + sizes - end, sizes)
+
+
 class Paths:
     def __init__(self, points, offsets):
         self.points = points
         self.roots, self.tips = offsets[:-1], offsets[1:] - 1
         sizes = np.diff(offsets)
-        self.rows = np.repeat(np.arange(len(sizes), dtype=np.int32), sizes)
-        lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
-        lengths[self.roots[1:] - 1] = 0
-        arc = np.r_[0., np.cumsum(lengths, dtype=np.float64)]
-        self.arc = arc - np.repeat(arc[self.roots], sizes)
-        self.edges = np.flatnonzero(self.rows[:-1] == self.rows[1:])
+        self.width = int(sizes[0]) if sizes.size and np.all(sizes == sizes[0]) else 0
+        # Only the arc is dense on the point domain. Build edge addresses for
+        # the candidate curves when they are actually needed.
+        edge = np.diff(points, axis=0)
+        lengths = np.empty(len(points), dtype=np.result_type(points.dtype, np.float32))
+        if not len(lengths):
+            self.arc = np.empty(0, dtype=np.float64)
+            return
+        lengths[0] = 0
+        np.einsum('ij,ij->i', edge, edge, out=lengths[1:])
+        np.sqrt(lengths[1:], out=lengths[1:])
+        lengths[self.roots] = 0
+        if self.width:
+            self.arc = np.cumsum(lengths.reshape(-1, self.width), axis=1, dtype=np.float64).ravel()
+        else:
+            self.arc = np.cumsum(lengths, dtype=np.float64)
+            self.arc -= np.repeat(self.arc[self.roots], sizes)
+
+    def eligible_edges(self, eligible, *, skip_root=0, skip_tip=0):
+        roots = self.roots[eligible] + skip_root
+        return _packed_indices(roots, np.maximum(self.tips[eligible] - skip_tip - roots, 0))
+
+    def curve_rows(self, edges):
+        return edges // self.width if self.width else np.searchsorted(self.tips, edges)
 
     def sample(self, rows, distances):
         hi = np.broadcast_to(self.tips[rows, None], distances.shape)
@@ -46,40 +72,62 @@ class Paths:
         t = np.divide(stations - self.arc[lo], span, out=np.zeros_like(stations), where=span > 0)
         return self.points[lo] + t[..., None] * (self.points[hi] - self.points[lo])
 
-    def crossings(self, edges, axis, level):
-        signed = self.points @ axis - level
-        edges = edges[(signed[edges] <= 0) & (signed[edges + 1] > 0)]
-        t = signed[edges] / (signed[edges] - signed[edges + 1])
-        pos = self.points[edges] + t[:, None] * (self.points[edges + 1] - self.points[edges])
+    def projections(self, edges, axis):
+        # A vertical collar (including the plait scan) only needs the Z column.
+        if axis[0] == 0 and axis[1] == 0:
+            dtype = np.result_type(self.points.dtype, axis.dtype)
+            return (np.multiply(self.points[edges, 2], axis[2], dtype=dtype),
+                    np.multiply(self.points[edges + 1, 2], axis[2], dtype=dtype))
+        if len(edges) < len(self.points) // 4:
+            return self.points[edges] @ axis, self.points[edges + 1] @ axis
+        projected = self.points @ axis
+        return projected[edges], projected[edges + 1]
+
+    def crossings(self, edges, axis, level, *, projections=None):
+        before, after = self.projections(edges, axis) if projections is None else projections
+        hit = (before <= level) & (after > level)
+        edges = edges[hit]
+        before, after = before[hit] - level, after[hit] - level
+        t = before / (before - after)
+        start = self.points[edges]
+        pos = start + t[:, None] * (self.points[edges + 1] - start)
         s = self.arc[edges] + t * (self.arc[edges + 1] - self.arc[edges])
         return edges, pos, s
 
 
-def _spread(points):
-    centered = points - np.median(points, axis=0)
-    return np.quantile(np.linalg.norm(centered, axis=-1), .8, axis=0)
+def _spread(points, center=None):
+    centered = points - (np.median(points, axis=0) if center is None else center)
+    distance2 = np.einsum('...i,...i->...', centered, centered)
+    return np.quantile(np.sqrt(distance2), .8, axis=0)
 
 
 def _lateral_candidates(paths, side):
     p, tips = paths.points, paths.points[paths.tips]
     n = len(tips)
-    edges = paths.edges
-    edges = edges[(side * p[edges + 1, 1] > .66) & (p[edges + 1, 2] > -.42) &
-                  (p[edges + 1, 2] < 1.12) & (tips[paths.rows[edges], 2] < -.90)]
+    edges = paths.eligible_edges(tips[:, 2] < -.90)
+    ends = edges + 1
+    edges = edges[(side * p[ends, 1] > .66) & (p[ends, 2] > -.42) & (p[ends, 2] < 1.12)]
+    if len(edges) < .065 * n:
+        return []
+    yz0, yz1 = p[edges, 1:], p[edges + 1, 1:]
     candidates = []
     # Oblique sections allow a tie to turn downward or depart radially. The
     # evidence comes from the same tracks on both sides of a compact section.
     for tilt in (0., .45, .95, 1.5):
         normal = np.array([0., side * np.sin(tilt), -np.cos(tilt)], dtype=np.float32)
         cross_axis = np.array([0., side * np.cos(tilt), np.sin(tilt)], dtype=np.float32)
-        s0, s1 = p[edges] @ normal, p[edges + 1] @ normal
+        s0, s1 = yz0 @ normal[1:], yz1 @ normal[1:]
+        forward = s1 > s0
+        direction_edges = edges[forward]
+        s0, s1 = s0[forward], s1[forward]
         for level in np.arange(-.98, 1.64, .085):
             hit = np.flatnonzero((s0 <= level) & (s1 > level))
             if len(hit) < .065 * n:
                 continue
-            edge = edges[hit]
+            edge = direction_edges[hit]
             alpha = (level - s0[hit]) / (s1[hit] - s0[hit])
-            pos = p[edge] + alpha[:, None] * (p[edge + 1] - p[edge])
+            start = p[edge]
+            pos = start + alpha[:, None] * (p[edge + 1] - start)
             lateral = side * pos[:, 1]
             keep = ((lateral > .76) & (lateral < 1.58) & (pos[:, 0] > -.92) & (pos[:, 0] < .30) &
                     (pos[:, 2] > -.28) & (pos[:, 2] < .95))
@@ -92,8 +140,8 @@ def _lateral_candidates(paths, side):
             # A two-dimensional occupancy map finds independent stream peaks
             # instead of assuming every strand on this side belongs to the tail.
             hist = np.bincount(cell[:, 0] * 40 + cell[:, 1], minlength=1600).reshape(40, 40)
-            density = sum(np.roll(np.roll(hist, i, axis=0), j, axis=1)
-                          for i in (-1, 0, 1) for j in (-1, 0, 1))
+            density = hist + np.roll(hist, -1, axis=0) + np.roll(hist, 1, axis=0)
+            density = density + np.roll(density, -1, axis=1) + np.roll(density, 1, axis=1)
             seeds = []
             for peak in np.argsort(-density.ravel(), kind='stable')[:32]:
                 seed = (np.asarray(divmod(int(peak), 40)) + .5) * cell_width - 2
@@ -105,27 +153,37 @@ def _lateral_candidates(paths, side):
                     continue
                 center = np.median(xy[near], axis=0)
                 selected = np.flatnonzero(np.linalg.norm(xy - center, axis=1) < .31)
-                rows, unique = np.unique(paths.rows[edge[selected]], return_index=True)
-                selected = selected[unique]
+                rows = paths.curve_rows(edge[selected])
+                first = np.r_[True, rows[1:] != rows[:-1]][:len(rows)]
+                rows, selected = rows[first], selected[first]
                 i = edge[selected]
                 s = paths.arc[i] + alpha[selected] * (paths.arc[i + 1] - paths.arc[i])
                 full = (s > .26) & (paths.arc[paths.tips[rows]] > s + .60)
                 if np.count_nonzero(full) < .07 * n:
                     continue
                 rows, s, section = rows[full], s[full], pos[selected][full]
-                stations = paths.sample(rows, s[:, None] + np.array([-.38, -.17, .18, .36, .62]))
-                entry, before, after, _, tail = np.median(stations, axis=0)
+                stations = paths.sample(rows, s[:, None] + np.array([-.38, -.17, .18, .62]))
+                entry, before, after, tail = np.median(stations, axis=0)
+                outward = side * (tail[1] - entry[1])
+                if outward < .22:
+                    continue
                 direction = after - before
                 direction /= max(np.linalg.norm(direction), 1e-8)
-                center = np.median(section, axis=0)
-                waist = float(_spread(section))
-                upstream, _, _, _, downstream = _spread(stations)
-                footprint = _spread(p[paths.roots[rows]])
-                alignment = np.mean((stations[:, 2] - stations[:, 1]) @ direction > .25)
-                outward = side * (tail[1] - entry[1])
-                if (outward < .22 or footprint < .13 or waist > .26 or alignment < .58 or
-                        downstream < max(.22, 1.52 * waist)):
+                advance = np.einsum('ij,j->i', stations[:, 2] - stations[:, 1], direction)
+                alignment = np.mean(advance > .25)
+                if alignment < .58:
                     continue
+                center = np.median(section, axis=0)
+                waist = float(_spread(section, center))
+                if waist > .26:
+                    continue
+                downstream = _spread(stations[:, -1], tail)
+                if downstream < max(.22, 1.52 * waist):
+                    continue
+                footprint = _spread(p[paths.roots[rows]])
+                if footprint < .13:
+                    continue
+                upstream = _spread(stations[:, 0], entry)
                 waist_scale = max(.05, waist)
                 contrast = .25 * min(upstream / waist_scale, 3) + .75 * min(downstream / waist_scale, 4)
                 confidence = ((len(rows) / n)**.6 * contrast * alignment * min(1., outward / .4) *
@@ -146,16 +204,20 @@ def _plait_collars(paths, regions):
         witness = (regions == 2) & (side * tips[:, 1] > 1.18) & (tips[:, 2] < -1.65)
         if np.count_nonzero(witness) < .022 * len(tips):
             return []
-        edges = paths.edges
-        edges = edges[witness[paths.rows[edges]]]
+        edges = paths.eligible_edges(witness)
+        before, after = paths.projections(edges, normal)
+        forward = after > before
+        edges = edges[forward]
+        projections = before[forward], after[forward]
         sections = []
         for depth in np.arange(.75, 1.64, .05):
-            edge, points, _ = paths.crossings(edges, normal, depth)
-            _, first = np.unique(paths.rows[edge], return_index=True)
+            edge, points, _ = paths.crossings(edges, normal, depth, projections=projections)
+            rows = paths.curve_rows(edge)
+            first = np.r_[True, rows[1:] != rows[:-1]][:len(rows)]
             points = points[first]
             if len(points) >= .021 * len(tips):
                 center = np.median(points, axis=0)
-                sections.append((center, float(_spread(points))))
+                sections.append((center, float(_spread(points, center))))
         peaks = []
         for i in range(4, len(sections) - 5):
             center, radius = sections[i]
@@ -201,13 +263,12 @@ def label_collars(paths, regions, collars):
             eligible &= collar.side * tip_points[:, 1] > .54
         if collar.region is not None:
             eligible &= regions == collar.region
-        edges = paths.edges[eligible[paths.rows[paths.edges]]]
+        edges = paths.eligible_edges(eligible, skip_root=1, skip_tip=2)
         level = float(collar.center @ collar.normal) + .045
         edges, pos, travel = paths.crossings(edges, collar.normal, level)
-        rows = paths.rows[edges]
+        rows = paths.curve_rows(edges)
         distance = np.linalg.norm(pos - collar.center, axis=1)
-        ok = ((distance < collar.reach) & ((paths.arc[paths.tips[rows]] - travel) > .38) &
-              (edges >= paths.roots[rows] + 1) & (edges + 2 < paths.tips[rows]))
+        ok = (distance < collar.reach) & ((paths.arc[paths.tips[rows]] - travel) > .38)
         edges, rows, distance, travel = edges[ok], rows[ok], distance[ok], travel[ok]
         next_pos = paths.sample(rows, travel[:, None] + np.array([.18, .37]))
         advance = (next_pos[:, 0] - collar.center) @ collar.normal
@@ -215,16 +276,96 @@ def label_collars(paths, regions, collars):
         if collar.side:
             ok &= collar.side * next_pos[:, 1, 1] > .73
         edges, rows, distance = edges[ok], rows[ok], distance[ok]
-        order = np.argsort(distance, kind='stable')
-        rows, first = np.unique(rows[order], return_index=True)
-        best = order[first]
-        better = distance[best] < cost[rows]
-        selected, rows = best[better], rows[better]
+        if not len(rows):
+            continue
+        # Edges are in curve order. Reduce over runs and preserve the first
+        # edge at an equal distance, just as in the stable distance sort.
+        repeated = rows[1:] == rows[:-1]
+        if np.any(repeated):
+            first = np.r_[0, np.flatnonzero(~repeated) + 1]
+            minima = np.minimum.reduceat(distance, first)
+            best = distance == np.repeat(minima, np.diff(first, append=len(rows)))
+            edges, rows, distance = edges[best], rows[best], distance[best]
+            first = np.r_[True, rows[1:] != rows[:-1]]
+            edges, rows, distance = edges[first], rows[first], distance[first]
+        better = distance < cost[rows]
+        edges, rows, distance = edges[better], rows[better], distance[better]
         labels[rows] = group
         # Preserve the collar's cubic support through the first outgoing span.
-        index[rows] = edges[selected] + 2 - paths.roots[rows]
-        cost[rows] = distance[selected]
+        index[rows] = edges + 2 - paths.roots[rows]
+        cost[rows] = distance
     return labels, index
+
+
+def _nearest_rest_paths(target, donor):
+    """Exact batched nearest neighbors in rest-feature space using NumPy only."""
+    # Partition all nodes of each level at once. A small leaf gives an initial
+    # distance bound and makes the remaining AABB-pruned comparisons cheap.
+    count = 1 << ((len(donor) - 1) // 32).bit_length()
+    width = (len(donor) + count - 1) // count
+    order = np.minimum(np.arange(count * width, dtype=np.int32), len(donor) - 1)
+    for level in range(count.bit_length() - 1):
+        rows = order.reshape(1 << level, -1)
+        points = donor[rows]
+        axis = np.ptp(points, axis=1).argmax(axis=1)
+        projection = np.take_along_axis(points, axis[:, None, None], axis=2)[..., 0]
+        split = np.argpartition(projection, rows.shape[1] // 2, axis=1)
+        rows[:] = np.take_along_axis(rows, split, axis=1)
+    leaves = order.reshape(count, width)
+    points = donor[leaves]
+    lower = np.empty((2 * count, donor.shape[1]), dtype=donor.dtype)
+    upper = np.empty_like(lower)
+    first = np.empty(2 * count, dtype=np.int32)
+    lower[count:], upper[count:], first[count:] = points.min(axis=1), points.max(axis=1), leaves.min(axis=1)
+    for begin in (1 << level for level in reversed(range(count.bit_length() - 1))):
+        left, right = slice(2 * begin, 4 * begin, 2), slice(2 * begin + 1, 4 * begin, 2)
+        lower[begin:2 * begin] = np.minimum(lower[left], lower[right])
+        upper[begin:2 * begin] = np.maximum(upper[left], upper[right])
+        first[begin:2 * begin] = np.minimum(first[left], first[right])
+
+    def box_distance(query, nodes):
+        delta = np.maximum(np.maximum(lower[nodes] - query, query - upper[nodes]), 0.)
+        return np.einsum('ij,ij->i', delta, delta)
+
+    def leaf_nearest(query, nodes):
+        candidates = leaves[nodes - count]
+        delta = query[:, None] - donor[candidates]
+        distance = np.einsum('ijk,ijk->ij', delta, delta)
+        best = distance.min(axis=1)
+        ids = np.where(distance == best[:, None], candidates, len(donor)).min(axis=1)
+        return best, ids
+
+    result = np.empty(len(target), dtype=np.int32)
+    for start in range(0, len(target), 1024):
+        query = target[start:start + 1024]
+        rows = np.arange(len(query), dtype=np.int32)
+        seed = np.ones(len(query), dtype=np.int32)
+        while seed[0] < count:
+            left = 2 * seed
+            seed = left + (box_distance(query, left) > box_distance(query, left + 1))
+        best, ids = leaf_nearest(query, seed)
+        nodes = np.ones(len(query), dtype=np.int32)
+        while len(nodes) and nodes[0] < count:
+            nodes = (2 * nodes[:, None] + np.array([0, 1], dtype=np.int32)).ravel()
+            rows = np.repeat(rows, 2)
+            bound = box_distance(query[rows], nodes)
+            keep = (bound < best[rows]) | ((bound == best[rows]) & (first[nodes] < ids[rows]))
+            nodes, rows = nodes[keep], rows[keep]
+        keep = nodes != seed[rows]
+        nodes, rows = nodes[keep], rows[keep]
+        # Limit the temporary candidate-by-feature table even when many
+        # reference paths share the same neighborhood.
+        for offset in range(0, len(rows), 4096):
+            batch = rows[offset:offset + 4096]
+            d, i = leaf_nearest(query[batch], nodes[offset:offset + 4096])
+            previous = best[batch]
+            np.minimum.at(best, batch, d)
+            minimum = best[batch]
+            ids[batch[minimum < previous]] = len(donor)
+            closer = d == minimum
+            np.minimum.at(ids, batch[closer], i[closer])
+        result[start:start + len(query)] = ids
+    return result
 
 
 def motion_locks(target, source, target_labels, source_labels, locks, donor_locks, tier, donor_tier):
@@ -243,34 +384,36 @@ def motion_locks(target, source, target_labels, source_labels, locks, donor_lock
         sample = paths.sample(rows, end[:, None] * np.array([0., .35, .65, 1.]))
         return (sample * np.array([1., 1., 1., 1.3])[None, :, None]).reshape(-1, 12)
 
+    target_rows = np.flatnonzero(missing)
     source_features = features(source, sources)
-    for value in np.unique(tier[missing]):
-        rows = np.flatnonzero(missing & (tier == value))
-        same = donor_tier[sources] == value
-        pool = np.flatnonzero(same) if np.any(same) else np.arange(len(sources))
-        for start in range(0, len(rows), 64):
-            batch = rows[start:start + 64]
-            delta = features(target, batch)[:, None] - source_features[pool]
-            nearest = pool[np.argmin(np.einsum('ijk,ijk->ij', delta, delta), axis=1)]
-            result[batch] = donor_locks[sources[nearest]]
+    target_features = features(target, target_rows)
+    source_tier, target_tier = donor_tier[sources], tier[target_rows]
+    for value in np.unique(target_tier):
+        rows = np.flatnonzero(target_tier == value)
+        same = source_tier == value
+        if np.any(same):
+            nearest = sources[same][_nearest_rest_paths(target_features[rows], source_features[same])]
+        else:
+            nearest = sources[_nearest_rest_paths(target_features[rows], source_features)]
+        result[target_rows[rows]] = donor_locks[nearest]
     return result
 
 
 def apply_cinch(paths, labels, index, station, hold):
     """Rebase tied stations onto the free tail and ease out in physical arc length."""
-    tied = labels > 0
-    if not np.any(tied):
-        return
-    roots, tips = paths.roots[tied], paths.tips[tied]
-    collar = paths.arc[roots + index[tied]]
-    free_length = paths.arc[tips] - collar
-    count = tips - roots + 1
-    points = tied[paths.rows]
-    distance = np.maximum(0., paths.arc[points] - np.repeat(collar, count))
-    nozzle = np.repeat(np.minimum(.27, .26 * free_length), count)
-    s = distance / np.repeat(free_length, count)
-    # Broaden the release in station space so a typical 16-knot proxy
-    # samples its compliant section and acquires the authored exit tangent.
-    station[points] = s + .14 * (1. - s) * -np.expm1(-2.0 * distance / nozzle)
-    t = np.minimum(distance / nozzle, 1.)
-    hold[points] = 1. - t**3 * (10. + t * (-15. + 6. * t))
+    tied = np.flatnonzero(labels > 0)
+    for start in range(0, len(tied), 4096):
+        rows = tied[start:start + 4096]
+        roots, tips = paths.roots[rows], paths.tips[rows]
+        collar = paths.arc[roots + index[rows]]
+        free_length = paths.arc[tips] - collar
+        count = tips - roots + 1
+        points = _packed_indices(roots, count)
+        distance = np.maximum(0., paths.arc[points] - np.repeat(collar, count))
+        nozzle = np.repeat(np.minimum(.27, .26 * free_length), count)
+        s = distance / np.repeat(free_length, count)
+        # Broaden the release in station space so a typical 16-knot proxy
+        # samples its compliant section and acquires the authored exit tangent.
+        station[points] = s + .14 * (1. - s) * -np.expm1(-2.0 * distance / nozzle)
+        t = np.minimum(distance / nozzle, 1.)
+        hold[points] = 1. - t**3 * (10. + t * (-15. + 6. * t))

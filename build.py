@@ -43,7 +43,20 @@ def find_vcvars():
     raise FileNotFoundError('Set MTG_VCVARS64 to vcvars64.bat')
 
 
-def build(work, binary):
+def windows_tbb():
+    configured = os.environ.get('MTG_TBB_ROOT')
+    root = Path(configured) if configured else Path('D:/Environments/Cpp/oneTBB-2022.3.0')
+    include = root / 'include'
+    library = root / 'lib/intel64/vc14/tbb12.lib'
+    runtime = root / 'redist/intel64/vc14/tbb12.dll'
+    if (include / 'oneapi/tbb/parallel_for.h').is_file() and library.is_file() and runtime.is_file():
+        return include, library, runtime, root / 'LICENSE.txt'
+    if configured:
+        raise FileNotFoundError(f'MTG_TBB_ROOT has no complete x64 oneTBB SDK: {root}')
+    return None
+
+
+def build(work, binary, tbb=None):
     sources = [str(ROOT / 'native/src' / (name + '.cpp')) for name in SOURCES]
     include = str(ROOT / 'native/include')
     if os.name == 'nt':
@@ -52,9 +65,10 @@ def build(work, binary):
         data = subprocess.check_output('cmd.exe /d /u /v:off /c call "%MTG_VCVARS64_PATH%" >nul && set', env=env)
         env = {key.upper(): value for key, value in (line.split('=', 1) for line in
                data.decode('utf-16le').splitlines() if '=' in line and not line.startswith('='))}
+        tbb_flags = ['/DMTG_USE_TBB', '/I' + str(tbb[0]), str(tbb[1])] if tbb else []
         subprocess.run([shutil.which('cl.exe', path=env['PATH']) or 'cl.exe',
                         '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/LD', '/DMTG_BUILD_DLL',
-                        '/DNDEBUG', '/I' + include, *sources, '/link', '/OUT:' + str(binary)],
+                        '/DNDEBUG', '/I' + include, *tbb_flags, *sources, '/link', '/OUT:' + str(binary)],
                        cwd=work, env=env, check=True)
     else:
         cxx = os.environ.get('CXX') or shutil.which('clang++') or shutil.which('g++')
@@ -65,7 +79,7 @@ def build(work, binary):
                         '-fvisibility=hidden', link, '-I' + include, *sources, '-o', binary], cwd=work, check=True)
 
 
-def package(binary, tag, dest):
+def package(binary, tag, dest, tbb=None):
     manifest = (ADDON / 'blender_manifest.toml').read_text(encoding='utf-8')
     parsed = tomllib.loads(manifest)
     if parsed['version'] != VERSION or tag not in parsed['platforms']:
@@ -82,6 +96,9 @@ def package(binary, tag, dest):
             else:
                 archive.write(path, rel.as_posix())
         archive.write(binary, 'bin/' + binary.name)
+        if tbb:
+            archive.write(tbb[2], 'bin/tbb12.dll')
+            archive.write(tbb[3], 'bin/oneTBB-LICENSE.txt')
 
 
 def main():
@@ -97,12 +114,17 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get('MTG_BUILD_SCRATCH', dist)) as scratch:
         work = Path(scratch)
         binary = work / library_filename()
-        build(work, binary)
+        tbb = windows_tbb() if os.name == 'nt' else None
+        build(work, binary, tbb)
+        if tbb:
+            shutil.copy2(tbb[2], work / tbb[2].name)
         # The verifier releases its DLL mapping on process exit (required on Windows).
         subprocess.run([sys.executable, __file__, '--verify', binary], check=True)
         archive = work / f'mesh_to_groom-{VERSION}-{tag}.zip'
-        package(binary, tag, archive)
+        package(binary, tag, archive, tbb)
         (ADDON / 'bin').mkdir(exist_ok=True)
+        if tbb:
+            (work / tbb[2].name).replace(ADDON / 'bin' / tbb[2].name)
         binary.replace(ADDON / 'bin' / binary.name)
         print(archive.replace(dist / archive.name))
 

@@ -1045,7 +1045,8 @@ def _assert_curve_sample(geom, obj, expected_xyz_cm, factor, kind, guide_ids=())
         "arrayExtent": "1", "geoScope": "vtx", "isGeomParam": "true", "podExtent": "1", "podName": "float32_t",
     })
     assert geom["width"] == arb["groom_width"]
-    rgb = _read_float_attr(data, "groom_color", "color", 4)[:, :3]
+    color = "groom_color" if "groom_color" in data.attributes else "source_color"
+    rgb = _read_float_attr(data, color, "color", 4)[:, :3]
     assert np.any((rgb[:, 1] != rgb[:, 2]) & (rgb[:, 2] > 0.)), "RGB needs a non-symmetric sentinel"
     check(arb["groom_color"], rgb, 10, 3, "vtx")
     assert arb["groom_color"][3]["interpretation"] == "vector"

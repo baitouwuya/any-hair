@@ -520,17 +520,20 @@ def _tail_support(paths, ties, collars, radius, forward_axis, lateral_axis, head
         steps = max(16, int(np.quantile(length, .85) / (.12 * radius)))
         samples = paths.sample(rows, start[:, None] + length[:, None] * np.linspace(0., 1., steps))
         points = samples.reshape(-1, 3)
+        tree_points = np.asarray(points, dtype=np.float32)
         tree = KDTree(len(points))
-        for i, point in enumerate(points):
-            tree.insert(point, i)
+        for first in range(0, len(tree_points), 8192):
+            for i, point in enumerate(tree_points[first:first + 8192].tolist(), first):
+                tree.insert(point, i)
         tree.balance()
         collar = np.median(paths.points[paths.roots[rows] + collars[rows]], axis=0)
         side = np.sign(collar[lateral_axis] - head_center[lateral_axis])
         lateral = side * (points[:, lateral_axis] - head_center[lateral_axis])
         forward = points[:, forward_axis]
         extent = collar[2] - float(np.quantile(points[:, 2], .10))
+        bounds = tree_points.min(axis=0), tree_points.max(axis=0)
         support[int(tie)] = (tree, collar, side, np.quantile(lateral, .03),
-                             np.quantile(forward, [.01, .99]), extent)
+                             np.quantile(forward, [.01, .99]), extent, bounds)
     return support
 
 
@@ -540,13 +543,16 @@ def _tail_followers(paths, ties, support, radius, forward_axis, lateral_axis, he
     if not support:
         return domains
     rows = np.flatnonzero(ties == 0)
+    if not len(rows):
+        return domains
     lengths = paths.arc[paths.tips[rows]]
     samples = paths.sample(rows, lengths[:, None] * np.array([.54, .66, .78, .90, 1.]))
     limit = .24 * radius
     best = np.full(len(rows), limit)
     branch = np.zeros_like(domains)
     sides = {entry[2] for entry in support.values()}
-    for tie, (tree, collar, side, lateral_min, forward_range, extent) in support.items():
+    queries = samples.astype(np.float32)
+    for tie, (tree, collar, side, lateral_min, forward_range, extent, bounds) in support.items():
         if sides == {-1, 1}:
             # A hollow lock can have separated layers that are absent from
             # the collar samples. Below the bifurcation, include layers that
@@ -569,16 +575,32 @@ def _tail_followers(paths, ties, support, radius, forward_axis, lateral_axis, he
             branch[rows[covered]] = tie
         # A tip near another lock is insufficient. The distal path must run
         # through that lock's envelope, and the tip must end there as well.
-        for row, (a, b, c, d, tip) in enumerate(samples):
-            _, _, terminal = tree.find(tip)
-            if .60 * terminal >= best[row]:
-                continue
-            locations = (a, b, c, d)
-            distances = sorted((terminal, *(tree.find(point)[2] for point in locations)))
-            score = distances[2] + .60 * terminal
-            if score < best[row]:
-                best[row] = score
-                domains[rows[row]] = tie
+        lo, hi = bounds
+        box_delta = np.maximum(np.maximum(lo - queries, queries - hi), 0.)
+        lower = np.linalg.norm(box_delta.astype(np.float64), axis=-1)
+        # Bounds use the same float32 coordinates as mathutils. Allow for
+        # rounding of the distance returned by the tree at a tie boundary.
+        lower *= 1. - 8. * np.finfo(np.float32).eps
+        median_lower = np.partition(lower, 2, axis=1)[:, 2]
+        active = np.flatnonzero(median_lower + .60 * lower[:, -1] < best)
+        find = tree.find
+        terminal = np.fromiter((find(p)[2] for p in queries[active, -1].tolist()),
+                               dtype=np.float64, count=len(active))
+        remaining = np.nextafter(best[active] - .60 * terminal, np.inf)
+        viable = median_lower[active] < remaining
+        active, terminal, remaining = active[viable], terminal[viable], remaining[viable]
+        distances = np.full((len(active), 5), np.inf)
+        distances[:, -1] = terminal
+        # A probe beyond the winning radius cannot affect a winning median.
+        probe_rows, probes = np.nonzero(lower[active, :4] < remaining[:, None])
+        distances[probe_rows, probes] = np.fromiter(
+            (find(p)[2] for p in queries[active[probe_rows], probes].tolist()),
+            dtype=np.float64, count=len(probes),
+        )
+        score = np.partition(distances, 2, axis=1)[:, 2] + .60 * terminal
+        wins = score < best[active]
+        best[active[wins]] = score[wins]
+        domains[rows[active[wins]]] = tie
     return np.where(domains > 0, domains, branch)
 
 
@@ -650,6 +672,23 @@ def _stratify_locks_by_length(
     return out_t_tier.astype(np.int32), d_tier.astype(np.int32)
 
 
+def _apply_emergence_hold(paths, gather, domain, mounted, hold, radius):
+    """Keep the internal stem rigid, then release along the visible arc."""
+    for row, (root, tip) in enumerate(zip(paths.roots, paths.tips, strict=True)):
+        emergence = root + gather[row]
+        # Tied tails already have a collar-based release. Keep it intact
+        # downstream of the stem, along with the fully held bun regions.
+        if domain[row] > 0 or mounted[row]:
+            hold[root:emergence + 1] = 1.0
+            continue
+        arc = paths.arc[root:tip + 1] - paths.arc[emergence]
+        exterior_length = arc[-1]
+        start = min(.16 * exterior_length, .14 * radius)
+        width = max(1e-8, min(.18 * exterior_length, .30 * radius))
+        t = np.clip((arc - start) / width, 0.0, 1.0)
+        hold[root:tip + 1] = 1.0 - t**3 * (10.0 + t * (-15.0 + 6.0 * t))
+
+
 def _author_sculpted_structures(groom, guide):
     from .gathered_throats import (
         ATTR_MOTION_LOCK, ATTR_TAIL_BIND_U, ATTR_TIE_GROUP, ATTR_TIE_INDEX, Paths, apply_cinch, motion_locks,
@@ -715,40 +754,23 @@ def _author_sculpted_structures(groom, guide):
         records[0] = (*records[0][:4], locks, records[0][-1])
 
     final_stations = []
-    for (data, p_obj, _, _, _, plaits), domain, mounts in zip(records, domains, mounts_list, strict=True):
+    for (data, p_obj, _, _, _, _), domain, mounts in zip(records, domains, mounts_list, strict=True):
         # Keep multi-guide resolution for both braids and tied tails (no single-spine noodle collapse).
         _attribute(data, 'xpbd_structure_id', 'CURVE', 'INT', np.zeros(len(domain), dtype=np.int32))
         _attribute(data, 'xpbd_structure_mount', 'CURVE', 'INT', mounts)
         hold = _column(data, 'xpbd_surface_hold', 'POINT', np.float32)
-        loose_rows = np.flatnonzero((domain == 0) & (plaits == 0))
-        if len(loose_rows):
-            for row in loose_rows:
-                a, b = p_obj.roots[row], p_obj.tips[row] + 1
-                z_rel = (p_obj.points[a:b, 2] - head_center[2]) / max(radius, 1e-6)
-                c_len = float(p_obj.arc[b - 1])
-                is_ahoge = (z_rel.max() >= 1.18) and (z_rel[-1] > z_rel[0] + 0.08)
-                if is_ahoge:
-                    continue
-                if c_len < 0.36 * radius:
-                    hold[a:b] = 1.0
-                    continue
-                arc_frac = p_obj.arc[a:b] / max(c_len, 1e-6)
-                if c_len < 0.58 * radius:
-                    wisp_t = np.clip((arc_frac - 0.38) / 0.52, 0.0, 1.0)
-                    wisp_hold = (1.0 - 0.55 * (wisp_t**2 * (3.0 - 2.0 * wisp_t))).astype(np.float32)
-                    hold[a:b] = np.maximum(hold[a:b], wisp_hold)
-                if z_rel.max() < 1.22 and z_rel[0] > 0.48 and c_len > 0.45 * radius:
-                    crown_t = np.clip((0.64 - z_rel) / 0.28, 0.0, 1.0)
-                    span_t = np.clip((arc_frac - 0.16) / 0.18, 0.0, 1.0)
-                    t_comb = np.maximum(crown_t, span_t)
-                    crown_hold = (1.0 - t_comb**3 * (10.0 + t_comb * (-15.0 + 6.0 * t_comb))).astype(np.float32)
-                    hold[a:b] = np.maximum(hold[a:b], crown_hold)
         stations = _column(data, ATTR_XPBD_BIND_U, 'POINT', np.float32)
         if np.any(domain > 0):
             _attribute(data, ATTR_TIE_GROUP, 'CURVE', 'INT', domain)
             _attribute(data, ATTR_TIE_INDEX, 'CURVE', 'INT', mounts)
             apply_cinch(p_obj, domain, mounts, stations, hold)
             _attribute(data, ATTR_TAIL_BIND_U, 'POINT', 'FLOAT', stations)
+        gather = _column(data, 'scalp_gather_end', 'CURVE', np.int32)
+        if np.any(gather < 0) or np.any(gather >= p_obj.tips - p_obj.roots):
+            raise ValueError('Invalid scalp gather boundaries')
+        regions = _column(data, 'updo_region', 'CURVE', np.int32)
+        mounted = ('mesh_to_groom_updo_mount' in groom) & np.isin(regions, (0, 1))
+        _apply_emergence_hold(p_obj, gather, domain, mounted, hold, radius)
         _attribute(data, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
         final_stations.append(stations)
 

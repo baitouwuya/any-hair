@@ -13,6 +13,7 @@ from bpy.props import (
 
 from .core.types import (
     AUTO_BUDGET_DEFAULT,
+    GroomConfig,
     FLOW_PRECISION_DEFAULT,
     FLOW_PRECISION_ITEMS,
     GroomConfig,
@@ -71,14 +72,14 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     )
 
     auto_budget: BoolProperty(
-        name="按发型自动适配数量",
-        description="根据源发模表面积、长度、卷曲度与发辫复杂度自动适配发丝数、控制点数、导向曲线数和颅区比例",
+        name="使用默认发丝数量",
+        description="使用求解器的默认可编辑发丝预算，不包含导向曲线",
         default=AUTO_BUDGET_DEFAULT,
     )
     strand_count: IntProperty(
         name="发丝总数",
         description="生成的原生可雕刻毛发曲线总根数",
-        default=62000,
+        default=GroomConfig.strand_count,
         min=2000,
         max=180000,
         soft_min=12000,
@@ -87,10 +88,10 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     )
     points_per_strand: IntProperty(
         name="每根控制点数",
-        description="每根毛发曲线的外层控制点数量，头皮连接段自适应加点",
+        description="每根毛发曲线的目标控制点数，包含发根与头皮连接段。急弯会自适应分配控制点，上限 36。",
         default=32,
         min=12,
-        max=64,
+        max=36,
     )
     ue_export_profile: EnumProperty(
         name="UE 导出内容",
@@ -138,7 +139,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     root_radius_mm: FloatProperty(
         name="发根半径 (mm)",
         description="发根基准半径（毫米）",
-        default=0.38,
+        default=GroomConfig.root_radius_mm,
         min=0.03,
         max=2.50,
         precision=3,
@@ -146,7 +147,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     tip_radius_mm: FloatProperty(
         name="发梢半径 (mm)",
         description="发梢收细半径（毫米）",
-        default=0.042,
+        default=GroomConfig.tip_radius_mm,
         min=0.005,
         max=1.00,
         precision=3,
@@ -155,7 +156,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     gn_children: IntProperty(
         name="初始子发倍增 (Children)",
         description="几何节点非破坏子发插值倍率（1=仅原发，2~4=渲染时倍增丝滑浓密发量且不增加雕刻负担）",
-        default=1,
+        default=GroomConfig.gn_children,
         min=1,
         max=5,
     )
@@ -240,7 +241,7 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     )
     color_variation: FloatProperty(
         name="单丝色差丰富度",
-        default=0.30,
+        default=GroomConfig.color_variation,
         min=0.0,
         max=1.0,
         subtype="FACTOR",
@@ -261,21 +262,21 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     )
     roughness: FloatProperty(
         name="纵向粗糙度",
-        default=0.30,
+        default=GroomConfig.roughness,
         min=0.02,
         max=0.80,
         subtype="FACTOR",
     )
     radial_roughness: FloatProperty(
         name="径向粗糙度",
-        default=0.40,
+        default=GroomConfig.radial_roughness,
         min=0.02,
         max=0.90,
         subtype="FACTOR",
     )
     coat: FloatProperty(
         name="表皮健康光泽 (Coat)",
-        default=0.04,
+        default=GroomConfig.coat,
         min=0.0,
         max=1.0,
         subtype="FACTOR",

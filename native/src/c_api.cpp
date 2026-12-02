@@ -20,6 +20,12 @@ void parallel_ranges(std::size_t count, std::uint32_t requested, std::size_t gra
                      const std::function<void(std::size_t, std::size_t)> &work) {
     if (!count)
         return;
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    (void)requested;
+    (void)grain;
+    work(0, count);
+    return;
+#else
     const auto cpus = std::max(1u, std::thread::hardware_concurrency());
     const auto threads =
         std::min<std::size_t>({requested ? requested : cpus, cpus, (count + grain - 1) / grain});
@@ -55,6 +61,7 @@ void parallel_ranges(std::size_t count, std::uint32_t requested, std::size_t gra
     }
     if (error)
         std::rethrow_exception(error);
+#endif
 }
 
 namespace {
@@ -357,6 +364,9 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
     const float mm = a.frame.canonical_mm(1), scale = a.frame.world_length(1);
     std::vector<float> support_mm(np, -1.f);
     parallel_ranges(n, o.thread_count, 32, [&](std::size_t first, std::size_t last) {
+        std::vector<std::optional<SurfaceHit>> hits;
+        std::vector<Vec3f> normals;
+        std::vector<float> spread, relief, stations;
         for (auto i = first; i < last; ++i) {
             auto &c = d.curves[i];
             auto path = std::span(d.points).subspan(c.points.first, c.points.count);
@@ -380,14 +390,88 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             put(cv.root_barycentric, i, c.pin.barycentric);
             cv.root_uv[2 * i] = c.pin.uv.x;
             cv.root_uv[2 * i + 1] = c.pin.uv.y;
-            float distance = 0;
-            for (std::size_t j = 1; j < path.size(); ++j)
+            float distance = 0, gather_distance = 0;
+            for (std::size_t j = 1; j < path.size(); ++j) {
                 distance += length(path[j].sample.position - path[j - 1].sample.position);
+                if (j == c.scalp_gather_end)
+                    gather_distance = distance;
+            }
             const auto witness =
                 std::find_if(path.begin(), path.end(), [](auto &p) { return p.sample.support.face >= 0; });
             const auto launch_color = witness == path.end()
                                           ? o.fallback_color
                                           : sample_base_color(mesh, witness->sample.support, o.fallback_color);
+            const auto tangent_at = [&](std::size_t j) {
+                return unit(path[std::min(j + 1, path.size() - 1)].sample.position -
+                            path[j ? j - 1 : j].sample.position);
+            };
+            const bool plume = length(c.plume_width_axis) > .5f;
+            const auto end = path.back().sample.position - a.cranial.head_center;
+            const bool free_curl = !plume && !c.stem_routed && c.braid_bundle < 0 && c.updo_region < 0 &&
+                f.features[c.feature].kind != FeatureKind::ahoge && end.z < -2.05f * a.cranial.skull_radius &&
+                std::abs(end.y) > .48f * a.cranial.skull_radius;
+            std::vector<Vec3f> ribbon_axes;
+            std::vector<float> plume_room;
+            if (plume) {
+                ribbon_axes.resize(path.size());
+                const auto join = c.scalp_gather_end;
+                const auto tangent = tangent_at(join);
+                ribbon_axes[join] = unit(c.plume_width_axis - tangent * dot(c.plume_width_axis, tangent));
+                const auto carry = [&](std::size_t from, std::size_t to) {
+                    const auto axis = transport_section(ribbon_axes[from], tangent_at(from), tangent_at(to));
+                    ribbon_axes[to] = dot(axis, ribbon_axes[from]) < 0.f ? axis * -1.f : axis;
+                };
+                for (std::size_t j = join; j > 0; --j)
+                    carry(j, j - 1);
+                for (std::size_t j = join + 1; j < path.size(); ++j)
+                    carry(j - 1, j);
+                if (c.kind != CurveKind::macro_guide) {
+                    const float reach = 4.5f * mm;
+                    const SurfaceFilter filter{{}, -1.f, c.source_component};
+                    plume_room.assign(path.size(), .28f * mm);
+                    for (std::size_t j = join + 1; j < path.size(); ++j) {
+                        const auto from = path[j - 1].sample.position;
+                        const auto to = path[j].sample.position;
+                        float room = .28f * mm;
+                        for (float u : {.25f, .5f, .75f}) {
+                            const auto wall = nearest_exterior(a, from + (to - from) * u, reach, filter);
+                            room = std::min(room, wall ? reach - wall->distance : 0.f);
+                        }
+                        plume_room[j - 1] = std::min(plume_room[j - 1], room);
+                        plume_room[j] = room;
+                    }
+                }
+            }
+            hits.resize(path.size());
+            normals.resize(path.size());
+            spread.resize(path.size());
+            relief.resize(path.size());
+            stations.resize(path.size());
+            for (std::size_t j = 0; j < path.size(); ++j) {
+                const auto &p = path[j].sample;
+                hits[j] = refresh(a, f, c, p);
+                const auto tangent = tangent_at(j);
+                const auto raw = hits[j] && dot(hits[j]->normal, p.outward) > .50f ?
+                    unit(hits[j]->normal * .57f + p.outward * .43f) : p.outward;
+                const auto prior = j ? transport_section(normals[j - 1], tangent_at(j - 1), tangent) : p.outward;
+                auto normal = unit(raw - tangent * dot(raw, tangent));
+                if (length(normal) < .5f)
+                    normal = unit(prior - tangent * dot(prior, tangent));
+                if (j && dot(prior, normal) < 0.f)
+                    normal = normal * -1.f;
+                const auto step = j ? length(p.position - path[j - 1].sample.position) : 0.f;
+                stations[j] = j ? stations[j - 1] + step : 0.f;
+                const float follow = j ? step / (step + 6.f * mm) : 1.f;
+                normals[j] = unit(prior * (1.f - follow) + normal * follow);
+            }
+            if (!plume) {
+                for (std::size_t j = path.size() - 1; j-- > 0;) {
+                    const auto prior = transport_section(normals[j + 1], tangent_at(j + 1), tangent_at(j));
+                    const float blend = 3.f * mm / (stations[j + 1] - stations[j] + 6.f * mm);
+                    if (dot(prior, normals[j]) >= 0.f)
+                        normals[j] = unit(normals[j] * (1.f - blend) + prior * blend);
+                }
+            }
             float cumulative = 0, depth_sum = 0;
             for (std::size_t j = 0; j < path.size(); ++j) {
                 auto &p = path[j];
@@ -396,10 +480,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 if (j)
                     cumulative += length(x - path[j - 1].sample.position);
                 float u = cumulative / std::max(distance, 1e-20f);
-                auto before = path[j ? j - 1 : j].sample.position,
-                     after = path[std::min(j + 1, path.size() - 1)].sample.position;
-                auto tangent = unit(after - before);
-                auto hit = refresh(a, f, c, p.sample);
+                const auto tangent = tangent_at(j);
+                const auto &hit = hits[j];
                 auto normal = hit ? hit->normal : p.sample.outward;
                 auto rgb = hit ? sample_base_color(mesh, hit->ref, launch_color) : launch_color;
                 if (j && p.sample.support.face >= 0 && hit && !cv.groom_guide[i])
@@ -414,7 +496,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 put(pt.positions_xyz, k, world);
                 pt.radius[k] = p.radius * scale;
                 if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z) ||
-                    !(pt.radius[k] > 0) || !std::isfinite(pt.radius[k]))
+                    !(pt.radius[k] > 0.f) || !std::isfinite(pt.radius[k]))
                     invalid("Output lengths exceed float32 world representation");
                 if (j) {
                     auto previous = get(pt.positions_xyz, k - 1);
@@ -429,56 +511,93 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 pt.xpbd_bind_u[k] = p.stream_u;
                 pt.volume_depth[k] = p.volume_depth;
                 depth_sum += p.volume_depth;
-                put(pt.surf_normal_xyz, k, a.frame.world_direction(normal));
+                // Finish reconstructs its lateral axis from this normal and
+                // the curve tangent. Raw nearest-face normals alternate sides
+                // on ribbons and would twist children across their parents.
+                const auto finish_normal = plume ? unit(cross(ribbon_axes[j], tangent)) : normals[j];
+                put(pt.surf_normal_xyz, k, a.frame.world_direction(finish_normal));
                 auto [rear, oblique] = cavity_masks(a, x, normal, c.kind == CurveKind::posterior_undercoat);
                 pt.cav_eligible[k] = rear;
                 pt.cav_3q[k] = oblique;
                 pt.inner_ao[k] = std::clamp(.70f + .30f * p.volume_depth - .14f * rear, 0.f, 1.f);
-                const auto side = unit(cross(normal, tangent));
-                float fade = ramp(u / .18f) * ramp((1 - u) / .12f);
-                float room = std::max(0.f, solid_gap(a, x) - mm * o.head_clearance_mm);
-                const float max_spread =
-                    mm * (c.kind == CurveKind::lateral_fill
-                              ? 1.3f
-                              : (f.has_updo_bun && c.updo_region != MTG_UPDO_PLAIT ? 1.48f : .80f));
-                float spread_finish = max_spread * fade;
-                if (a.explicit_head)
-                    spread_finish = std::min(spread_finish, (room + .25f * mm) * fade);
-                float normal_finish =
-                    std::min(room, mm * (c.kind == CurveKind::lateral_fill ? 1.3f : .80f)) * fade;
-                if (c.kind == CurveKind::macro_guide || !hit || aperture_zone(a, x)) {
-                    spread_finish = 0;
-                    normal_finish = 0;
+                const bool structured = c.braid_bundle >= 0 || c.updo_region == MTG_UPDO_COIL;
+                const bool aperture = aperture_zone(a, x);
+                const float margin = structured || c.kind == CurveKind::crown_bridge ? .50f : 1.f;
+                const float exit = ramp((cumulative - gather_distance) / (8.f * mm));
+                const float scalp_fan = .52f * ramp(cumulative / (8.f * mm)) *
+                    ramp((x.z - a.cranial.head_center.z) / (.60f * a.cranial.skull_radius));
+                const float launch = std::lerp(structured ? 0.f : scalp_fan, 1.f, exit);
+                const float tip_fade = ramp((1.f - u) / .085f);
+                const float tip_room = free_curl ? std::lerp(std::lerp(.32f, .53f, c.flyaway_key), 1.f, tip_fade) : tip_fade;
+                const float fade = (plume ? ramp(cumulative / (6.f * mm)) : launch) * tip_room * margin;
+                // Plume parents already occupy the sculpted envelope. Only
+                // scatter child fibers locally, with a continuous stem join.
+                const float max_spread = mm * (plume ? .28f : c.kind == CurveKind::lateral_fill ? 1.55f : 1.28f);
+                float spread_finish = 0, normal_finish = 0;
+                if (fade > 0.f && c.kind != CurveKind::macro_guide) {
+                    const float room = std::max(0.f, solid_gap(a, x) - mm * o.head_clearance_mm);
+                    // Reserve room for the full offset vector, including on the
+                    // raised cap. Reduce the spread inside the face opening.
+                    const float width = max_spread * (aperture ? .35f : 1.f);
+                    const float clearance = plume ? std::min(room, plume_room[j]) : room;
+                    spread_finish = std::min(width, clearance) * fade;
+                    normal_finish = !plume && !aperture && hit ? std::min(room, .80f * mm) * exit * fade : 0.f;
                 }
-                // Bound child offsets near a free rim or opposing sheet; preserve tangential soft-ribbon width across shallow sculpted grooves.
-                if (spread_finish > 0) {
-                    auto face = hit->ref.face;
-                    auto t = a.mesh.triangles[face];
-                    auto b = hit->ref.barycentric;
-                    const std::array<float, 3> bary{b.x, b.y, b.z};
-                    for (int edge = 0; edge < 3; ++edge) {
-                        const auto twin = a.topology.twin[3 * std::size_t(face) + edge];
-                        if (twin < 0 || (f.flow[face].cut_edges & (1u << edge))) {
-                            auto e = a.mesh.vertices[t[(edge + 2) % 3]] - a.mesh.vertices[t[(edge + 1) % 3]];
-                            const float edge_bound =
-                                .8f * bary[edge] * a.faces[face].twice_area / std::max(1e-20f, length(e));
-                            normal_finish = std::min(normal_finish, edge_bound);
-                            const bool hard_rim =
-                                twin < 0 || dot(a.faces[face].normal, a.faces[twin / 3].normal) < -.15f;
-                            spread_finish =
-                                std::min(spread_finish, hard_rim ? edge_bound : std::max(edge_bound, .62f * max_spread * fade));
+                // Test world-space offset reach only at a genuinely open rim.
+                // Small triangles and internal flow cuts do not bound a fiber.
+                if (!plume && spread_finish > 0.f && hit && p.sample.support.face >= 0) {
+                    const auto face = hit->ref.face;
+                    bool open = false;
+                    for (int edge = 0; edge < 3; ++edge)
+                        open |= a.topology.twin[3 * std::size_t(face) + edge] < 0;
+                    if (open || aperture) {
+                        const auto side = unit(cross(finish_normal, tangent));
+                        const SurfaceFilter filter{hit->normal, .28f, a.faces[face].component};
+                        const float reach = std::max(1.45f * mm, hit->distance + .65f * mm);
+                        for (float sign : {-1.f, 1.f}) {
+                            const auto offset = x + side * (sign * spread_finish);
+                            if (crosses_cavity(a, x, offset) ||
+                                (hit->distance < 3.f * mm && !nearest_exterior(a, offset, reach, filter)))
+                                spread_finish *= .45f;
                         }
                     }
                 }
-                float amount = (2 * c.flyaway_key - 1) * .42f * spread_finish;
-                put(pt.clump_offset_xyz, k, a.frame.world_direction(side) * (amount * scale));
-                put(pt.ribbon_spread_xyz, k, a.frame.world_direction(side) * (spread_finish * scale));
-                put(pt.ribbon_normal_xyz, k, a.frame.world_direction(normal) * (-.55f * normal_finish * scale));
-                pt.finish_allowance[k] = spread_finish * scale;
-                pt.outward_allowance[k] = c.layer == MTG_LAYER_HALO ? std::min(normal_finish, .30f * mm) * scale : 0;
+                if (!plume && on_part(a, x)) {
+                    // Finish can move in any direction in the transported
+                    // frame. Bound its whole disc by the parting, including
+                    // the subsequent flyaway lift, before filtering reach.
+                    const float transverse = std::abs(a.parting.distance(x));
+                    const float bank_room = .64f * transverse;
+                    spread_finish = std::min(spread_finish, bank_room);
+                    normal_finish = std::min(normal_finish, bank_room - spread_finish);
+                }
+                spread[j] = spread_finish;
+                relief[j] = normal_finish;
                 pt.ribbon_finish[k] = fade;
                 pt.flyaway_gain[k] =
                     c.kind == CurveKind::posterior_undercoat ? 0.f : (.04f + .10f * p.volume_depth) * fade;
+            }
+            // A one-sided envelope filters local reach while staying below
+            // every certified clearance. It is independent of tessellation.
+            for (std::size_t j = 1; j < path.size(); ++j) {
+                const float change = .16f * (stations[j] - stations[j - 1]);
+                spread[j] = std::min(spread[j], spread[j - 1] + change);
+                relief[j] = std::min(relief[j], relief[j - 1] + change);
+            }
+            for (std::size_t j = path.size() - 1; j-- > 0;) {
+                const float change = .16f * (stations[j + 1] - stations[j]);
+                spread[j] = std::min(spread[j], spread[j + 1] + change);
+                relief[j] = std::min(relief[j], relief[j + 1] + change);
+            }
+            for (std::size_t j = 0; j < path.size(); ++j) {
+                const auto k = c.points.first + j;
+                const auto side = plume ? ribbon_axes[j] : unit(cross(normals[j], tangent_at(j)));
+                const auto world_side = a.frame.world_direction(side) * (spread[j] * scale);
+                put(pt.clump_offset_xyz, k, world_side * ((2 * c.flyaway_key - 1) * .42f));
+                put(pt.ribbon_spread_xyz, k, world_side);
+                put(pt.ribbon_normal_xyz, k, a.frame.world_direction(normals[j]) * (-.55f * relief[j] * scale));
+                pt.finish_allowance[k] = spread[j] * scale;
+                pt.outward_allowance[k] = c.layer == MTG_LAYER_HALO ? std::min(relief[j], .30f * mm) * scale : 0.f;
             }
             cv.volume_depth[i] = depth_sum / float(path.size());
         }
@@ -555,7 +674,7 @@ struct FeatureCounts {
 };
 std::string make_stats_json(const MtgSolveStats &s, std::uint32_t rejected_render, const FeatureCounts &features,
                             const FlowAndFeatures &flow, double dijkstra_ms,
-                            double tracing_ms, const SourceAnalysis &a, std::size_t paths, std::uint32_t refill) {
+                            double tracing_ms, double crown_flow_ms, const SourceAnalysis &a, std::size_t paths, std::uint32_t refill) {
     std::ostringstream json;
     json.imbue(std::locale::classic());
     json.precision(14);
@@ -587,6 +706,7 @@ std::string make_stats_json(const MtgSolveStats &s, std::uint32_t rejected_rende
     MTG_STAT(surface_support_p90_mm);
 #undef MTG_STAT
     json << ",\"dijkstra_ms\":" << dijkstra_ms << ",\"tracing_ms\":" << tracing_ms
+         << ",\"crown_flow_ms\":" << crown_flow_ms
          << ",\"classified_wisp_regions\":" << features.wisp_regions
          << ",\"emitted_wisp_regions\":" << features.emitted_wisp_regions
          << ",\"surface_trace_count\":" << paths << ",\"coverage_refill_count\":" << refill
@@ -597,6 +717,16 @@ std::string make_stats_json(const MtgSolveStats &s, std::uint32_t rejected_rende
          << ',' << a.frame.world_position(a.cranial.head_center).y
          << ',' << a.frame.world_position(a.cranial.head_center).z << ']'
          << ",\"fringe_depth_world\":" << a.frame.world_length(a.cavity.aperture_x);
+    if (a.parting.split()) {
+        json << ",\"crown_parting_world\":[";
+        bool comma = false;
+        for (const auto &knot : a.parting.knots) {
+            const auto p = a.frame.world_position({knot.x, knot.y, knot.z});
+            json << (comma ? ",[" : "[") << p.x << ',' << p.y << ',' << p.z << ']';
+            comma = true;
+        }
+        json << ']';
+    }
     if (flow.has_updo_bun) {
         const auto mount = a.frame.world_position(flow.updo_gather);
         json << ",\"updo_mount_world\":[" << mount.x << ',' << mount.y << ',' << mount.z << ']';
@@ -613,7 +743,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     auto o = validate_options(config);
     auto mesh = validate_mesh(source);
     const std::uint64_t renders =
-        o.strand_count ? o.strand_count : (source->triangle_count >= 500000 ? 125000u : 62000u);
+        o.render_budget();
     if ((renders + 1) * o.points_per_curve > INT32_MAX)
         limit("Effective render budget exceeds signed point domain");
     std::optional<MeshView> head;
@@ -652,6 +782,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     std::uint32_t refill_count{};
     auto field = solve_geodesic(a, f, o);
     dijkstra_ms = elapsed(stage);
+    rectify_directed_flow(a, f, field, o);
     auto draft = [&] {
         auto trace = [&] {
             auto t = Clock::now();
@@ -667,9 +798,9 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     stage = Clock::now();
     open_ahoge_tips(a, f, o, draft, stats);
     snap_bang_rim(a, f, o, draft);
-    cohere_clumps(a, f, o, draft);
     bridge_crown_gaps(a, f, o, draft, stats);
-    root_groom(a, field, o, draft);
+    root_groom(a, f, field, o, draft);
+    const auto crown_flow_ms = refine_rooted_curves(a, f, field, o, draft);
     field = {};
     stats.postpass_ms = elapsed(stage);
     stage = Clock::now();
@@ -686,7 +817,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
         }
     stats.bake_pack_ms = elapsed(stage);
     stats.elapsed_ms = elapsed(start);
-    storage->stats_json = make_stats_json(stats, draft.rejected_render_curves, features, f, dijkstra_ms, tracing_ms, a, path_count, refill_count);
+    storage->stats_json = make_stats_json(stats, draft.rejected_render_curves, features, f, dijkstra_ms, tracing_ms, crown_flow_ms, a, path_count, refill_count);
     *out = views(*storage, a.frame, stats);
     storage.release();
 }

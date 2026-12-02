@@ -29,6 +29,7 @@ _SCALP_MATERIAL = "Scalp | Matte Root Cap"
 _MATTE_MASK = "groom_matte_opacity"
 _ACCESSORY = "mesh_to_groom_accessories"
 _ACCESSORY_NAME = "Accessories | Headwear & Ears"
+FINISH_DENSITY_EXPONENT = -.305
 
 
 class _Graph:
@@ -79,38 +80,79 @@ def _geometry_group(name, created):
     return group
 
 
-def _outward_finish(g, total, offset, outward, arc, seed, child, child_idx, flyaways, scale, *, airy=False):
-    # Keep the entire collision-limited offset. Any additional displacement
-    # is purely radial and bounded by the certified exterior allowance.
-    room = g.attribute("outward_allowance", "FLOAT", 1290, -3550)
-    current = g.vector("DOT_PRODUCT", 1710, -3540, offset, outward)
-    target = g.vector("DOT_PRODUCT", 1700, -3780, total, outward)
-    key = g.math("FRACT", 1380, -2840, g.math("MULTIPLY_ADD", 1170, -2840, child_idx, .61803399, seed))
-    chance = g.math("MULTIPLY", 1190, -3030, flyaways, .055)
-    loose = g.math("LESS_THAN", 1550, -2930, key, chance)
-    profile = _smooth_factor(g, arc, .05, .23, 1170, -3240)
-    down = _smooth_factor(g, arc, .38, .79, 1170, -3440)
-    profile = g.math("MULTIPLY", 1550, -3190, profile, g.math("SUBTRACT", 1380, -3380, 1., down))
-    tuft = g.math("MULTIPLY_ADD", 1750, -2840, loose, (.018 if airy else .020) * scale,
-                  (.0020 if airy else .0032) * scale)
-    lift = g.math("MULTIPLY", 1920, -2930, tuft, profile)
-    lift = g.math("MULTIPLY", 2090, -3050, lift, g.math("MULTIPLY", 1720, -3190, flyaways, 4.))
-    wanted = g.math("MULTIPLY_ADD", 2260, -3310, lift, child, target)
-    excess = g.math("MAXIMUM", 2425, -3450, 0., g.math("SUBTRACT", 2250, -3500, wanted, current))
-    excess = g.math("MINIMUM", 2595, -3400, room, excess)
-    return g.vector("ADD", 1930, -170, offset, g.vector("SCALE", 2800, -3400, outward, excess))
+def _capture_turn_allowance(g, geometry):
+    """Bound displacement so Finish preserves sharp joints and cannot create new ones."""
+    index = g.node("GeometryNodeInputIndex", -3590, -450).outputs["Index"]
+    position = g.node("GeometryNodeInputPosition", -3590, -650).outputs["Position"]
+
+    def neighbor(node, field, kind, x, y):
+        sample = g.node("GeometryNodeFieldAtIndex", x, y)
+        sample.data_type, sample.domain = kind, "POINT"
+        g.set(sample.inputs["Index"], node.outputs["Point Index"])
+        g.set(sample.inputs["Value"], field)
+        return sample.outputs["Value"]
+
+    def adjacent(step, y):
+        point = g.node("GeometryNodeOffsetPointInCurve", -3360, y)
+        g.set(point.inputs["Point Index"], index)
+        point.inputs["Offset"].default_value = step
+        return point, neighbor(point, position, "FLOAT_VECTOR", -3130, y)
+
+    def use_neighbor(point, value, endpoint_value, x, y):
+        switch = g.node("GeometryNodeSwitch", x, y)
+        switch.input_type = "FLOAT"
+        g.set(switch.inputs["Switch"], point.outputs["Is Valid Offset"])
+        g.set(switch.inputs["True"], value)
+        g.set(switch.inputs["False"], endpoint_value)
+        return switch.outputs["Output"]
+
+    prev, before = adjacent(-1, -440)
+    nxt, after = adjacent(1, -690)
+    incoming = g.vector("SUBTRACT", -2900, -450, position, before)
+    outgoing = g.vector("SUBTRACT", -2900, -700, after, position)
+    alignment = g.vector("DOT_PRODUCT", -2460, -620,
+                         g.vector("NORMALIZE", -2680, -440, incoming),
+                         g.vector("NORMALIZE", -2680, -680, outgoing))
+    limit = float(np.deg2rad(44.))
+    min_alignment = float(np.cos(limit))
+    full_slack = 1.0 - min_alignment
+    slack = g.math("MAXIMUM", -1810, -520, 0., g.math("SUBTRACT", -2030, -480, alignment, min_alignment))
+    slack = use_neighbor(prev, slack, full_slack, -1800, -770)
+    slack = use_neighbor(nxt, slack, full_slack, -1570, -780)
+    # Every edge gets less than half the joint's turn slack, with the smaller
+    # margin of its two touching joints. Both ends may move, so split the edge
+    # budget in half again. A sharp joint has zero margin on both edges.
+    prev_slack = use_neighbor(prev, neighbor(prev, slack, "FLOAT", -1370, -610), full_slack, -1150, -610)
+    next_slack = use_neighbor(nxt, neighbor(nxt, slack, "FLOAT", -1370, -860), full_slack, -1150, -860)
+    length0 = g.vector("LENGTH", -2660, -980, incoming)
+    length1 = g.vector("LENGTH", -2660, -1240, outgoing)
+    length0 = use_neighbor(prev, length0, length1, -2440, -980)
+    length1 = use_neighbor(nxt, length1, length0, -2220, -1240)
+    length = g.math("MINIMUM", -2000, -1110, length0, length1)
+    slack = g.math("MINIMUM", -930, -700, slack, g.math("MINIMUM", -1150, -1110, prev_slack, next_slack))
+    # For theta <= limit, cos(theta) - cos(limit) is at most
+    # 2*sin(limit)*sin((limit-theta)/2). Use this conservative bound on
+    # displacement and avoid point-wise trigonometry in the viewport.
+    fraction = g.math("MULTIPLY", -490, -800, slack, .24 / float(np.sin(limit)))
+    allowance = g.math("MULTIPLY", -260, -690, fraction, length)
+    capture = g.node("GeometryNodeCaptureAttribute", -3150, 180, "Safe child displacement by parent joint")
+    capture.domain = "POINT"
+    capture.capture_items.new("FLOAT", "Turn Allowance")
+    g.set(capture.inputs["Geometry"], geometry)
+    g.set(capture.inputs["Turn Allowance"], allowance)
+    return capture.outputs["Geometry"], capture.outputs["Turn Allowance"]
 
 
 def _modifiers(groom, config, scale, created):
     group = _geometry_group("Mesh to Groom | Finish", created)
     children = group.interface.new_socket(name="Children", in_out="INPUT", socket_type="NodeSocketInt")
     children.min_value, children.max_value, children.default_value = 1, 5, config.gn_children
-    children.description = "Total fibers per parent, including the unchanged parent path."
+    children.description = "Total fibers per parent, including the original centerline."
     controls = (
         ("Density", config.gn_density, .05, 1., "Keep a stable fraction of the editable strands."),
-        ("Radius Scale", config.gn_radius_scale, .1, 4., "Multiply the existing tapered radii."),
-        ("Clump", config.gn_clump_factor, 0., 1.5, "Pull fibers toward their own ribbon lanes."),
-        ("Flyaways", config.gn_flyaway_strength, 0., 2., "Add seeded surface lift and stray hairs."),
+        ("Radius Scale", config.gn_radius_scale, .1, 4., "Multiply the finished fiber radii."),
+        ("Clump", config.gn_clump_factor, 0., 1.5, "Draw fibers toward their measured clump lanes."),
+        ("Flyaways", config.gn_flyaway_strength, 0., 2., "Add seeded, clearance-limited loose fibers."),
     )
     for name, value, lo, hi, description in controls:
         socket = group.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocketFloat")
@@ -118,126 +160,117 @@ def _modifiers(groom, config, scale, created):
         socket.description = description
 
     g = _Graph(group)
-    inp = g.node("NodeGroupInput", -1100, 620).outputs
-    delete = g.node("GeometryNodeDeleteGeometry", -620, 620, "Stable strand density")
+    inp = g.node("NodeGroupInput", -1440, 720).outputs
+    delete = g.node("GeometryNodeDeleteGeometry", -970, 720, "Stable strand density")
     delete.domain = "CURVE"
     g.set(delete.inputs["Geometry"], inp["Geometry"])
-    key = g.attribute("density_key", "FLOAT", -1100, 330)
-    g.set(delete.inputs["Selection"], g.math("GREATER_THAN", -850, 350, key, inp["Density"]))
-    duplicate = g.node("GeometryNodeDuplicateElements", -420, 620, "Parent and children")
+    key = g.attribute("density_key", "FLOAT", -1440, 420)
+    g.set(delete.inputs["Selection"], g.math("GREATER_THAN", -1190, 460, key, inp["Density"]))
+    duplicate = g.node("GeometryNodeDuplicateElements", -750, 720, "Parent and children")
     duplicate.domain = "SPLINE"
-    g.set(duplicate.inputs["Geometry"], delete.outputs["Geometry"])
+    safe_geometry, turn_allowance = _capture_turn_allowance(g, delete.outputs["Geometry"])
+    g.set(duplicate.inputs["Geometry"], safe_geometry)
     g.set(duplicate.inputs["Amount"], inp["Children"])
-    radius = g.node("GeometryNodeSetCurveRadius", -200, 620, "Keep the individual tapers")
-    g.set(radius.inputs["Curve"], duplicate.outputs["Geometry"])
-    rad = g.node("GeometryNodeInputRadius", -620, 310).outputs["Radius"]
-    density_radius = g.math("POWER", -730, 125, inp["Children"], -.22)
 
-    lanes = g.attribute("clump_offset", "FLOAT_VECTOR", -1100, 35)
-    clump = g.vector("SCALE", -820, 40, lanes, inp["Clump"])
-    rooted = "groom_core" in groom.data.attributes
-    t = (g.attribute("ombre_factor", "FLOAT", -1100, -200) if rooted else
-         g.node("GeometryNodeSplineParameter", -1100, -200).outputs["Factor"])
-    seed = g.attribute("flyaway_key", "FLOAT", -1100, -435)
-    phase = g.math("MULTIPLY_ADD", -610, -425, t, 7.4, g.math("MULTIPLY", -830, -420, seed, 6.283185307))
-    chance = g.math("MULTIPLY", -1080, -680, inp["Flyaways"], .043)
-    loose = g.math("LESS_THAN", -850, -680, seed, chance)
-    amplitude = g.math("MULTIPLY_ADD", -610, -680, loose, .012 * scale, .0017 * scale)
-    lift = g.math("MULTIPLY", -390, -680, amplitude, inp["Flyaways"])
-    lift = g.math("MULTIPLY", -170, -680, lift, g.math("POWER", -835, -220, t, 1.5))
-    if "flyaway_gain" in groom.data.attributes:
-        gain = g.attribute("flyaway_gain", "FLOAT", -720, -870)
-        lift = g.math("MULTIPLY", 35, -680, lift, gain)
-    outward = g.vector("NORMALIZE", -380, -60, g.attribute("surf_normal", "FLOAT_VECTOR", -610, -80))
-    azimuth = g.vector("NORMALIZE", 60, -340, g.vector("CROSS_PRODUCT", -170, -350, (0., 0., 1.), outward))
-    radial = g.vector("SCALE", 275, -55, outward, g.math("SINE", -375, -430, phase))
-    sides = g.vector("SCALE", 275, -300, azimuth, g.math("COSINE", -165, -435, phase))
-    wave = g.vector("ADD", 505, -185, radial, sides)
-    drift = g.vector("SCALE", 725, -185, wave, lift)
-    center_shift = g.vector("ADD", 940, -170, clump, drift)
-    child_idx = duplicate.outputs["Duplicate Index"]
-    child = g.math("GREATER_THAN", -420, -1050, child_idx, 0.)
-    tangent = g.node("GeometryNodeInputTangent", -830, -1000).outputs["Tangent"]
-    lateral = g.vector("NORMALIZE", -240, -1000, g.vector("CROSS_PRODUCT", -615, -1000, tangent, outward))
-    normal = g.vector("CROSS_PRODUCT", -40, -1000, lateral, tangent)
-    angle = g.math("MULTIPLY_ADD", -195, -1240, child_idx, 2.39996323, seed)
-    lobe = g.vector("SCALE", 365, -1000, lateral, g.math("COSINE", 150, -1220, angle))
-    loft = g.vector("SCALE", 365, -1310, normal, g.math("MULTIPLY", 150, -1470,
-        g.math("SINE", -30, -1430, angle), .22))
-    shape = g.math("MULTIPLY", 610, -1150, g.math("POWER", 400, -1340, t, 1.8),
-                   g.math("MULTIPLY_ADD", 400, -1560, g.math("POWER", 170, -1560, t, 2.), -.78, 1.))
-    amp = g.math("MULTIPLY", 805, -1150, shape, .014 * scale)
-    halo = g.vector("SCALE", 1000, -950, g.vector("ADD", 610, -1400, lobe, loft), amp)
-    total = g.vector("ADD", 1200, -170, center_shift, g.vector("SCALE", 1200, -950, halo, child))
-    total = g.vector("SCALE", 1400, -170, total, child)
-    if "ribbon_spread" in groom.data.attributes:
-        sheet = g.attribute("ribbon_finish", "FLOAT", -1030, -1590)
-        spread = g.attribute("ribbon_spread", "FLOAT_VECTOR", -1030, -1840)
-        # A seeded, gently rotating elliptical cross-section in the strand's
-        # tangent frame. The axis length is already limited by local clearance.
-        phase_key = g.math("MULTIPLY", -810, -2090, seed, 6.283185307)
-        rotation = g.math("MULTIPLY_ADD", -600, -2100, child_idx, 2.39996323, phase_key)
-        has_vol_normal = "ribbon_normal" in groom.data.attributes
-        if not has_vol_normal:
-            twist = g.math("MULTIPLY_ADD", -600, -2340, t, 8., phase_key)
-            rotation = g.math("MULTIPLY_ADD", -380, -2200, g.math("SINE", -375, -2410, twist), .28, rotation)
-        key = g.math("FRACT", -595, -2590, g.math("MULTIPLY_ADD", -810, -2580, child_idx, .61803399, seed))
-        sample = g.math("MULTIPLY_ADD", -365, -2600, g.math("SQRT", -490, -2750, key), .55, .35)
-        cross_radius = g.math("MULTIPLY", -140, -2560, sample, child)
-        lateral_gain = g.math("MULTIPLY", 50, -2030, g.math("COSINE", -155, -2090, rotation), cross_radius)
-        transverse = g.vector("SCALE", 290, -1800, spread, lateral_gain)
-        if has_vol_normal:
-            r_norm = g.attribute("ribbon_normal", "FLOAT_VECTOR", 65, -2320)
-            # Strictly one-sided [0.0, +1.0] 3D cross-sectional packing along
-            # ribbon_normal (oriented inward inside the GT lock slab) so zero
-            # children ever protrude outside the measured source silhouette.
-            normal_wave = g.math("MULTIPLY_ADD", 500, -2600, g.math("SINE", 65, -2800, rotation), .50, .50)
-            loft = g.vector("SCALE", 690, -2360, r_norm, g.math("MULTIPLY", 520, -2780, normal_wave, cross_radius))
-        else:
-            normal = g.vector("NORMALIZE", 290, -2330, g.vector("CROSS_PRODUCT", 65, -2320, spread, tangent))
-            depth = g.math("MULTIPLY", 295, -2590, g.vector("LENGTH", 65, -2570, spread), .68)
-            normal_gain = g.math("MULTIPLY", 500, -2600, depth, g.math("SINE", 65, -2800, rotation))
-            loft = g.vector("SCALE", 690, -2360, normal, g.math("MULTIPLY", 520, -2780, normal_gain, cross_radius))
-        volume = g.vector("ADD", 875, -2320, transverse, loft)
-        # Keep clump and flyaways on sheets too. Only the halo's cross-section
-        # changes, and it blends into the old finish before the spiral tips.
-        drifted = g.vector("ADD", 860, -1640, volume, g.vector("SCALE", 640, -1640, center_shift, child))
-        delta = g.vector("SUBTRACT", 1060, -1450, drifted, total)
-        total = g.vector("ADD", 1320, -1630, total, g.vector("SCALE", 1170, -1450, delta, sheet))
-        # Keep the parent radius where the satellites are still coincident.
-        separation = g.vector("LENGTH", 1070, -2320, volume)
-        resolved = g.math("MINIMUM", 665, -1930, 1., g.math("DIVIDE", 470, -1980, separation,
-                          g.math("MULTIPLY_ADD", 260, -2230, rad, 2.2, 1e-9)))
-        fine_radius = g.math("POWER", 650, -2150, inp["Children"], -.30 if has_vol_normal else -.32)
-        # Coincident roots remain valid positive-width curves for Alembic.
-        root_floor = g.math("MULTIPLY_ADD", 830, -2280, resolved, .92, .08)
-        child_radius = g.math("MULTIPLY", 880, -1970, fine_radius, root_floor)
-        sheet_radius = g.math("MULTIPLY_ADD", 1090, -2010, child,
-                             g.math("SUBTRACT", 905, -2210, child_radius, 1.), 1.)
-        density_radius = g.math("MULTIPLY_ADD", -750, -200, sheet,
-                               g.math("SUBTRACT", -925, -205, sheet_radius, density_radius), density_radius)
-    radius_scale = g.math("MULTIPLY", -550, 125, density_radius, inp["Radius Scale"])
-    authored_radius = g.math("MULTIPLY", -400, 320, rad, radius_scale)
-    if rooted:
-        core = g.attribute("groom_core", "BOOLEAN", -825, 485)
-        hide_core = g.node("GeometryNodeSetCurveRadius", 10, 620, "Hide internal root controls")
-        g.set(hide_core.inputs["Curve"], radius.outputs["Curve"])
-        g.set(hide_core.inputs["Selection"], core)
-        hide_core.inputs["Radius"].default_value = 0.
-    g.set(radius.inputs["Radius"], authored_radius)
-    gap = g.attribute("finish_allowance", "FLOAT", 935, -620)
-    magnitude = g.math("MINIMUM", 1360, -415, gap, g.vector("LENGTH", 1155, -415, total))
-    offset = g.vector("SCALE", 1575, -170, g.vector("NORMALIZE", 1155, -160, total), magnitude)
+    idx = duplicate.outputs["Duplicate Index"]
+    child = g.math("GREATER_THAN", -520, 470, idx, 0.)
+    arc = g.node("GeometryNodeSplineParameter", -1440, 40, "Geometric station").outputs["Factor"]
+    seed = g.attribute("flyaway_key", "FLOAT", -1440, -310)
+    # Even angular spacing keeps adjacent siblings clear of each other as well
+    # as the center fiber. Rotate each family independently to avoid comb marks.
+    satellites = g.math("MAXIMUM", -1200, -690, g.math("SUBTRACT", -1440, -680, inp["Children"], 1.), 1.)
+    step = g.math("DIVIDE", -980, -680, 2. * np.pi, satellites)
+    phase = g.math("MULTIPLY_ADD", -980, -310, idx, step,
+                   g.math("MULTIPLY", -1200, -310, seed, 2. * np.pi))
+    cos = g.math("COSINE", -760, -300, phase)
+    sin = g.math("SINE", -760, -490, phase)
+    fiber_seed = g.math("FRACT", -310, -3030, g.math("MULTIPLY_ADD", -535, -3020, idx, .61803399, seed))
+
+    # All fibers, including index zero, have the same diameter distribution.
+    # Native radii already taper from the follicle and through the last stations.
+    rad = g.node("GeometryNodeInputRadius", 1340, 460).outputs["Radius"]
+    density_radius = g.math("POWER", 1340, 220, inp["Children"], FINISH_DENSITY_EXPONENT)
+    width = g.math("MULTIPLY", 1790, 460, rad, g.math("MULTIPLY", 1570, 220, density_radius, inp["Radius Scale"]))
+    tip = _smooth_factor(g, arc, .74, 1., 1340, -40)
+    taper = g.math("MULTIPLY_ADD", 1790, 205, tip, -.28, 1.)
+    variation = g.math("MULTIPLY_ADD", 1790, -40, fiber_seed, .12, .94)
+    tapered = g.math("MULTIPLY", 2010, 460, width, taper)
+    fiber_radius = g.math("MULTIPLY", 2240, 450, tapered, variation)
+    radius = g.node("GeometryNodeSetCurveRadius", 2980, 720, "Shared caliber and feathered ends")
+    g.set(radius.inputs["Curve"], duplicate.outputs["Geometry"])
+    g.set(radius.inputs["Radius"], fiber_radius)
+
+    tangent = g.node("GeometryNodeInputTangent", -1450, -1550).outputs["Tangent"]
+    outward = g.vector("NORMALIZE", -1210, -1790, g.attribute("surf_normal", "FLOAT_VECTOR", -1460, -1790))
+    transverse = g.vector("CROSS_PRODUCT", -980, -1540, tangent, outward)
+    basis = g.node("GeometryNodeSwitch", -520, -1540, "Frame at near-normal exits")
+    basis.input_type = "VECTOR"
+    g.set(basis.inputs["Switch"], g.math("GREATER_THAN", -740, -1820,
+          g.vector("LENGTH", -960, -1820, transverse), .05))
+    g.set(basis.inputs["True"], g.vector("NORMALIZE", -740, -1540, transverse))
+    g.set(basis.inputs["False"], g.node("GeometryNodeInputNormal", -740, -2090).outputs["Normal"])
+    across = basis.outputs["Output"]
+    normal = g.vector("CROSS_PRODUCT", -280, -1540, across, tangent)
+
+    # An elliptical section fits the local ribbon, with a minor radius greater
+    # than two fiber radii whenever the native clearance and turn budget permit.
+    gap = g.attribute("finish_allowance", "FLOAT", 1350, -380)
+    tied = g.attribute("xpbd_tie_group", "INT", -1435, -1080)
+    braid = g.attribute("xpbd_structure_id", "INT", -1435, -1270)
+    plait = g.attribute("xpbd_coherent_group", "INT", -1435, -1440)
+    mounts = g.math("MAXIMUM", -1200, -1100, tied, braid)
+    structure = g.math("GREATER_THAN", -760, -1280, g.math("MAXIMUM", -980, -1300, mounts, plait), 0.)
+    fraction = g.math("MULTIPLY_ADD", -520, -1100, structure, -.17, .82)
+    span = g.math("MAXIMUM", -70, -1200, g.math("MULTIPLY", -285, -1090, gap, fraction),
+                  g.math("MULTIPLY", -285, -1280, tapered, 3.1))
+    frame_x = g.vector("SCALE", 155, -1340, across, cos)
+    frame_y = g.vector("SCALE", 155, -1570, normal, g.math("MULTIPLY", -85, -1800, sin, .74))
+    annulus = g.vector("ADD", 380, -1350, frame_x, frame_y)
+    spread = g.vector("SCALE", 605, -1350, annulus, span)
+    lanes = g.attribute("clump_offset", "FLOAT_VECTOR", -520, -930)
+    clump = g.vector("SCALE", -280, -920, lanes, inp["Clump"])
+    spread = g.vector("ADD", 905, -1240, spread, clump)
+
+    # Fair the displacement along each curve, then enforce its local envelope.
+    smooth = g.node("GeometryNodeBlurAttribute", 1360, -1190, "Fair child offsets along the spline")
+    smooth.data_type = "FLOAT_VECTOR"
+    g.set(smooth.inputs["Value"], spread)
+    smooth.inputs["Iterations"].default_value = 2
+    desired = smooth.outputs["Value"]
+    length = g.vector("LENGTH", 1810, -1280, desired)
+    offset = g.vector("SCALE", 2720, -930, desired, g.math("MINIMUM", 2490, -930, 1.,
+                      g.math("DIVIDE", 2260, -920, gap, length)))
     if "outward_allowance" in groom.data.attributes:
-        offset = _outward_finish(g, total, offset, outward, t, seed, child, child_idx, inp["Flyaways"], scale,
-                                 airy="ribbon_normal" in groom.data.attributes)
-    position = g.node("GeometryNodeSetPosition", 1575, 620, "Preserve roots and clearance")
-    g.set(position.inputs["Geometry"], (hide_core if rooted else radius).outputs["Curve"])
+        # This separate exterior margin is authored only on the Halo layer.
+        room = g.attribute("outward_allowance", "FLOAT", 1350, -640)
+        chance = g.math("MULTIPLY", 1360, -2820, inp["Flyaways"], .12)
+        loose = g.math("LESS_THAN", 1570, -2880, fiber_seed, chance)
+        loft = g.math("MULTIPLY_ADD", 1800, -2880, loose, .55, .22)
+        loft = g.math("MULTIPLY", 2020, -2880, loft, inp["Flyaways"])
+        lift = g.math("MULTIPLY", 2260, -2220, room, g.math("MINIMUM", 2050, -2210, 1., loft))
+        offset = g.vector("ADD", 2980, -930, offset, g.vector("SCALE", 2490, -2120, outward, lift))
+    requested = g.vector("LENGTH", 3210, -990, offset)
+    allowance = g.math("MINIMUM", 3440, -1000, 1., g.math("DIVIDE", 3230, -1250, turn_allowance, requested))
+    offset = g.vector("SCALE", 3670, -930, offset, allowance)
+
+    final_curves = radius.outputs["Curve"]
+    if "groom_core" in groom.data.attributes:
+        core = g.attribute("groom_core", "BOOLEAN", 2980, 1010)
+        hide = g.node("GeometryNodeSetCurveRadius", 3220, 720, "Hide internal root controls")
+        g.set(hide.inputs["Curve"], final_curves)
+        g.set(hide.inputs["Selection"], core)
+        hide.inputs["Radius"].default_value = 0.
+        final_curves = hide.outputs["Curve"]
+    position = g.node("GeometryNodeSetPosition", 3480, 720, "Offset children only")
+    g.set(position.inputs["Geometry"], final_curves)
+    g.set(position.inputs["Selection"], child)
     g.set(position.inputs["Offset"], offset)
-    g.set(g.node("NodeGroupOutput", 1810, 620).inputs["Geometry"], position.outputs["Geometry"])
+    g.set(g.node("NodeGroupOutput", 3730, 720).inputs["Geometry"], position.outputs["Geometry"])
     finish = groom.modifiers.new("Finish | Density, Radius, Clump, Flyaways", "NODES")
     finish.node_group = group
     finish.show_in_editmode = True
+    return finish
+
 
 def _add_surface_deform(obj, created):
     group = bpy.data.node_groups.new("Deform Curves on Surface | UVMap", "GeometryNodeTree")
@@ -317,7 +350,11 @@ def _native_cavity_mask(g, obj):
     oblique_shadow = g.math('MULTIPLY', 350, -1000, oblique_gate,
                            g.math('MULTIPLY', 330, -1180, screen_gate, union))
     shadow = g.math('MAXIMUM', 540, -820, front_shadow, oblique_shadow)
-    return shadow, relative, radius
+    height = g.vector('DOT_PRODUCT', -420, -1570, relative, (0, 0, 1))
+    crown = _smooth_factor(g, height, .09 * radius, .62 * radius, -195, -1570)
+    exposed = g.math('SUBTRACT', 340, -1450, 1., crown)
+    shadow = g.math('MULTIPLY', 560, -1010, shadow, exposed)
+    return shadow, height, radius, crown
 
 
 def _srgb(hex_rgb):
@@ -346,7 +383,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     tree.nodes.clear()
     g = _Graph(tree)
     def cavity_tint(color, shadow):
-        cavity, _, _ = _native_cavity_mask(g, groom_obj)
+        cavity, _, _, _ = _native_cavity_mask(g, groom_obj)
         return _mix_color(g, cavity, color, shadow, 360, 40, "Hollow cranial shadow")
     info = g.node("ShaderNodeHairInfo", -950, 170, "Fiber intercept and random")
     dye = g.node("ShaderNodeAttribute", -950, 425, "Spatial and lock-tip dye coordinate")
@@ -355,12 +392,13 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     bsdf = g.node("ShaderNodeBsdfHairPrincipled", 435, 180, "Chiang")
     bsdf.model = "CHIANG"
     bsdf.parametrization = "MELANIN" if mode == "MELANIN" else "COLOR"
+    strand_random = info.outputs["Random"]
     for name, value in (("Roughness", config.roughness), ("Radial Roughness", config.radial_roughness),
-                        ("Coat", config.coat), ("Random Roughness", .20 * config.color_variation)):
+                        ("Coat", config.coat), ("IOR", 1.55),
+                        ("Random Roughness", min(.14, .28 * config.color_variation))):
         bsdf.inputs[name].default_value = value
-    g.set(bsdf.inputs["Random"], info.outputs["Random"])
+    g.set(bsdf.inputs["Random"], strand_random)
 
-    p2_surface_out = None
     if mode == "MELANIN":
         bsdf.inputs["Melanin"].default_value = config.melanin
         bsdf.inputs["Melanin Redness"].default_value = config.melanin_redness
@@ -380,10 +418,8 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         else:
             shade = fallback
         reference = groom_obj.get("source_color_reference", fallback[:3])
-        variation = .44 * config.color_variation
-        brightness = g.math("MULTIPLY_ADD", -460, 70, info.outputs["Random"], variation, 1. - .5*variation)
-        depth = g.node("ShaderNodeAttribute", -680, -80, "Fiber depth")
-        depth.attribute_name = "volume_depth"
+        variation = min(.44, config.color_variation)
+        brightness = g.math("MULTIPLY_ADD", -460, 70, strand_random, variation, 1. - .5 * variation)
         # Mesh albedo and Chiang's fiber reflectance are different quantities.
         # Modulate absorption without replacing the measured RGB or its gradients.
         ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
@@ -399,6 +435,12 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             floor_node.inputs[1].default_value = (0.28 * ref_r, 0.28 * ref_g, 0.28 * ref_b)
             shade = floor_node.outputs["Vector"]
         elif pastel_pink_cool:
+            if min(ref_r, ref_g, ref_b) > 0.22:
+                floor_node = g.node("ShaderNodeVectorMath", -565, 380, "Clamp dark UV crease texels (pastel)")
+                floor_node.operation = "MAXIMUM"
+                g.set(floor_node.inputs[0], shade)
+                floor_node.inputs[1].default_value = (0.28 * ref_r, 0.22 * ref_g, 0.25 * ref_b)
+                shade = floor_node.outputs["Vector"]
             # Preserve vivid sakura-pink & galaxy-indigo saturation under Chiang multi-scatter
             hsv_p2 = g.node("ShaderNodeHueSaturation", -440, 380, "P2 Pastel Hue-Preserving Saturation")
             hsv_p2.inputs["Hue"].default_value = 0.5
@@ -406,35 +448,37 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             hsv_p2.inputs["Value"].default_value = 1.0
             g.set(hsv_p2.inputs["Color"], shade)
             shade = hsv_p2.outputs["Color"]
-        # Compensate Chiang nonlinear multi-scatter darkening (R_sheet ~ C_fiber^0.58) on bright/pastel P2
-        # albedos (ex04 pearl-pink, ex10 platinum, ex07 ivory, ex08 blonde, ex09 pink-indigo, ex11 honey)
-        # while keeping rich undercoat-to-canopy depth contrast and dark-hair fidelity.
-        bright_lift = float(np.clip((ref_lum - 0.08) / 0.36, 0.0, 1.0))
-        base_abs = 0.140 + 0.300 * bright_lift
-        depth_gain = 0.150 + 0.290 * bright_lift
-        absorption = g.math("MULTIPLY_ADD", -430, -155, depth.outputs["Fac"], depth_gain, base_abs)
-        ao = g.node("ShaderNodeAttribute", -620, -260, "Interior occlusion")
-        ao.attribute_name = "inner_ao"
-        tint = g.vector("SCALE", 160, 225, shade, g.math("MULTIPLY", -100, 25, brightness,
-                       g.math("MULTIPLY", -250, -80, absorption, ao.outputs["Fac"])))
-        # Apply full-width cranial-hollow shadow strictly behind the open face aperture
-        # (Incoming.X in [0.66, 0.88], X < 0, |Y| <= 0.27..0.36, Z in [-0.46, +0.05])
-        # mixing both Color and specular/diffuse output so bright studio key-light
-        # cannot wash out or glare off the concave back wall through the face opening.
-        cav_mask, relative, head_radius = _native_cavity_mask(g, groom_obj)
-        height = g.vector('DOT_PRODUCT', -170, -1500, relative, (0, 0, 1))
+        # Calibrate bright source albedos while keeping shadowed fibers absorptive.
+        bright_lift = float(np.clip((ref_lum - .08) / .36, 0., 1.))
+        base_abs = .105 + .107 * bright_lift
+        depth_gain = .140 + .224 * bright_lift
+        cav_mask, height, head_radius, crown = _native_cavity_mask(g, groom_obj)
+        depth = 1.
+        if "volume_depth" in groom_obj.data.attributes:
+            channel = g.node("ShaderNodeAttribute", -865, -535, "Fiber depth")
+            channel.attribute_name = "volume_depth"
+            raw_depth = channel.outputs["Fac"]
+            outer_canopy = _smooth_factor(g, raw_depth, .52, .88, -660, -910)
+            cav_mask = g.math("MULTIPLY", 680, -1010, cav_mask, g.math("SUBTRACT", -435, -910, 1., outer_canopy))
+            depth = raw_depth
+            unexposed = g.math("SUBTRACT", -660, -530, 1., depth)
+            depth_fill = g.math("MULTIPLY_ADD", -660, -720, crown, .18, .08)
+            depth = g.math("MULTIPLY_ADD", -430, -470, unexposed, depth_fill, depth)
+        depth = g.math("POWER", -205, -720, depth, 1.45)
+        absorption = g.math("MULTIPLY_ADD", -220, -450, depth, depth_gain, base_abs)
+        if "inner_ao" in groom_obj.data.attributes:
+            ao = g.node("ShaderNodeAttribute", -865, -295, "Interior occlusion")
+            ao.attribute_name = "inner_ao"
+            occlusion = g.math("SUBTRACT", -660, -310, 1., ao.outputs["Fac"])
+            recovery = g.math("MULTIPLY_ADD", -435, -700, crown, .58, -.70)
+            visibility = g.math("MULTIPLY_ADD", -220, -245, occlusion, recovery, 1.)
+            absorption = g.math("MULTIPLY", 0, -195, absorption, visibility)
         vault = _smooth_factor(g, height, -1.45 * head_radius, -.45 * head_radius, 15, -1500)
-        shadow_gain = g.math('MULTIPLY_ADD', 210, -1530, vault, -.043, .065)
-        cavity_dark = g.vector('SCALE', 390, -1450, shade, shadow_gain)
+        shadow = g.math("MULTIPLY_ADD", 210, -1530, vault, -.08, -.90)
+        shade_cavity = g.math("MULTIPLY_ADD", 425, -1450, cav_mask, shadow, 1.)
+        reflectance = g.math("MULTIPLY", 190, 35, brightness, absorption)
+        tint = g.vector("SCALE", 635, 225, shade, g.math("MULTIPLY", 425, 35, reflectance, shade_cavity))
         g.set(bsdf.inputs["Color"], tint)
-        cav_matte = g.node("ShaderNodeBsdfDiffuse", 540, -160, "Matte cranial hollow shadow")
-        g.set(cav_matte.inputs["Color"], cavity_dark)
-        cav_matte.inputs["Roughness"].default_value = 0.98
-        cav_mix = g.node("ShaderNodeMixShader", 680, 120, "Blend matte cranial hollow")
-        g.set(cav_mix.inputs[0], cav_mask)
-        g.set(cav_mix.inputs[1], bsdf.outputs[0])
-        g.set(cav_mix.inputs[2], cav_matte.outputs["BSDF"])
-        p2_surface_out = cav_mix.outputs["Shader"]
         material.diffuse_color = (*reference, 1.)
     elif mode == "OMBRE":
         def _ramp(stops, fac, x, y, label):
@@ -539,7 +583,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         material.diffuse_color = middle
 
     g.set(g.node("ShaderNodeOutputMaterial", 795, 180).inputs["Surface"],
-          p2_surface_out if p2_surface_out is not None else bsdf.outputs[0])
+          bsdf.outputs[0])
     groom_obj.color = material.diffuse_color
     return material
 
@@ -633,14 +677,18 @@ def ensure_matte_scalp(groom, created=None):
             created.append((bpy.data.materials, material))
         hair_mat = next((mat for mat in groom.data.materials if mat is not None), None)
         rgb = hair_mat.diffuse_color[:3] if hair_mat else (0.10, 0.055, 0.036)
-        # Recessed backing should read as the shadow tone at the roots.
-        color = (*(max(.018, .38 * channel) for channel in rgb), 1.0)
+        # The displayed swatch can be a saturated UI placeholder on a textured
+        # groom. Keep the cap in the root-shadow range and retain a little hue.
+        luminance = sum(channel * weight for channel, weight in zip(rgb, (.2126, .7152, .0722)))
+        value = max(.008, min(.026, luminance * .11))
+        peak = max(max(rgb), 1.e-6)
+        color = (*(value * (.72 + .28 * channel / peak) for channel in rgb), 1.0)
         material.diffuse_color = color
         material.use_nodes = True
         shader = next(node for node in material.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
         shader.inputs['Base Color'].default_value = color
         shader.inputs['Roughness'].default_value = .92
-        shader.inputs['Specular IOR Level'].default_value = .18
+        shader.inputs['Specular IOR Level'].default_value = .08
         scalp.data.materials.append(material)
         scalp.data.polygons.foreach_set('use_smooth', [True] * len(scalp.data.polygons))
     scalp.hide_render = False
@@ -780,13 +828,12 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
     if progress_cb:
         progress_cb(0)
     created, objects = [], []
-    def create_object(registry, name, collection):
+    def create_object(registry, name):
         data = registry.new(name)
         data[_OWNED] = True
         created.append((registry, data))
         obj = bpy.data.objects.new(name, data)
         objects.append(obj)
-        collection.objects.link(obj)
         obj['mesh_to_groom_source'] = source_obj
         return obj
 
@@ -801,15 +848,17 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
             axis = native_bridge.FRONTS[out.frame.front_axis]
             scale = out.frame.world_units_per_canonical_unit
             collection = _collection(context.scene, config.collection_name, created)
-            scalp = create_object(bpy.data.meshes, _SCALP_NAME, collection)
+            scalp = create_object(bpy.data.meshes, _SCALP_NAME)
             native_bridge.write_scalp(scalp.data, out.scalp)
             scalp[_SCALP] = True
             scalp.add_rest_position_attribute = True
             scalp.hide_viewport = True
             if head_obj:
                 scalp['mesh_to_groom_fitted_head'] = head_obj
+            if progress_cb:
+                progress_cb(78)
             for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
-                obj = create_object(bpy.data.hair_curves, name, collection)
+                obj = create_object(bpy.data.hair_curves, name)
                 reference = native_bridge.write_curves(obj.data, out, guides=guides)
                 obj.parent = scalp  # Both contain world-space rest coordinates. Scalp transform is identity.
                 obj.data.surface, obj.data.surface_uv_map = scalp, UV_NAME
@@ -827,8 +876,10 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
                     groom['mesh_to_groom_cranial_center'] = stats['cranial_center_world']
                     if 'updo_mount_world' in stats:
                         groom['mesh_to_groom_updo_mount'] = stats['updo_mount_world']
-        from .xpbd_conformal_adapter import author_gathered_throats
-        author_gathered_throats(groom, guide)
+        if progress_cb:
+            progress_cb(88)
+        # The dynamics attachment authors collars on demand. Generating a
+        # static groom only needs the exported bind stations and root pins.
         material = build_or_update_hair_material(groom, config)
         if material is not None and material.get(_OWNED):
             created.append((bpy.data.materials, material))
@@ -836,6 +887,10 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
         _modifiers(groom, config, scale, created)
         deform = _add_surface_deform(groom, created)
         guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform
+        # Publish only complete objects to the view layer. Bulk point writes do
+        # not need to notify the viewport about a partially authored groom.
+        for obj in objects:
+            collection.objects.link(obj)
     except BaseException:
         for obj in reversed(objects):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -846,6 +901,8 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
             elif data.users == 0:
                 registry.remove(data)
         raise
+    if progress_cb:
+        progress_cb(95)
     _remove_generated(previous)
     scalp.name, guide.name, groom.name = _SCALP_NAME, _GUIDES_NAME, _GROOM_NAME
     if head_obj is not None:

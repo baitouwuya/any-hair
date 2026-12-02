@@ -1,6 +1,6 @@
 """Host checks: python tests/test_v010_unified_cpp.py
 Full integration: blender -b -noaudio --factory-startup --python-exit-code 1 -P tests/test_v010_unified_cpp.py
-Override fixtures with MTG_P2_GLB, MTG_P2_BRAID_GLB and MTG_H35_GLB. Inside Blender missing fixtures/binary fail the suite.
+Override fixtures with MTG_P2_GLB, MTG_P2_BRAID_GLB, MTG_BLUE_GLB and MTG_H35_GLB. Inside Blender missing fixtures/binary fail the suite.
 """
 import ctypes as C
 import json
@@ -85,6 +85,27 @@ class ContractTests(unittest.TestCase):
         _, legacy = abi.dynamics_fields(arc, offsets, regions, points, has_mount=False, emergence_length=.004)
         self.assertEqual(legacy[6], 0.0)
 
+    def test_hollow_crown_hold_is_measured_from_emergence(self):
+        from mesh_to_groom.core.gathered_throats import Paths
+        from mesh_to_groom.core.xpbd_conformal_adapter import _apply_emergence_hold
+
+        exterior = np.linspace(0., .16, 33)
+        stems = (.005, .13, .13, .13)
+        points = np.zeros((4 * (len(exterior) + 2), 3), dtype=np.float32)
+        offsets = np.arange(5) * (len(exterior) + 2)
+        for i, stem in enumerate(stems):
+            points[offsets[i]:offsets[i + 1], 2] = np.r_[-stem, -.5 * stem, exterior]
+        paths = Paths(points, offsets)
+        hold = np.broadcast_to(np.linspace(1., 0., offsets[1]), (4, offsets[1])).copy()
+        hold[3] = 1.
+        original = hold.copy()
+        _apply_emergence_hold(paths, np.full(4, 2), [0, 0, 1, 0], [False, False, False, True], hold.ravel(), .16)
+        np.testing.assert_array_equal(hold[:, :3], 1.)
+        np.testing.assert_allclose(hold[0, 2:], hold[1, 2:], atol=1e-6)
+        self.assertTrue(np.any((0. < hold[1]) & (hold[1] < 1.)))
+        np.testing.assert_array_equal(hold[:2, -12:], 0.)
+        np.testing.assert_array_equal(hold[2:, 3:], original[2:, 3:])
+
     def test_gathered_throat_uses_its_own_crossing_and_nozzle(self):
         from mesh_to_groom.core.gathered_throats import Collar, Paths, apply_cinch, label_collars
 
@@ -128,6 +149,41 @@ class ContractTests(unittest.TestCase):
         _tail_section_stations(paths, [0, 1], [1, 1], np.asarray([0., 0., -1.]), .8, station)
         np.testing.assert_allclose(station, [0, 0, .5, 1, 1, 0, 0, .5, .625], atol=1e-6)
 
+    def test_tail_follower_bounds_preserve_median_and_tie_order(self):
+        from mesh_to_groom.core.xpbd_conformal_adapter import _tail_followers
+
+        class Tree:
+            def __init__(self, point):
+                self.point = np.asarray(point, np.float32)
+                self.queries = []
+
+            def find(self, point):
+                p = np.asarray(point, np.float32)
+                self.queries.append(p)
+                return self.point, 0, float(np.linalg.norm(p - self.point))
+
+        class Paths:
+            tips = np.arange(6)
+            arc = np.ones(6)
+
+            def sample(self, rows, distances):
+                return samples[rows]
+
+        left, right = Tree([-.01, 0., 0.]), Tree([.01, 0., 0.])
+        samples = np.zeros((6, 5, 3))
+        samples[1, :, 0] = .01  # Follows the right tail at all five stations.
+        samples[2, :-1, 0] = 1.  # Only the tip touches the left tail.
+        samples[2, -1, 0] = -.01
+        samples[3, :, 0] = -.01
+        samples[3, -1, 0] = .10  # The terminal must also be near the lock.
+        samples[4, :, 0] = 2.   # The bounds reject the entire distant row.
+        support = {i: (tree, tree.point, 1, 0., (-1., 1.), .08, (tree.point, tree.point))
+                   for i, tree in enumerate((left, right), 1)}
+        ties = np.array([0, 0, 0, 0, 0, 2], np.int32)
+        actual = _tail_followers(Paths(), ties, support, .1, 0, 1, np.zeros(3))
+        np.testing.assert_array_equal(actual, [1, 2, 0, 0, 0, 2])
+        self.assertTrue(all(abs(point[0]) < .1 for tree in (left, right) for point in tree.queries))
+
     def test_rooted_arc_binding(self):
         # The guide emerges at 75% of its rest arc, the fiber at 25%.
         guide = np.array([[0,0,0], [3,0,0], [4,0,0]], dtype=float)
@@ -165,7 +221,7 @@ class BlenderTests(unittest.TestCase):
 
     def test_registration(self):
         self.assertEqual(bpy.context.scene.mesh_to_groom.to_config().shader_mode, 'SOURCE_TEXTURE')
-        self.assertEqual(bpy.context.scene.mesh_to_groom.gn_children, 1)
+        self.assertEqual(bpy.context.scene.mesh_to_groom.gn_children, 3)
         self.assertTrue(hasattr(bpy.types, 'MESH_TO_GROOM_OT_generate'))
 
     def test_reflected_mesh_corner_order(self):
@@ -244,7 +300,7 @@ class BlenderTests(unittest.TestCase):
         out.frame.front_axis, out.frame.world_units_per_canonical_unit = 1, 1.
         bpy.ops.mesh.primitive_cube_add()
         with patch.object(abi, 'solve', return_value=nullcontext(out)):
-            result = generate_volumetric_groom(bpy.context, bpy.context.object, None, GroomConfig())
+            result = generate_volumetric_groom(bpy.context, bpy.context.object, None, GroomConfig(gn_children=1))
         groom = bpy.data.objects[result.groom_object_name]
         np.testing.assert_equal(_column(groom.data, 'xpbd_bind_u', 'POINT', np.float32), [0., .25, .5, 1.])
         groom.data.attributes.remove(groom.data.attributes['scalp_gather_end'])
@@ -254,7 +310,12 @@ class BlenderTests(unittest.TestCase):
                                    bind.deform({0:np.array([[0,0,0],[.5,0,0],[1,0,0],[2,0,0]])}), atol=1e-6)
         self.assertEqual([o for o in bpy.context.scene.objects if o.type == 'MESH' and not o.hide_render],
                          [groom.data.surface])
-        self.assertIn('ShaderNodeBsdfHairPrincipled', {n.bl_idname for n in groom.data.materials[0].node_tree.nodes})
+        tree = groom.data.materials[0].node_tree
+        surface = next(n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL').inputs['Surface']
+        shader = surface.links[0].from_node
+        self.assertEqual((shader.type, shader.model), ('BSDF_HAIR_PRINCIPLED', 'CHIANG'))
+        self.assertEqual(shader.inputs['Random'].links[0].from_node.bl_idname, 'ShaderNodeHairInfo')
+        self.assertFalse(any(n.type in {'BSDF_DIFFUSE', 'MIX_SHADER'} for n in tree.nodes))
         finish = groom.modifiers[0]
         children = next(s for s in finish.node_group.interface.items_tree if s.name == 'Children')
         inputs = getattr(getattr(finish, 'properties', None), 'inputs', None)
@@ -280,7 +341,14 @@ class BlenderTests(unittest.TestCase):
         self.assertTrue(np.all(length[consecutive] > 0.))
         segments /= np.maximum(length[:, None], 1e-15)
         turn = np.sum(segments[1:] * segments[:-1], axis=1)
-        self.assertTrue(np.all(turn[consecutive[1:] & consecutive[:-1]] > -.94))
+        radius = _column(data, 'radius', 'POINT', np.float32)
+        visible = radius > 0
+        edge = consecutive & visible[:-1] & visible[1:]
+        visible_turn = turn[edge[1:] & edge[:-1]]
+        too_sharp = visible_turn < np.cos(np.deg2rad(42.1))
+        if np.any(too_sharp):
+            peak = np.rad2deg(np.arccos(np.clip(visible_turn.min(), -1., 1.)))
+            self.fail(f'{obj.name} has {np.count_nonzero(too_sharp)} visible joints above 42.1 degrees (peak {peak:.2f})')
         self.assertTrue(np.all(_column(data, 'parent_lock_id', 'CURVE', np.int32) == -1))
         self.assertTrue(np.all(_column(data, 'parent_point_u', 'POINT', np.float32) == -1))
         face_ids = _column(data, 'xpbd_root_triangle', 'CURVE', np.int32)
@@ -294,6 +362,34 @@ class BlenderTests(unittest.TestCase):
         uv = abi._read(scalp.data.uv_layers[data.surface_uv_map].uv, 'vector', 2, np.float32).reshape(-1,3,2)
         root_uv = abi._read(data.attributes['groom_root_uv'].data, 'vector', 2, np.float32)
         np.testing.assert_allclose(root_uv, np.einsum('ij,ijk->ik', bary, uv[face_ids]), atol=1e-6)
+
+    def _assert_exterior_sampling(self, xyz, offsets, joins, mm):
+        counts = np.diff(offsets)
+        curve = np.repeat(np.arange(len(counts)), counts)
+        local = np.arange(len(xyz)) - offsets[curve]
+        delta = np.diff(xyz, axis=0)
+        span = np.linalg.norm(delta, axis=1) / mm
+        contiguous = curve[:-1] == curve[1:]
+        exterior = contiguous & (local[:-1] >= joins[curve[:-1]])
+        # Measure actual chords on the emitted polyline in groom millimeters.
+        self.assertTrue(np.any(exterior))
+        self.assertGreaterEqual(float(span[exterior].min()), 1.995, 'Stacked micro-bevel controls')
+        self.assertLessEqual(float(span[exterior].max()), 26.005, 'Oversized exterior chord')
+        tangents = delta / np.maximum(np.linalg.norm(delta, axis=1)[:, None], 1e-20)
+        cosine = np.einsum('ij,ij->i', tangents[:-1], tangents[1:])
+        turns = np.rad2deg(np.arccos(np.clip(cosine, -1., 1.)))
+        joint = contiguous[:-1] & contiguous[1:]
+        local_joint = local[1:-1]
+        start = np.maximum(1, joins[curve[1:-1]] - 1)
+        exterior_joint = joint & (local_joint >= start)
+        mean_span = .5 * (span[:-1] + span[1:])
+        kappa = turns / np.maximum(mean_span, .05)
+        distal = local_joint >= .78 * (counts[curve[1:-1]] - 1)
+        limit = np.where(distal, 8., 5.2)
+        violations = exterior_joint & (kappa > limit) & (turns > 8.)
+        # Allow the live gate's small outlier budget over curves, not vertices.
+        self.assertLess(len(np.unique(curve[1:-1][violations])) / len(counts), .025,
+                        'Curvature spikes at the handoff or on the shaft')
 
     def _fixture(self, env, default, interval):
         from mesh_to_groom.core import GroomConfig, generate_volumetric_groom
@@ -326,9 +422,17 @@ class BlenderTests(unittest.TestCase):
         self.assertLessEqual(result.stats['macro_lock_count'], 768)
         np.testing.assert_array_equal(_column(groom.data,'lock_id','CURVE',np.int32), _column(guides.data,
             'lock_id','CURVE',np.int32)[_column(groom.data,'guide_curve_index','CURVE',np.int32)])
-        self.assertTrue(all(np.all(_column(obj.data, 'radius', 'POINT', np.float32) > 0) for obj in (groom, guides)))
+        xyz, offsets = _geometry(groom.data)
+        joins = _column(groom.data, 'scalp_gather_end', 'CURVE', np.int32)
+        self._assert_exterior_sampling(xyz, offsets, joins, result.stats['groom_mm_world'])
         evaluated = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        self.assertTrue(np.all(_column(evaluated.data, 'radius','POINT',np.float32) > 0))
+        for data in (groom.data, guides.data, evaluated.data):
+            radius = _column(data, 'radius', 'POINT', np.float32)
+            self.assertTrue(np.all(np.isfinite(radius) & (radius >= 0)))
+            if 'groom_core' in data.attributes:
+                np.testing.assert_equal(radius == 0, _column(data, 'groom_core', 'POINT', np.bool_))
+            else:
+                self.assertTrue(np.all(radius > 0))
         for obj in (groom, guides):
             self._assert_rooted(obj, scalp)
             data = obj.data
@@ -347,7 +451,14 @@ class BlenderTests(unittest.TestCase):
                 if name == 'xpbd_bind_u':
                     _, off_u = _geometry(data)
                     u1 = values.ravel()
-                    self.assertNotIn('groom_core', data.attributes)
+                    joins = _column(data, 'scalp_gather_end', 'CURVE', np.int32)
+                    self.assertLessEqual(int(joins.max()), 8)
+                    if 'groom_core' in data.attributes:
+                        core = _column(data, 'groom_core', 'POINT', np.bool_)
+                        sizes = np.diff(off_u)
+                        idx = np.arange(len(core)) - np.repeat(off_u[:-1], sizes)
+                        self.assertTrue(np.all(idx[core] < np.repeat(joins, sizes)[core]))
+                        self.assertTrue(np.all(_column(data, 'xpbd_surface_hold', 'POINT', np.float32)[core] == 1))
                     delta = np.diff(u1)
                     delta[off_u[1:-1] - 1] = 1
                     self.assertTrue(np.all(delta > 0.0))
@@ -357,6 +468,9 @@ class BlenderTests(unittest.TestCase):
                     np.testing.assert_allclose(values[:,3], 1)
             for name in ('parent_lock_id','parent_u','lock_id','groom_guide','density_key'):
                 self.assertEqual(data.attributes[name].domain, 'CURVE')
+        self.assertLessEqual(max(c.points_length for c in groom.data.curves), 56)
+        self.assertLessEqual(len(groom.data.points), 2_400_000)
+        self.assertNotIn('xpbd_tie_index', groom.data.attributes)  # Authored when dynamics is attached.
         # Binding validates every detail's lock identity, root station and monotonicity.
         adapter = bind_blender(groom, guides)
         rest = macro_guides(guides.data)
@@ -364,6 +478,71 @@ class BlenderTests(unittest.TestCase):
         print(json.dumps(dict(fixture=path.name, triangles=tri, curves=result.curve_count,
             native_ms=result.stats['elapsed_ms'], end_to_end_ms=1000*wall, visible_meshes_in_render=1)), flush=True)
         return source, groom['detected_front_axis'], result.stats['skull_radius_world']
+
+    def test_hollow_crown_has_two_scalp_banks(self):
+        from mathutils.bvhtree import BVHTree
+        from mesh_to_groom.core import GroomConfig
+
+        # Wound, connected shell with an inner ceiling 49 mm below an
+        # oblique groove. The crown is the same on both sides of the lining.
+        rings, sectors = 40, 128
+        verts, faces = [], []
+        for inner in (False, True):
+            offset = len(verts)
+            verts.append((0., 0., .282 - (.049 if inner else .0016)))
+            for ring in range(1, rings + 1):
+                theta = 1.60 * ring / rings
+                phi = np.linspace(0, 2*np.pi, sectors, endpoint=False)
+                x = .116 * np.sin(theta) * np.cos(phi)
+                y = .101 * np.sin(theta) * np.sin(phi)
+                z = .15 + .132 * np.cos(theta) - .0065 * np.exp(-((y - .004 - .04*x) / .0034)**2)
+                if inner:
+                    x, y, z = .92*x, .92*y, z - .049
+                verts.extend(zip(x, y, z))
+            def v(ring, k):
+                return offset + (1 + (ring - 1) * sectors + k % sectors if ring else 0)
+            for ring in range(1, rings + 1):
+                for k in range(sectors):
+                    a, b, c, d = v(ring - 1, k), v(ring, k), v(ring, k + 1), v(ring - 1, k + 1)
+                    for face in ((a, b, c), (a, c, d)) if ring > 1 else ((a, b, c),):
+                        faces.append(face[::-1] if inner else face)
+        count = 1 + rings * sectors
+        for k in range(sectors):
+            a = count - sectors + k
+            b = count - sectors + (k + 1) % sectors
+            faces.extend(((b, a, a + count), (b, a + count, b + count)))
+        source_mesh = bpy.data.meshes.new('Hollow grooved crown')
+        source_mesh.from_pydata(verts, [], faces)
+        source = bpy.data.objects.new(source_mesh.name, source_mesh)
+        bpy.context.scene.collection.objects.link(source)
+        bpy.context.view_layer.update()
+        config = GroomConfig(front_axis='POS_X', auto_budget=False, strand_count=6500, points_per_strand=24)
+        with abi.solve(bpy.context, source, None, config) as out:
+            vertices = abi._view(out.scalp.positions_xyz, out.scalp.vertex_count, 3)
+            triangles = abi._view(out.scalp.triangle_indices, out.scalp.triangle_count, 3)
+            skin = BVHTree.FromPolygons(vertices, triangles, all_triangles=True)
+            gaps = []
+            for x in np.linspace(-.022, .022, 11):
+                above = (x, .004 + .04*x, .4)
+                hit = skin.ray_cast(above, (0, 0, -1))[0]
+                self.assertIsNotNone(hit, (above, vertices.min(axis=0), vertices.max(axis=0)))
+                outer = source.ray_cast(above, (0, 0, -1))[1]
+                gaps.append((outer.z - hit.z) * 1000.)
+            self.assertTrue(all(8.0 < gap < 14.0 for gap in gaps), gaps)
+            info = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            part = np.asarray(info['crown_parting_world'])
+            self.assertLess(np.median(abs(part[:, 1] - (.004 + .04 * part[:, 0]))), .002)
+            offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+            positions = abi._view(out.points.positions_xyz, out.point_count, 3)
+            starts = offsets[out.stats.guide_curve_count:-1]
+            roots = positions[starts]
+            distance = roots[:, 1] - np.interp(roots[:, 0], part[:, 0], part[:, 1])
+            band = (abs(roots[:, 0]) < .022) & (roots[:, 2] > .255)
+            self.assertGreater(np.count_nonzero(band & (distance > .0007) & (distance < .007)), 25)
+            self.assertGreater(np.count_nonzero(band & (distance < -.0007) & (distance > -.007)), 25)
+            floor = band & (abs(distance) < .0007)
+            self.assertGreaterEqual(np.count_nonzero(floor), 2, "A follicle exclusion strip creates a bald trench")
+            self.assertGreater(np.ptp(roots[floor, 0]), .010, "Valley roots should span the part, not one patch")
 
     def test_p2_50k(self):
         from mesh_to_groom.core import GroomConfig
@@ -414,6 +593,52 @@ class BlenderTests(unittest.TestCase):
             self.assertGreater(np.count_nonzero(distal & (canonical[:, 1] < -.25)), 50)
             roots = abi._view(out.curves.root_triangle, out.curve_count).ravel()[rows]
             self.assertTrue(np.all(roots >= 0))
+
+    def test_raised_ribbon_keeps_its_cross_section_and_axis(self):
+        from mesh_to_groom.core import GroomConfig
+
+        path = Path(os.environ.get('MTG_BLUE_GLB',
+            'D:/Output/3D/Blue-Hair-Groom/Blue_Hair_No_Headband_P2.glb'))
+        self.assertTrue(path.is_file(), f'Set MTG_BLUE_GLB to the Blue plume fixture: {path}')
+        bpy.ops.import_scene.gltf(filepath=str(path))
+        source, = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
+        config = GroomConfig(source_profile='TRIPO_P2', auto_budget=False, strand_count=6200, points_per_strand=32)
+        with abi.solve(bpy.context, source, None, config) as out:
+            offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+            xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+            width = abi._view(out.points.ribbon_spread_xyz, out.point_count, 3)
+            component = abi._view(out.curves.source_component, out.curve_count).ravel()
+            joins = abi._view(out.curves.scalp_gather_end, out.curve_count).ravel()
+            split = out.stats.guide_curve_count
+            apex = np.argmax(np.maximum.reduceat(xyz[:offsets[split], 2], offsets[:split]))
+            rail = xyz[offsets[apex] + joins[apex]:offsets[apex + 1]]
+            rows = np.flatnonzero(component[split:] == component[apex]) + split
+            self.assertGreater(len(rows), 25)
+            for row in rows:
+                lo, hi = offsets[row:row + 2]
+                axes = width[lo:hi]
+                active = (np.linalg.norm(axes[:-1], axis=1) > 1e-7) & (np.linalg.norm(axes[1:], axis=1) > 1e-7)
+                self.assertGreater(np.count_nonzero(active), 12)
+                adjacent = np.sum(axes[1:] * axes[:-1], axis=1)
+                self.assertTrue(np.all(adjacent[active] > 0), 'The Finish frame flips on the raised stem')
+                self.assertLessEqual(hi - lo, 56)
+            # Measure the short side of the silhouette in a plane through
+            # the upper stem. A center rail with cosmetic offsets is too narrow.
+            station = len(rail) // 4
+            axis = rail[station + 1] - rail[station - 1]
+            axis /= np.linalg.norm(axis)
+            crosses = []
+            for row in rows:
+                p = xyz[offsets[row] + joins[row]:offsets[row + 1]]
+                h = (p - rail[station]) @ axis
+                hit = np.flatnonzero((h[:-1] <= 0) & (h[1:] > 0))
+                if len(hit):
+                    j = hit[0]
+                    crosses.append(p[j] + (p[j + 1] - p[j]) * (-h[j] / (h[j + 1] - h[j])))
+            self.assertGreater(len(crosses), .9 * len(rows))
+            points = np.asarray(crosses)
+            _, _, directions = np.linalg.svd(points - points.mean(axis=0), full_matrices=False)
+            self.assertGreater(np.ptp(points @ directions[0]), .019, 'The parent fibers collapsed onto the center rail')
 
     def test_h35_5m(self):
         self._fixture('MTG_H35_GLB', 'D:/Staging/mesh-to-groom/tripo-h35-eval/signature_5m/ex07/model_5m.glb',

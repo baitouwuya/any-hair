@@ -19,6 +19,12 @@ using RangeFn = void (*)(void *, std::size_t, std::size_t);
 void ranges(std::size_t n, std::size_t grain, unsigned requested, void *context, RangeFn run) {
     if (!n)
         return;
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    (void)grain;
+    (void)requested;
+    run(context, 0, n);
+    return;
+#else
     const auto budget = requested ? requested : std::max(1u, std::thread::hardware_concurrency());
     const auto teams = std::min<std::size_t>({budget, (n + grain - 1) / grain, 64});
     if (teams == 1) {
@@ -45,6 +51,7 @@ void ranges(std::size_t n, std::size_t grain, unsigned requested, void *context,
     }
     if (error)
         std::rethrow_exception(error);
+#endif
 }
 } // namespace group1
 namespace {
@@ -536,12 +543,15 @@ std::optional<SurfaceHit> ray_cast(const CanonicalMesh &m, const TriangleBvh &tr
             if (std::abs(det) <= 1e-9f * length(cross(e1, e2)))
                 return;
             const auto s = origin - a, q = cross(s, e1);
-            float u = dot(s, h) / det, v = dot(dir, q) / det, d = dot(e2, q) / det;
-            if (u < 0 || v < 0 || u + v > 1 || d < 0 || d > limit ||
+            const float u = dot(s, h) / det, v = dot(dir, q) / det, d = dot(e2, q) / det;
+            const float uv = u + v;
+            if (u < 0 || v < 0 || uv > 1 || d < 0 || d > limit ||
                 (hit && d == limit && f >= hit->ref.face))
                 return;
             limit = d;
-            hit = SurfaceHit{{f, {1 - u - v, u, v}}, origin + dir * d, unit(cross(e1, e2)), d};
+            // Evaluate the complement of the same sum used by the bounds
+            // test. Success on an edge must not give a negative root weight.
+            hit = SurfaceHit{{f, {1 - uv, u, v}}, origin + dir * d, unit(cross(e1, e2)), d};
         },
         limit);
     return hit;
@@ -550,12 +560,76 @@ std::optional<SurfaceHit> nearest_exterior(const SourceAnalysis &s, Vec3f p, flo
                                            const SurfaceFilter &filter) {
     return nearest(s.mesh, s.exterior_bvh, p, d, [&](FaceId f) { return accepts(s.faces[f], f, filter); });
 }
+bool source_span_supported(const SourceAnalysis &s, Vec3f from, Vec3f to, float reach, ComponentId component) {
+    const SurfaceFilter filter{{}, -1.f, component};
+    const auto delta = to - from;
+    if (!nearest_exterior(s, from + delta * .5f, reach, filter))
+        return false;
+    return length(delta) <= 2.f * reach ||
+        (nearest_exterior(s, from + delta * .25f, reach, filter) &&
+         nearest_exterior(s, from + delta * .75f, reach, filter));
+}
+
+bool scalp_approach_supported(const SourceAnalysis &s, Vec3f from, Vec3f to) {
+    if (crosses_cavity(s, from, to))
+        return false;
+    const float radius = s.cranial.skull_radius;
+    const float shell_reach = s.frame.canonical_mm(4.2f);
+    const float bed_reach = std::max(.083f * radius, s.frame.scene_mm(12.f));
+    const auto delta = to - from;
+    auto supported = [&](float station) {
+        const auto p = from + delta * station;
+        if (nearest_exterior(s, p, shell_reach))
+            return true;
+        // The follicle is on the inner cap. Allow the local root bed only;
+        // a distant roof on the same viewing ray cannot license a jump.
+        if (nearest(s.scalp.mesh, s.scalp.bvh, p, bed_reach, [](FaceId) { return true; }))
+            return true;
+        // In a thick lock resolve the section between outward-facing walls.
+        // A chord in a hook's empty center sees inward-facing walls instead.
+        const float channel = .32f * radius;
+        const auto wall = nearest_exterior(s, p, channel);
+        if (!wall || dot(p - wall->position, wall->normal) >= -.6f * shell_reach)
+            return false;
+        if (wall->distance <= 1.35f * shell_reach)
+            return true; // Small inward displacement from a measured sheet.
+        std::optional<Vec3f> first_axis;
+        for (const auto axis : {wall->normal, Vec3f{1, 0, 0}, Vec3f{0, 1, 0}, Vec3f{0, 0, 1}}) {
+            if (first_axis && std::abs(dot(*first_axis, axis)) >= .94f)
+                continue;
+            const auto front = ray_cast(s.mesh, s.exterior_bvh, p, axis, channel);
+            const auto back = ray_cast(s.mesh, s.exterior_bvh, p, axis * -1.f, channel);
+            if (front && back && dot(front->normal, axis) > .22f && dot(back->normal, axis) < -.22f) {
+                // One pair can straddle an open crescent or a neighboring
+                // lock. Require a second independent witness of enclosure.
+                if (first_axis)
+                    return true;
+                first_axis = axis;
+            }
+        }
+        return false;
+    };
+    if (!supported(.50f))
+        return false;
+    if (length(delta) <= 2.f * shell_reach)
+        return true;
+    if (!supported(.25f) || !supported(.75f))
+        return false;
+    const int extra = int(std::ceil(length(delta) / (4.f * shell_reach)));
+    for (int i = 0; extra > 2 && i < extra; ++i)
+        if (!supported((i + .5f) / extra))
+            return false;
+    return true;
+}
+
 std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p) {
     auto h = nearest(s.mesh, s.bvh, p, inf, [](FaceId) { return true; });
     if (!h)
         return {};
     const auto t = s.mesh.triangles[h->ref.face];
-    const auto w = h->ref.barycentric;
+    const auto b = h->ref.barycentric;
+    auto w = Vec3f{std::max(0.f, b.x), std::max(0.f, b.y), std::max(0.f, b.z)};
+    w = w * (1.f / (w.x + w.y + w.z));
     Vec2f uv{};
     for (int k = 0; k < 3; ++k) {
         uv.x += s.vertex_uv[t[k]].x * axis(w, k);
@@ -568,6 +642,40 @@ Vec3f scalp_pin_position(const ScalpSurface &s, const ScalpPin &pin) noexcept {
                ? position(s.mesh, pin.triangle, pin.barycentric)
                : Vec3f{};
 }
+CrownPartKnot PartingProfile::at(float x) const noexcept {
+    if (knots.empty())
+        return {x, offset_y + slope * x, 0.f};
+    if (x <= knots.front().x)
+        return knots.front();
+    if (x >= knots.back().x)
+        return knots.back();
+    const auto it = std::upper_bound(knots.begin(), knots.end(), x,
+        [](float x, CrownPartKnot knot) { return x < knot.x; });
+    const auto &a = *(it - 1), &b = *it;
+    const float t = (x - a.x) / (b.x - a.x);
+    return {x, std::lerp(a.y, b.y, t), std::lerp(a.z, b.z, t)};
+}
+
+bool on_part(const SourceAnalysis &s, Vec3f p) noexcept {
+    const auto &part = s.parting;
+    if (!part.split() || p.x < part.knots.front().x || p.x > part.knots.back().x)
+        return false;
+    const float z = part.at(p.x).z;
+    const float r = s.cranial.skull_radius;
+    return p.z >= z - std::max(.12f * r, s.frame.scene_mm(10.f)) && p.z <= z + .26f * r;
+}
+
+bool crosses_part(const SourceAnalysis &s, Vec3f a, Vec3f b) noexcept {
+    if (!s.parting.split() || std::max(a.x, b.x) < s.parting.knots.front().x ||
+        std::min(a.x, b.x) > s.parting.knots.back().x ||
+        std::max(a.z, b.z) < s.cranial.head_center.z + .64f * s.cranial.skull_radius)
+        return false;
+    const float left = s.parting.distance(a), right = s.parting.distance(b);
+    if (left * right >= 0.f)
+        return false;
+    return on_part(s, a + (b - a) * (left / (left - right)));
+}
+
 bool aperture_zone(const SourceAnalysis &s, Vec3f p) noexcept {
     const auto d = p - s.cranial.head_center;
     const float r = s.cranial.skull_radius;
@@ -1408,75 +1516,191 @@ void measure_profiles(SourceAnalysis &s, const SolveOptions &o) {
         if (slice.y_max - slice.y_min > .2f * r)
             cav.posterior_curtain.push_back(slice);
     }
-    // Regress coherent roof valleys across anterior/posterior rays. Isolated
-    // dents or missing columns give little evidence for a linear part.
-    std::vector<Vec2f> valleys;
-    float support = 0;
-    for (int row = 0; row < 25; ++row) {
-        float x = (-.75f + static_cast<float>(row) * 1.5f / 24) * r;
-        std::array<float, 41> z{};
-        for (int j = 0; j < 41; ++j) {
-            float y = static_cast<float>(j - 20) * r / 31;
-            auto hit = ray_cast(geom, s.exterior_bvh, {x, y, 2.1f * r}, {0, 0, -1}, 2 * r);
-            z[j] = hit && hit->normal.z > .35f ? hit->position.z : -inf;
-        }
-        float best = .006f * r;
-        int index = -1;
-        for (int j = 3; j < 38; ++j)
-            if (std::isfinite(z[j])) {
-                float relief = std::min(z[j - 3], z[j + 3]) - z[j];
-                if (relief > best) {
-                    best = relief;
-                    index = j;
+}
+
+std::optional<SurfaceHit> crown_roof(const SourceAnalysis &s, float x, float y) {
+    const float r = s.cranial.skull_radius;
+    const float top = s.exterior_bvh.nodes.front().bounds.max.z + .02f * r;
+    const float floor = s.cranial.head_center.z + .70f * r;
+    return ray_cast(s.mesh, s.exterior_bvh, {x, y, top}, {0.f, 0.f, -1.f}, std::max(0.f, top - floor));
+}
+
+// The highest hit is the visible silhouette, including locks suspended over
+// the dome. Open the height field with a disk wider than a single lock, in
+// coordinates flattened by the fitted skull curvature. Opening removes high
+// islands/ridges while retaining valleys and the height of the broad banks.
+class CranialRoof {
+    static constexpr int half = 46, side = 2 * half + 1, disk_radius = 8;
+    const SourceAnalysis &source;
+    const float pitch;
+    std::vector<float> opened;
+
+    static unsigned index(int i, int j) { return unsigned((i + half) * side + j + half); }
+
+    float curvature(float x, float y) const {
+        const auto d = source.cranial.head_radii;
+        return .54f * d.z * (x * x / (d.x * d.x) + y * y / (d.y * d.y));
+    }
+
+public:
+    explicit CranialRoof(const SourceAnalysis &s)
+        : source(s), pitch(.027f * s.cranial.skull_radius), opened(side * side, -inf) {
+        std::vector<float> samples(side * side, inf), eroded(side * side, inf);
+        std::vector<std::pair<int, int>> disk;
+        for (int i = -disk_radius; i <= disk_radius; ++i)
+            for (int j = -disk_radius; j <= disk_radius; ++j)
+                if (i * i + j * j <= disk_radius * disk_radius)
+                    disk.emplace_back(i, j);
+        for (int i = -half; i <= half; ++i)
+            for (int j = -half; j <= half; ++j) {
+                const float x = float(i) * pitch, y = float(j) * pitch;
+                if (const auto hit = crown_roof(s, x, y))
+                    samples[index(i, j)] = hit->position.z + curvature(x, y);
+            }
+        // An incomplete footprint near the edge of the chart or an aperture
+        // cannot establish the height of a broad bank.
+        for (int i = -half + disk_radius; i <= half - disk_radius; ++i)
+            for (int j = -half + disk_radius; j <= half - disk_radius; ++j) {
+                float low = inf;
+                unsigned support = 0;
+                for (const auto &[dx, dy] : disk) {
+                    const float z = samples[index(i + dx, j + dy)];
+                    if (std::isfinite(z)) {
+                        low = std::min(low, z);
+                        ++support;
+                    }
+                }
+                if (support * 5 >= disk.size() * 4)
+                    eroded[index(i, j)] = low;
+            }
+        for (int i = -half + disk_radius; i <= half - disk_radius; ++i)
+            for (int j = -half + disk_radius; j <= half - disk_radius; ++j) {
+                const float z = eroded[index(i, j)];
+                if (!std::isfinite(z))
+                    continue;
+                for (const auto &[dx, dy] : disk) {
+                    auto &out = opened[index(i + dx, j + dy)];
+                    out = std::max(out, z);
                 }
             }
-        if (index >= 0) {
-            valleys.push_back({x, static_cast<float>(index - 20) * r / 31});
-            support += saturate(best / (.045f * r));
-        }
     }
+
+    float height(float x, float y) const {
+        const auto hit = crown_roof(source, x, y);
+        if (!hit)
+            return -inf;
+        const float visible = hit->position.z;
+        const float a = x / pitch, b = y / pitch;
+        const int i = int(std::floor(a)), j = int(std::floor(b));
+        if (i < -half || i >= half || j < -half || j >= half)
+            return visible;
+        const float l0 = opened[index(i, j)], l1 = opened[index(i + 1, j)];
+        const float r0 = opened[index(i, j + 1)], r1 = opened[index(i + 1, j + 1)];
+        if (!std::isfinite(l0 + l1 + r0 + r1))
+            return visible;
+        const float dome = std::lerp(std::lerp(l0, l1, a - float(i)), std::lerp(r0, r1, a - float(i)),
+                                     b - float(j)) - curvature(x, y);
+        // Allow relief on sculpted lock banks. A high, unsupported roof is
+        // limited to the dome across the whole footprint of the projection.
+        return std::min(visible, dome + .041f * source.cranial.skull_radius);
+    }
+};
+
+void measure_parting(SourceAnalysis &s, const SolveOptions &o, const CranialRoof &roof) {
+    // Track a valley supported by both banks of the cranial envelope.
+    constexpr int rows = 45, cols = 81, mid = cols / 2;
+    const float r = s.cranial.skull_radius;
+    const float dy = .0125f * r;
+    const float relief_min = s.frame.scene_mm(.85f) / r;
+    auto x_at = [&](int i) { return std::lerp(-.86f, .86f, float(i) / (rows - 1)) * r; };
+    auto y_at = [&](int j) { return float(j - mid) * dy; };
     auto &part = s.parting;
-    part.half_width = .047f * r;
-    part.x_min = -.65f * r;
-    part.x_max = .65f * r;
-    if (valleys.size() >= 3) {
-        Vec2f avg{};
-        for (auto v : valleys) {
-            avg.x += v.x;
-            avg.y += v.y;
-        }
-        const float num = static_cast<float>(valleys.size());
-        avg.x /= num;
-        avg.y /= num;
-        float xx = 0, xy = 0;
-        for (auto v : valleys) {
-            xx += (v.x - avg.x) * (v.x - avg.x);
-            xy += (v.x - avg.x) * (v.y - avg.y);
-        }
-        part.slope = std::clamp(xy / std::max(xx, 1e-8f), -.6f, .6f);
-        part.offset_y = avg.y - avg.x * part.slope;
-        float residual = 0;
-        for (auto v : valleys)
-            residual += std::abs(v.y - (part.offset_y + v.x * part.slope));
-        part.confidence = (support / 25) * saturate(1 - residual / (num * .30f * r));
-        part.whorl_center = avg;
-        part.x_min = valleys.front().x;
-        part.x_max = valleys.back().x;
-    }
     part.mode = o.parting_mode;
+    part.offset_y = o.parting_mode == MTG_PART_LEFT ? .20f * r : o.parting_mode == MTG_PART_RIGHT ? -.20f * r : 0.f;
+    std::array<std::array<float, cols>, rows> height{}, relief{};
+    std::array<std::array<int, cols>, rows> predecessor{};
+    std::array<float, cols> score{};
+    for (int i = 0; i < rows; ++i) {
+        auto &z = height[i];
+        for (int j = 0; j < cols; ++j)
+            z[j] = roof.height(x_at(i), y_at(j));
+        std::array<float, cols> next{};
+        next.fill(-inf);
+        for (int j = 10; j < cols - 10; ++j) {
+            float depth = 0.f;
+            if (std::isfinite(z[j])) {
+                for (int k : {5, 8, 10})
+                    depth = std::max(depth, (std::min(z[j - k], z[j + k]) - z[j]) / r);
+            }
+            relief[i][j] = depth;
+            const float prior = .077f * std::abs(y_at(j) - part.offset_y) / r;
+            const float evidence = std::clamp(depth - relief_min, 0.f, .052f) - prior;
+            for (int k = std::max(10, j - 3); k <= std::min(cols - 11, j + 3); ++k) {
+                const float value = score[k] + evidence - .0038f * std::abs(k - j);
+                if (value > next[j]) {
+                    next[j] = value;
+                    predecessor[i][j] = k;
+                }
+            }
+        }
+        score = next;
+    }
+    int column = int(std::max_element(score.begin(), score.end()) - score.begin());
+    std::vector<CrownPartKnot> evidence;
+    for (int i = rows - 1; i >= 0; --i) {
+        if (relief[i][column] >= relief_min && std::isfinite(height[i][column]))
+            evidence.push_back({x_at(i), y_at(column), height[i][column]});
+        column = predecessor[i][column];
+    }
+    std::reverse(evidence.begin(), evidence.end());
+    if (evidence.size() >= 12 && evidence.back().x - evidence.front().x >= .62f * r) {
+        const auto raw = evidence;
+        for (std::size_t i = 1; i + 1 < evidence.size(); ++i) {
+            const auto &p = raw[i - 1], &q = raw[i], &t = raw[i + 1];
+            const float u = (q.x - p.x) / (t.x - p.x);
+            evidence[i].y = std::lerp(q.y, std::lerp(p.y, t.y, u), .40f);
+            evidence[i].z = std::min(q.z, roof.height(q.x, evidence[i].y));
+            if (!std::isfinite(evidence[i].z))
+                evidence[i] = q;
+        }
+        part.knots = std::move(evidence);
+        const auto middle = part.at(0.f);
+        part.whorl_center = {middle.x, middle.y};
+        part.offset_y = middle.y;
+        const auto &first = part.knots.front(), &last = part.knots.back();
+        part.slope = (last.y - first.y) / (last.x - first.x);
+    }
+    if (part.knots.empty() && part.mode != MTG_PART_AUTO && part.mode != MTG_PART_WHORL) {
+        // An explicit part also works on a smooth cap. Limit it to the
+        // continuous roof visible on the requested line.
+        for (int i = 0; i < rows; ++i) {
+            const float z = roof.height(x_at(i), part.offset_y);
+            if (std::isfinite(z)) {
+                part.knots.push_back({x_at(i), part.offset_y, z});
+            } else if (i < rows / 2) {
+                part.knots.clear();
+            } else {
+                break;
+            }
+        }
+    }
     if (part.mode == MTG_PART_AUTO)
-        part.mode = part.confidence < .13f ? MTG_PART_WHORL
-                                           : (std::abs(part.offset_y) < .14f * r
-                                                  ? MTG_PART_CENTER
-                                                  : (part.offset_y > 0 ? MTG_PART_LEFT : MTG_PART_RIGHT));
-    if (part.mode == MTG_PART_CENTER)
-        part.offset_y = 0;
-    if (part.mode == MTG_PART_LEFT)
-        part.offset_y = std::max(part.offset_y, .18f * r);
-    if (part.mode == MTG_PART_RIGHT)
-        part.offset_y = std::min(part.offset_y, -.18f * r);
+        part.mode = part.knots.empty() ? MTG_PART_WHORL : std::abs(part.offset_y) < .14f * r ? MTG_PART_CENTER :
+                    part.offset_y > 0 ? MTG_PART_LEFT : MTG_PART_RIGHT;
+    if (!part.knots.empty() && o.parting_mode != MTG_PART_AUTO && o.parting_mode != MTG_PART_WHORL) {
+        const float requested = o.parting_mode == MTG_PART_LEFT ? .20f * r : o.parting_mode == MTG_PART_RIGHT ? -.20f * r : 0.f;
+        const float shift = requested - part.offset_y;
+        for (auto &knot : part.knots) {
+            knot.y += shift;
+            const float z = roof.height(knot.x, knot.y);
+            if (std::isfinite(z))
+                knot.z = std::min(knot.z, z);
+        }
+        part.offset_y = requested;
+    }
 }
-ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
+
+ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const CranialRoof &envelope) {
     constexpr int rings = 24, segments = 96;
     ScalpSurface scalp;
     auto &m = scalp.mesh;
@@ -1498,8 +1722,9 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
                 ray_cast(s.mesh, s.exterior_bvh, s.cranial.head_center, d, 1.7f * s.cranial.skull_radius);
             const float base = 1 / length({d.x / r.x, d.y / r.y, d.z / r.z});
             float local = hit ? hit->distance : base;
+            // Keep the fitted cap below the exterior independently of optical fiber width.
             if (hit)
-                ceiling[i * segments + j] = hit->distance - o.root_radius_mm * s.frame.canonical_mm(2.f);
+                ceiling[i * segments + j] = hit->distance - s.frame.canonical_mm(.76f);
             radii[i * segments + j] =
                 std::max(.4f * base, std::clamp(local, .85f * base, 1.14f * base) - inset);
         }
@@ -1515,18 +1740,87 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o) {
     }
     for (std::size_t i = 0; i < radii.size(); ++i)
         radii[i] = std::min(radii[i], ceiling[i]);
-    m.vertices.push_back(s.cranial.head_center + Vec3f{0, 0, radii[0]});
+    // Keep the existing lower chart and its face aperture. Move only its
+    // upper vertices in Z, using the outer roof as a clearance constraint.
+    const float skull = s.cranial.skull_radius;
+    const float depth = s.frame.scene_mm(7.8f);
+    auto smooth = [](float t) { t = saturate(t); return t * t * (3.f - 2.f * t); };
+    auto seat = [&](Vec3f p) {
+        const auto q = p - s.cranial.head_center;
+        const float fore = q.x > 0.f ? .91f : 1.06f;
+        const float station = length({q.x / fore, q.y / .97f, 0.f}) / skull;
+        const float blend = (1.f - smooth((station - .68f) / .31f)) * smooth((q.z / skull - .34f) / .28f);
+        if (blend <= 0.f || aperture_zone(s, p) || s.explicit_head)
+            return p;
+        float roof = envelope.height(p.x, p.y);
+        if (!std::isfinite(roof))
+            return p;
+        if (s.parting.split()) {
+            const auto seam = s.parting.at(p.x);
+            const float transverse = p.y - seam.y;
+            const float end = p.x - seam.x;
+            const float spread = std::abs(transverse) / (.32f * skull);
+            const float recess = s.frame.scene_mm(2.7f) * (1.f - smooth(spread));
+            // Recess the continuous bed under the part without levelling the
+            // measured lock banks to the height of a single seam sample.
+            roof = std::min(roof - recess, seam.z + .075f * skull - .61f * end * end / skull);
+        }
+        p.z = std::min(std::lerp(p.z, roof - depth, blend), roof - depth);
+        return p;
+    };
+    m.vertices.push_back(seat(s.cranial.head_center + Vec3f{0, 0, radii[0]}));
     scalp.vertex_uv.push_back({.5f, .5f});
     auto id = [](int i, int j) { return i == 0 ? 0 : 1 + (i - 1) * segments + j % segments; };
     for (int i = 1; i <= rings; ++i)
         for (int j = 0; j < segments; ++j) {
             float a = 2 * pi * static_cast<float>(j) / segments, u = .48f * static_cast<float>(i) / rings;
             scalp.vertex_uv.push_back({.5f + u * std::cos(a), .5f + u * std::sin(a)});
-            m.vertices.push_back(s.cranial.head_center + dir(i, j) * radii[i * segments + j]);
+            m.vertices.push_back(seat(s.cranial.head_center + dir(i, j) * radii[i * segments + j]));
             m.triangles.push_back({id(i - 1, j), id(i, j), id(i, j + 1)});
             if (i > 1)
                 m.triangles.push_back({id(i - 1, j), id(i, j + 1), id(i - 1, j + 1)});
         }
+    if (s.parting.split() && !s.explicit_head) {
+        // A scalp chart follows the low-frequency crown, including the part.
+        // Recess convex bumps from the source lock lips so they cannot clip a
+        // rising shaft. A one-sided filter retains the fitted roof clearance.
+        const float skull = s.cranial.skull_radius;
+        const auto &part = s.parting;
+        const auto fitted = m.vertices;
+        std::vector<float> weight(m.vertices.size());
+        std::vector<float> roof(m.vertices.size());
+        for (std::size_t i = 0; i < fitted.size(); ++i) {
+            const auto p = fitted[i];
+            const auto knot = part.at(p.x);
+            const float end = std::min(p.x - part.knots.front().x, part.knots.back().x - p.x);
+            weight[i] = smooth((end / skull + .18f) / .36f) *
+                smooth((.54f - std::abs(part.distance(p)) / skull) / .43f) *
+                smooth(((p.z - s.cranial.head_center.z) / skull - .48f) / .22f);
+            roof[i] = p.z - .019f * skull * weight[i];
+        }
+        std::vector<float> height = roof;
+        std::vector<float> sum(m.vertices.size()), weights(m.vertices.size());
+        for (unsigned pass = 0; pass < 7; ++pass) {
+            std::fill(sum.begin(), sum.end(), 0.f);
+            std::fill(weights.begin(), weights.end(), 0.f);
+            for (const auto &face : m.triangles)
+                for (int k = 0; k < 3; ++k) {
+                    const auto i = face[k], j = face[(k + 1) % 3];
+                    const auto d = fitted[j] - fitted[i];
+                    const float w = 1.f / std::max(.024f * skull, std::hypot(d.x, d.y));
+                    sum[i] += height[j] * w;
+                    sum[j] += height[i] * w;
+                    weights[i] += w;
+                    weights[j] += w;
+                }
+            for (std::size_t i = 0; i < height.size(); ++i)
+                if (weight[i] > 0.f && weights[i] > 0.f)
+                    height[i] = std::min(height[i], std::max(roof[i] - .047f * skull * weight[i],
+                        std::lerp(height[i], sum[i] / weights[i], .65f * weight[i])));
+        }
+        for (std::size_t i = 0; i < height.size(); ++i)
+            m.vertices[i].z = height[i];
+    }
     std::vector<FaceId> ids(m.triangles.size());
     std::iota(ids.begin(), ids.end(), 0);
     scalp.vertex_normals.resize(m.vertices.size());
@@ -1657,7 +1951,9 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
         }
     }
     measure_profiles(s, o);
-    s.scalp = fit_scalp(s, o);
+    const CranialRoof roof(s);
+    measure_parting(s, o, roof);
+    s.scalp = fit_scalp(s, o, roof);
     s.exterior_cloud = sample_shell(s, o.thread_count);
     stats.input_vertex_count = static_cast<unsigned>(s.mesh.vertices.size());
     stats.input_triangle_count = static_cast<unsigned>(s.faces.size());

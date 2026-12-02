@@ -248,7 +248,8 @@ def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
         raise ValueError(f"Incorrect groom_guide flags on {obj.name}")
     uv = _attribute(data, "groom_root_uv", "CURVE", "FLOAT2", "vector", n, 2)
     width = _attribute(data, "groom_width" if is_guide else "radius", "POINT", "FLOAT", "value", m)
-    rgb = np.ascontiguousarray(_attribute(data, "groom_color", "POINT", "FLOAT_COLOR", "color", m, 4)[:, :3])
+    color = "groom_color" if "groom_color" in data.attributes else "source_color"
+    rgb = np.ascontiguousarray(_attribute(data, color, "POINT", "FLOAT_COLOR", "color", m, 4)[:, :3])
     linear, offset, scale = _world_to_ue(matrix, cm_per_unit)
     xyz = np.empty((m, 3), "<f4")
     data.position_data.foreach_get("vector", xyz.ravel())
