@@ -1,9 +1,58 @@
-const WASM_BUILD_TAG = 'v472_20261203_1856';
+const WASM_BUILD_TAG = 'v473_20261203_1926';
 
 let modulePromise = null;
+let useWasm64 = false;
+
+function detectMemory64Shared() {
+  try {
+    new WebAssembly.Memory({ initial: 1n, maximum: 2n, index: 'i64', shared: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function nullPtr() {
+  return useWasm64 ? 0n : 0;
+}
+
+function ptrByte(ptr) {
+  return typeof ptr === 'bigint' ? Number(ptr) : (ptr >>> 0);
+}
+
+function ptrWord(ptr) {
+  return Math.floor(ptrByte(ptr) / 4);
+}
 
 // Notify main thread immediately upon worker script execution
 self.postMessage({ type: 'boot', tag: WASM_BUILD_TAG });
+
+async function loadWasmScript(id, fileName) {
+  const jsUrl = new URL(`./${fileName}?v=${WASM_BUILD_TAG}`, import.meta.url).href;
+  const initPromise = import(jsUrl).then((m) => {
+    self.postMessage({
+      id,
+      type: 'progress',
+      stage: 'wasm_init',
+      percent: 12,
+      message: useWasm64 ? '初始化 64 位多线程线程池与内存 (16GB)...' : '初始化多线程线程池与内存...',
+    });
+    return m.default({
+      mainScriptUrlOrBlob: jsUrl,
+      locateFile: (file) => new URL(`./${file}?v=${WASM_BUILD_TAG}`, import.meta.url).href,
+    });
+  });
+  const timeoutPromise = new Promise((_, reject) => {
+    setTimeout(() => {
+      reject(
+        new Error(
+          'WASM 多线程引擎初始化超时（25s）。请关闭多余的同源标签页后按 Ctrl+Shift+R 强刷重试。',
+        ),
+      );
+    }, 25000);
+  });
+  return Promise.race([initPromise, timeoutPromise]);
+}
 
 async function getModule(id) {
   if (!self.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
@@ -12,25 +61,19 @@ async function getModule(id) {
     );
   }
   if (!modulePromise) {
-    const jsUrl = new URL(`./mesh_to_groom.js?v=${WASM_BUILD_TAG}`, import.meta.url).href;
     self.postMessage({ id, type: 'progress', stage: 'wasm_load', percent: 6, message: '加载 WASM 引擎脚本...' });
-    const initPromise = import(jsUrl).then((m) => {
-      self.postMessage({ id, type: 'progress', stage: 'wasm_init', percent: 12, message: '初始化多线程线程池与内存...' });
-      return m.default({
-        mainScriptUrlOrBlob: jsUrl,
-        locateFile: (file) => new URL(`./${file}?v=${WASM_BUILD_TAG}`, import.meta.url).href,
-      });
-    });
-    const timeoutPromise = new Promise((_, reject) => {
-      setTimeout(() => {
-        reject(
-          new Error(
-            'WASM 多线程引擎初始化超时（25s）。请关闭多余的同源标签页后按 Ctrl+Shift+R 强刷重试。',
-          ),
-        );
-      }, 25000);
-    });
-    modulePromise = Promise.race([initPromise, timeoutPromise]).catch((err) => {
+    modulePromise = (async () => {
+      if (detectMemory64Shared()) {
+        useWasm64 = true;
+        try {
+          return await loadWasmScript(id, 'mesh_to_groom_64.js');
+        } catch {
+          useWasm64 = false;
+        }
+      }
+      useWasm64 = false;
+      return await loadWasmScript(id, 'mesh_to_groom.js');
+    })().catch((err) => {
       modulePromise = null;
       throw err;
     });
@@ -39,41 +82,41 @@ async function getModule(id) {
 }
 
 function allocAndCopyF32(mod, arr, allocs) {
-  if (!arr || arr.length === 0) return 0;
+  if (!arr || arr.length === 0) return nullPtr();
   const ptr = mod._mtg_wasm_alloc(arr.byteLength);
   allocs.push(ptr);
-  mod.HEAPF32.set(arr, ptr >>> 2);
+  mod.HEAPF32.set(arr, ptrWord(ptr));
   return ptr;
 }
 
 function allocAndCopyI32(mod, arr, allocs) {
-  if (!arr || arr.length === 0) return 0;
+  if (!arr || arr.length === 0) return nullPtr();
   const ptr = mod._mtg_wasm_alloc(arr.byteLength);
   allocs.push(ptr);
-  mod.HEAP32.set(arr, ptr >>> 2);
+  mod.HEAP32.set(arr, ptrWord(ptr));
   return ptr;
 }
 
 function allocAndCopyU8(mod, arr, allocs) {
-  if (!arr || arr.length === 0) return 0;
+  if (!arr || arr.length === 0) return nullPtr();
   const ptr = mod._mtg_wasm_alloc(arr.byteLength);
   allocs.push(ptr);
-  mod.HEAPU8.set(arr, ptr >>> 0);
+  mod.HEAPU8.set(arr, ptrByte(ptr));
   return ptr;
 }
 
 function sliceF32(mod, ptr, start, count) {
-  const base = (ptr >>> 2) + start;
+  const base = ptrWord(ptr) + start;
   return new Float32Array(mod.HEAPF32.subarray(base, base + count));
 }
 
 function sliceI32(mod, ptr, start, count) {
-  const base = (ptr >>> 2) + start;
+  const base = ptrWord(ptr) + start;
   return new Int32Array(mod.HEAP32.subarray(base, base + count));
 }
 
 function sliceU32(mod, ptr, start, count) {
-  const base = (ptr >>> 2) + start;
+  const base = ptrWord(ptr) + start;
   return new Uint32Array(mod.HEAPU32.subarray(base, base + count));
 }
 
@@ -164,13 +207,13 @@ self.onmessage = async (ev) => {
       allocs.length = 0;
 
       if (!session) {
-        const err = mod.UTF8ToString(mod._mtg_wasm_last_error() >>> 0) || 'WASM solve failed';
+        const err = mod.UTF8ToString(ptrByte(mod._mtg_wasm_last_error())) || 'WASM solve failed';
         throw new Error(err);
       }
 
       const stats = JSON.parse(
         mod.UTF8ToString(
-          mod._mtg_wasm_stats_json_ptr(session) >>> 0,
+          ptrByte(mod._mtg_wasm_stats_json_ptr(session)),
           mod._mtg_wasm_stats_json_len(session),
         ),
       );

@@ -364,7 +364,7 @@ async function bootstrap() {
   const createSolverWorker = (): Worker => {
     workerBooted = false;
     workerBootError = null;
-    const workerUrl = new URL('./wasm/solver-worker.js?v=v472_20261203_1856', window.location.href).href;
+    const workerUrl = new URL('./wasm/solver-worker.js?v=v473_20261203_1926', window.location.href).href;
     const w = new Worker(workerUrl, { type: 'module' });
     w.onmessage = handleWorkerMessage;
     w.onerror = (ev: ErrorEvent) => {
@@ -463,7 +463,10 @@ async function bootstrap() {
           `<span class="stats-kv"><em>引擎</em><strong>WebGPU 就绪</strong></span>` +
           `<span class="stats-kv"><em>实时帧率</em><strong>${fpsText}</strong></span>`;
       } else {
-        if (sumStatsMain) sumStatsMain.textContent = `源网格 ${(sourceMesh.triangleCount / 1000).toFixed(1)}k 面`;
+        const triLabel = sourceMesh.triangleCount >= 1_000_000
+          ? `${(sourceMesh.triangleCount / 1_000_000).toFixed(2)}M 面`
+          : `${(sourceMesh.triangleCount / 1000).toFixed(1)}k 面`;
+        if (sumStatsMain) sumStatsMain.textContent = `源网格 ${triLabel}`;
         statsBar.innerHTML =
           `<span class="stats-kv"><em>源网格三角面</em><strong>${sourceMesh.triangleCount.toLocaleString()}</strong></span>` +
           `<span class="stats-kv"><em>实时帧率</em><strong>${fpsText}</strong></span>` +
@@ -493,7 +496,10 @@ async function bootstrap() {
     const headNote = headMesh ? ` | 头模: ${headMesh.name}` : '';
     meshMeta.textContent = `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} 顶点, ${sourceMesh.triangleCount.toLocaleString()} 面${texNote})${headNote}`;
     const shortName = sourceMesh.name.replace(/_No_Headband_P2|_P2|\.[^.]+$/g, '').replace(/_/g, ' ');
-    $('sum-input').textContent = `${shortName} · ${(sourceMesh.triangleCount / 1000).toFixed(0)}k 面`;
+    const triBadge = sourceMesh.triangleCount >= 1_000_000
+      ? `${(sourceMesh.triangleCount / 1_000_000).toFixed(2)}M 面`
+      : `${(sourceMesh.triangleCount / 1000).toFixed(0)}k 面`;
+    $('sum-input').textContent = `${shortName} · ${triBadge}`;
   };
 
   const runSolve = () => {

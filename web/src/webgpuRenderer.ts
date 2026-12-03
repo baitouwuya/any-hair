@@ -84,14 +84,18 @@ function interleavePosNormal(positions: Float32Array, normals: Float32Array): Fl
 
 function buildWireIndices(indices: Int32Array): Uint32Array {
   const triCount = indices.length / 3;
-  const out = new Uint32Array(triCount * 6);
-  for (let t = 0; t < triCount; t++) {
+  const maxWireTris = 100_000;
+  const step = triCount > maxWireTris ? Math.ceil(triCount / maxWireTris) : 1;
+  const sampled = Math.ceil(triCount / step);
+  const out = new Uint32Array(sampled * 6);
+  let o = 0;
+  for (let t = 0; t < triCount; t += step) {
     const a = indices[3 * t], b = indices[3 * t + 1], c = indices[3 * t + 2];
-    out[6 * t] = a; out[6 * t + 1] = b;
-    out[6 * t + 2] = b; out[6 * t + 3] = c;
-    out[6 * t + 4] = c; out[6 * t + 5] = a;
+    out[o++] = a; out[o++] = b;
+    out[o++] = b; out[o++] = c;
+    out[o++] = c; out[o++] = a;
   }
-  return out;
+  return out.subarray(0, o);
 }
 
 function writePerspective(m: Float32Array, fovYRad: number, aspect: number, near: number, far: number): void {
@@ -708,12 +712,12 @@ export class WebGPUGroomRenderer {
       ],
     });
     const sourceVertLayout: GPUVertexBufferLayout = {
-      arrayStride: 48,
+      arrayStride: 36,
       attributes: [
         { shaderLocation: 0, offset: 0, format: 'float32x3' },
         { shaderLocation: 1, offset: 12, format: 'float32x3' },
         { shaderLocation: 2, offset: 24, format: 'float32x2' },
-        { shaderLocation: 3, offset: 32, format: 'float32x4' },
+        { shaderLocation: 3, offset: 32, format: 'unorm8x4' },
       ],
     };
     this.meshTexturedPipeline = this.device.createRenderPipeline({
@@ -862,32 +866,32 @@ export class WebGPUGroomRenderer {
         ? mesh.normals
         : computeVertexNormals(mesh.positions, mesh.indices);
     const gpu = this.uploadMeshGpu(mesh.positions, mesh.indices, mesh.baseColorLinear, normals);
-    const triCount = mesh.triangleCount;
-    const cornerVerts = triCount * 3;
-    const uv = mesh.triangleUv;
+    const vCount = mesh.vertexCount;
+    const vUv = mesh.vertexUv ?? null;
     const vcol = mesh.vertexColors;
-    const packed = new Float32Array(cornerVerts * 12);
-    for (let c = 0; c < cornerVerts; c++) {
-      const vi = mesh.indices[c];
-      const o = c * 12;
-      packed[o] = mesh.positions[vi * 3];
-      packed[o + 1] = mesh.positions[vi * 3 + 1];
-      packed[o + 2] = mesh.positions[vi * 3 + 2];
-      packed[o + 3] = normals[vi * 3];
-      packed[o + 4] = normals[vi * 3 + 1];
-      packed[o + 5] = normals[vi * 3 + 2];
-      packed[o + 6] = uv ? uv[c * 2] : 0;
-      packed[o + 7] = uv ? uv[c * 2 + 1] : 0;
+    // Compact 36-byte indexed vertex buffer (pos3 + norm3 + uv2 + unorm8x4 color)
+    // Fits full 5M-triangle meshes (~2.55M verts = 91 MB) well under WebGPU's 256 MB maxBufferSize!
+    const raw = new ArrayBuffer(vCount * 36);
+    const f32 = new Float32Array(raw);
+    const u32 = new Uint32Array(raw);
+    for (let i = 0; i < vCount; i++) {
+      const o = i * 9;
+      f32[o] = mesh.positions[i * 3];
+      f32[o + 1] = mesh.positions[i * 3 + 1];
+      f32[o + 2] = mesh.positions[i * 3 + 2];
+      f32[o + 3] = normals[i * 3];
+      f32[o + 4] = normals[i * 3 + 1];
+      f32[o + 5] = normals[i * 3 + 2];
+      f32[o + 6] = vUv ? vUv[i * 2] : 0;
+      f32[o + 7] = vUv ? vUv[i * 2 + 1] : 0;
       if (vcol) {
-        packed[o + 8] = vcol[vi * 4];
-        packed[o + 9] = vcol[vi * 4 + 1];
-        packed[o + 10] = vcol[vi * 4 + 2];
-        packed[o + 11] = vcol[vi * 4 + 3];
+        const r = Math.max(0, Math.min(255, Math.round(vcol[i * 4] * 255)));
+        const g = Math.max(0, Math.min(255, Math.round(vcol[i * 4 + 1] * 255)));
+        const b = Math.max(0, Math.min(255, Math.round(vcol[i * 4 + 2] * 255)));
+        const a = Math.max(0, Math.min(255, Math.round(vcol[i * 4 + 3] * 255)));
+        u32[o + 8] = (r | (g << 8) | (b << 16) | (a << 24)) >>> 0;
       } else {
-        packed[o + 8] = 1;
-        packed[o + 9] = 1;
-        packed[o + 10] = 1;
-        packed[o + 11] = 1;
+        u32[o + 8] = 0xffffffff;
       }
     }
     let albedoTex = this.whiteTexture;
@@ -906,8 +910,8 @@ export class WebGPUGroomRenderer {
       );
     }
     gpu.hasMaterial = Boolean(mesh.baseColorTex || mesh.vertexColors);
-    gpu.texturedVertexBuffer = this.createBufferFromData(packed, GPUBufferUsage.VERTEX);
-    gpu.texturedVertexCount = cornerVerts;
+    gpu.texturedVertexBuffer = this.createBufferFromData(u32, GPUBufferUsage.VERTEX);
+    gpu.texturedVertexCount = gpu.indexCount;
     gpu.albedoTexture = albedoTex;
     gpu.texturedBindGroup = this.device.createBindGroup({
       layout: this.meshTexturedBgl,
@@ -1653,7 +1657,8 @@ export class WebGPUGroomRenderer {
         pass.setPipeline(this.meshTexturedPipeline);
         pass.setBindGroup(0, this.sourceGpu.texturedBindGroup);
         pass.setVertexBuffer(0, this.sourceGpu.texturedVertexBuffer);
-        pass.draw(this.sourceGpu.texturedVertexCount);
+        pass.setIndexBuffer(this.sourceGpu.indexBuffer, 'uint32');
+        pass.drawIndexed(this.sourceGpu.indexCount);
       } else {
         pass.setPipeline(this.meshSolidPipeline);
         pass.setBindGroup(0, this.sourceBindGroup);

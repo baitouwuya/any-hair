@@ -8,6 +8,8 @@ export interface LoadedMesh {
   normals?: Float32Array | null;
   /** length = triangleCount * 3 */
   indices: Int32Array;
+  /** Per-vertex UVs (Blender +V up), length = vertexCount * 2, or null */
+  vertexUv?: Float32Array | null;
   /** Per-triangle corner UVs, length = triangleCount * 6, or null */
   triangleUv: Float32Array | null;
   /** Optional RGBA32F vertex colors, length = vertexCount * 4 */

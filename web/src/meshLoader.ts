@@ -78,6 +78,7 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
   const positions = new Float32Array(totalVerts * 3);
   const normals = hasAllNormals ? new Float32Array(totalVerts * 3) : null;
   const indices = new Int32Array(totalTris * 3);
+  const vertexUv = hasAnyUv ? new Float32Array(totalVerts * 2) : null;
   const triangleUv = hasAnyUv ? new Float32Array(totalTris * 6) : null;
   const vertexColors = hasAnyColor ? new Float32Array(totalVerts * 4) : null;
 
@@ -129,6 +130,12 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
         normals[o3 + 1] = nVec.y;
         normals[o3 + 2] = nVec.z;
       }
+      if (vertexUv && uvAttr) {
+        const o2 = (baseVertex + i) * 2;
+        // glTF V=0 is top; flip V to match Blender bottom-up UV (+V up)
+        vertexUv[o2] = uvAttr.getX(i);
+        vertexUv[o2 + 1] = isGltf ? 1.0 - uvAttr.getY(i) : uvAttr.getY(i);
+      }
       if (vertexColors) {
         const o4 = (baseVertex + i) * 4;
         if (colAttr) {
@@ -156,19 +163,21 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
         i1 = i2;
         i2 = tmp;
       }
+      const g0 = baseVertex + i0;
+      const g1 = baseVertex + i1;
+      const g2 = baseVertex + i2;
       const ti3 = (triOffset + t) * 3;
-      indices[ti3] = baseVertex + i0;
-      indices[ti3 + 1] = baseVertex + i1;
-      indices[ti3 + 2] = baseVertex + i2;
-      if (triangleUv && uvAttr) {
+      indices[ti3] = g0;
+      indices[ti3 + 1] = g1;
+      indices[ti3 + 2] = g2;
+      if (triangleUv && vertexUv && uvAttr) {
         const uvo = (triOffset + t) * 6;
-        // glTF V=0 is top; flip V to match Blender bottom-up UV (+V up)
-        triangleUv[uvo] = uvAttr.getX(i0);
-        triangleUv[uvo + 1] = isGltf ? 1.0 - uvAttr.getY(i0) : uvAttr.getY(i0);
-        triangleUv[uvo + 2] = uvAttr.getX(i1);
-        triangleUv[uvo + 3] = isGltf ? 1.0 - uvAttr.getY(i1) : uvAttr.getY(i1);
-        triangleUv[uvo + 4] = uvAttr.getX(i2);
-        triangleUv[uvo + 5] = isGltf ? 1.0 - uvAttr.getY(i2) : uvAttr.getY(i2);
+        triangleUv[uvo] = vertexUv[g0 * 2];
+        triangleUv[uvo + 1] = vertexUv[g0 * 2 + 1];
+        triangleUv[uvo + 2] = vertexUv[g1 * 2];
+        triangleUv[uvo + 3] = vertexUv[g1 * 2 + 1];
+        triangleUv[uvo + 4] = vertexUv[g2 * 2];
+        triangleUv[uvo + 5] = vertexUv[g2 * 2 + 1];
       }
     }
 
@@ -200,6 +209,7 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
     positions,
     normals,
     indices,
+    vertexUv,
     triangleUv,
     vertexColors,
     baseColorTex,
@@ -228,7 +238,21 @@ export async function loadMeshFromArrayBuffer(buffer: ArrayBuffer, filename: str
 
 const bufferCache = new Map<string, Promise<ArrayBuffer>>();
 const parsedMeshCache = new Map<string, LoadedMesh>();
-const MAX_MESH_CACHE = 6;
+const MAX_MESH_CACHE = 4;
+const MAX_MESH_CACHE_BYTES = 360 * 1024 * 1024;
+
+function estimateMeshBytes(m: LoadedMesh): number {
+  return (
+    m.positions.byteLength +
+    (m.normals?.byteLength ?? 0) +
+    m.indices.byteLength +
+    (m.vertexUv?.byteLength ?? 0) +
+    (m.triangleUv?.byteLength ?? 0) +
+    (m.vertexColors?.byteLength ?? 0) +
+    (m.baseColorTex?.rgba8.byteLength ?? 0) +
+    (m.normalTex?.rgba8.byteLength ?? 0)
+  );
+}
 
 export function hasCachedMesh(url: string): boolean {
   return parsedMeshCache.has(url);
@@ -256,11 +280,18 @@ export async function loadMeshFromUrl(url: string, filename: string): Promise<Lo
     return cached;
   }
   const buf = await prefetchMeshUrl(url);
+  // Release raw compressed ArrayBuffer once parsed to keep RAM lean on 5M meshes
+  bufferCache.delete(url);
   const mesh = await loadMeshFromArrayBuffer(buf, filename);
   parsedMeshCache.set(url, mesh);
-  if (parsedMeshCache.size > MAX_MESH_CACHE) {
-    const oldest = parsedMeshCache.keys().next().value;
-    if (oldest) parsedMeshCache.delete(oldest);
+  let totalBytes = 0;
+  for (const m of parsedMeshCache.values()) totalBytes += estimateMeshBytes(m);
+  while (parsedMeshCache.size > 1 && (parsedMeshCache.size > MAX_MESH_CACHE || totalBytes > MAX_MESH_CACHE_BYTES)) {
+    const oldestKey = parsedMeshCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = parsedMeshCache.get(oldestKey);
+    parsedMeshCache.delete(oldestKey);
+    if (oldest) totalBytes -= estimateMeshBytes(oldest);
   }
   return mesh;
 }

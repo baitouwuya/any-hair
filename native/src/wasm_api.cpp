@@ -26,7 +26,7 @@ constexpr uint32_t XPBD_GUIDES_PER_GROUP = 32u;
 constexpr uint32_t XPBD_GUIDE_BUDGET = 1800u;
 static_assert(sizeof(float) == 4 && sizeof(uint32_t) == 4 && sizeof(int32_t) == 4);
 #ifdef __EMSCRIPTEN__
-static_assert(sizeof(void*) == 4, "Worker pointers are unsigned wasm32 addresses");
+static_assert(sizeof(void*) == 4 || sizeof(void*) == 8, "Worker pointers are wasm32 or wasm64 addresses");
 #endif
 
 struct MtgGpuPack {

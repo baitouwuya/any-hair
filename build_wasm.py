@@ -34,9 +34,9 @@ def find_emsdk() -> Path | None:
     return None
 
 
-def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out_js = OUT_DIR / "mesh_to_groom.js"
+def build_variant(empp_exe: str, env: dict | None, *, memory64: bool) -> None:
+    suffix = "_64" if memory64 else ""
+    out_js = OUT_DIR / f"mesh_to_groom{suffix}.js"
     include = str(ROOT / "native" / "include")
     sources = [str(ROOT / "native" / "src" / f"{name}.cpp") for name in SOURCES]
 
@@ -50,6 +50,7 @@ def main() -> None:
         "-msimd128",
         "-pthread",
         "-fwasm-exceptions",
+        *(["-sMEMORY64=1"] if memory64 else []),
         "-I" + include,
         *sources,
         "-sMODULARIZE=1",
@@ -59,17 +60,27 @@ def main() -> None:
         f"-sPTHREAD_POOL_SIZE={pool_expr}",
         "-sALLOW_MEMORY_GROWTH=1",
         "-sINITIAL_MEMORY=268435456",
-        "-sMAXIMUM_MEMORY=4GB",
+        f"-sMAXIMUM_MEMORY={'16GB' if memory64 else '4GB'}",
         "-sSTACK_SIZE=2097152",
         "-sDEFAULT_PTHREAD_STACK_SIZE=2097152",
         "-sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAP32,HEAPU32,HEAPF32,UTF8ToString",
         "-o",
         str(out_js),
     ]
+    subprocess.run([empp_exe, *flags], cwd=ROOT, env=env, check=True)
+    wasm_path = OUT_DIR / f"mesh_to_groom{suffix}.wasm"
+    label = "WASM64 (16GB)" if memory64 else "WASM32 (4GB)"
+    print(f"Built {label} successfully:")
+    print(f"  JS  : {out_js} ({out_js.stat().st_size / 1024:.1f} KB)")
+    print(f"  WASM: {wasm_path} ({wasm_path.stat().st_size / 1024:.1f} KB)")
 
+
+def main() -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     empp = shutil.which("em++")
+    env = None
     if empp:
-        subprocess.run([empp, *flags], cwd=ROOT, check=True)
+        empp_exe = empp
     else:
         emsdk = find_emsdk()
         if not emsdk:
@@ -89,7 +100,6 @@ def main() -> None:
                 )
             }
             empp_exe = shutil.which("em++", path=env.get("PATH", "")) or str(emsdk / "upstream" / "emscripten" / "em++.bat")
-            subprocess.run([empp_exe, *flags], cwd=ROOT, env=env, check=True)
         else:
             env = dict(os.environ)
             env_sh = emsdk / "emsdk_env.sh"
@@ -108,12 +118,9 @@ def main() -> None:
                 shutil.which("em++", path=env.get("PATH", ""))
                 or (str(emsdk / "bin" / "em++") if (emsdk / "bin" / "em++").is_file() else str(emsdk / "upstream" / "emscripten" / "em++"))
             )
-            subprocess.run([empp_exe, *flags], cwd=ROOT, env=env, check=True)
 
-    wasm_path = OUT_DIR / "mesh_to_groom.wasm"
-    print(f"Built WASM successfully:")
-    print(f"  JS  : {out_js} ({out_js.stat().st_size / 1024:.1f} KB)")
-    print(f"  WASM: {wasm_path} ({wasm_path.stat().st_size / 1024:.1f} KB)")
+    build_variant(empp_exe, env, memory64=False)
+    build_variant(empp_exe, env, memory64=True)
 
 
 if __name__ == "__main__":
