@@ -1,7 +1,18 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import type { LoadedMesh } from './types';
+
+let sharedDracoLoader: DRACOLoader | null = null;
+function getDracoLoader(): DRACOLoader {
+  if (!sharedDracoLoader) {
+    sharedDracoLoader = new DRACOLoader();
+    sharedDracoLoader.setDecoderPath('./draco/');
+  }
+  return sharedDracoLoader;
+}
 
 function extractTextureRgba8(
   tex: THREE.Texture | null | undefined,
@@ -29,22 +40,13 @@ function extractTextureRgba8(
 function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): LoadedMesh {
   root.updateMatrixWorld(true);
 
-  const posList: number[] = [];
-  const normList: number[] = [];
-  const idxList: number[] = [];
-  const uvList: number[] = [];
-  const colList: number[] = [];
+  const meshNodes: THREE.Mesh[] = [];
+  let totalVerts = 0;
+  let totalTris = 0;
   let hasAllNormals = true;
   let hasAnyUv = false;
   let hasAnyColor = false;
   let firstMat: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial | null = null;
-
-  // glTF / Three.js uses +Y up; Mesh-to-Groom native solver expects Blender +Z up:
-  // (x, y, z)_glTF -> (x, -z, y)_Blender (right-handed +90 deg around X)
-  const zUpMat = new THREE.Matrix4().makeRotationX(Math.PI * 0.5);
-  const v = new THREE.Vector3();
-  const nVec = new THREE.Vector3();
-  const normMat = new THREE.Matrix3();
 
   root.traverse((obj) => {
     if (!(obj instanceof THREE.Mesh)) return;
@@ -54,43 +56,97 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
 
     const normAttr = geom.getAttribute('normal');
     if (!normAttr || normAttr.count !== posAttr.count) hasAllNormals = false;
-    const uvAttr = geom.getAttribute('uv');
-    const colAttr = geom.getAttribute('color');
-    if (uvAttr) hasAnyUv = true;
-    if (colAttr) hasAnyColor = true;
+    if (geom.getAttribute('uv')) hasAnyUv = true;
+    if (geom.getAttribute('color')) hasAnyColor = true;
 
     const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
     if (!firstMat && mat && ('map' in mat || 'color' in mat)) {
       firstMat = mat as THREE.MeshStandardMaterial;
     }
 
-    const world = new THREE.Matrix4().copy(obj.matrixWorld);
+    const indexAttr = geom.getIndex();
+    const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
+    totalVerts += posAttr.count;
+    totalTris += triCount;
+    meshNodes.push(obj);
+  });
+
+  if (totalVerts === 0 || totalTris === 0) {
+    throw new Error('模型中未找到有效三角网格');
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = hasAllNormals ? new Float32Array(totalVerts * 3) : null;
+  const indices = new Int32Array(totalTris * 3);
+  const triangleUv = hasAnyUv ? new Float32Array(totalTris * 6) : null;
+  const vertexColors = hasAnyColor ? new Float32Array(totalVerts * 4) : null;
+
+  // glTF / Three.js uses +Y up; Mesh-to-Groom native solver expects Blender +Z up:
+  // (x, y, z)_glTF -> (x, -z, y)_Blender (right-handed +90 deg around X)
+  const zUpMat = new THREE.Matrix4().makeRotationX(Math.PI * 0.5);
+  const world = new THREE.Matrix4();
+  const v = new THREE.Vector3();
+  const nVec = new THREE.Vector3();
+  const normMat = new THREE.Matrix3();
+
+  let baseVertex = 0;
+  let triOffset = 0;
+  const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
+  const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+
+  for (const obj of meshNodes) {
+    const geom = obj.geometry as THREE.BufferGeometry;
+    const posAttr = geom.getAttribute('position');
+    const normAttr = geom.getAttribute('normal');
+    const uvAttr = geom.getAttribute('uv');
+    const colAttr = geom.getAttribute('color');
+
+    world.copy(obj.matrixWorld);
     if (isGltf) {
       world.premultiply(zUpMat);
     }
     const flipped = world.determinant() < 0;
     normMat.getNormalMatrix(world);
 
-    const baseVertex = posList.length / 3;
-    for (let i = 0; i < posAttr.count; i++) {
+    const vCount = posAttr.count;
+    for (let i = 0; i < vCount; i++) {
       v.fromBufferAttribute(posAttr, i).applyMatrix4(world);
-      posList.push(v.x, v.y, v.z);
-      if (normAttr && normAttr.count === posAttr.count) {
+      const o3 = (baseVertex + i) * 3;
+      positions[o3] = v.x;
+      positions[o3 + 1] = v.y;
+      positions[o3 + 2] = v.z;
+      if (v.x < boundsMin[0]) boundsMin[0] = v.x;
+      if (v.y < boundsMin[1]) boundsMin[1] = v.y;
+      if (v.z < boundsMin[2]) boundsMin[2] = v.z;
+      if (v.x > boundsMax[0]) boundsMax[0] = v.x;
+      if (v.y > boundsMax[1]) boundsMax[1] = v.y;
+      if (v.z > boundsMax[2]) boundsMax[2] = v.z;
+
+      if (normals && normAttr) {
         nVec.fromBufferAttribute(normAttr, i).applyMatrix3(normMat).normalize();
         if (flipped) nVec.negate();
-        normList.push(nVec.x, nVec.y, nVec.z);
-      } else {
-        normList.push(0, 0, 1);
+        normals[o3] = nVec.x;
+        normals[o3 + 1] = nVec.y;
+        normals[o3 + 2] = nVec.z;
       }
-      if (colAttr) {
-        colList.push(colAttr.getX(i), colAttr.getY(i), colAttr.getZ(i), colAttr.itemSize >= 4 ? colAttr.getW(i) : 1.0);
-      } else {
-        colList.push(1, 1, 1, 1);
+      if (vertexColors) {
+        const o4 = (baseVertex + i) * 4;
+        if (colAttr) {
+          vertexColors[o4] = colAttr.getX(i);
+          vertexColors[o4 + 1] = colAttr.getY(i);
+          vertexColors[o4 + 2] = colAttr.getZ(i);
+          vertexColors[o4 + 3] = colAttr.itemSize >= 4 ? colAttr.getW(i) : 1.0;
+        } else {
+          vertexColors[o4] = 1;
+          vertexColors[o4 + 1] = 1;
+          vertexColors[o4 + 2] = 1;
+          vertexColors[o4 + 3] = 1;
+        }
       }
     }
 
     const indexAttr = geom.getIndex();
-    const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
+    const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(vCount / 3);
     for (let t = 0; t < triCount; t++) {
       let i0 = indexAttr ? indexAttr.getX(3 * t) : 3 * t;
       let i1 = indexAttr ? indexAttr.getX(3 * t + 1) : 3 * t + 1;
@@ -100,37 +156,24 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
         i1 = i2;
         i2 = tmp;
       }
-      idxList.push(baseVertex + i0, baseVertex + i1, baseVertex + i2);
-      if (uvAttr) {
+      const ti3 = (triOffset + t) * 3;
+      indices[ti3] = baseVertex + i0;
+      indices[ti3 + 1] = baseVertex + i1;
+      indices[ti3 + 2] = baseVertex + i2;
+      if (triangleUv && uvAttr) {
+        const uvo = (triOffset + t) * 6;
         // glTF V=0 is top; flip V to match Blender bottom-up UV (+V up)
-        const u0 = uvAttr.getX(i0), v0 = isGltf ? 1.0 - uvAttr.getY(i0) : uvAttr.getY(i0);
-        const u1 = uvAttr.getX(i1), v1 = isGltf ? 1.0 - uvAttr.getY(i1) : uvAttr.getY(i1);
-        const u2 = uvAttr.getX(i2), v2 = isGltf ? 1.0 - uvAttr.getY(i2) : uvAttr.getY(i2);
-        uvList.push(u0, v0, u1, v1, u2, v2);
-      } else {
-        uvList.push(0, 0, 0, 0, 0, 0);
+        triangleUv[uvo] = uvAttr.getX(i0);
+        triangleUv[uvo + 1] = isGltf ? 1.0 - uvAttr.getY(i0) : uvAttr.getY(i0);
+        triangleUv[uvo + 2] = uvAttr.getX(i1);
+        triangleUv[uvo + 3] = isGltf ? 1.0 - uvAttr.getY(i1) : uvAttr.getY(i1);
+        triangleUv[uvo + 4] = uvAttr.getX(i2);
+        triangleUv[uvo + 5] = isGltf ? 1.0 - uvAttr.getY(i2) : uvAttr.getY(i2);
       }
     }
-  });
 
-  const vertexCount = posList.length / 3;
-  const triangleCount = idxList.length / 3;
-  if (vertexCount === 0 || triangleCount === 0) {
-    throw new Error('模型中未找到有效三角网格');
-  }
-
-  const positions = new Float32Array(posList);
-  const indices = new Int32Array(idxList);
-  const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
-  const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < vertexCount; i++) {
-    const x = positions[3 * i], y = positions[3 * i + 1], z = positions[3 * i + 2];
-    if (x < boundsMin[0]) boundsMin[0] = x;
-    if (y < boundsMin[1]) boundsMin[1] = y;
-    if (z < boundsMin[2]) boundsMin[2] = z;
-    if (x > boundsMax[0]) boundsMax[0] = x;
-    if (y > boundsMax[1]) boundsMax[1] = y;
-    if (z > boundsMax[2]) boundsMax[2] = z;
+    baseVertex += vCount;
+    triOffset += triCount;
   }
 
   let baseColorLinear: [number, number, number] = [0.08, 0.06, 0.05];
@@ -152,13 +195,13 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
 
   return {
     name,
-    vertexCount,
-    triangleCount,
+    vertexCount: totalVerts,
+    triangleCount: totalTris,
     positions,
-    normals: hasAllNormals && normList.length === posList.length ? new Float32Array(normList) : null,
+    normals,
     indices,
-    triangleUv: hasAnyUv ? new Float32Array(uvList) : null,
-    vertexColors: hasAnyColor ? new Float32Array(colList) : null,
+    triangleUv,
+    vertexColors,
     baseColorTex,
     normalTex,
     baseColorLinear,
@@ -177,6 +220,8 @@ export async function loadMeshFromArrayBuffer(buffer: ArrayBuffer, filename: str
     return parseObject3D(group, filename, true);
   }
   const loader = new GLTFLoader();
+  loader.setDRACOLoader(getDracoLoader());
+  loader.setMeshoptDecoder(MeshoptDecoder);
   const gltf = await loader.parseAsync(buffer, '');
   return parseObject3D(gltf.scene, filename, true);
 }

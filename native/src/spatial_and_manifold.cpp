@@ -800,7 +800,7 @@ CanonicalFrame rough_frame(const MeshView &source, const SolveOptions &o) {
     std::array<std::vector<float>, 3> coord;
     auto n = std::min<std::size_t>(count, 65536);
     for (std::size_t i = 0; i < n; ++i) {
-        auto k = 3 * ((i * count) / n);
+        auto k = 3 * static_cast<std::size_t>((static_cast<std::uint64_t>(i) * count) / n);
         const auto p = source.world_positions_xyz.subspan(k, 3);
         sample.push_back({p[0], p[1], p[2]});
         for (int j = 0; j < 3; ++j)

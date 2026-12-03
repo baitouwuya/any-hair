@@ -799,8 +799,16 @@ export class WebGPUGroomRenderer {
     return buf;
   }
 
-  private uploadMeshGpu(positions: Float32Array, indices: Int32Array, baseColor: [number, number, number]): MeshGpu {
-    const normals = computeVertexNormals(positions, indices);
+  private uploadMeshGpu(
+    positions: Float32Array,
+    indices: Int32Array,
+    baseColor: [number, number, number],
+    authoredNormals?: Float32Array | null,
+  ): MeshGpu {
+    const normals =
+      authoredNormals && authoredNormals.length === positions.length
+        ? authoredNormals
+        : computeVertexNormals(positions, indices);
     const interleaved = interleavePosNormal(positions, normals);
     const u32Idx = new Uint32Array(indices.length);
     for (let i = 0; i < indices.length; i++) u32Idx[i] = indices[i];
@@ -849,11 +857,11 @@ export class WebGPUGroomRenderer {
   setSourceMesh(mesh: LoadedMesh): void {
     this.clearGroom();
     this.destroyMeshGpu(this.sourceGpu);
-    const gpu = this.uploadMeshGpu(mesh.positions, mesh.indices, mesh.baseColorLinear);
     const normals =
       mesh.normals && mesh.normals.length === mesh.positions.length
         ? mesh.normals
         : computeVertexNormals(mesh.positions, mesh.indices);
+    const gpu = this.uploadMeshGpu(mesh.positions, mesh.indices, mesh.baseColorLinear, normals);
     const triCount = mesh.triangleCount;
     const cornerVerts = triCount * 3;
     const uv = mesh.triangleUv;
