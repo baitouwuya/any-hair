@@ -449,27 +449,37 @@ async function bootstrap() {
   });
 
   let lastIdle = false;
+  const sumStatsMain = document.getElementById('sum-stats-main');
+  const sumStatsFps = document.getElementById('sum-stats-fps');
   const updateHud = (fps = renderer.currentFps, idle = lastIdle) => {
     lastIdle = idle;
-    const fpsText = idle ? `待机 · ${fps || 60} FPS` : `${fps} FPS`;
+    const fpsNum = fps || 60;
+    const fpsText = idle ? `待机 · ${fpsNum} FPS` : `${fpsNum} FPS`;
+    if (sumStatsFps) sumStatsFps.textContent = `${fpsNum} FPS`;
     if (!currentGroom) {
       if (!sourceMesh) {
-        statsBar.innerHTML = `<span>WebGPU 就绪 · <strong>${fpsText}</strong></span>`;
-      } else {
+        if (sumStatsMain) sumStatsMain.textContent = 'WebGPU 就绪';
         statsBar.innerHTML =
-          `<span>源网格 <strong>${sourceMesh.triangleCount.toLocaleString()}</strong> 三角面</span>` +
-          `<span><strong>${fpsText}</strong></span>`;
+          `<span class="stats-kv"><em>引擎</em><strong>WebGPU 就绪</strong></span>` +
+          `<span class="stats-kv"><em>实时帧率</em><strong>${fpsText}</strong></span>`;
+      } else {
+        if (sumStatsMain) sumStatsMain.textContent = `源网格 ${(sourceMesh.triangleCount / 1000).toFixed(1)}k 面`;
+        statsBar.innerHTML =
+          `<span class="stats-kv"><em>源网格三角面</em><strong>${sourceMesh.triangleCount.toLocaleString()}</strong></span>` +
+          `<span class="stats-kv"><em>实时帧率</em><strong>${fpsText}</strong></span>` +
+          `<span class="stats-kv"><em>顶点数</em><strong>${sourceMesh.vertexCount.toLocaleString()}</strong></span>` +
+          `<span class="stats-kv"><em>解算状态</em><strong>待解算</strong></span>`;
       }
       return;
     }
     const fp = readFinishParams();
     const visibleFibers = Math.round(currentGroom.renderCount * fp.density * fp.children);
+    if (sumStatsMain) sumStatsMain.textContent = `${visibleFibers.toLocaleString()} 发丝 · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`;
     statsBar.innerHTML =
-      `<span>渲染发丝 <strong>${visibleFibers.toLocaleString()}</strong> (${currentGroom.renderCount.toLocaleString()}×${fp.children})</span>` +
-      `<span>导发 <strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
-      `<span>正脸 <strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'}</strong></span>` +
-      `<span>求解 <strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s</strong> (${currentGroom.threadsUsed}T)</span>` +
-      `<span><strong>${fpsText}</strong></span>`;
+      `<span class="stats-kv"><em>渲染发丝</em><strong>${visibleFibers.toLocaleString()} (${(currentGroom.renderCount / 1000).toFixed(0)}k×${fp.children})</strong></span>` +
+      `<span class="stats-kv"><em>导发数量</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
+      `<span class="stats-kv"><em>求解耗时</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T)</strong></span>` +
+      `<span class="stats-kv"><em>正脸 / 帧率</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
   };
   renderer.onFps = (fps, idle) => updateHud(fps, idle);
 

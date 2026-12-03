@@ -504,41 +504,55 @@ html, body, #app {
   opacity: 0.92;
 }
 
-/* LEFT 3-POINT RADIAL ARC (Home @ 10:30, Samples @ 9:00, Import @ 7:30)
+/* LEFT 4-POINT RADIAL FAN (Home, Samples, Status, Import) — Exact mirror of Right r0..r3!
    Anchored from viewport center (50%) by vh-capped radius; perspective() is ALWAYS first in transform! */
 #app[data-layout="radial"] .bento-module[data-slot="l0"] {
-  right: calc(50% + min(20vw, 28vh));
-  top: 17%;
+  right: calc(50% + min(19.5vw, 27.5vh));
+  top: 13%;
   transform-origin: right center;
-  transform: perspective(440px) rotateZ(16deg) rotateY(38deg);
+  transform: perspective(440px) rotateZ(17deg) rotateY(38deg);
 }
 #app[data-layout="radial"] .bento-module[data-slot="l0"]:hover {
-  transform: perspective(460px) translateZ(12px) rotateZ(12deg) rotateY(30deg);
+  transform: perspective(460px) translateZ(12px) rotateZ(13deg) rotateY(30deg);
 }
 
 #app[data-layout="radial"] .bento-module[data-slot="l1"] {
   right: calc(50% + min(24.5vw, 35vh));
-  top: 50%;
+  top: 35%;
   transform-origin: right center;
-  transform: perspective(440px) translateY(-50%) rotateY(41deg);
+  transform: perspective(440px) rotateZ(6deg) rotateY(41deg);
 }
 #app[data-layout="radial"] .bento-module[data-slot="l1"]:hover {
-  transform: perspective(460px) translateY(-50%) translateZ(12px) rotateY(32deg);
+  transform: perspective(460px) translateZ(12px) rotateZ(4deg) rotateY(32deg);
 }
 #app[data-layout="radial"] .bento-module[data-slot="l1"].expanded {
-  transform: perspective(960px) translateY(-50%) translateX(16px) rotateY(8deg);
+  top: 50%;
+  transform: perspective(960px) translateY(-50%) translateX(18px) rotateZ(0deg) rotateY(8deg);
 }
 
 #app[data-layout="radial"] .bento-module[data-slot="l2"] {
-  right: calc(50% + min(20vw, 28vh));
-  bottom: 17%;
+  right: calc(50% + min(24.5vw, 35vh));
+  bottom: 35%;
   transform-origin: right center;
-  transform: perspective(440px) rotateZ(-16deg) rotateY(38deg);
+  transform: perspective(440px) rotateZ(-6deg) rotateY(41deg);
 }
 #app[data-layout="radial"] .bento-module[data-slot="l2"]:hover {
-  transform: perspective(460px) translateZ(12px) rotateZ(-12deg) rotateY(30deg);
+  transform: perspective(460px) translateZ(12px) rotateZ(-4deg) rotateY(32deg);
 }
 #app[data-layout="radial"] .bento-module[data-slot="l2"].expanded {
+  transform: perspective(960px) translateX(18px) rotateZ(-1deg) rotateY(8deg);
+}
+
+#app[data-layout="radial"] .bento-module[data-slot="l3"] {
+  right: calc(50% + min(19.5vw, 27.5vh));
+  bottom: 13%;
+  transform-origin: right center;
+  transform: perspective(440px) rotateZ(-17deg) rotateY(38deg);
+}
+#app[data-layout="radial"] .bento-module[data-slot="l3"]:hover {
+  transform: perspective(460px) translateZ(12px) rotateZ(-12deg) rotateY(30deg);
+}
+#app[data-layout="radial"] .bento-module[data-slot="l3"].expanded {
   transform: perspective(960px) translateX(14px) rotateZ(-1.5deg) rotateY(8deg);
 }
 
@@ -1939,13 +1953,16 @@ input[type="range"]::-webkit-slider-thumb:hover {
   animation: burstBottomDock 0.58s cubic-bezier(0.18, 1.12, 0.32, 1) 0.06s both;
 }
 #app[data-stage="studio"][data-entering="true"] .bento-module[data-slot="l0"] {
-  animation: burstFromCenterL0 0.64s cubic-bezier(0.18, 1.14, 0.32, 1) 0.02s both;
+  animation: burstFromCenterL0 0.62s cubic-bezier(0.18, 1.14, 0.32, 1) 0.02s both;
 }
 #app[data-stage="studio"][data-entering="true"] .bento-module[data-slot="l1"] {
-  animation: burstFromCenterL1 0.64s cubic-bezier(0.18, 1.14, 0.32, 1) 0.05s both;
+  animation: burstFromCenterL1 0.62s cubic-bezier(0.18, 1.14, 0.32, 1) 0.05s both;
 }
 #app[data-stage="studio"][data-entering="true"] .bento-module[data-slot="l2"] {
-  animation: burstFromCenterL2 0.64s cubic-bezier(0.18, 1.14, 0.32, 1) 0.08s both;
+  animation: burstFromCenterL2 0.62s cubic-bezier(0.18, 1.14, 0.32, 1) 0.08s both;
+}
+#app[data-stage="studio"][data-entering="true"] .bento-module[data-slot="l3"] {
+  animation: burstFromCenterL3 0.62s cubic-bezier(0.18, 1.14, 0.32, 1) 0.11s both;
 }
 #app[data-stage="studio"][data-entering="true"] .bento-module[data-slot="r0"] {
   animation: burstFromCenterR0 0.62s cubic-bezier(0.18, 1.14, 0.32, 1) 0.02s both;
@@ -1979,6 +1996,9 @@ input[type="range"]::-webkit-slider-thumb:hover {
 #app[data-stage="studio"][data-leaving="true"] .bento-module[data-slot="l2"] {
   animation: burstFromCenterL2 0.42s cubic-bezier(0.55, 0.04, 0.85, 0.35) reverse forwards;
 }
+#app[data-stage="studio"][data-leaving="true"] .bento-module[data-slot="l3"] {
+  animation: burstFromCenterL3 0.42s cubic-bezier(0.55, 0.04, 0.85, 0.35) reverse forwards;
+}
 #app[data-stage="studio"][data-leaving="true"] .bento-module[data-slot="r0"] {
   animation: burstFromCenterR0 0.42s cubic-bezier(0.55, 0.04, 0.85, 0.35) reverse forwards;
 }
@@ -2005,16 +2025,54 @@ input[type="range"]::-webkit-slider-thumb:hover {
   100% { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
 }
 @keyframes burstFromCenterL0 {
-  0%   { opacity: 0; transform: perspective(440px) translate(26vw, 22vh) scale(0.26) rotateZ(0deg) rotateY(0deg); }
-  100% { opacity: 1; transform: perspective(440px) rotateZ(16deg) rotateY(38deg); }
+  0%   { opacity: 0; transform: perspective(440px) translate(26vw, 24vh) scale(0.26) rotateZ(0deg) rotateY(0deg); }
+  100% { opacity: 1; transform: perspective(440px) rotateZ(17deg) rotateY(38deg); }
 }
 @keyframes burstFromCenterL1 {
-  0%   { opacity: 0; transform: perspective(440px) translate(30vw, 0) translateY(-50%) scale(0.26) rotateY(0deg); }
-  100% { opacity: 1; transform: perspective(440px) translateY(-50%) rotateY(41deg); }
+  0%   { opacity: 0; transform: perspective(440px) translate(30vw, 8vh) scale(0.26) rotateZ(0deg) rotateY(0deg); }
+  100% { opacity: 1; transform: perspective(440px) rotateZ(6deg) rotateY(41deg); }
 }
 @keyframes burstFromCenterL2 {
-  0%   { opacity: 0; transform: perspective(440px) translate(26vw, -22vh) scale(0.26) rotateZ(0deg) rotateY(0deg); }
-  100% { opacity: 1; transform: perspective(440px) rotateZ(-16deg) rotateY(38deg); }
+  0%   { opacity: 0; transform: perspective(440px) translate(30vw, -8vh) scale(0.26) rotateZ(0deg) rotateY(0deg); }
+  100% { opacity: 1; transform: perspective(440px) rotateZ(-6deg) rotateY(41deg); }
+}
+@keyframes burstFromCenterL3 {
+  0%   { opacity: 0; transform: perspective(440px) translate(26vw, -24vh) scale(0.26) rotateZ(0deg) rotateY(0deg); }
+  100% { opacity: 1; transform: perspective(440px) rotateZ(-17deg) rotateY(38deg); }
+}
+
+/* Telemetry grid inside Left "实时状态" radial card */
+.stats-detail-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.stats-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.52);
+}
+.stats-kv em {
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--ink-dim);
+}
+.stats-kv strong {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.stats-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 @keyframes burstFromCenterR0 {
   0%   { opacity: 0; transform: perspective(440px) translate(-26vw, 24vh) scale(0.26) rotateZ(0deg) rotateY(0deg); }

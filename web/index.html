@@ -101,8 +101,41 @@
           </div>
         </section>
 
-        <!-- LEFT 02: Local Model & Head Mesh Import -->
-        <section class="bento-module collapsed" data-slot="l2" data-side="left" data-module="import">
+        <!-- LEFT 02: Live Scene & Performance Telemetry (Moved from top HUD into Left Radial Arc!) -->
+        <section class="bento-module collapsed" data-slot="l2" data-side="left" data-module="status">
+          <button type="button" class="bento-trigger" aria-expanded="false">
+            <div class="bento-trigger-top">
+              <span class="bento-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                </svg>
+              </span>
+              <span class="bento-meta">
+                <span class="bento-kicker">STATUS · 状态</span>
+                <span class="bento-title">实时状态</span>
+              </span>
+              <span class="bento-chevron" aria-hidden="true">+</span>
+            </div>
+            <div class="bento-mini-cells">
+              <span id="sum-stats-main" class="mini-cell">WebGPU 就绪</span>
+              <span id="sum-stats-fps" class="mini-cell mini-tag">60 FPS</span>
+            </div>
+          </button>
+          <div class="bento-body">
+            <div class="bento-grid">
+              <div id="stats-bar" class="bento-tile span-2 stats-detail-grid">
+                <span class="stats-kv"><em>状态</em><strong>WebGPU 就绪</strong></span>
+              </div>
+              <div class="bento-tile span-2 stats-session-row">
+                <span id="session-badge" class="badge badge-session">独立空间</span>
+                <button type="button" id="btn-new-session" class="btn btn-subtle" style="flex:0 0 auto;padding:4px 10px;" title="在新标签页打开一个全新独立界面">+ 新建独立空间</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- LEFT 03: Local Model & Head Mesh Import -->
+        <section class="bento-module collapsed" data-slot="l3" data-side="left" data-module="import">
           <button type="button" class="bento-trigger" aria-expanded="false">
             <div class="bento-trigger-top">
               <span class="bento-icon">
@@ -381,23 +414,7 @@
     <!-- Layer 2: Transparent Premultiplied WebGPU Hair Canvas (Physically occludes Layer 1 UI when zoomed in!) -->
     <canvas id="gpu-canvas"></canvas>
 
-    <!-- Layer 3: Minimal Floating Frosted-Glass Studio Chrome -->
-    <header class="hud-top">
-      <div class="glass-pill brand-pill">
-        <button type="button" id="btn-home-landing" class="brand-home-btn" title="返回开始界面重新选择案例">
-          <span class="brand-dot"></span>
-          <h1>Mesh to Groom</h1>
-        </button>
-        <span class="badge">WASM + WebGPU</span>
-        <span id="session-badge" class="badge badge-session" title="每个访问标签页拥有完全独立的画布与求解状态">独立空间</span>
-        <button type="button" id="btn-new-session" class="brand-new-btn" title="在新标签页打开一个全新独立界面">+</button>
-      </div>
-      <div id="stats-bar" class="glass-pill stats-pill">
-        <span>未加载模型</span>
-      </div>
-    </header>
-
-    <!-- Status Toast (Solving Progress / Errors) -->
+    <!-- Status Toast (Errors / Head Mesh Parsing Only) -->
     <div id="status-pill" class="status-pill hidden">
       <div class="status-row">
         <span class="spinner"></span>
