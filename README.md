@@ -1,28 +1,30 @@
 # AnyHair (`any-hair` / `any_hair`)
 
-面向 Blender 5.3+ 与 WebGPU 的**零门槛活动头发工具套件**：将 AI 生成或雕刻的多边形发块网格（Tripo / Meshy / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`）一键转换为可直接梳发、贴合角色并接入物理动效的原生 **Blender Hair Curves（`CURVES`）** 与 **发片头发（Hair Cards，持续迭代中）**。
+**English** | [简体中文](README.zh-CN.md)
 
-## 核心能力
+A **zero-barrier live hair toolkit** for **Blender 5.3+** and **WebGPU**: convert AI-generated or sculpted polygon hair meshes (Tripo / Meshy / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`) in one click into native, sculptable, physics-ready **Blender Hair Curves (`CURVES`)** and **Hair Cards** *(in active iteration)*.
 
-- **一键网格转体积毛发（Mesh to Groom）**：将多边形发块转换为四层三维体积填充、零内腔断茬、带 UV 代理头皮与非破坏修改器栈的 Blender 原生可雕刻毛发曲线。
-- **发片头发生成（Hair Cards · 迭代中）**：支持多层立体拱形/V 折发片网格、UV 排布与发片贴图材质生成，并可直接导出 glTF 2.0（`.glb/.gltf`）。
-- **任意比例、位置与朝向自适应**：自动识别模型正脸开口方向（`Auto` / `-Y` / `+Y` / `+X` / `-X`），兼容 `1.0 m` AI 归一化发模与 `0.24 m` 真人比例站姿角色发模。
-- **内腔闭合衬壁自动剔除与连续铺发**：自动排除闭合发壳内部朝内/被遮挡的内衬壁面，采用局部球面经线圆弧发根起拱与连续颅区铺发，杜绝横跨颅腔的斜拉乱丝；支持自然中分/偏分/旋涡、刘海与脸侧独立分层、双侧高扎发收束。
-- **角色头模避让与缩裹绑定**：支持指定角色头模（`Character Head`），实现零裁剪平滑排斥与一键 Shrinkwrap 缩裹跟随绑定。
-- **侧边栏实时造型、着色与导出**：在 `3D 视图 > N 面板 > AnyHair` 内直接调节 `Children`、`Density`、`Radius Scale`、`Clump`、`Flyaways`，支持源纹理发色、意式深棕琥珀挑染、冰晶蓝、香槟金、自定义三段渐变与 Chiang 物理黑色素模式，一键进出 `SCULPT_CURVES` 梳发及导出 UE Groom `.abc`。
-- **AnyHair WebGPU Studio (`web/`)**：内置浏览器端 WebGPU + WASM 实时解算预览工作台，支持拖拽模型预览与导出 Alembic / 头皮网格。
+## Key Features
 
-## 打包与安装（v1.0.0）
+- **One-Click Mesh to Volumetric Groom (`CURVES`)**: Converts polygon hair meshes into 4-layer volumetric Blender Hair Curves with zero inner-cavity seam artifacts, an auto-generated UV proxy scalp, and a non-destructive modifier stack.
+- **Hair Cards Generation *(WIP / Iterating)***: Generates multi-layer arched / V-fold hair card meshes with UVs and hair-card atlas materials, plus direct glTF 2.0 (`.glb` / `.gltf`) export.
+- **Automatic Scale, Position & Orientation Adaptation**: Automatically detects front-facing orientation (`Auto` / `-Y` / `+Y` / `+X` / `-X`), supporting both normalized `1.0 m` AI hair assets and `0.24 m` real-world standing character hair meshes.
+- **Inner Cavity Culling & Continuous Cranial Coverage**: Excludes occluded interior shell walls, arches roots smoothly from the proxy scalp to eliminate cross-cranium stray strands, and supports natural center/side parting, whorls, layered bangs & cheek locks, and gathered twin-tail / ponytail throats.
+- **Character Head Clearance & Shrinkwrap Binding**: Optionally specify a `Character Head` mesh for smooth zero-trimming collision avoidance and one-click non-destructive Shrinkwrap scalp binding.
+- **Real-Time Sidebar Controls, Shading & Export**: Adjust `Children`, `Density`, `Radius Scale`, `Clump`, and `Flyaways` live in `3D Viewport > N-Panel > AnyHair`. Includes Source Texture sampling, Espresso Honey Ombre, Sapphire Blue, Golden Champagne, Custom 3-Stop Gradient, and physical Chiang Melanin shaders, one-click `SCULPT_CURVES` grooming, and UE Groom `.abc` export.
+- **AnyHair WebGPU Studio (`web/`)**: Built-in browser-based WebGPU + WebAssembly studio for instant interactive mesh-to-hair previewing and Alembic / binding-scalp export.
 
-在项目根目录运行：
+## Build & Installation (`v1.0.0`)
+
+Run from the repository root (Python 3.11+):
 
 ```bash
 python build.py
 ```
 
-Windows 扩展安装包输出为 `dist/any_hair-1.0.0-windows-x64.zip`。在 Blender 5.3 的 `Preferences > Get Extensions` 中选择 **Install from Disk** 安装即可。
+The Windows Blender extension package is written to `dist/any_hair-1.0.0-windows-x64.zip`. Install it in Blender 5.3 via `Preferences > Get Extensions > Install from Disk`.
 
-### WebGPU Studio 本地启动
+### Running WebGPU Studio Locally
 
 ```bash
 cd web
@@ -30,10 +32,10 @@ pnpm install
 pnpm dev
 ```
 
-## 原生内核与 GPU XPBD 物理联动
+## Native Core & GPU XPBD Hair Dynamics
 
-v1.0.0 使用统一 C++20 原生求解内核（ABI 101）。先在 `Groom | Scalp` 到发梢之间建立完整导发，再沿平行传输的导发截面采样每根发丝的三维偏移。发丝的 `xpbd_bind_u` 保留同一条导发的弧长坐标，独立的 `xpbd_surface_hold` 按实际长度平滑退出贴头皮区域，默认渲染带根色的哑光 UV 头皮。
+`v1.0.0` runs on a unified C++20 native solver (**ABI 101**). Complete scalp-converged guides are first constructed from `Groom | Scalp` to the tips, and individual fiber 3D offsets are sampled along parallel-transported guide frames. Each strand preserves its arc-length guide coordinate in `xpbd_bind_u` and smoothly releases from the scalp via physical-length `xpbd_surface_hold`, rendered over a matte root-tinted UV proxy scalp.
 
-扎发的三维收束位置使用曲线域的 `xpbd_tie_group` 和 `xpbd_tie_index`，分别记录束组和最后一个贴头控制点；`xpbd_tail_u` 按束的共同纵向截面对齐不同长度的发丝；`xpbd_structure_id` 将雕塑发绺、辫股及发尾外层绑定到各自的单条宏观导发；`xpbd_structure_mount` 记录额外的局部附着点。烘焙时保留 `xpbd_surface_hold` 完全固定的前缀，释放段以实际弧长过渡到随导发动摆的局部造型。
+For tied hairstyles, curve-domain `xpbd_tie_group` and `xpbd_tie_index` encode each gathered bundle and its last scalp-bound control point; `xpbd_tail_u` aligns varying strand lengths across shared longitudinal tail sections; `xpbd_structure_id` binds sculpted locks, braid strands, and outer tail shells to macro guides; and `xpbd_structure_mount` records additional local attachment points. During baking, the fully pinned `xpbd_surface_hold` prefix is preserved while the released segment transitions smoothly into guide-driven pendulum motion.
 
-原生动力学烘焙配合 **GPU XPBD Cloth 1.0.4**（`HAIR_GUIDE_BAKE_ABI = 4`）使用：启用两个扩展后，在 `AnyHair` 面板一键挂载 GPU Hair Dynamics（默认 1,536 根导发、16 个采样点、2 个硬固定点及 0.85 内禀曲率保持系数，配合 `XPBD_HAIR_FLAG_REST_CHORDS` 与 `HairBundleStabilizer`）。修改器按 `Finish → UV Deform → GPU Hair Dynamics` 顺序排列，设好帧段与碰撞体后即可在 GPU XPBD 中运行 `Bake GPU Cache`。
+Native GPU baking pairs with **GPU XPBD Cloth 1.0.4** (`HAIR_GUIDE_BAKE_ABI = 4`): enable both extensions, generate a groom, and attach **GPU Hair Dynamics** from the `AnyHair` panel (defaults: 1,536 guides, 16 points per guide, 2 hard-pinned root points, and 0.85 intrinsic curvature retention with `XPBD_HAIR_FLAG_REST_CHORDS` and vectorized `HairBundleStabilizer`). The modifier stack is ordered `Finish → UV Deform → GPU Hair Dynamics`. Set your frame range and colliders, then run **Bake GPU Cache** in GPU XPBD.
