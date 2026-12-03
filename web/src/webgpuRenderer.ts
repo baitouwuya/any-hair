@@ -1,4 +1,5 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
+import { getLang } from './i18n';
 import backdropWgsl from './shaders/backdrop.wgsl?raw';
 import finishWgsl from './shaders/finish.wgsl?raw';
 import hairWgsl from './shaders/hair.wgsl?raw';
@@ -465,11 +466,19 @@ export class WebGPUGroomRenderer {
 
   async init(): Promise<void> {
     if (!navigator.gpu) {
-      throw new Error('当前浏览器不支持 WebGPU（请使用最新版 Chrome / Edge 并开启硬件加速）');
+      throw new Error(
+        getLang() === 'en'
+          ? 'WebGPU is not supported in this browser (please use latest Chrome / Edge with hardware acceleration enabled)'
+          : '当前浏览器不支持 WebGPU（请使用最新版 Chrome / Edge 并开启硬件加速）',
+      );
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) {
-      throw new Error('未能获取 WebGPU 显卡适配器');
+      throw new Error(
+        getLang() === 'en'
+          ? 'Failed to acquire a WebGPU graphics adapter'
+          : '未能获取 WebGPU 显卡适配器',
+      );
     }
     const requiredLimits: Record<string, number> = {
       maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 1024 * 1024 * 1024),
@@ -488,7 +497,9 @@ export class WebGPUGroomRenderer {
     });
 
     const ctx = this.canvas.getContext('webgpu');
-    if (!ctx) throw new Error('无法创建 WebGPU Canvas 上下文');
+    if (!ctx) {
+      throw new Error(getLang() === 'en' ? 'Failed to create WebGPU canvas context' : '无法创建 WebGPU Canvas 上下文');
+    }
     this.ctx = ctx;
     this.format = navigator.gpu.getPreferredCanvasFormat();
     this.ctx.configure({

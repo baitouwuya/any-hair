@@ -1,4 +1,5 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
+import { applyDomTranslations, formatTriCount, getLang, onLangChange, setLang, t, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl } from './meshLoader';
 import type { FinishParams, GroomBuffers, LoadedMesh, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
@@ -18,24 +19,17 @@ function hexToLinearRgb(hex: string): [number, number, number] {
 const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y' };
 
 async function bootstrap() {
+  applyDomTranslations();
+  document.querySelectorAll<HTMLButtonElement>('[data-lang-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.langBtn as Lang | undefined;
+      if (next === 'zh' || next === 'en') setLang(next);
+    });
+  });
+
   const app = $('app');
   const canvas = $<HTMLCanvasElement>('gpu-canvas');
   const viewportHit = $('viewport-hit');
-
-  // Assign every browser visit / tab its own completely isolated workspace session ID
-  // (stored only in tab-scoped sessionStorage; zero shared state across visitors or tabs!)
-  let sessionId = sessionStorage.getItem('mtg_tab_session_id');
-  if (!sessionId) {
-    sessionId = Math.random().toString(16).slice(2, 6).toUpperCase();
-    sessionStorage.setItem('mtg_tab_session_id', sessionId);
-  }
-  const sessionBadge = document.getElementById('session-badge');
-  if (sessionBadge) sessionBadge.textContent = `独立空间 #${sessionId}`;
-  document.getElementById('btn-new-session')?.addEventListener('click', () => {
-    const freshUrl = new URL(window.location.href);
-    freshUrl.searchParams.set('space', Math.random().toString(16).slice(2, 6).toUpperCase());
-    window.open(freshUrl.toString(), '_blank', 'noopener');
-  });
   const statsBar = $('stats-bar');
   const statusPill = $('status-pill');
   const statusText = $('status-text');
@@ -141,7 +135,7 @@ async function bootstrap() {
     bottomSolverModule.classList.add('is-solving');
     const clamped = Math.max(0, Math.min(100, Math.round(pct)));
     if (bottomSolveFill) bottomSolveFill.style.width = `${clamped}%`;
-    if (bottomStageBadge) bottomStageBadge.textContent = clamped >= 100 ? '完成' : `${stageIdx}/5`;
+    if (bottomStageBadge) bottomStageBadge.textContent = clamped >= 100 ? t('solver.doneBadge') : `${stageIdx}/5`;
     if (bottomStageName) bottomStageName.textContent = stageLabel;
     if (bottomStagePct) bottomStagePct.textContent = `${clamped}%`;
     if (bottomStageTime) bottomStageTime.textContent = `${elapsedSec.toFixed(1)}s`;
@@ -158,16 +152,19 @@ async function bootstrap() {
     }
   };
 
-  const setDockSolveLabel = (text: string) => {
+  let solverSettingsPending = false;
+  const setDockSolveLabel = (busyText: string | null) => {
+    const isBusy = busyText !== null;
+    const idleBtn = solverSettingsPending ? t('solver.regen') : t('solver.confirm');
     if (btnDockSolve) {
       const span = btnDockSolve.querySelector('span');
-      if (span) span.textContent = text;
-      else btnDockSolve.textContent = text;
+      const dockText = isBusy ? busyText : t('solver.trigger');
+      if (span) span.textContent = dockText;
+      else btnDockSolve.textContent = dockText;
     }
-    const isBusy = text !== '开始解算';
-    btnSolve.textContent = isBusy ? text : '确认生成毛发';
+    btnSolve.textContent = isBusy ? busyText : idleBtn;
     if (solverBottomLabel) {
-      solverBottomLabel.textContent = isBusy ? text : '发丝解算';
+      solverBottomLabel.textContent = isBusy ? busyText : t('solver.trigger');
     }
   };
 
@@ -223,12 +220,12 @@ async function bootstrap() {
     const threadScale = 24 / Math.max(4, Math.min(24, threadCount || 16));
     solveEstSec = Math.max(3.5, baseSec * Math.pow(threadScale, 0.55));
     const solveBegin = performance.now();
-    const phases: Array<[number, number, string]> = [
-      [0.18, 1, '网格拓扑与颅骨拟合'],
-      [0.40, 2, '表面流场与发簇特征提取'],
-      [0.68, 3, '测地路径与立体发丝追踪'],
-      [0.86, 4, '精度后处理与发束轮廓贴合'],
-      [1.0,  5, '体积发丝烘培与曲线组装'],
+    const phases: Array<[number, number, I18nKey]> = [
+      [0.18, 1, 'solver.stage1'],
+      [0.40, 2, 'solver.stage2'],
+      [0.68, 3, 'solver.stage3'],
+      [0.86, 4, 'solver.stage4'],
+      [1.0,  5, 'solver.stage5'],
     ];
     solveProgressTimer = window.setInterval(() => {
       if (!solving) {
@@ -241,15 +238,15 @@ async function bootstrap() {
       const eased = 1 - Math.exp(-1.85 * ratio);
       const pct = 14 + 74 * eased;
       let phaseIdx = 5;
-      let phaseText = phases[phases.length - 1][2];
-      for (const [lim, idx, label] of phases) {
+      let phaseKey: I18nKey = phases[phases.length - 1][2];
+      for (const [lim, idx, key] of phases) {
         if (eased <= lim) {
           phaseIdx = idx;
-          phaseText = label;
+          phaseKey = key;
           break;
         }
       }
-      setStatus(`${phaseText} (${threadCount}T)`, false, pct, phaseIdx);
+      setStatus(`${t(phaseKey)} (${threadCount}T)`, false, pct, phaseIdx);
     }, 90);
   };
 
@@ -287,7 +284,7 @@ async function bootstrap() {
     solving = false;
     btnSolve.disabled = !sourceMesh;
     if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
-    setDockSolveLabel('开始解算');
+    setDockSolveLabel(null);
     setStatus(message, true);
     if (recreateWorker) {
       try {
@@ -296,6 +293,37 @@ async function bootstrap() {
         // ignore
       }
       worker = createSolverWorker();
+    }
+  };
+
+  const localizeWorkerStage = (data: { stage?: string; message?: string; strandCount?: number; threadCount?: number }): string => {
+    if (getLang() === 'zh') return data.message ?? t('solver.solving');
+    switch (data.stage) {
+      case 'init':
+      case 'wasm_load':
+        return 'Loading multi-threaded WASM engine...';
+      case 'wasm_init':
+        return 'Initializing worker pool & memory...';
+      case 'solving':
+        return `Solving ${(data.strandCount ?? 20000).toLocaleString()} strands (${data.threadCount ?? 16}T)...`;
+      case 'pack_gpu':
+        return 'Packing WebGPU buffers & clump guides...';
+      case 'transfer':
+        return 'Uploading groom to WebGPU...';
+      default:
+        return data.message ?? 'Solving...';
+    }
+  };
+
+  const syncExportSummary = () => {
+    if (currentGroom) {
+      $('sum-export').textContent = getLang() === 'en'
+        ? `${currentGroom.renderCount.toLocaleString()} strands ready`
+        : `${currentGroom.renderCount.toLocaleString()} 发丝就绪`;
+    } else if (sourceMesh) {
+      $('sum-export').textContent = t('export.pending');
+    } else {
+      $('sum-export').textContent = 'UE / Blender .abc';
     }
   };
 
@@ -311,8 +339,9 @@ async function bootstrap() {
     clearWorkerAckTimer();
     if (data.type === 'progress') {
       const pct = typeof data.percent === 'number' ? data.percent : null;
+      const msg = localizeWorkerStage(data);
       if (data.stage === 'solving') {
-        setStatus(data.message, false, pct ?? 14, 1);
+        setStatus(msg, false, pct ?? 14, 1);
         startSolveStageTicker(
           data.strandCount ?? 20000,
           data.triangleCount ?? 40000,
@@ -321,24 +350,27 @@ async function bootstrap() {
       } else {
         if (data.stage === 'pack_gpu' || data.stage === 'transfer') {
           stopProgressTimers();
-          setStatus(data.message, false, pct, 5);
+          setStatus(msg, false, pct, 5);
         } else {
-          setStatus(data.message, false, pct, 1);
+          setStatus(msg, false, pct, 1);
         }
       }
     } else if (data.type === 'done') {
       stopProgressTimers();
       solving = false;
+      solverSettingsPending = false;
       btnSolve.disabled = false;
       if (btnDockSolve) btnDockSolve.disabled = false;
-      setDockSolveLabel('开始解算');
+      setDockSolveLabel(null);
       currentGroom = data.groom as GroomBuffers;
       if (pendingPresetChildren !== null) {
         $<HTMLInputElement>('inp-children').value = String(pendingPresetChildren);
         pendingPresetChildren = null;
         $('val-children').textContent = $<HTMLInputElement>('inp-children').value;
         const fpSync = readFinishParams();
-        $('sum-finish').textContent = `×${fpSync.children} · 密度 ${Math.round(fpSync.density * 100)}% · 聚束 ${fpSync.clump.toFixed(2)}`;
+        $('sum-finish').textContent = getLang() === 'en'
+          ? `×${fpSync.children} · Den ${Math.round(fpSync.density * 100)}% · Clump ${fpSync.clump.toFixed(2)}`
+          : `×${fpSync.children} · 密度 ${Math.round(fpSync.density * 100)}% · 聚束 ${fpSync.clump.toFixed(2)}`;
       }
       renderer.updateFinish(readFinishParams());
       renderer.updateShader(readShaderParams());
@@ -350,14 +382,17 @@ async function bootstrap() {
       btnHeadShake.disabled = false;
       if (btnDockShake) btnDockShake.disabled = false;
       btnXpbdReset.disabled = false;
-      $('sum-export').textContent = `${currentGroom.renderCount.toLocaleString()} 发丝就绪`;
-      setStatus(`解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`, false, 100);
+      syncExportSummary();
+      const doneMsg = getLang() === 'en'
+        ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
+        : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`;
+      setStatus(doneMsg, false, 100);
       solveDoneHideTimer = window.setTimeout(() => {
         if (!solving) setStatus(null);
       }, 650);
       updateHud();
     } else if (data.type === 'error') {
-      failSolve(`求解失败: ${data.error}`, false);
+      failSolve(getLang() === 'en' ? `Solve failed: ${data.error}` : `求解失败: ${data.error}`, false);
     }
   };
 
@@ -373,14 +408,20 @@ async function bootstrap() {
       workerBootError = detail;
       console.error('[SolverWorker error]', ev);
       if (solving) {
-        failSolve(`求解器初始化失败: ${detail}`, true);
+        failSolve(
+          getLang() === 'en' ? `Solver init failed: ${detail}` : `求解器初始化失败: ${detail}`,
+          true,
+        );
       }
     };
     w.onmessageerror = (ev: MessageEvent) => {
-      workerBootError = '求解器消息反序列化失败';
+      workerBootError = getLang() === 'en' ? 'Worker message deserialization failed' : '求解器消息反序列化失败';
       console.error('[SolverWorker messageerror]', ev);
       if (solving) {
-        failSolve('求解器消息传递失败，请重试', true);
+        failSolve(
+          getLang() === 'en' ? 'Solver message transfer failed, please retry' : '求解器消息传递失败，请重试',
+          true,
+        );
       }
     };
     return w;
@@ -394,9 +435,13 @@ async function bootstrap() {
   const autoT = self.crossOriginIsolated ? Math.max(1, Math.min(hwCores, 24)) : 1;
   const maxT = self.crossOriginIsolated ? Math.max(1, Math.min(hwCores, 32)) : 1;
   const halfT = self.crossOriginIsolated ? Math.max(1, Math.min(16, Math.floor(hwCores / 2))) : 1;
-  selThreads.options[0].text = `自动最优 (${autoT}T)`;
-  selThreads.options[1].text = `满核极限 (${maxT}T)`;
-  selThreads.options[2].text = `均衡半核 (${halfT}T)`;
+  const syncThreadOptions = () => {
+    selThreads.options[0].text = `${t('solver.threadAuto')} (${autoT}T)`;
+    selThreads.options[1].text = `${t('solver.threadMax')} (${maxT}T)`;
+    selThreads.options[2].text = `${t('solver.threadHalf')} (${halfT}T)`;
+    selThreads.options[3].text = t('solver.threadSingle');
+  };
+  syncThreadOptions();
 
   // Scale lossless viewport point budget to GPU's actual storage binding limit
   const gpuMaxLossless = renderer.maxStorageBindingBytes >= 256 * 1024 * 1024 ? 2_400_000 : 1_600_000;
@@ -454,58 +499,67 @@ async function bootstrap() {
   const updateHud = (fps = renderer.currentFps, idle = lastIdle) => {
     lastIdle = idle;
     const fpsNum = fps || 60;
-    const fpsText = idle ? `待机 · ${fpsNum} FPS` : `${fpsNum} FPS`;
+    const isEn = getLang() === 'en';
+    const fpsText = idle ? (isEn ? `Idle · ${fpsNum} FPS` : `待机 · ${fpsNum} FPS`) : `${fpsNum} FPS`;
     if (sumStatsFps) sumStatsFps.textContent = `${fpsNum} FPS`;
     if (!currentGroom) {
       if (!sourceMesh) {
-        if (sumStatsMain) sumStatsMain.textContent = 'WebGPU 就绪';
+        if (sumStatsMain) sumStatsMain.textContent = t('status.ready');
         statsBar.innerHTML =
-          `<span class="stats-kv"><em>引擎</em><strong>WebGPU 就绪</strong></span>` +
-          `<span class="stats-kv"><em>实时帧率</em><strong>${fpsText}</strong></span>`;
+          `<span class="stats-kv"><em>${t('status.engineLabel')}</em><strong>${t('status.ready')}</strong></span>` +
+          `<span class="stats-kv"><em>${t('status.fpsLabel')}</em><strong>${fpsText}</strong></span>`;
       } else {
-        const triLabel = sourceMesh.triangleCount >= 1_000_000
-          ? `${(sourceMesh.triangleCount / 1_000_000).toFixed(2)}M 面`
-          : `${(sourceMesh.triangleCount / 1000).toFixed(1)}k 面`;
-        if (sumStatsMain) sumStatsMain.textContent = `源网格 ${triLabel}`;
+        const triLabel = formatTriCount(sourceMesh.triangleCount, 1);
+        if (sumStatsMain) sumStatsMain.textContent = isEn ? `Source ${triLabel}` : `源网格 ${triLabel}`;
         statsBar.innerHTML =
-          `<span class="stats-kv"><em>源网格三角面</em><strong>${sourceMesh.triangleCount.toLocaleString()}</strong></span>` +
-          `<span class="stats-kv"><em>实时帧率</em><strong>${fpsText}</strong></span>` +
-          `<span class="stats-kv"><em>顶点数</em><strong>${sourceMesh.vertexCount.toLocaleString()}</strong></span>` +
-          `<span class="stats-kv"><em>解算状态</em><strong>待解算</strong></span>`;
+          `<span class="stats-kv"><em>${t('status.trisLabel')}</em><strong>${sourceMesh.triangleCount.toLocaleString()}</strong></span>` +
+          `<span class="stats-kv"><em>${t('status.fpsLabel')}</em><strong>${fpsText}</strong></span>` +
+          `<span class="stats-kv"><em>${t('status.vertsLabel')}</em><strong>${sourceMesh.vertexCount.toLocaleString()}</strong></span>` +
+          `<span class="stats-kv"><em>${t('status.solveStateLabel')}</em><strong>${t('status.pendingSolve')}</strong></span>`;
       }
       return;
     }
     const fp = readFinishParams();
     const visibleFibers = Math.round(currentGroom.renderCount * fp.density * fp.children);
-    if (sumStatsMain) sumStatsMain.textContent = `${visibleFibers.toLocaleString()} 发丝 · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`;
+    if (sumStatsMain) {
+      sumStatsMain.textContent = isEn
+        ? `${visibleFibers.toLocaleString()} strands · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`
+        : `${visibleFibers.toLocaleString()} 发丝 · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`;
+    }
     statsBar.innerHTML =
-      `<span class="stats-kv"><em>渲染发丝</em><strong>${visibleFibers.toLocaleString()} (${(currentGroom.renderCount / 1000).toFixed(0)}k×${fp.children})</strong></span>` +
-      `<span class="stats-kv"><em>导发数量</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
-      `<span class="stats-kv"><em>求解耗时</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T)</strong></span>` +
-      `<span class="stats-kv"><em>正脸 / 帧率</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
+      `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()} (${(currentGroom.renderCount / 1000).toFixed(0)}k×${fp.children})</strong></span>` +
+      `<span class="stats-kv"><em>${t('status.guidesLabel')}</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
+      `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T)</strong></span>` +
+      `<span class="stats-kv"><em>${t('status.frontFpsLabel')}</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
   };
   renderer.onFps = (fps, idle) => updateHud(fps, idle);
 
   const updateMeshMeta = () => {
     if (!sourceMesh) {
-      meshMeta.textContent = '待选择源网格';
-      $('sum-input').textContent = '待选择模型';
+      meshMeta.textContent = t('import.waiting');
+      $('sum-input').textContent = t('import.waitingShort');
       return;
     }
-    const texNote = sourceMesh.baseColorTex ? ` · 贴图 ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}` : '';
-    const headNote = headMesh ? ` | 头模: ${headMesh.name}` : '';
-    meshMeta.textContent = `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} 顶点, ${sourceMesh.triangleCount.toLocaleString()} 面${texNote})${headNote}`;
+    const isEn = getLang() === 'en';
+    const texNote = sourceMesh.baseColorTex
+      ? (isEn ? ` · Tex ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}` : ` · 贴图 ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}`)
+      : '';
+    const headNote = headMesh ? (isEn ? ` | Head: ${headMesh.name}` : ` | 头模: ${headMesh.name}`) : '';
+    meshMeta.textContent = isEn
+      ? `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} verts, ${sourceMesh.triangleCount.toLocaleString()} tris${texNote})${headNote}`
+      : `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} 顶点, ${sourceMesh.triangleCount.toLocaleString()} 面${texNote})${headNote}`;
     const shortName = sourceMesh.name.replace(/_No_Headband_P2|_P2|\.[^.]+$/g, '').replace(/_/g, ' ');
-    const triBadge = sourceMesh.triangleCount >= 1_000_000
-      ? `${(sourceMesh.triangleCount / 1_000_000).toFixed(2)}M 面`
-      : `${(sourceMesh.triangleCount / 1000).toFixed(0)}k 面`;
+    const triBadge = formatTriCount(sourceMesh.triangleCount, 0);
     $('sum-input').textContent = `${shortName} · ${triBadge}`;
   };
 
   const runSolve = () => {
     if (!sourceMesh || solving) return;
     if (workerBootError) {
-      failSolve(`求解器线程启动失败: ${workerBootError}`, true);
+      failSolve(
+        getLang() === 'en' ? `Solver thread failed: ${workerBootError}` : `求解器线程启动失败: ${workerBootError}`,
+        true,
+      );
       return;
     }
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
@@ -516,8 +570,8 @@ async function bootstrap() {
     stopProgressTimers();
     btnSolve.disabled = true;
     if (btnDockSolve) btnDockSolve.disabled = true;
-    setDockSolveLabel('解算中 2%');
-    setStatus('网格拓扑与颅骨拟合', false, 2, 1);
+    setDockSolveLabel(getLang() === 'en' ? 'Solving 2%' : '解算中 2%');
+    setStatus(t('solver.stage1'), false, 2, 1);
     const id = ++reqId;
     clearWorkerAckTimer();
     workerAckTimer = window.setTimeout(() => {
@@ -525,7 +579,12 @@ async function bootstrap() {
         const diag = workerBootError
           ? ` (${workerBootError})`
           : ` (booted=${workerBooted}, isolated=${self.crossOriginIsolated})`;
-        failSolve(`求解器线程无响应${diag}，已自动重建，请重试`, true);
+        failSolve(
+          getLang() === 'en'
+            ? `Solver thread unresponsive${diag}; restarted, please retry`
+            : `求解器线程无响应${diag}，已自动重建，请重试`,
+          true,
+        );
       }
     }, 10000);
     try {
@@ -536,7 +595,12 @@ async function bootstrap() {
         params: readSolveParams(),
       });
     } catch (err) {
-      failSolve(`发送求解任务失败: ${err instanceof Error ? err.message : String(err)}`, true);
+      failSolve(
+        getLang() === 'en'
+          ? `Failed to dispatch solve job: ${err instanceof Error ? err.message : String(err)}`
+          : `发送求解任务失败: ${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
     }
   };
 
@@ -547,7 +611,7 @@ async function bootstrap() {
         clearWorkerAckTimer();
         stopProgressTimers();
         solving = false;
-        setDockSolveLabel('开始解算');
+        setDockSolveLabel(null);
         try {
           worker.terminate();
         } catch {
@@ -557,22 +621,24 @@ async function bootstrap() {
       }
       const fromLanding = app.dataset.stage === 'landing';
       if (!fromLanding) {
-        setStatus('解析三维发模中...');
+        setStatus(getLang() === 'en' ? 'Parsing 3D hair mesh...' : '解析三维发模中...');
       }
       sourceMesh = await loader;
       currentGroom = null;
+      solverSettingsPending = false;
+      setDockSolveLabel(null);
       btnExportAbc.disabled = true;
       btnExportGuides.disabled = true;
       btnExportScalp.disabled = true;
       btnHeadShake.disabled = true;
       if (btnDockShake) btnDockShake.disabled = true;
       btnXpbdReset.disabled = true;
-      $('sum-export').textContent = '待解算生成';
+      syncExportSummary();
       // Default untextured clay meshes to Golden Champagne for rich preview; textured meshes use Source Color
       const hasColorData = Boolean(sourceMesh.baseColorTex || sourceMesh.vertexColors);
       $<HTMLSelectElement>('sel-shader').value = hasColorData ? '0' : '2';
       $('custom-colors').classList.add('hidden');
-      renderer.updateShader(readShaderParams());
+      syncShader();
       renderer.setSourceMesh(sourceMesh);
       if (!fromLanding) {
         canvas.classList.remove('canvas-pop-in');
@@ -589,7 +655,12 @@ async function bootstrap() {
         setStatus(null);
       }
     } catch (err) {
-      setStatus(`加载失败: ${err instanceof Error ? err.message : String(err)}`, true);
+      setStatus(
+        getLang() === 'en'
+          ? `Load failed: ${err instanceof Error ? err.message : String(err)}`
+          : `加载失败: ${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
     }
   };
 
@@ -610,12 +681,17 @@ async function bootstrap() {
     const f = (e.target as HTMLInputElement).files?.[0];
     if (!f) return;
     try {
-      setStatus('解析头模网格...');
+      setStatus(getLang() === 'en' ? 'Parsing head collision mesh...' : '解析头模网格...');
       headMesh = await loadMeshFromArrayBuffer(await f.arrayBuffer(), f.name);
       updateMeshMeta();
       setStatus(null);
     } catch (err) {
-      setStatus(`头模加载失败: ${err instanceof Error ? err.message : String(err)}`, true);
+      setStatus(
+        getLang() === 'en'
+          ? `Head mesh load failed: ${err instanceof Error ? err.message : String(err)}`
+          : `头模加载失败: ${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
     }
   });
 
@@ -657,7 +733,7 @@ async function bootstrap() {
       btn.className = 'sample-tile' + (sample.id === activeSampleId ? ' active' : '');
       btn.dataset.id = sample.id;
       btn.dataset.tag = sample.tag;
-      btn.setAttribute('aria-label', `${sample.tag} 参考案例`);
+      btn.setAttribute('aria-label', getLang() === 'en' ? `${sample.tag} Sample` : `${sample.tag} 参考案例`);
       btn.innerHTML =
         `<span class="sample-badge ${sample.tag === 'H3.5' ? 'badge-h35' : 'badge-p2'}">${sample.tag}</span>` +
         `<img src="${sample.thumb}" alt="" loading="lazy" draggable="false" />`;
@@ -734,7 +810,8 @@ async function bootstrap() {
   const presetButtons = document.querySelectorAll<HTMLButtonElement>('.btn-preset');
   const markSolverSettingsPending = () => {
     if (currentGroom && !solving) {
-      btnSolve.textContent = '重新生成毛发';
+      solverSettingsPending = true;
+      btnSolve.textContent = t('solver.regen');
     }
   };
   const syncSolverLabels = () => {
@@ -787,7 +864,9 @@ async function bootstrap() {
     $('val-radius').textContent = fp.radiusScale.toFixed(2);
     $('val-clump').textContent = fp.clump.toFixed(2);
     $('val-flyaways').textContent = fp.flyaways.toFixed(2);
-    $('sum-finish').textContent = `×${fp.children} · 密度 ${Math.round(fp.density * 100)}% · 聚束 ${fp.clump.toFixed(2)}`;
+    $('sum-finish').textContent = getLang() === 'en'
+      ? `×${fp.children} · Den ${Math.round(fp.density * 100)}% · Clump ${fp.clump.toFixed(2)}`
+      : `×${fp.children} · 密度 ${Math.round(fp.density * 100)}% · 聚束 ${fp.clump.toFixed(2)}`;
     renderer.updateFinish(fp);
     updateHud();
   };
@@ -799,19 +878,22 @@ async function bootstrap() {
   });
 
   // Shader & display controls
-  const SHADER_SHORT: Record<number, string> = {
-    0: '源采样色',
-    1: '意式深棕',
-    2: '香槟金',
-    3: '三段渐变',
-    4: '宝石蓝',
+  const shaderShortLabel = (mode: number): string => {
+    const keys: Record<number, I18nKey> = {
+      0: 'shader.short0',
+      1: 'shader.short1',
+      2: 'shader.short2',
+      3: 'shader.short3',
+      4: 'shader.short4',
+    };
+    return t(keys[mode] ?? 'shader.short0');
   };
   const syncShader = () => {
     const sp = readShaderParams();
     $('val-light').textContent = `${sp.lightAngleDeg}°`;
     $('val-roughness').textContent = sp.roughness.toFixed(2);
     $('val-shadow').textContent = sp.shadowStrength.toFixed(2);
-    $('sum-shader').textContent = `${SHADER_SHORT[sp.mode] ?? '源采样色'} · ${sp.lightAngleDeg}° · R ${sp.roughness.toFixed(2)}`;
+    $('sum-shader').textContent = `${shaderShortLabel(sp.mode)} · ${sp.lightAngleDeg}° · R ${sp.roughness.toFixed(2)}`;
     $('custom-colors').classList.toggle('hidden', sp.mode !== 3);
     renderer.updateShader(sp);
   };
@@ -831,8 +913,8 @@ async function bootstrap() {
     $('val-damping').textContent = xp.damping.toFixed(3);
     $('val-wind').textContent = xp.wind.toFixed(2);
     $('sum-xpbd').textContent = xp.enabled
-      ? `XPBD 开启 · 惯性 ${xp.inertia.toFixed(2)}`
-      : 'XPBD 已关闭';
+      ? (getLang() === 'en' ? `XPBD On · Inertia ${xp.inertia.toFixed(2)}` : `XPBD 开启 · 惯性 ${xp.inertia.toFixed(2)}`)
+      : t('physics.off');
     renderer.updateXpbd(xp);
   };
   ['chk-xpbd', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind'].forEach((id) => {
@@ -885,8 +967,31 @@ async function bootstrap() {
   } catch {
     allSamples = [];
   }
-  const sumCount = document.getElementById('sum-sample-count');
-  if (sumCount) sumCount.textContent = `${allSamples.length} 案例`;
+  const syncSampleCountSummary = () => {
+    const sumCount = document.getElementById('sum-sample-count');
+    if (sumCount) {
+      sumCount.textContent = getLang() === 'en' ? `${allSamples.length} samples` : `${allSamples.length} 案例`;
+    }
+  };
+  syncSampleCountSummary();
+  syncFinish();
+  syncShader();
+  syncXpbd();
+  syncExportSummary();
+  updateMeshMeta();
+  updateHud();
+  onLangChange(() => {
+    syncThreadOptions();
+    syncSampleCountSummary();
+    syncFinish();
+    syncShader();
+    syncXpbd();
+    syncExportSummary();
+    updateMeshMeta();
+    updateHud();
+    if (!solving) setDockSolveLabel(null);
+    renderSampleGrid();
+  });
   renderSampleGrid();
   landing.setSamples(allSamples);
 }

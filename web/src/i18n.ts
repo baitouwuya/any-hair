@@ -1,0 +1,377 @@
+export type Lang = 'zh' | 'en';
+
+const STORAGE_KEY = 'anyhair_lang';
+
+const STRINGS = {
+  zh: {
+    // Document & Start Screen
+    'landing.aria': '开始界面',
+    'landing.hubTitle': '点击导入本地模型，或拖动/点击任意参考案例开始',
+    'landing.hubAria': '导入或投放参考案例',
+    'landing.githubTitle': '访问 GitHub 仓库',
+    'lang.aria': '语言切换',
+    'drop.hint': '松开以加载发块模型 (.glb / .gltf / .obj)',
+
+    // Drawer header
+    'drawer.title': '便当盒参数抽屉',
+    'drawer.toRadial': '放射',
+    'drawer.toRadialTitle': '切回 3D 放射环绕',
+    'drawer.closeTitle': '收起抽屉',
+
+    // Left 00: Home
+    'home.kicker': 'HOME · 主页',
+    'home.title': '返回主页',
+    'home.tooltip': '聚合所有控件并散发返回开始主页',
+
+    // Left 01: Samples
+    'samples.kicker': 'SAMPLES · 案例',
+    'samples.title': '切换案例',
+    'samples.filterAria': '案例筛选',
+    'samples.all': '全部',
+
+    // Left 02: Status
+    'status.kicker': 'STATUS · 状态',
+    'status.title': '实时状态',
+    'status.ready': 'WebGPU 就绪',
+    'status.stateLabel': '状态',
+    'status.engineLabel': '引擎',
+    'status.fpsLabel': '实时帧率',
+    'status.trisLabel': '源网格三角面',
+    'status.vertsLabel': '顶点数',
+    'status.solveStateLabel': '解算状态',
+    'status.pendingSolve': '待解算',
+    'status.renderedLabel': '渲染发丝',
+    'status.guidesLabel': '导发数量',
+    'status.timeLabel': '求解耗时',
+    'status.frontFpsLabel': '正脸 / 帧率',
+
+    // Left 03: Import
+    'import.kicker': 'IMPORT · 导入',
+    'import.title': '导入模型',
+    'import.localLabel': '导入本地三维发块模型',
+    'import.chooseFile': '选择 .glb / .gltf / .obj',
+    'import.waiting': '待选择源网格',
+    'import.waitingShort': '待选择模型',
+    'import.headLabel': '可选：角色头模避让',
+    'import.headBtn': '导入避让头模',
+    'import.headClearTitle': '清除头模',
+
+    // Right 01: Finish
+    'finish.kicker': '01 · FINISH',
+    'finish.title': '实时造型',
+    'finish.children': '子发倍率',
+    'finish.density': '密度',
+    'finish.shaping': '发丝微调',
+    'finish.radius': '粗细倍率 Radius',
+    'finish.clump': '聚束 Clump',
+    'finish.flyaways': '碎发 Flyaways',
+
+    // Right 02: Shader
+    'shader.kicker': '02 · SHADER',
+    'shader.title': '发丝着色',
+    'shader.presetLabel': '材质着色预设',
+    'shader.opt0': '源模型采样色 (Source Color)',
+    'shader.opt4': '宝石蓝渐变 (Sapphire Blue)',
+    'shader.opt1': '意式深棕琥珀 (Italian Dark Brown)',
+    'shader.opt2': '香槟金 (Golden Champagne)',
+    'shader.opt3': '自定义三段渐变 (Custom Ombre)',
+    'shader.short0': '源采样色',
+    'shader.short1': '意式深棕',
+    'shader.short2': '香槟金',
+    'shader.short3': '三段渐变',
+    'shader.short4': '宝石蓝',
+    'shader.root': '根部',
+    'shader.mid': '中段',
+    'shader.tip': '发梢',
+    'shader.light': '主光',
+    'shader.roughness': '粗糙',
+    'shader.shadow': '体积自阴影 Shadow',
+    'shader.cavity': 'Cavity 压暗',
+    'shader.layers': '显示图层',
+    'shader.showHair': '渲染发丝',
+    'shader.showScalp': '哑光头皮',
+    'shader.showSource': '原模线框',
+    'shader.showGuides': '宏观导发',
+
+    // Right 03: Physics
+    'physics.kicker': '03 · PHYSICS',
+    'physics.title': '物理晃动',
+    'physics.sway': '旋转惯性晃动',
+    'physics.shake': '甩头测试',
+    'physics.reset': '重置姿态',
+    'physics.inertia': '惯性',
+    'physics.stiffness': '刚度',
+    'physics.damping': '阻尼',
+    'physics.wind': '微风',
+    'physics.off': 'XPBD 已关闭',
+
+    // Right 04: Export
+    'export.kicker': '04 · EXPORT',
+    'export.title': '导出资产',
+    'export.label': 'Alembic 毛发与头皮资产',
+    'export.fullAbc': '完整毛发 .abc',
+    'export.guidesAbc': '仅导发 .abc',
+    'export.scalpObj': '导出绑定头皮 .obj',
+    'export.pending': '待解算生成',
+
+    // Bottom Solver
+    'solver.spec': 'WASM C++20 规格',
+    'solver.presetLight': '轻量 20k',
+    'solver.presetStd': '标准 42k',
+    'solver.presetHero': '影视 64k',
+    'solver.strands': '发丝',
+    'solver.points': '点数',
+    'solver.front': '正脸朝向',
+    'solver.auto': 'Auto 自动',
+    'solver.parting': '发缝模式',
+    'solver.partCenter': '中分',
+    'solver.partLeft': '左偏分',
+    'solver.partRight': '右偏分',
+    'solver.partWhorl': '发旋',
+    'solver.flow': '流场精度',
+    'solver.threads': 'CPU 多线程',
+    'solver.threadAuto': '自动最优',
+    'solver.threadMax': '满核极限',
+    'solver.threadHalf': '均衡半核',
+    'solver.threadSingle': '单线程 (1T)',
+    'solver.loft': '体积蓬松 Loft',
+    'solver.confirm': '确认生成毛发',
+    'solver.regen': '重新生成毛发',
+    'solver.trigger': '发丝解算',
+    'solver.doneBadge': '完成',
+    'solver.solving': '求解中...',
+    'solver.stage1': '网格拓扑与颅骨拟合',
+    'solver.stage2': '表面流场与发簇特征提取',
+    'solver.stage3': '测地路径与立体发丝追踪',
+    'solver.stage4': '精度后处理与发束轮廓贴合',
+    'solver.stage5': '体积发丝烘培与曲线组装',
+
+    // Top GitHub
+    'github.title': '访问 GitHub 仓库',
+  },
+  en: {
+    // Document & Start Screen
+    'landing.aria': 'Start Screen',
+    'landing.hubTitle': 'Click to import a local mesh, or drag/click any sample to start',
+    'landing.hubAria': 'Import local mesh or drop a sample',
+    'landing.githubTitle': 'Open GitHub Repository',
+    'lang.aria': 'Language Switcher',
+    'drop.hint': 'Drop to load hair mesh (.glb / .gltf / .obj)',
+
+    // Drawer header
+    'drawer.title': 'Bento Inspector',
+    'drawer.toRadial': 'Radial',
+    'drawer.toRadialTitle': 'Switch back to 3D Radial Layout',
+    'drawer.closeTitle': 'Close Drawer',
+
+    // Left 00: Home
+    'home.kicker': 'HOME',
+    'home.title': 'Back Home',
+    'home.tooltip': 'Return to the Start Screen gallery',
+
+    // Left 01: Samples
+    'samples.kicker': 'SAMPLES',
+    'samples.title': 'Sample Gallery',
+    'samples.filterAria': 'Filter Samples',
+    'samples.all': 'All',
+
+    // Left 02: Status
+    'status.kicker': 'STATUS',
+    'status.title': 'Live Telemetry',
+    'status.ready': 'WebGPU Ready',
+    'status.stateLabel': 'State',
+    'status.engineLabel': 'Engine',
+    'status.fpsLabel': 'Frame Rate',
+    'status.trisLabel': 'Source Triangles',
+    'status.vertsLabel': 'Vertices',
+    'status.solveStateLabel': 'Solver',
+    'status.pendingSolve': 'Ready',
+    'status.renderedLabel': 'Rendered',
+    'status.guidesLabel': 'Guides',
+    'status.timeLabel': 'Solve Time',
+    'status.frontFpsLabel': 'Front / FPS',
+
+    // Left 03: Import
+    'import.kicker': 'IMPORT',
+    'import.title': 'Import Mesh',
+    'import.localLabel': 'Import Local 3D Hair Mesh',
+    'import.chooseFile': 'Choose .glb / .gltf / .obj',
+    'import.waiting': 'No mesh loaded yet',
+    'import.waitingShort': 'No mesh',
+    'import.headLabel': 'Optional: Head Collision Mesh',
+    'import.headBtn': 'Import Head Mesh',
+    'import.headClearTitle': 'Clear head mesh',
+
+    // Right 01: Finish
+    'finish.kicker': '01 · FINISH',
+    'finish.title': 'Hair Grooming',
+    'finish.children': 'Children',
+    'finish.density': 'Density',
+    'finish.shaping': 'Strand Shaping',
+    'finish.radius': 'Radius Scale',
+    'finish.clump': 'Clump',
+    'finish.flyaways': 'Flyaways',
+
+    // Right 02: Shader
+    'shader.kicker': '02 · SHADER',
+    'shader.title': 'Hair Shading',
+    'shader.presetLabel': 'Shading Preset',
+    'shader.opt0': 'Source Color',
+    'shader.opt4': 'Sapphire Blue',
+    'shader.opt1': 'Italian Dark Brown',
+    'shader.opt2': 'Golden Champagne',
+    'shader.opt3': 'Custom Ombre',
+    'shader.short0': 'Source',
+    'shader.short1': 'Dark Brown',
+    'shader.short2': 'Champagne',
+    'shader.short3': 'Ombre',
+    'shader.short4': 'Sapphire',
+    'shader.root': 'Root',
+    'shader.mid': 'Mid',
+    'shader.tip': 'Tip',
+    'shader.light': 'Key Light',
+    'shader.roughness': 'Roughness',
+    'shader.shadow': 'Self-Shadow',
+    'shader.cavity': 'Cavity Darken',
+    'shader.layers': 'Display Layers',
+    'shader.showHair': 'Hair Strands',
+    'shader.showScalp': 'Matte Scalp',
+    'shader.showSource': 'Wireframe',
+    'shader.showGuides': 'Macro Guides',
+
+    // Right 03: Physics
+    'physics.kicker': '03 · PHYSICS',
+    'physics.title': 'Hair Physics',
+    'physics.sway': 'Inertial Sway',
+    'physics.shake': 'Head Shake',
+    'physics.reset': 'Reset Pose',
+    'physics.inertia': 'Inertia',
+    'physics.stiffness': 'Stiffness',
+    'physics.damping': 'Damping',
+    'physics.wind': 'Wind',
+    'physics.off': 'XPBD Off',
+
+    // Right 04: Export
+    'export.kicker': '04 · EXPORT',
+    'export.title': 'Export Assets',
+    'export.label': 'Alembic Groom & Scalp',
+    'export.fullAbc': 'Full Groom .abc',
+    'export.guidesAbc': 'Guides Only .abc',
+    'export.scalpObj': 'Export Scalp .obj',
+    'export.pending': 'Ready to solve',
+
+    // Bottom Solver
+    'solver.spec': 'WASM C++20 Solver',
+    'solver.presetLight': 'Light 20k',
+    'solver.presetStd': 'Standard 42k',
+    'solver.presetHero': 'Hero 64k',
+    'solver.strands': 'Strands',
+    'solver.points': 'Points',
+    'solver.front': 'Front Axis',
+    'solver.auto': 'Auto',
+    'solver.parting': 'Parting',
+    'solver.partCenter': 'Center',
+    'solver.partLeft': 'Left',
+    'solver.partRight': 'Right',
+    'solver.partWhorl': 'Whorl',
+    'solver.flow': 'Flow Grid',
+    'solver.threads': 'CPU Threads',
+    'solver.threadAuto': 'Auto',
+    'solver.threadMax': 'Max Cores',
+    'solver.threadHalf': 'Balanced',
+    'solver.threadSingle': 'Single (1T)',
+    'solver.loft': 'Volume Loft',
+    'solver.confirm': 'Generate Groom',
+    'solver.regen': 'Re-generate Groom',
+    'solver.trigger': 'Solve Hair',
+    'solver.doneBadge': 'Done',
+    'solver.solving': 'Solving...',
+    'solver.stage1': 'Mesh Topology & Skull Fit',
+    'solver.stage2': 'Surface Flow & Clump Features',
+    'solver.stage3': 'Geodesic Path & Strand Tracing',
+    'solver.stage4': 'Precision Post-Pass & Contour Fit',
+    'solver.stage5': 'Strand Baking & GPU Assembly',
+
+    // Top GitHub
+    'github.title': 'Open GitHub Repository',
+  },
+} as const;
+
+export type I18nKey = keyof typeof STRINGS.zh;
+
+function detectInitialLang(): Lang {
+  try {
+    const param = new URLSearchParams(window.location.search).get('lang');
+    if (param === 'en' || param === 'zh') return param;
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved === 'en' || saved === 'zh') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  const nav = (typeof navigator !== 'undefined' ? navigator.language : 'zh').toLowerCase();
+  return nav.startsWith('zh') ? 'zh' : 'en';
+}
+
+let currentLang: Lang = detectInitialLang();
+const listeners = new Set<(lang: Lang) => void>();
+
+export function getLang(): Lang {
+  return currentLang;
+}
+
+export function t(key: I18nKey): string {
+  return STRINGS[currentLang][key];
+}
+
+export function onLangChange(fn: (lang: Lang) => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+export function applyDomTranslations(): void {
+  document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+  document.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
+    const key = el.dataset.i18n as I18nKey | undefined;
+    if (key && key in STRINGS[currentLang]) {
+      el.textContent = STRINGS[currentLang][key];
+    }
+  });
+  document.querySelectorAll<HTMLElement>('[data-i18n-title]').forEach((el) => {
+    const key = el.dataset.i18nTitle as I18nKey | undefined;
+    if (key && key in STRINGS[currentLang]) {
+      el.title = STRINGS[currentLang][key];
+    }
+  });
+  document.querySelectorAll<HTMLElement>('[data-i18n-aria]').forEach((el) => {
+    const key = el.dataset.i18nAria as I18nKey | undefined;
+    if (key && key in STRINGS[currentLang]) {
+      el.setAttribute('aria-label', STRINGS[currentLang][key]);
+    }
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-lang-btn]').forEach((btn) => {
+    const active = btn.dataset.langBtn === currentLang;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+export function setLang(lang: Lang): void {
+  if (lang === currentLang) return;
+  currentLang = lang;
+  try {
+    localStorage.setItem(STORAGE_KEY, lang);
+  } catch {
+    // ignore
+  }
+  applyDomTranslations();
+  listeners.forEach((fn) => fn(lang));
+}
+
+export function formatTriCount(count: number, decimals: 0 | 1 = 1): string {
+  if (count >= 1_000_000) {
+    const v = (count / 1_000_000).toFixed(2);
+    return currentLang === 'zh' ? `${v}M 面` : `${v}M tris`;
+  }
+  const v = (count / 1000).toFixed(decimals);
+  return currentLang === 'zh' ? `${v}k 面` : `${v}k tris`;
+}

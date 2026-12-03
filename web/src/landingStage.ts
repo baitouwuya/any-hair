@@ -1,3 +1,5 @@
+import { t } from './i18n';
+
 export interface SampleItem {
   id: string;
   tag: 'P2.0' | 'H3.5';
@@ -157,8 +159,10 @@ export class LiquidLandingStage {
         el.className = 'landing-block landing-block-github';
         el.dataset.id = 'github-repo';
         el.dataset.tag = 'GH';
-        el.title = '访问 GitHub 仓库';
-        el.setAttribute('aria-label', '访问 GitHub 仓库');
+        el.dataset.i18nTitle = 'landing.githubTitle';
+        el.dataset.i18nAria = 'landing.githubTitle';
+        el.title = t('landing.githubTitle');
+        el.setAttribute('aria-label', t('landing.githubTitle'));
         el.innerHTML = `<span class="sample-badge badge-gh">GH ↗</span>${GITHUB_OCTOCAT_SVG}`;
       }
 

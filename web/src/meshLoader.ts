@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { getLang } from './i18n';
 import type { LoadedMesh } from './types';
 
 let sharedDracoLoader: DRACOLoader | null = null;
@@ -72,7 +73,7 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): Loa
   });
 
   if (totalVerts === 0 || totalTris === 0) {
-    throw new Error('模型中未找到有效三角网格');
+    throw new Error(getLang() === 'en' ? 'No valid triangle mesh found in file' : '模型中未找到有效三角网格');
   }
 
   const positions = new Float32Array(totalVerts * 3);
@@ -262,7 +263,13 @@ export function prefetchMeshUrl(url: string): Promise<ArrayBuffer> {
   let pending = bufferCache.get(url);
   if (!pending) {
     pending = fetch(url).then((res) => {
-      if (!res.ok) throw new Error(`下载模型失败 (${res.status}): ${url}`);
+      if (!res.ok) {
+        throw new Error(
+          getLang() === 'en'
+            ? `Failed to download mesh (${res.status}): ${url}`
+            : `下载模型失败 (${res.status}): ${url}`,
+        );
+      }
       return res.arrayBuffer();
     });
     bufferCache.set(url, pending);
