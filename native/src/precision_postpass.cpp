@@ -1235,6 +1235,170 @@ bool reseat_crown_span(const SourceAnalysis &a, std::span<const DraftPoint> path
     return false;
 }
 
+// The integrated rotation distinguishes a compact reversal from opposing
+// bends in an S. Compactness only selects spans for a source-support test.
+template <class Position, class Visit>
+void compact_returns(unsigned count, unsigned join, float mm, Position pos, Visit visit) {
+    if (count <= join + 4)
+        return;
+    std::vector<float> distance(count);
+    std::vector<Vec3f> rotation(count);
+    auto before = unit(pos(join + 1) - pos(join));
+    distance[join + 1] = length(pos(join + 1) - pos(join));
+    for (unsigned j = join + 1; j + 1 < count; ++j) {
+        const auto step = pos(j + 1) - pos(j);
+        const float chord = length(step);
+        const auto after = unit(step);
+        const Vec3f axis{before.y * after.z - before.z * after.y, before.z * after.x - before.x * after.z,
+                         before.x * after.y - before.y * after.x};
+        rotation[j] = rotation[j - 1] + unit(axis) * turning(before, after);
+        distance[j + 1] = distance[j] + chord;
+        before = after;
+    }
+    for (unsigned left = join; left + 4 < count; ++left)
+        for (unsigned right = left + 4; right < count; ++right) {
+            const float walked = distance[right] - distance[left];
+            if (walked > 106.f * mm)
+                break;
+            const float sweep = length(rotation[right - 1] - rotation[left]);
+            if (sweep < 2.80f || walked < 11.f * mm)
+                continue;
+            const float closure = length(pos(right) - pos(left)) / walked;
+            if (closure < .48f)
+                visit(left, right, sweep, closure);
+        }
+}
+
+// A supported return can keep all of its bend. Use the measured departure
+// from the shell as the contact allowance, including authored layer depth.
+void return_support_reaches(const SourceAnalysis &a, std::span<const DraftPoint> path, unsigned join,
+                            float mm, std::span<float> reaches) {
+    std::fill(reaches.begin(), reaches.end(), 0.f);
+    const auto pos = [&](unsigned j) { return path[j].sample.position; };
+    compact_returns(unsigned(path.size()), join, mm, pos, [&](unsigned left, unsigned right, float, float) {
+        for (unsigned j = left; j <= right; ++j) {
+            if (reaches[j] != 0.f)
+                continue;
+            const auto seat = nearest_exterior(a, pos(j), 12.f * mm);
+            reaches[j] = seat ? std::max(1.8f * mm, seat->distance + .55f * mm) : INFINITY;
+        }
+    });
+}
+
+struct UnsupportedReturn {
+    unsigned first{}, last{};
+};
+
+UnsupportedReturn unsupported_return(const SourceAnalysis &a, std::span<const DraftPoint> path,
+                                     std::span<const DraftPoint> authored, unsigned join, float mm) {
+    UnsupportedReturn result;
+    float score = 0.f;
+    const auto pos = [&](unsigned j) { return path[j].sample.position; };
+    std::array<float, max_curve_controls> gaps{}, losses{};
+    gaps.fill(-1.f);
+    compact_returns(unsigned(path.size()), join, mm, pos, [&](unsigned left, unsigned right, float sweep, float closure) {
+        const float priority = sweep * (1.f - closure);
+        if (sweep < 3.20f || priority <= score)
+            return;
+        unsigned missed = 0, lost = 0;
+        bool detached = false;
+        for (unsigned j = left + 1; j <= right; ++j) {
+            if (gaps[j] < 0.f) {
+                const auto midpoint = mix(pos(j - 1), pos(j), .5f);
+                const auto u = std::midpoint(path[j - 1].stream_u, path[j].stream_u);
+                const auto anchor = at_stream(authored, u).sample;
+                const auto component = anchor.support.face >= 0 ? a.faces[anchor.support.face].component : invalid_id;
+                const SurfaceFilter filter{{}, -1.f, component};
+                const auto seat = nearest_exterior(a, anchor.position, 7.f * mm, filter);
+                const auto hit = nearest_exterior(a, midpoint, 7.f * mm, filter);
+                gaps[j] = hit ? hit->distance : 7.f * mm;
+                losses[j] = seat ? gaps[j] - seat->distance : 0.f;
+            }
+            missed += gaps[j] > 2.5f * mm;
+            detached |= gaps[j] > 4.2f * mm;
+            lost += gaps[j] > 1.8f * mm && losses[j] > .65f * mm;
+        }
+        if (lost >= 2 || (missed >= 2 && (detached || 2 * missed >= right - left))) {
+            result = {left, right};
+            score = priority;
+        }
+    });
+    return result;
+}
+
+// Refit the unsupported detour in place. Keep the measured exit and both
+// untouched shoulders, or move the gather onto the new bridge when the
+// detour begins at the launch. Every replacement edge must have a witness.
+bool reseat_unsupported_return(const SourceAnalysis &a, std::span<const DraftPoint> path,
+                              std::span<const DraftPoint> authored, unsigned join, float mm,
+                              std::vector<DraftPoint> &out, unsigned &new_join) {
+    if (path.size() <= join + 5 || path.size() > max_curve_controls)
+        return false;
+    const auto turn = unsupported_return(a, path, authored, join, mm);
+    if (!turn.last)
+        return false;
+    ArcStations arc;
+    arc.set(path);
+    const auto pos = [&](unsigned j) { return path[j].sample.position; };
+    const unsigned end = unsigned(path.size() - 1);
+    for (unsigned pad = 0; pad <= 6; ++pad) {
+        const unsigned left = turn.first - std::min(turn.first, pad);
+        for (unsigned right = turn.last; right <= std::min(end, turn.last + 6); ++right) {
+            const auto p = pos(left), q = pos(right);
+            const float span = length(q - p);
+            if (span < 5.f * mm || span > .76f * (arc.distance[right] - arc.distance[left]))
+                continue;
+            const auto axis = unit(q - p);
+            const auto enter = left ? unit(p - pos(left - 1)) : axis;
+            const auto exit = right < end ? unit(pos(right + 1) - q) : axis;
+            const unsigned base = std::max(3u, unsigned(std::ceil(span / (7.f * mm))));
+            for (unsigned pieces : {base, base + 2, base + 4}) {
+                if (left + pieces + path.size() - right > max_curve_controls)
+                    continue;
+                for (float handle : {.38f, .23f, .54f, .70f}) {
+                    const auto c0 = p + enter * (span * handle), c1 = q - exit * (span * handle);
+                    out.assign(path.begin(), path.begin() + left + 1);
+                    unsigned departure = left < join ? std::max(2u, left + 1) : join;
+                    auto prior = p;
+                    for (unsigned j = 1; j <= pieces; ++j) {
+                        const float t = float(j) / pieces, u = 1.f - t;
+                        const auto pt = j == pieces ? q : p * (u * u * u) + c0 * (3.f * u * u * t) +
+                            c1 * (3.f * u * t * t) + q * (t * t * t);
+                        const auto surface = nearest_exterior(a, pt, 3.25f * mm);
+                        if (left < join && left + j > departure && left + j <= std::min(join, max_gather_controls) &&
+                            (!surface || !source_span_supported(a, prior, pt, 3.25f * mm)))
+                            departure = left + j;
+                        const bool shell = left + j > departure;
+                        if (crosses_part(a, prior, pt) || crosses_cavity(a, prior, pt) ||
+                            (a.explicit_head && solid_gap(a, pt) < 0.f) ||
+                            (shell ? !surface || !source_span_supported(a, prior, pt, 3.25f * mm) : !scalp_approach_supported(a, prior, pt)))
+                            break;
+                        auto point = j == pieces ? path[right] :
+                            arc.sample_at(path, std::lerp(arc.distance[left], arc.distance[right], t));
+                        point.sample.position = pt;
+                        if (j < pieces && shell) {
+                            point.sample.outward = surface->normal;
+                            point.sample.support = surface->ref;
+                        }
+                        out.push_back(point);
+                        prior = pt;
+                    }
+                    if (out.size() != left + pieces + 1 || departure >= left + pieces)
+                        continue;
+                    out.insert(out.end(), path.begin() + right + 1, path.end());
+                    if (curve_residual(out, departure, mm, false) <= 1.f) {
+                        new_join = departure;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (left == 0)
+            break;
+    }
+    return false;
+}
+
 bool trim_free_tip(std::span<const DraftPoint> path, const ArcStations &arc, unsigned join, float end,
                    float mm, std::vector<DraftPoint> &out, bool compact = false) {
     const auto split = std::upper_bound(arc.distance.begin(), arc.distance.end(), end);
@@ -2063,7 +2227,12 @@ class CurveRefiner {
     ArcStations arc;
     std::vector<DraftPoint> authored, work;
     std::vector<Vec3f> proposal, comb, comb_target;
-    std::vector<float> measure, bending, diagonal, lower, second;
+    std::vector<float> measure, bending, diagonal, lower, second, return_reach;
+    bool preserve_return_support{};
+
+    bool return_supported(Vec3f position, float reach) const {
+        return reach == 0.f || !std::isfinite(reach) || nearest_exterior(source, position, reach).has_value();
+    }
     std::vector<DraftPoint> controls;
     std::vector<unsigned> sites;
     static constexpr unsigned chord_choices = 12;
@@ -2487,7 +2656,8 @@ class CurveRefiner {
                     !nearest_exterior(source, q, 8.8f * mm,
                                       {anchor.outward, .10f, source.faces[anchor.support.face].component}))
                     continue;
-                position = q;
+                if (return_supported(q, return_reach[j]))
+                    position = q;
             }
     }
 
@@ -3189,6 +3359,28 @@ class CurveRefiner {
                             if (!supported)
                                 continue;
                         }
+                        if (preserve_return_support && lo + segments >= new_gather + 1) {
+                            const auto added = segments - 1;
+                            const auto size = unsigned(controls.size()) - (hi - lo - 1) + added;
+                            const auto trial = [&](unsigned j) {
+                                if (j <= lo)
+                                    return position(j);
+                                if (j < lo + segments)
+                                    return interior[j - lo - 1].sample.position;
+                                return position(j - (lo + segments) + hi);
+                            };
+                            compact_returns(size, new_gather, mm, trial, [&](unsigned left, unsigned right, float, float) {
+                                for (unsigned j = std::max(lo + 1, left); supported && j <= std::min(right, lo + added); ++j) {
+                                    const auto &knot = interior[j - lo - 1];
+                                    const auto anchor = at_stream(controls, knot.stream_u).sample.position;
+                                    const auto seat = nearest_exterior(source, anchor, 12.f * mm);
+                                    if (seat)
+                                        supported = return_supported(trial(j), std::max(1.8f * mm, seat->distance + .55f * mm));
+                                }
+                            });
+                            if (!supported)
+                                continue;
+                        }
                         controls.erase(controls.begin() + lo + 1, controls.begin() + hi);
                         controls.insert(controls.begin() + lo + 1, interior.begin(), interior.begin() + segments - 1);
                         gather = new_gather;
@@ -3326,6 +3518,9 @@ class CurveRefiner {
             return;
         std::array<float, max_curve_controls> support_radius{};
         support_radius.fill(9.f * mm);
+        std::array<float, max_curve_controls> return_support{};
+        if (preserve_return_support)
+            return_support_reaches(source, controls, gather, mm, return_support);
         const auto mobility = [&](unsigned j) {
             if (j == 0 || j == last)
                 return 0.f;
@@ -3415,7 +3610,8 @@ class CurveRefiner {
                 return true;
             const auto p = position[j] * mm, q = position[j + 1] * mm;
             const auto &seat = controls[j + 1].sample;
-            if (!barrier_clear(p, q) || crosses_part(source, seat.position, q))
+            if (!barrier_clear(p, q) || crosses_part(source, seat.position, q) ||
+                !return_supported(p, return_support[j]) || !return_supported(q, return_support[j + 1]))
                 return false;
             if (j < gather || seat.support.face < 0 || length(position[j + 1] - original[j + 1]) <= 3.8f)
                 return true;
@@ -4176,6 +4372,10 @@ public:
             remove_repeated_stroke(pre, ribbon);
         post = unsigned(work.size() - pre - 1);
         authored = work;
+        preserve_return_support = !ribbon && curve.braid_bundle < 0 && curve.updo_region < 0;
+        return_reach.assign(work.size(), 0.f);
+        if (preserve_return_support)
+            return_support_reaches(source, authored, pre, mm, return_reach);
         proposal.resize(work.size());
         comb.assign(work.size(), {});
         if (!ribbon && length(directions.front().direction) > .5f) {
@@ -4278,7 +4478,7 @@ public:
                         (j <= pre || exterior_edit_supported(source, work[j - 1].sample.position, q, mm)) &&
                         (j < pre || exterior_edit_supported(source, q, work[j + 1].sample.position, mm)) &&
                         barrier_clear(work[j - 1].sample.position, q) &&
-                        barrier_clear(q, work[j + 1].sample.position))
+                        barrier_clear(q, work[j + 1].sample.position) && return_supported(q, return_reach[j]))
                         current = q;
                 }
         }
@@ -6079,6 +6279,23 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                         extra.join = join;
                     }
                 }
+            }
+        }
+    });
+    parallel_ranges(count, o.thread_count, 96, [&](auto first, auto last) {
+        std::vector<DraftPoint> reseated;
+        for (auto i = first; i < last; ++i) {
+            const auto &curve = d.curves[i];
+            if (raised_curve(f, curve) || curve.braid_bundle >= 0 || curve.updo_region >= 0)
+                continue;
+            auto &extra = extras[i];
+            const auto path = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
+            const unsigned join = extra.path.empty() ? fitted_join(i) : extra.join;
+            unsigned departure = join;
+            if (reseat_unsupported_return(a, path, path_of(curve), join, mm, reseated, departure) &&
+                sampling_fault(reseated, departure, mm).error == 0.f) {
+                extra.path.swap(reseated);
+                extra.join = departure;
             }
         }
     });
