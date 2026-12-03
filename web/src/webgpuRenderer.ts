@@ -395,6 +395,21 @@ export class WebGPUGroomRenderer {
     this.interactionTarget = interactionTarget ?? canvas;
     this.bindCameraControls();
     window.addEventListener('resize', () => this.markActive(1200));
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (this.rafId) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = 0;
+        }
+        this.lastSimTimeMs = 0;
+        this.lastCamFrameMs = 0;
+        this.isIdle = true;
+      } else if (!this.paused) {
+        this.lastSimTimeMs = 0;
+        this.lastCamFrameMs = 0;
+        this.markActive(800);
+      }
+    });
   }
 
   private emitCamera(): void {

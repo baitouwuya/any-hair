@@ -267,15 +267,44 @@ async function bootstrap() {
   let solving = false;
   let reqId = 0;
   let workerAckTimer: number | null = null;
+  let workerReclaimTimer: number | null = null;
   let workerBooted = false;
   let workerBootError: string | null = null;
-  let worker: Worker;
+  let worker: Worker | null = null;
 
   const clearWorkerAckTimer = () => {
     if (workerAckTimer !== null) {
       window.clearTimeout(workerAckTimer);
       workerAckTimer = null;
     }
+  };
+
+  const clearWorkerReclaimTimer = () => {
+    if (workerReclaimTimer !== null) {
+      window.clearTimeout(workerReclaimTimer);
+      workerReclaimTimer = null;
+    }
+  };
+
+  const releaseSolverWorker = () => {
+    clearWorkerReclaimTimer();
+    if (!worker || solving) return;
+    try {
+      worker.terminate();
+    } catch {
+      // ignore
+    }
+    worker = null;
+    workerBooted = false;
+    workerBootError = null;
+  };
+
+  const scheduleWorkerReclaim = (delayMs = 15000) => {
+    clearWorkerReclaimTimer();
+    workerReclaimTimer = window.setTimeout(() => {
+      workerReclaimTimer = null;
+      releaseSolverWorker();
+    }, delayMs);
   };
 
   const failSolve = (message: string, recreateWorker = false) => {
@@ -287,12 +316,9 @@ async function bootstrap() {
     setDockSolveLabel(null);
     setStatus(message, true);
     if (recreateWorker) {
-      try {
-        worker.terminate();
-      } catch {
-        // ignore
-      }
-      worker = createSolverWorker();
+      releaseSolverWorker();
+    } else {
+      scheduleWorkerReclaim(12000);
     }
   };
 
@@ -391,6 +417,8 @@ async function bootstrap() {
         if (!solving) setStatus(null);
       }, 650);
       updateHud();
+      // Reclaim multi-GB WASM heap + 24 pthreads after 15s idle (GPU rendering & export keep working!)
+      scheduleWorkerReclaim(15000);
     } else if (data.type === 'error') {
       failSolve(getLang() === 'en' ? `Solve failed: ${data.error}` : `求解失败: ${data.error}`, false);
     }
@@ -427,7 +455,20 @@ async function bootstrap() {
     return w;
   };
 
-  worker = createSolverWorker();
+  const ensureSolverWorker = (): Worker => {
+    clearWorkerReclaimTimer();
+    if (!worker) {
+      worker = createSolverWorker();
+    }
+    return worker;
+  };
+
+  // Reclaim idle WASM memory immediately when the user switches away to another browser tab
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && !solving) {
+      releaseSolverWorker();
+    }
+  });
 
   // Label dynamic CPU thread options with actual host core counts
   const hwCores = navigator.hardwareConcurrency || 4;
@@ -493,29 +534,36 @@ async function bootstrap() {
     showGuides: $<HTMLInputElement>('chk-show-guides').checked,
   });
 
+  const statusModule = document.querySelector<HTMLElement>('.bento-module[data-module="status"]');
+  const statusTrigger = statusModule?.querySelector<HTMLButtonElement>('.bento-trigger');
   let lastIdle = false;
   const sumStatsMain = document.getElementById('sum-stats-main');
   const sumStatsFps = document.getElementById('sum-stats-fps');
-  const updateHud = (fps = renderer.currentFps, idle = lastIdle) => {
+  const updateHud = (fps = renderer.currentFps, idle = lastIdle, forceDetails = false) => {
     lastIdle = idle;
     const fpsNum = fps || 60;
     const isEn = getLang() === 'en';
     const fpsText = idle ? (isEn ? `Idle · ${fpsNum} FPS` : `待机 · ${fpsNum} FPS`) : `${fpsNum} FPS`;
     if (sumStatsFps) sumStatsFps.textContent = `${fpsNum} FPS`;
+    const detailsOpen = forceDetails || Boolean(statusModule?.classList.contains('expanded'));
     if (!currentGroom) {
       if (!sourceMesh) {
         if (sumStatsMain) sumStatsMain.textContent = t('status.ready');
-        statsBar.innerHTML =
-          `<span class="stats-kv"><em>${t('status.engineLabel')}</em><strong>${t('status.ready')}</strong></span>` +
-          `<span class="stats-kv"><em>${t('status.fpsLabel')}</em><strong>${fpsText}</strong></span>`;
+        if (detailsOpen) {
+          statsBar.innerHTML =
+            `<span class="stats-kv"><em>${t('status.engineLabel')}</em><strong>${t('status.ready')}</strong></span>` +
+            `<span class="stats-kv"><em>${t('status.fpsLabel')}</em><strong>${fpsText}</strong></span>`;
+        }
       } else {
         const triLabel = formatTriCount(sourceMesh.triangleCount, 1);
         if (sumStatsMain) sumStatsMain.textContent = isEn ? `Source ${triLabel}` : `源网格 ${triLabel}`;
-        statsBar.innerHTML =
-          `<span class="stats-kv"><em>${t('status.trisLabel')}</em><strong>${sourceMesh.triangleCount.toLocaleString()}</strong></span>` +
-          `<span class="stats-kv"><em>${t('status.fpsLabel')}</em><strong>${fpsText}</strong></span>` +
-          `<span class="stats-kv"><em>${t('status.vertsLabel')}</em><strong>${sourceMesh.vertexCount.toLocaleString()}</strong></span>` +
-          `<span class="stats-kv"><em>${t('status.solveStateLabel')}</em><strong>${t('status.pendingSolve')}</strong></span>`;
+        if (detailsOpen) {
+          statsBar.innerHTML =
+            `<span class="stats-kv"><em>${t('status.trisLabel')}</em><strong>${sourceMesh.triangleCount.toLocaleString()}</strong></span>` +
+            `<span class="stats-kv"><em>${t('status.fpsLabel')}</em><strong>${fpsText}</strong></span>` +
+            `<span class="stats-kv"><em>${t('status.vertsLabel')}</em><strong>${sourceMesh.vertexCount.toLocaleString()}</strong></span>` +
+            `<span class="stats-kv"><em>${t('status.solveStateLabel')}</em><strong>${t('status.pendingSolve')}</strong></span>`;
+        }
       }
       return;
     }
@@ -526,12 +574,17 @@ async function bootstrap() {
         ? `${visibleFibers.toLocaleString()} strands · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`
         : `${visibleFibers.toLocaleString()} 发丝 · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`;
     }
-    statsBar.innerHTML =
-      `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()} (${(currentGroom.renderCount / 1000).toFixed(0)}k×${fp.children})</strong></span>` +
-      `<span class="stats-kv"><em>${t('status.guidesLabel')}</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
-      `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T)</strong></span>` +
-      `<span class="stats-kv"><em>${t('status.frontFpsLabel')}</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
+    if (detailsOpen) {
+      statsBar.innerHTML =
+        `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()} (${(currentGroom.renderCount / 1000).toFixed(0)}k×${fp.children})</strong></span>` +
+        `<span class="stats-kv"><em>${t('status.guidesLabel')}</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
+        `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T)</strong></span>` +
+        `<span class="stats-kv"><em>${t('status.frontFpsLabel')}</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
+    }
   };
+  statusTrigger?.addEventListener('click', () => {
+    window.setTimeout(() => updateHud(renderer.currentFps, lastIdle, true), 0);
+  });
   renderer.onFps = (fps, idle) => updateHud(fps, idle);
 
   const updateMeshMeta = () => {
@@ -588,7 +641,8 @@ async function bootstrap() {
       }
     }, 10000);
     try {
-      worker.postMessage({
+      const w = ensureSolverWorker();
+      w.postMessage({
         id,
         mesh: sourceMesh,
         headMesh,
@@ -612,12 +666,7 @@ async function bootstrap() {
         stopProgressTimers();
         solving = false;
         setDockSolveLabel(null);
-        try {
-          worker.terminate();
-        } catch {
-          // ignore
-        }
-        worker = createSolverWorker();
+        releaseSolverWorker();
       }
       const fromLanding = app.dataset.stage === 'landing';
       if (!fromLanding) {
@@ -775,6 +824,7 @@ async function bootstrap() {
   // Clicking the Left Radial "返回主页" card or brand title gathers ALL Studio controls to center, then scatters back to Start Screen!
   const goHomeLanding = () => {
     collapseAllModules();
+    if (!solving) releaseSolverWorker();
     void landing.show();
   };
   document.getElementById('btn-home-landing')?.addEventListener('click', goHomeLanding);

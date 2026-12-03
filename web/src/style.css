@@ -2281,6 +2281,25 @@ input[type="range"]::-webkit-slider-thumb:hover {
   100% { opacity: 1; transform: scale(1); }
 }
 
+/* Release 28 Start Screen GPU compositor textures while hidden in Studio */
+#landing-stage.hidden .landing-block,
+#landing-stage.hidden .landing-hub,
+#landing-stage.hidden .landing-hub-preview,
+#landing-stage.hidden .landing-liquid-droplet {
+  will-change: auto !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Collapsed radial Bento pills sit behind the 3D hair canvas over the flat neutral grey backdrop,
+   so skipping live offscreen backdrop-filter on collapsed pills saves 8 compositor blur passes/frame
+   while keeping identical crisp crystal glass shading (expanded cards still use full live blur over hair!) */
+#app[data-layout="radial"] .bento-module.collapsed:not(.bento-top-github):not(.bento-bottom) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background-image: var(--glass-noise), linear-gradient(145deg, rgba(255, 255, 255, 0.50) 0%, rgba(232, 238, 248, 0.30) 52%, rgba(255, 255, 255, 0.42) 100%);
+}
+
 /* Global Frosted-Glass Language Switcher (Top-Right, visible on Start Screen & Studio) */
 .lang-switch {
   position: fixed;

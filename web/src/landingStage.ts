@@ -61,6 +61,7 @@ export class LiquidLandingStage {
   private transitioning = false;
   private rafId = 0;
   private lastTs = 0;
+  private lastInteractionMs = performance.now();
   private lastW = window.innerWidth;
   private lastH = window.innerHeight;
   private cachedHubR = 88;
@@ -245,9 +246,23 @@ export class LiquidLandingStage {
   }
 
   private bindGlobalEvents(): void {
-    window.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    window.addEventListener('pointermove', (e) => {
+      this.lastInteractionMs = performance.now();
+      this.onPointerMove(e);
+    }, { passive: true });
+    window.addEventListener('pointerdown', () => {
+      this.lastInteractionMs = performance.now();
+    }, { passive: true });
     window.addEventListener('pointerup', (e) => this.onPointerUp(e));
     window.addEventListener('pointercancel', (e) => this.onPointerUp(e));
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        this.stopLoop();
+      } else if (this.active && !this.transitioning) {
+        this.lastInteractionMs = performance.now();
+        this.startLoop();
+      }
+    });
     window.addEventListener('resize', () => {
       const W = window.innerWidth;
       const H = window.innerHeight;
@@ -712,20 +727,23 @@ export class LiquidLandingStage {
   }
 
   private startLoop(): void {
-    if (this.rafId) return;
+    if (this.rafId || document.hidden || !this.active || this.transitioning) return;
     this.lastTs = performance.now();
     const step = (now: number) => {
-      if (!this.active || this.transitioning) {
+      if (!this.active || this.transitioning || document.hidden) {
         this.rafId = 0;
         return;
       }
-      if (!document.hidden) {
-        const dt = Math.min(0.032, Math.max(0.004, (now - this.lastTs) * 0.001));
+      // Pace ambient Start Screen drift cleanly at 30 FPS after 15s of inactivity
+      // (instantly back to full 60-120 FPS on any pointer move/drag) to avoid long-session GPU/thermal buildup
+      const idleSec = (now - this.lastInteractionMs) * 0.001;
+      const minStepMs = idleSec > 15 && !this.dragged ? 32 : 0;
+      const elapsedMs = now - this.lastTs;
+      if (elapsedMs >= minStepMs) {
+        const dt = Math.min(0.036, Math.max(0.004, elapsedMs * 0.001));
         this.lastTs = now;
         this.stepPhysics(dt, now * 0.001);
         this.syncDomTransforms();
-      } else {
-        this.lastTs = now;
       }
       this.rafId = requestAnimationFrame(step);
     };

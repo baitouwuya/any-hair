@@ -7,12 +7,63 @@ import { getLang } from './i18n';
 import type { LoadedMesh } from './types';
 
 let sharedDracoLoader: DRACOLoader | null = null;
+let dracoIdleTimer: number | null = null;
+let dracoInFlight = 0;
+
 function getDracoLoader(): DRACOLoader {
+  if (dracoIdleTimer !== null) {
+    window.clearTimeout(dracoIdleTimer);
+    dracoIdleTimer = null;
+  }
   if (!sharedDracoLoader) {
     sharedDracoLoader = new DRACOLoader();
     sharedDracoLoader.setDecoderPath('./draco/');
+    // 1 Draco WASM worker avoids retaining 4x ~150MB worker heaps in RAM
+    sharedDracoLoader.setWorkerLimit(1);
   }
   return sharedDracoLoader;
+}
+
+function scheduleDracoDispose(): void {
+  if (dracoIdleTimer !== null) {
+    window.clearTimeout(dracoIdleTimer);
+  }
+  dracoIdleTimer = window.setTimeout(() => {
+    dracoIdleTimer = null;
+    if (dracoInFlight === 0 && sharedDracoLoader) {
+      sharedDracoLoader.dispose();
+      sharedDracoLoader = null;
+    }
+  }, 10000);
+}
+
+function disposeObject3D(root: THREE.Object3D): void {
+  const disposedTex = new Set<THREE.Texture>();
+  const disposeTex = (tex: unknown) => {
+    if (!(tex instanceof THREE.Texture) || disposedTex.has(tex)) return;
+    disposedTex.add(tex);
+    const img = tex.image as { close?: () => void } | null | undefined;
+    if (img && typeof img.close === 'function') {
+      try {
+        img.close();
+      } catch {
+        // ignore already closed ImageBitmap
+      }
+    }
+    tex.dispose();
+  };
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    obj.geometry?.dispose();
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const mat of mats) {
+      if (!mat) continue;
+      for (const val of Object.values(mat as unknown as Record<string, unknown>)) {
+        disposeTex(val);
+      }
+      mat.dispose();
+    }
+  });
 }
 
 function extractTextureRgba8(
@@ -35,7 +86,10 @@ function extractTextureRgba8(
   if (!ctx) return null;
   ctx.drawImage(img as CanvasImageSource, 0, 0, w, h);
   const data = ctx.getImageData(0, 0, w, h).data;
-  return { width: w, height: h, rgba8: new Uint8Array(data.buffer.slice(0)) };
+  const out = new Uint8Array(data.buffer.slice(0));
+  canvas.width = 0;
+  canvas.height = 0;
+  return { width: w, height: h, rgba8: out };
 }
 
 function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean): LoadedMesh {
@@ -227,20 +281,34 @@ export async function loadMeshFromArrayBuffer(buffer: ArrayBuffer, filename: str
     const text = new TextDecoder().decode(buffer);
     const loader = new OBJLoader();
     const group = loader.parse(text);
-    // OBJ files from Blender/ZBrush may already be +Y up; convert consistently to +Z up
-    return parseObject3D(group, filename, true);
+    try {
+      // OBJ files from Blender/ZBrush may already be +Y up; convert consistently to +Z up
+      return parseObject3D(group, filename, true);
+    } finally {
+      disposeObject3D(group);
+    }
   }
   const loader = new GLTFLoader();
   loader.setDRACOLoader(getDracoLoader());
   loader.setMeshoptDecoder(MeshoptDecoder);
-  const gltf = await loader.parseAsync(buffer, '');
-  return parseObject3D(gltf.scene, filename, true);
+  dracoInFlight++;
+  try {
+    const gltf = await loader.parseAsync(buffer, '');
+    try {
+      return parseObject3D(gltf.scene, filename, true);
+    } finally {
+      disposeObject3D(gltf.scene);
+    }
+  } finally {
+    dracoInFlight = Math.max(0, dracoInFlight - 1);
+    if (dracoInFlight === 0) scheduleDracoDispose();
+  }
 }
 
 const bufferCache = new Map<string, Promise<ArrayBuffer>>();
 const parsedMeshCache = new Map<string, LoadedMesh>();
-const MAX_MESH_CACHE = 4;
-const MAX_MESH_CACHE_BYTES = 360 * 1024 * 1024;
+const MAX_MESH_CACHE = 3;
+const MAX_MESH_CACHE_BYTES = 120 * 1024 * 1024;
 
 function estimateMeshBytes(m: LoadedMesh): number {
   return (
