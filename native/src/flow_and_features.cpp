@@ -464,7 +464,7 @@ void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveO
                      FlowAndFeatures &out) {
     auto textures = prepare_textures(mesh, options, s.faces.size());
     auto normals = vertex_normals(s, options.thread_count);
-    const float step = s.frame.canonical_mm(options.depth_step_mm), r = s.cranial.skull_radius;
+    const float r = s.cranial.skull_radius;
     out.flow.resize(s.faces.size());
     parallel(s.faces.size(), options.thread_count, [&](std::size_t i) {
         auto &flow = out.flow[i];
@@ -509,14 +509,9 @@ void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveO
                 int g = h / 3;
                 auto q = center(s.mesh, g);
                 const float facing = dot(n, s.faces[g].normal);
-                // A change of depth along a sloping flat triangle is ordinary surface travel.
-                // At a sculpted fringe, a depth jump with a fold separates overlapping tiers.
-                auto delta = q - p;
-                float jump = std::abs(delta.x);
-                float off_plane = std::max(std::abs(dot(n, delta)), std::abs(dot(s.faces[g].normal, delta)));
-                bool anterior = std::min(p.x, q.x) > .15f * r && std::max(p.z, q.z) < 1.1f * r;
-                cut = facing < .40f || (!pulled_to_bun && crosses_part(s, p, q)) ||
-                      (jump > step && (off_plane > .45f * step || (anterior && facing < .88f)));
+                // Welded neighbors meet at the hinge. Centroid separation grows with
+                // triangle size and measures no depth gap across that shared edge.
+                cut = facing < .40f || (!pulled_to_bun && crosses_part(s, p, q));
             }
             if (cut)
                 flow.cut_edges |= static_cast<std::uint8_t>(1u << k);
