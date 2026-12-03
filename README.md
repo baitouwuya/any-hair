@@ -2,9 +2,10 @@
 
 **English** | [简体中文](README.zh-CN.md) | **[Live WebGPU Demo →](https://baitouwuya.github.io/any-hair/)**
 
-A **zero-barrier live hair toolkit** for **Blender 5.3+** and **WebGPU**: convert AI-generated or sculpted polygon hair meshes (Tripo / Meshy / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`) in one click into native, sculptable, physics-ready **Blender Hair Curves (`CURVES`)** and **Hair Cards** *(in active iteration)*.
+A **zero-barrier live hair toolkit** for **Blender 5.3+** and **WebGPU**: convert AI-generated or sculpted polygon hair meshes ([Tripo](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607) / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`) in one click into native, sculptable, physics-ready **Blender Hair Curves (`CURVES`)** and **Hair Cards** *(in active iteration)*.
 
 > **Try it in your browser (WebGPU Studio):** https://baitouwuya.github.io/any-hair/
+> **Generate AI 3D hair meshes with Tripo Studio:** [Try Tripo 3D (Creator Invite)](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607)
 
 ## Key Features
 

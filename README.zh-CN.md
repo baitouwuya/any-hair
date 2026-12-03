@@ -2,9 +2,10 @@
 
 [English](README.md) | **简体中文** | **[在线体验 WebGPU 版 →](https://baitouwuya.github.io/any-hair/)**
 
-面向 Blender 5.3+ 与 WebGPU 的**零门槛活动头发工具套件**：将 AI 生成或雕刻的多边形发块网格（Tripo / Meshy / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`）一键转换为可直接梳发、贴合角色并接入物理动效的原生 **Blender Hair Curves（`CURVES`）** 与 **发片头发（Hair Cards，持续迭代中）**。
+面向 Blender 5.3+ 与 WebGPU 的**零门槛活动头发工具套件**：将 AI 生成或雕刻的多边形发块网格（[Tripo](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607) / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`）一键转换为可直接梳发、贴合角色并接入物理动效的原生 **Blender Hair Curves（`CURVES`）** 与 **发片头发（Hair Cards，持续迭代中）**。
 
 > **浏览器直接体验（AnyHair WebGPU Studio）：** https://baitouwuya.github.io/any-hair/
+> **使用 Tripo 生成 AI 3D 发块模型：** [立即体验 Tripo Studio（创作者邀请）](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607)
 
 ## 核心能力
 
