@@ -1813,9 +1813,13 @@ std::vector<Lane> posterior_columns(const SourceAnalysis &a, const FlowAndFeatur
                 finish();
             if (y < it->y_min || y > it->y_max)
                 continue;
+            const auto outside = ray_cast(a.mesh, a.exterior_bvh, {back, y, it->z}, {1, 0, 0}, h.x - back - .055f * r);
             auto hit = ray_cast(a.mesh, a.exterior_bvh, {h.x - .14f * r, y, it->z}, {-1, 0, 0}, 2.6f * r);
-            if (!hit)
-                hit = ray_cast(a.mesh, a.exterior_bvh, {back, y, it->z}, {1, 0, 0}, h.x - back - .055f * r);
+            if (!hit || (std::abs(y - h.y) < .50f * r && outside && outside->normal.x < -.43f &&
+                a.faces[outside->ref.face].component == a.faces[hit->ref.face].component &&
+                hit->position.x - outside->position.x < .47f * r &&
+                (run.empty() || !crosses_cavity(a, run.back().position, outside->position))))
+                hit = outside;
             if (!hit || hit->position.x > h.x - .055f * r || f.feature_by_face[hit->ref.face] < 0 ||
                 (!run.empty() && (length(hit->position - run.back().position) > .20f * r ||
                  a.faces[hit->ref.face].component != a.faces[run.back().support.face].component))) {
@@ -6076,6 +6080,662 @@ bool distal_tube_contains(const SourceAnalysis &a, Vec3f p, const SurfaceHit &wa
     return enclosed_fiber_probe(a, p, wall, reach, a.faces[wall.ref.face].component);
 }
 
+namespace {
+
+// The cranial shell must actually cover the follicle. Use the radial column
+// from the fitted head, so slanted scalp normals near a fade cannot borrow
+// overhanging hair from an adjacent tier.
+struct FollicleSeat {
+    SurfaceHit wall;
+    Vec3f axis;
+    float thickness;
+};
+
+std::optional<FollicleSeat> follicle_seat(const SourceAnalysis &a, Vec3f root) {
+    const auto axis = unit(root - a.cranial.head_center);
+    const float r = a.cranial.skull_radius;
+    const float mm = a.frame.canonical_mm(1);
+    const float inset = .12f * mm;
+    const auto wall = ray_cast(a.mesh, a.exterior_bvh, root - axis * inset, axis, .43f * r);
+    if (!wall || dot(wall->normal, axis) < .18f || crosses_cavity(a, root, wall->position))
+        return {};
+    return FollicleSeat{*wall, axis, std::max(0.f, wall->distance - inset)};
+}
+
+// Projection identifies coverage. The actual gather route is where we
+// enforce cavity clearance, independently of its radial witness.
+std::optional<SurfaceHit> follicle_footprint(const SourceAnalysis &a, Vec3f root) {
+    const auto axis = unit(root - a.cranial.head_center);
+    const float mm = a.frame.canonical_mm(1);
+    const float reach = .63f * a.cranial.skull_radius;
+    if (auto hit = ray_cast(a.mesh, a.exterior_bvh, root - axis * (.33f * mm), axis, reach))
+        return hit;
+    // The inset chart can start just past a faceted edge. Check the same
+    // column in reverse so an uncovered neighboring column stays empty.
+    return ray_cast(a.mesh, a.exterior_bvh, root + axis * (.45f * mm), axis * -1.f, 2.05f * mm);
+}
+
+bool covered_follicle(const SourceAnalysis &a, Vec3f root) {
+    return follicle_footprint(a, root).has_value();
+}
+
+std::optional<FollicleSeat> isolated_thin_tier(const SourceAnalysis &a, Vec3f root, SurfaceHit local) {
+    const auto head = a.cranial.head_center;
+    const float r = a.cranial.skull_radius;
+    const float mm = a.frame.canonical_mm(1);
+    const auto axis = unit(root - head);
+    if (root.z > head.z + .73f * r)
+        return {};
+
+    const auto shell_depth = [&](const SurfaceHit &outer, float reach) -> float {
+        const auto start = outer.position - outer.normal * (.12f * mm);
+        auto inner = ray_cast(a.mesh, a.exterior_bvh, start, outer.normal * -1.f, reach, outer.ref.face);
+        const auto lining = ray_cast(a.mesh, a.cavity_barrier_bvh, start, outer.normal * -1.f, reach);
+        if (lining && (!inner || lining->distance < inner->distance))
+            inner = lining;
+        return inner && dot(inner->normal, outer.normal) < -.43f ? inner->distance + .12f * mm : 0.f;
+    };
+
+    // A grazing column can strike the closing lip instead of the sidewall.
+    // Confirm a break above it and paired walls in a nearby lower column.
+    if (axis.z < .55f && local.normal.z > .52f && dot(local.normal, axis) < .24f) {
+        const float radius = length(local.position - head);
+        const auto at = [&](float rise) {
+            const auto ray = unit(axis + Vec3f{0, 0, rise});
+            return ray_cast(a.mesh, a.exterior_bvh, head + ray * (radius + .16f * r), ray * -1.f, .31f * r);
+        };
+        const auto above = at(.085f);
+        const auto above_far = at(.155f);
+        if (!above || !above_far) {
+            for (float dip : {.075f, .135f, .22f}) {
+                const auto below = unit(axis - Vec3f{0, 0, dip});
+                const auto outer = at(-dip);
+                if (!outer || dot(outer->normal, below) < .30f || length(local.position - outer->position) > .28f * r)
+                    continue;
+                const float thickness = shell_depth(*outer, 6.25f * mm);
+                if (thickness > 0.f)
+                    return FollicleSeat{*outer, below, std::min(thickness, 4.1f * mm)};
+            }
+        }
+    }
+
+    // Measure near the shell. The fitted scalp may be much farther inboard
+    // on one side of the head, and an oblique ray overstates thickness there.
+    if (const auto outer = ray_cast(a.mesh, a.exterior_bvh,
+                                    local.position + axis * (6.7f * mm), axis * -1.f, 7.4f * mm);
+        outer && dot(outer->normal, axis) > .27f)
+        local = *outer;
+    if (dot(local.normal, axis) < .24f)
+        return {};
+    const float thickness = shell_depth(local, 4.35f * mm);
+    if (thickness == 0.f)
+        return {};
+    const auto component = a.faces[local.ref.face].component;
+    const float radius = length(local.position - head);
+    for (float rise : {.13f, .25f, .39f, .53f}) {
+        const auto ray = unit(axis + Vec3f{0, 0, rise});
+        const auto wall = ray_cast(a.mesh, a.exterior_bvh, head + ray * (radius + .33f * r), ray * -1.f, .62f * r);
+        if (!wall || a.faces[wall->ref.face].component != component)
+            return FollicleSeat{local, axis, std::min(thickness, 4.1f * mm)};
+    }
+    return {};
+}
+
+// For a thick cover, fill against its outer layer when the whole radial
+// column belongs to the same shell. A thin inner hit always caps the height.
+FollicleSeat visible_seat(const SourceAnalysis &a, Vec3f root, FollicleSeat inner) {
+    const float mm = a.frame.canonical_mm(1);
+    const float r = a.cranial.skull_radius;
+    if (inner.thickness < 4.2f * mm)
+        return inner;
+    const auto relative = root - a.cranial.head_center;
+    const float reach = .80f * r;
+    const auto from_outside = [&](Vec3f axis) -> std::optional<FollicleSeat> {
+        const auto outer = ray_cast(a.mesh, a.exterior_bvh, root + axis * reach, axis * -1.f, reach);
+        if (!outer || dot(outer->normal, axis) < .22f ||
+            a.faces[outer->ref.face].component != a.faces[inner.wall.ref.face].component ||
+            crosses_cavity(a, root, outer->position))
+            return {};
+        return FollicleSeat{*outer, axis, reach - outer->distance};
+    };
+    // The scalp is inset along an ellipsoid, while the authored cap may be
+    // steep. Use the direction of its exposed wall for seam fill.
+    if (relative.x < -.51f * r && std::abs(relative.y) < .64f * r && relative.z < .65f * r) {
+        if (const auto rear = from_outside({-1, 0, 0}))
+            return *rear;
+    } else if (relative.z > .53f * r) {
+        if (const auto top = from_outside({0, 0, 1}); top && top->thickness < .37f * r)
+            return *top;
+    }
+    const auto outer = from_outside(inner.axis);
+    return outer && outer->thickness > inner.thickness ? *outer : inner;
+}
+
+struct FollicleGrid {
+    float inverse;
+    std::unordered_map<Cell, std::vector<Vec3f>, CellHash> points;
+
+    explicit FollicleGrid(float spacing) : inverse(1.f / spacing) {}
+
+    bool clear(Vec3f p, float spacing) const {
+        const auto c = cell_at(p, inverse);
+        for (int z = -1; z <= 1; ++z)
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) {
+                    const auto it = points.find({c.x + x, c.y + y, c.z + z});
+                    if (it != points.end())
+                        for (const auto q : it->second)
+                            if (dot(p - q, p - q) < spacing * spacing)
+                                return false;
+                }
+        return true;
+    }
+
+    void add(Vec3f p) { points[cell_at(p, inverse)].push_back(p); }
+};
+
+struct UndercoatMatch {
+    ScalpPin pin;
+    FollicleSeat seat;
+    std::uint32_t id;
+    float priority;
+    bool sparse;
+    bool surface_seed{};
+};
+
+// A recessed source witness sometimes sits alongside the scalp chart. A
+// short oblique fiber can meet that witness without following a distant roof.
+bool grow_recessed_bed(const SourceAnalysis &a, const SolveOptions &o, const UndercoatMatch &match,
+                      float variation, RootedFiber &fiber) {
+    const auto root = scalp_pin_position(a.scalp, match.pin);
+    const auto &wall = match.seat.wall;
+    const float mm = a.frame.canonical_mm(1);
+    const auto end = wall.position - wall.normal * (std::lerp(.06f, .27f, variation) * mm);
+    const auto distance = length(end - root) / mm;
+    if (distance < 3.4f || distance > 12.f || !scalp_approach_supported(a, root, end))
+        return false;
+    const auto n = scalp_normal(a, match.pin);
+    const auto &ref = wall.ref;
+    fiber.gather = 2;
+    const float radius = o.root_radius_mm * mm;
+    fiber.points.clear();
+    for (float u : {0.f, .18f, .36f, 1.f}) {
+        const auto point = mix(root, end, u);
+        if (u > 0.f && a.explicit_head && solid_gap(a, point) < 0.f)
+            return false;
+        fiber.points.push_back({{point, unit(mix(n, wall.normal, u)), ref},
+                                u < 1.f ? radius : o.tip_radius_mm * mm, .55f, 0.f});
+    }
+    // Lay the remaining shaft along the measured wall. The oblique scalp
+    // approach alone reaches the patch as a dot and leaves a visible seam.
+    if (match.seat.thickness >= 4.2f * mm) {
+        const auto component = a.faces[wall.ref.face].component;
+        const auto visible_tip = o.tip_radius_mm * mm;
+        const auto target = std::lerp(12.f, 22.f, variation) * mm;
+        float exterior_length = length(fiber.points.back().sample.position - fiber.points[2].sample.position);
+        for (unsigned j = 0; j < 8 && exterior_length < target; ++j) {
+            const auto last = fiber.points.back().sample;
+            const auto prior = fiber.points[fiber.points.size() - 2].sample.position;
+            const auto before = last.position - prior;
+            const auto advance = unit(before);
+            const auto tangent = unit(advance - last.outward * dot(advance, last.outward));
+            const SurfaceFilter filter{last.outward, .45f, component};
+            bool extended = false;
+            for (float stride : {4.3f, 3.2f, 2.35f}) {
+                for (float bend : {.56f, .25f, .88f}) {
+                    const auto aim = last.position + unit(mix(advance, tangent, bend)) * (stride * mm);
+                    const auto seat = nearest_exterior(a, aim, 1.65f * mm, filter);
+                    if (!seat)
+                        continue;
+                    const auto point = seat->position + seat->normal * (.12f * mm);
+                    const auto step = point - last.position;
+                    const float chord = length(step);
+                    if (chord < 2.02f * mm || chord > 6.25f * mm || dot(advance, unit(step)) < .868f ||
+                        crosses_part(a, last.position, point) || crosses_cavity(a, last.position, point) ||
+                        !source_span_supported(a, last.position, point, 1.85f * mm, component) ||
+                        (a.explicit_head && (solid_gap(a, point) < 0.f || solid_gap(a, mix(last.position, point, .5f)) < 0.f)))
+                        continue;
+                    fiber.points.back().radius = radius;
+                    fiber.points.push_back({{point, seat->normal, seat->ref}, visible_tip, .55f, 0.f});
+                    exterior_length += chord;
+                    extended = true;
+                    break;
+                }
+                if (extended)
+                    break;
+            }
+            if (!extended)
+                break;
+        }
+    }
+    return true;
+}
+
+// A sparse patch on the shell needs a stroke through its actual surface
+// witness. Start the follicle upstream so its rise and exterior tangent agree.
+std::optional<ScalpPin> grow_wall_fill(const SourceAnalysis &a, const FlowAndFeatures &f,
+                                      const SolveOptions &o, const UndercoatMatch &match,
+                                      float variation, RootedFiber &fiber) {
+    const float mm = a.frame.canonical_mm(1), r = a.cranial.skull_radius;
+    const auto wall = match.seat.wall;
+    const auto from_head = wall.position - a.cranial.head_center;
+    const bool rear = from_head.x < -.61f * r && std::abs(from_head.y) < .52f * r;
+    const bool thin = match.seat.thickness < 4.2f * mm;
+    if ((thin && !match.surface_seed) || (!rear && from_head.z < .66f * r))
+        return {};
+    const auto project = [](Vec3f dir, Vec3f normal) { return unit(dir - normal * dot(dir, normal)); };
+    auto tangent = project(f.flow[wall.ref.face].tangent_axis, wall.normal);
+    const auto drift = rear ? project({-.24f, -.45f * from_head.y / r, -1.f}, wall.normal) :
+        scalp_flow(a, wall.position, wall.normal);
+    if (dot(tangent, drift) < 0.f)
+        tangent = tangent * -1.f;
+    tangent = unit(mix(drift, tangent, rear ? .28f : .58f));
+    if (length(tangent) < .5f)
+        return {};
+    const auto comp = a.faces[wall.ref.face].component;
+    const SurfaceFilter filter{{}, -1.f, comp};
+    const auto seat = wall.position - wall.normal * (.38f * mm);
+    const auto &source_pin = match.pin;
+    const auto source_root = scalp_pin_position(a.scalp, source_pin);
+    const auto depth = match.seat.thickness;
+    const auto radius = o.root_radius_mm * mm;
+    const auto allowed = [&](Vec3f from, Vec3f to) {
+        return !crosses_cavity(a, from, to) && !crosses_part(a, from, to) &&
+            (!a.explicit_head || (solid_gap(a, to) >= 0.f && solid_gap(a, mix(from, to, .5f)) >= 0.f));
+    };
+    auto &path = fiber.points;
+    const auto fair = [&](Vec3f next) {
+        if (path.size() < 2)
+            return true;
+        const auto back = path.back().sample.position;
+        const auto v = back - path[path.size() - 2].sample.position, w = next - back;
+        const float chord = length(w);
+        const float mean = .5f * (length(v) + chord) / mm;
+        return chord >= 2.012f * mm && chord <= 25.98f * mm &&
+            dot(unit(v), unit(w)) > std::cos(std::min(.69f, .088f * mean));
+    };
+    for (float pullback : {1.20f, 1.65f, .78f, .42f, 0.f}) {
+        const auto upstream = pin_to_scalp(a.scalp, source_root - tangent * std::min(.23f * r, depth * pullback));
+        if (!upstream)
+            continue;
+        const auto root = scalp_pin_position(a.scalp, *upstream);
+        const auto root_seat = follicle_seat(a, root);
+        if (!allowed(root, seat))
+            continue;
+        if (match.surface_seed) {
+            if (!covered_follicle(a, root) || !scalp_approach_supported(a, root, seat) ||
+                (!thin && root_seat && root_seat->thickness < 4.2f * mm))
+                continue;
+        } else if (!root_seat || root_seat->thickness < 4.2f * mm ||
+                   a.faces[root_seat->wall.ref.face].component != comp) {
+            continue;
+        }
+        const auto delta = seat - root;
+        const float gap = length(delta);
+        if (gap < 5.f * mm || gap > .57f * r)
+            continue;
+        const auto normal = scalp_normal(a, *upstream);
+        const auto initial = match.surface_seed ? unit(unit(delta) * .82f + normal * .18f) :
+            unit(unit(delta) * .48f + normal * .52f);
+        const auto first = initial * (.43f * gap), second = tangent * (.37f * gap);
+        const unsigned controls = std::clamp(unsigned(std::ceil(gap / (6.2f * mm))), 2u, 7u);
+        path.clear();
+        path.push_back({{root, normal, wall.ref}, radius, .55f, 0.f});
+        for (unsigned j = 1; j <= controls; ++j) {
+            const float t = float(j) / controls, v = 1.f - t;
+            const auto pos = root + delta * (t * t * (3.f - 2.f * t)) + (first * v - second * t) * (3.f * v * t);
+            if (!allowed(path.back().sample.position, pos) || !fair(pos))
+                break;
+            path.push_back({{pos, unit(mix(normal, wall.normal, t)), wall.ref}, radius, .55f, 0.f});
+        }
+        if (path.size() != controls + 1)
+            continue;
+        fiber.gather = controls;
+        auto heading = tangent;
+        const float step = thin ? 2.85f * mm : (5.f + .8f * variation) * mm;
+        const unsigned limit = thin ? 2u : rear ? unsigned(std::ceil(1.40f * r / step)) : 7u;
+        for (unsigned j = 0; j < limit; ++j) {
+            const auto &last = path.back().sample;
+            const auto predicted = last.position + heading * step;
+            auto hit = nearest_exterior(a, predicted, 2.9f * mm, filter);
+            if (rear && heading.z < -.32f && predicted.z > a.cranial.head_center.z - 1.50f * r) {
+                const auto front = Vec3f{a.cranial.head_center.x - 1.92f * r, predicted.y, predicted.z};
+                const auto rear_wall = ray_cast(a.mesh, a.exterior_bvh, front, {1, 0, 0}, .77f * r);
+                if (rear_wall && a.faces[rear_wall->ref.face].component == comp &&
+                    length(rear_wall->position - predicted) < 3.1f * mm && rear_wall->normal.x < -.42f)
+                    hit = rear_wall;
+            }
+            if (!hit || dot(hit->normal, last.outward) < .68f)
+                break;
+            const auto pos = hit->position - hit->normal * (.38f * mm);
+            if (!fair(pos) || !allowed(last.position, pos) || !source_span_supported(a, last.position, pos, 2.6f * mm, comp))
+                break;
+            path.push_back({{pos, hit->normal, hit->ref}, radius, .55f, 0.f});
+            heading = project(heading, hit->normal);
+        }
+        if (path.size() <= controls + 1)
+            continue;
+        for (unsigned j = controls; j < path.size(); ++j) {
+            const auto t = float(j - controls) / float(path.size() - controls - 1);
+            path[j].radius = std::lerp(radius, o.tip_radius_mm * mm, t * t);
+        }
+        return upstream;
+    }
+    return {};
+}
+
+// Continue down the outside of a continuous rear wall. A direct line from
+// the scalp to a distal curtain would cut through the cavity. Keep the
+// existing covered takeoff and certify each new segment along the shell.
+void extend_rear_undercoat(const SourceAnalysis &a, Vec3f root, RootedFiber &fiber) {
+    const float mm = a.frame.canonical_mm(1), r = a.cranial.skull_radius;
+    const auto hc = a.cranial.head_center;
+    const auto from_head = root - hc;
+    if (from_head.x > -.51f * r || std::abs(from_head.y) > .58f * r)
+        return;
+    const auto root_seat = follicle_seat(a, root);
+    if (!root_seat || root_seat->thickness < 4.2f * mm)
+        return;
+    auto &path = fiber.points;
+    const float tip_radius = path.back().radius;
+    const float base = path[fiber.gather].radius;
+    const auto initial = path[fiber.gather].sample.position.z;
+    const auto component = a.faces[path.back().sample.support.face].component;
+    const SurfaceFilter filter{{}, -1.f, component};
+    const std::array<float, 3> strides{5.6f, 4.3f, 3.1f};
+    while (path.size() < 46) {
+        const auto last = path.back().sample;
+        const auto previous = path[path.size() - 2].sample.position;
+        const auto delta = last.position - previous;
+        const auto direction = unit(delta);
+        if (last.position.x > hc.x - .78f * r || last.position.z < hc.z - 1.32f * r ||
+            initial - last.position.z > 1.88f * r || direction.z > -.37f)
+            break;
+        bool extended = false;
+        for (float stride : strides) {
+            const float z = last.position.z - stride * mm;
+            const float advance = (last.position.z - z) / -direction.z;
+            const float along = direction.y * advance;
+            const std::array y_steps{0.f, .30f * along, .65f * along, along,
+                                     along + .8f * mm, along - .8f * mm, along + 1.65f * mm, along - 1.65f * mm};
+            for (float lateral : y_steps) {
+                const float y = last.position.y + lateral;
+                const auto origin = Vec3f{hc.x - 2.03f * r, y, z};
+                const auto wall = ray_cast(a.mesh, a.exterior_bvh, origin, {1, 0, 0}, 1.18f * r);
+                if (!wall || wall->normal.x > -.32f || a.faces[wall->ref.face].component != component)
+                    continue;
+                // Allow a small outward seat when the shell and liner touch.
+                for (float offset : {-.26f, .22f, .48f}) {
+                    const auto point = wall->position + wall->normal * (offset * mm);
+                    const auto step = point - last.position;
+                    const float span = length(step) / mm;
+                    if (span < 2.015f || span > 13.f ||
+                        dot(direction, unit(step)) < std::cos(std::min(.68f, .088f * .5f * (span + length(delta) / mm))) ||
+                        crosses_cavity(a, last.position, point) || !source_span_supported(a, last.position, point, 2.45f * mm, component))
+                        continue;
+                    if (a.explicit_head && solid_gap(a, point) < 0.f)
+                        continue;
+                    path.back().radius = base;
+                    path.push_back({{point, wall->normal, wall->ref}, tip_radius, .55f, 0.f});
+                    extended = true;
+                    break;
+                }
+                if (extended)
+                    break;
+            }
+            if (extended)
+                break;
+        }
+        if (!extended)
+            break;
+    }
+}
+
+bool grow_conformal_undercoat(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &o,
+                             ScalpPin pin, const FollicleSeat &start, float variation, RootedFiber &fiber) {
+    const float mm = a.frame.canonical_mm(1);
+    const auto root = scalp_pin_position(a.scalp, pin);
+    const auto n = scalp_normal(a, pin);
+    const auto component = a.faces[start.wall.ref.face].component;
+    const bool thin = start.thickness < 4.2f * mm;
+    const auto p = root - a.cranial.head_center;
+    const float r = a.cranial.skull_radius;
+    const bool rear = p.x < -.58f * r && std::abs(p.y) < .64f * r;
+    auto drift = scalp_flow(a, root, n);
+    if (rear) {
+        // Under the rear canopy follow the cap toward the nape.
+        const Vec3f down{-.27f, -.34f * p.y / r, -1.f};
+        drift = unit(down - n * dot(down, n));
+    }
+    auto heading = f.flow[start.wall.ref.face].tangent_axis;
+    heading = unit(heading - n * dot(n, heading));
+    if (dot(heading, drift) < 0.f)
+        heading = heading * -1.f;
+    const float follow = rear ? .28f : .60f;
+    heading = unit(mix(drift, heading, follow) + cross(n, drift) * ((variation - .5f) * .40f));
+    if (length(heading) < .5f)
+        return false;
+
+    const float spacing = (thin ? 2.65f : 3.9f) * mm;
+    const float reach = thin ? 7.95f * mm : (rear ? std::lerp(.46f, .80f, variation) * r :
+        std::min(42.f * mm, std::max(19.f * mm, start.thickness * std::lerp(1.5f, 2.2f, variation))));
+    const unsigned steps = std::max(3u, unsigned(std::floor(reach / spacing)));
+    auto &out = fiber.points;
+    out.clear();
+    out.push_back({{root, n, start.wall.ref}, o.root_radius_mm * mm, .55f, 0.f});
+    fiber.gather = 2;
+    Vec3f scalp_point = root;
+    FollicleSeat prior = start;
+    const auto valid_step = [&](Vec3f from, Vec3f to) {
+        return !crosses_cavity(a, from, to) &&
+            (!a.explicit_head || (solid_gap(a, to) >= 0.f && solid_gap(a, mix(from, to, .5f)) >= 0.f));
+    };
+    const auto fair_step = [&](Vec3f next) {
+        if (out.size() < 2)
+            return true;
+        const auto p = out.back().sample.position;
+        const auto in = p - out[out.size() - 2].sample.position, step = next - p;
+        const float mean = .5f * (length(in) + length(step)) / mm;
+        const float max_turn = std::min(.68f, .089f * mean);
+        return dot(unit(in), unit(step)) >= std::cos(max_turn);
+    };
+    for (unsigned j = 1; j <= steps; ++j) {
+        const auto next_pin = pin_to_scalp(a.scalp, scalp_point + heading * spacing);
+        if (!next_pin)
+            break;
+        const auto next = scalp_pin_position(a.scalp, *next_pin);
+        auto seat = follicle_seat(a, next);
+        if (seat)
+            *seat = visible_seat(a, next, *seat);
+        const auto middle = pin_to_scalp(a.scalp, mix(scalp_point, next, .5f));
+        const auto mid_seat = middle ? follicle_seat(a, scalp_pin_position(a.scalp, *middle)) : std::nullopt;
+        if (!seat || !mid_seat || a.faces[seat->wall.ref.face].component != component ||
+            a.faces[mid_seat->wall.ref.face].component != component ||
+            std::abs(seat->thickness - prior.thickness) > (thin ? 1.75f : 7.0f) * mm ||
+            (thin && seat->thickness > 5.0f * mm))
+            break;
+        const float depth = (1.f - std::exp(-float(j) * (thin ? .92f : .78f))) * std::lerp(.94f, 1.f, variation);
+        const float cap = thin ? std::min(seat->thickness, start.thickness) : seat->thickness;
+        const auto point = next + seat->axis * (std::max(0.f, cap - .18f * mm) * depth);
+        const auto back = out.back().sample.position;
+        const float chord = length(point - back);
+        if (chord < (j > fiber.gather ? 2.015f : .65f) * mm || chord > 25.95f * mm ||
+            !valid_step(back, point) || crosses_part(a, scalp_point, next))
+            break;
+        if (!fair_step(point))
+            break;
+        out.push_back({{point, seat->wall.normal, seat->wall.ref}, o.root_radius_mm * mm, .55f, 0.f});
+        scalp_point = next;
+        prior = *seat;
+        const auto normal = scalp_normal(a, *next_pin);
+        heading = unit(heading - normal * dot(heading, normal));
+    }
+    // The fitted scalp ends at the nape. Continue short, already seated
+    // rear fill on its own measured wall to cover the foot of the seam.
+    if (rear && !thin && out.size() >= 4) {
+        const SurfaceFilter filter{{}, -1.f, component};
+        while (out.size() <= steps + 2) {
+            const auto &last = out.back().sample;
+            const auto incoming = unit(last.position - out[out.size() - 2].sample.position);
+            const auto predicted = last.position + incoming * spacing;
+            const auto wall = nearest_exterior(a, predicted, 3.6f * mm, filter);
+            if (!wall || dot(wall->normal, last.outward) < .60f)
+                break;
+            const auto point = wall->position - wall->normal * std::lerp(.22f, .70f, variation) * mm;
+            const auto delta = point - last.position;
+            const float chord = length(delta);
+            if (chord < 2.014f * mm || chord > 7.f * mm || !fair_step(point) ||
+                !valid_step(last.position, point) || !source_span_supported(a, last.position, point, 3.6f * mm, component))
+                break;
+            out.push_back({{point, wall->normal, wall->ref}, o.root_radius_mm * mm, .55f, 0.f});
+        }
+    }
+    if (out.size() < 4)
+        return false;
+    for (std::size_t j = fiber.gather; j < out.size(); ++j) {
+        const float u = float(j - fiber.gather) / float(out.size() - 1 - fiber.gather);
+        out[j].radius = mm * std::lerp(o.root_radius_mm * (thin ? .66f : .94f), o.tip_radius_mm, u * u);
+    }
+    return true;
+}
+
+// Sample scalp area, order candidates by measured canopy coverage, then match
+// the best spaced follicles to that footprint. The sample stream and the tie
+// order are independent of the worker count.
+std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const SolveOptions &o,
+                                             const std::unordered_map<Cell, unsigned, CellHash> &canopy,
+                                             float coverage_pitch) {
+    const auto &scalp = a.scalp;
+    std::vector<double> area;
+    double total = 0.;
+    for (const auto &tri : scalp.mesh.triangles) {
+        const auto x = scalp.mesh.vertices[tri[0]], y = scalp.mesh.vertices[tri[1]], z = scalp.mesh.vertices[tri[2]];
+        total += length(cross(y - x, z - x));
+        area.push_back(total);
+    }
+    const auto count = std::min(80000u, o.render_budget() * 2u);
+    std::vector<std::optional<UndercoatMatch>> slots(count);
+    const float r = a.cranial.skull_radius;
+    const float mm = a.frame.canonical_mm(1);
+    parallel_ranges(count, o.thread_count, 256, [&](auto first, auto last) {
+        for (auto i = first; i < last; ++i) {
+            const auto seed = hash32(o.seed ^ (std::uint32_t(i) + 0xb8e6a951u));
+            const auto face = std::lower_bound(area.begin(), area.end(), total * (i + random01(seed)) / count) - area.begin();
+            const float t = std::sqrt(random01(seed + 1)), u = random01(seed + 2);
+            const auto tri = scalp.mesh.triangles[face];
+            const Vec3f w{1.f - t, t * u, t * (1.f - u)};
+            const auto v0 = scalp.vertex_uv[tri[0]], v1 = scalp.vertex_uv[tri[1]], v2 = scalp.vertex_uv[tri[2]];
+            const ScalpPin pin{ScalpFaceId(face), w, {v0.x*w.x + v1.x*w.y + v2.x*w.z, v0.y*w.x + v1.y*w.y + v2.y*w.z}};
+            const auto root = scalp_pin_position(scalp, pin);
+            const auto q = root - a.cranial.head_center;
+            if (q.z < -.24f * r || aperture_zone(a, root))
+                continue;
+            auto seat = follicle_seat(a, root);
+            if (!seat || seat->thickness < .25f * mm)
+                continue;
+            *seat = visible_seat(a, root, *seat);
+            const auto cell = cell_at(seat->wall.position, 1.f / coverage_pitch);
+            unsigned density = 0;
+            for (int z = -1; z <= 1; ++z)
+                for (int y = -1; y <= 1; ++y)
+                    for (int x = -1; x <= 1; ++x)
+                        if (const auto found = canopy.find({cell.x + x, cell.y + y, cell.z + z}); found != canopy.end())
+                            density += found->second * (x || y || z ? 1u : 3u);
+            const float rear = smooth((-q.x / r - .43f) / .40f) * smooth(1.f - std::abs(q.y) / (.65f * r));
+            const float crown = smooth((q.z / r - .40f) / .42f);
+            const float thin = seat->thickness < 4.2f * mm ? .24f : 0.f;
+            if (rear + crown + thin <= .03f)
+                continue;
+            const float part_relief = (a.parting.split() && q.z > .55f * r) ?
+                smooth(1.f - std::abs(a.parting.distance(seat->wall.position)) / (.23f * r)) : 0.f;
+            const bool sparse = density < 4;
+            const float priority = (rear * 1.28f + crown * .48f + part_relief * .32f + thin) /
+                std::sqrt(1.f + density);
+            slots[i] = UndercoatMatch{pin, *seat, seed, priority, sparse};
+        }
+    });
+    std::vector<UndercoatMatch> matches;
+    for (auto &slot : slots)
+        if (slot)
+            matches.push_back(*slot);
+    const auto &samples = a.exterior_cloud.samples;
+    std::vector<std::optional<UndercoatMatch>> measured(samples.size());
+    parallel_ranges(samples.size(), o.thread_count, 256, [&](auto first, auto last) {
+        for (auto i = first; i < last; ++i) {
+            const auto &sample = samples[i];
+            const auto q = sample.position - a.cranial.head_center;
+            const float part_dist = a.parting.split() ? std::abs(a.parting.distance(sample.position)) : std::abs(q.y);
+            if (q.z < .66f * r || q.z > 1.38f * r || part_dist > .38f * r ||
+                std::hypot(q.x, q.y) > .96f * r || dot(sample.normal, unit(q)) < .43f || aperture_zone(a, sample.position))
+                continue;
+            const auto cell = cell_at(sample.position, 1.f / coverage_pitch);
+            unsigned density = 0;
+            for (int z = -1; z <= 1; ++z)
+                for (int y = -1; y <= 1; ++y)
+                    for (int x = -1; x <= 1; ++x)
+                        if (const auto found = canopy.find({cell.x + x, cell.y + y, cell.z + z}); found != canopy.end())
+                            density += found->second * (x || y || z ? 1u : 3u);
+            const auto pin = pin_to_scalp(scalp, sample.position);
+            if (!pin)
+                continue;
+            const auto root = scalp_pin_position(scalp, *pin);
+            const auto thickness = length(sample.position - root);
+            if (thickness < 2.7f * mm || thickness > 16.f * mm ||
+                !covered_follicle(a, root) || crosses_cavity(a, root, sample.position))
+                continue;
+            const auto radial = unit(root - a.cranial.head_center);
+            const auto direct = follicle_seat(a, root);
+            if (direct && length(direct->wall.position - sample.position) < 5.5f * mm)
+                continue; // The ordinary footprint sampler already sees this wall.
+            const auto seed = hash32(o.seed ^ (std::uint32_t(i) + 0xc815de37u));
+            const SurfaceHit wall{sample.ref, sample.position, sample.normal, thickness};
+            const float priority = (.95f - .53f * std::clamp(part_dist / (.40f * r), 0.f, 1.f)) /
+                std::sqrt(2.f + density);
+            measured[i] = UndercoatMatch{*pin, {wall, radial, thickness}, seed, priority, true, true};
+        }
+    });
+    // A narrow recess can fall between the globally spaced source samples.
+    // Refine each underrepresented wall tile in its own tangent plane, then
+    // project back to the same sheet and verify the new follicle column.
+    FollicleGrid wall_tiles(2.2f * mm);
+    for (const auto &candidate : measured) {
+        if (!candidate)
+            continue;
+        const auto match = *candidate;
+        matches.push_back(match);
+        const auto &wall = match.seat.wall;
+        if (match.priority < .21f || !wall_tiles.clear(wall.position, 1.9f * mm))
+            continue;
+        wall_tiles.add(wall.position);
+        const auto component = a.faces[wall.ref.face].component;
+        const SurfaceFilter filter{wall.normal, .65f, component};
+        const auto u = unit(cross(wall.normal, Vec3f{0.f, 1.f, 0.f}));
+        const auto v = unit(cross(wall.normal, u));
+        for (unsigned j = 0; j < 18; ++j) {
+            const auto seed = hash32(match.id ^ (0x36fb9a61u + j));
+            const float turn = (float(j) + random01(seed) * .65f) * 2.3999632f;
+            const float spread = std::sqrt((float(j) + .5f) / 18.f) * (3.8f * mm);
+            const auto probe = wall.position + (u * std::cos(turn) + v * std::sin(turn)) * spread;
+            auto hit = nearest_exterior(a, probe, 1.6f * mm, filter);
+            if (!hit || crosses_cavity(a, wall.position, hit->position) || crosses_part(a, wall.position, hit->position))
+                continue;
+            const auto pin = pin_to_scalp(scalp, hit->position);
+            if (!pin)
+                continue;
+            const auto root = scalp_pin_position(scalp, *pin);
+            const auto thickness = length(hit->position - root);
+            if (thickness < 2.7f * mm || thickness > 16.f * mm || !covered_follicle(a, root) ||
+                !scalp_approach_supported(a, root, hit->position) || crosses_cavity(a, root, hit->position))
+                continue;
+            const auto axis = unit(root - a.cranial.head_center);
+            matches.push_back({*pin, {*hit, axis, thickness}, seed, match.priority * .98f, true, true});
+        }
+    }
+    std::stable_sort(matches.begin(), matches.end(), [](const auto &x, const auto &y) { return x.priority > y.priority; });
+    return matches;
+}
+} // namespace
+
 void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                 const SolveOptions &o, GroomDraft &d) {
     const auto limits = exterior_lane_limits(a);
@@ -6203,28 +6863,283 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
             }
         }
     });
+    const auto budget = std::size_t(o.render_budget());
+    const float mm = a.frame.canonical_mm(1);
+    std::vector<unsigned> rejected(batches.size());
+    parallel_ranges(batches.size(), o.thread_count, 1, [&](auto first, auto last) {
+        for (auto i = first; i < last; ++i) {
+            auto &batch = batches[i];
+            RootedFiber short_fiber;
+            rejected[i] = unsigned(std::erase_if(batch.curves, [&](DraftCurve &curve) {
+                const auto root = batch.points[curve.points.first].sample.position;
+                const auto cover = follicle_footprint(a, root);
+                if (!cover)
+                    return true;
+                const auto thin = isolated_thin_tier(a, root, *cover);
+                if (!thin)
+                    return false;
+                if (!grow_conformal_undercoat(a, f, o, curve.pin, *thin, curve.density_key, short_fiber))
+                    return true;
+                curve.kind = CurveKind::conformal_undercoat;
+                curve.layer = MTG_LAYER_UNDERCOAT;
+                curve.thin_tier = true;
+                curve.stem_routed = false;
+                curve.plume_width_axis = {};
+                curve.braid_bundle = curve.updo_region = invalid_id;
+                curve.source_component = curve.attachment_component = a.faces[thin->wall.ref.face].component;
+                curve.feature = f.feature_by_face[thin->wall.ref.face];
+                curve.scalp_gather_end = short_fiber.gather;
+                bind_fiber(a, o, curve, short_fiber, gather_fraction(short_fiber));
+                curve.points = {std::uint32_t(batch.points.size()), std::uint32_t(short_fiber.points.size())};
+                batch.points.insert(batch.points.end(), short_fiber.points.begin(), short_fiber.points.end());
+                return false;
+            }));
+        }
+    });
+    d.footprint_rejections = std::accumulate(rejected.begin(), rejected.end(), 0u);
     const auto viable = std::accumulate(batches.begin(), batches.end(), std::size_t{},
         [](std::size_t total, const Batch &b) { return total + b.curves.size(); });
-    // Uniformly allocate the render budget across the oversampled locks.
-    const auto selected = std::min(viable, std::size_t(o.render_budget()));
-    std::size_t seen = 0;
-    if (selected < viable) {
-        for (auto &batch : batches) {
-            std::erase_if(batch.curves, [&](const DraftCurve &) {
-                const auto previous = seen++;
-                return std::uint64_t(seen) * selected / viable == std::uint64_t(previous) * selected / viable;
-            });
+
+    // Use the same measured lanes for orientation and guide binding. The
+    // canopy density is read before allocating any new roots.
+    const float coverage_pitch = 2.3f * mm;
+    const float guide_pitch = .14f * a.cranial.skull_radius;
+    const float inverse_guide = 1.f / guide_pitch;
+    std::unordered_map<Cell, unsigned, CellHash> canopy;
+    std::unordered_map<Cell, std::vector<std::size_t>, CellHash> near_guides;
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        const auto &stream = streams[i];
+        if (stream.exterior.empty())
+            continue;
+        auto &pts = stream.fiber.points;
+        const auto root = pts.front().sample.position;
+        if (!covered_follicle(a, root))
+            continue;
+        near_guides[cell_at(root, inverse_guide)].push_back(i);
+        for (std::size_t j = stream.fiber.gather; j + 1 < pts.size(); ++j) {
+            const auto p = pts[j].sample.position, q = pts[j + 1].sample.position;
+            if (p.z < a.cranial.head_center.z - .30f * a.cranial.skull_radius)
+                continue;
+            const auto ns = std::max(1u, unsigned(std::ceil(length(q - p) / coverage_pitch)));
+            for (unsigned k = 0; k < ns; ++k)
+                ++canopy[cell_at(mix(p, q, float(k) / ns), 1.f / coverage_pitch)];
         }
     }
+    auto matches = undercoat_matches(a, o, canopy, coverage_pitch);
+    Batch undercoat;
+    const float spacing = 1.48f * mm;
+    FollicleGrid fill_roots(spacing);
+    RootedFiber fiber;
+    const auto undercoat_goal = std::max(std::min(budget / 13u, std::size_t(4600)), budget - std::min(viable, budget));
+    const auto emit_undercoat = [&](const UndercoatMatch &match) {
+        const auto root = scalp_pin_position(a.scalp, match.pin);
+        const float separation = match.surface_seed ? spacing * .62f : match.sparse ? spacing * .72f : spacing;
+        if (!fill_roots.clear(root, separation))
+            return;
+        const auto component = a.faces[match.seat.wall.ref.face].component;
+        const auto cell = cell_at(root, inverse_guide);
+        std::size_t id = streams.size();
+        float best = 4.f * guide_pitch;
+        for (int z = -1; z <= 1; ++z)
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) {
+                    const auto found = near_guides.find({cell.x + x, cell.y + y, cell.z + z});
+                    if (found == near_guides.end())
+                        continue;
+                    for (const auto k : found->second) {
+                        const auto &guide = streams[k];
+                        const float cost = length(root - guide.fiber.points.front().sample.position) +
+                            (guide.curve.source_component == component ? 0.f : .42f * guide_pitch);
+                        if (cost < best) {
+                            id = k;
+                            best = cost;
+                        }
+                    }
+                }
+        if (id == streams.size())
+            return;
+        const auto variation = random01(match.id);
+        auto pin = match.surface_seed && grow_recessed_bed(a, o, match, variation, fiber) ?
+            std::optional<ScalpPin>(match.pin) : grow_wall_fill(a, f, o, match, variation, fiber);
+        if (pin && !fill_roots.clear(scalp_pin_position(a.scalp, *pin), separation))
+            pin.reset();
+        if (!pin) {
+            if (match.surface_seed || !grow_conformal_undercoat(a, f, o, match.pin, match.seat, variation, fiber))
+                return;
+            pin = match.pin;
+        }
+        DraftCurve curve;
+        curve.kind = CurveKind::conformal_undercoat;
+        curve.layer = MTG_LAYER_UNDERCOAT;
+        curve.pin = *pin;
+        curve.feature = f.feature_by_face[match.seat.wall.ref.face];
+        curve.source_component = curve.attachment_component = component;
+        curve.guide_curve_index = LockId(id);
+        curve.scalp_gather_end = fiber.gather;
+        curve.density_key = random01(match.id + 2);
+        curve.flyaway_key = random01(match.id + 3);
+        curve.feather_tip = true;
+        if (match.seat.thickness >= 4.2f * mm && !match.surface_seed)
+            extend_rear_undercoat(a, scalp_pin_position(a.scalp, *pin), fiber);
+        bind_fiber(a, o, curve, fiber, streams[id].fiber.points[streams[id].fiber.gather].stream_u);
+        curve.points = {std::uint32_t(undercoat.points.size()), std::uint32_t(fiber.points.size())};
+        undercoat.points.insert(undercoat.points.end(), fiber.points.begin(), fiber.points.end());
+        undercoat.curves.push_back(curve);
+        fill_roots.add(scalp_pin_position(a.scalp, *pin));
+        d.thin_shell_curves += match.seat.thickness < 4.2f * mm;
+    };
+    // A radial column can overlook a recessed wall. Keep a share of the
+    // undercoat for those measured patches before filling the general cap.
+    const auto recessed_budget = undercoat_goal / 3;
+    for (const auto &match : matches) {
+        if (undercoat.curves.size() >= recessed_budget)
+            break;
+        if (match.surface_seed)
+            emit_undercoat(match);
+    }
+    for (const auto &match : matches) {
+        if (undercoat.curves.size() >= undercoat_goal)
+            break;
+        emit_undercoat(match);
+    }
+    d.undercoat_curves = std::uint32_t(undercoat.curves.size());
+
+    // Match rooted candidates to a Poisson process on the covered cap. Retain
+    // the existing lock proportions when the requested density exhausts the
+    // spaced candidates, keeping the remaining authored streams available.
+    const auto selected = std::min(viable, budget - undercoat.curves.size());
+    if (selected < viable) {
+        struct Candidate { std::size_t batch, curve; };
+        std::vector<Candidate> candidates;
+        candidates.reserve(viable);
+        for (std::size_t i = 0; i < batches.size(); ++i)
+            for (std::size_t j = 0; j < batches[i].curves.size(); ++j)
+                candidates.push_back({i, j});
+        const auto root_of = [&](std::size_t i) {
+            const auto [b, c] = candidates[i];
+            const auto &batch = batches[b];
+            return batch.points[batch.curves[c].points.first].sample.position;
+        };
+        const float separation = .52f * mm;
+        FollicleGrid roots(separation);
+        for (const auto &c : undercoat.curves)
+            roots.add(undercoat.points[c.points.first].sample.position);
+        std::vector<std::size_t> order(viable);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](auto x, auto y) {
+            return hash32(std::uint32_t(x) ^ o.seed) < hash32(std::uint32_t(y) ^ o.seed);
+        });
+        std::vector<bool> kept(viable);
+        std::size_t spaced = 0;
+        for (const auto i : order) {
+            if (spaced == selected)
+                break;
+            const auto p = root_of(i);
+            if (!roots.clear(p, separation))
+                continue;
+            roots.add(p);
+            kept[i] = true;
+            ++spaced;
+        }
+        const auto remaining = selected - spaced;
+        std::size_t row = 0, seen = 0;
+        for (auto &batch : batches)
+            std::erase_if(batch.curves, [&](const DraftCurve &) {
+                if (kept[row++])
+                    return false;
+                const auto previous = seen++;
+                return std::uint64_t(seen) * remaining / (viable - spaced) ==
+                       std::uint64_t(previous) * remaining / (viable - spaced);
+            });
+    }
+    if (selected + undercoat.curves.size() < budget && selected) {
+        // When the footprint rejects more than the oversampling reserve,
+        // distribute the remaining slots around viable covered follicles.
+        Batch reserve;
+        std::vector<std::pair<std::size_t, std::size_t>> donors;
+        for (std::size_t i = 0; i < batches.size(); ++i)
+            for (std::size_t j = 0; j < batches[i].curves.size(); ++j)
+                donors.emplace_back(i, j);
+        const auto needed = budget - selected - undercoat.curves.size();
+        FollicleGrid occupied(.30f * mm);
+        for (const auto &[bi, ci] : donors)
+            occupied.add(batches[bi].points[batches[bi].curves[ci].points.first].sample.position);
+        for (const auto &curve : undercoat.curves)
+            occupied.add(undercoat.points[curve.points.first].sample.position);
+        std::vector<DraftPoint> offset;
+        for (unsigned pass = 0; pass < 4 && reserve.curves.size() < needed; ++pass) {
+            for (std::size_t i = 0; i < donors.size() && reserve.curves.size() < needed; ++i) {
+                const auto [bi, ci] = donors[i];
+                const auto &batch = batches[bi];
+                auto curve = batch.curves[ci];
+                const auto span = std::span(batch.points).subspan(curve.points.first, curve.points.count);
+                const auto original = span.front().sample.position;
+                const auto n = scalp_normal(a, curve.pin);
+                const auto side = unit(cross(n, std::abs(n.z) < .8f ? Vec3f{0, 0, 1} : Vec3f{0, 1, 0}));
+                const auto angle = 2.f * std::numbers::pi_v<float> * random01(o.seed ^ std::uint32_t(i + pass * donors.size()));
+                const auto shift = (side * std::cos(angle) + cross(n, side) * std::sin(angle)) * ((.56f + .16f * pass) * mm);
+                const auto pin = pin_to_scalp(a.scalp, original + shift);
+                if (!pin)
+                    continue;
+                const auto root = scalp_pin_position(a.scalp, *pin);
+                if (!occupied.clear(root, .30f * mm))
+                    continue;
+                const auto cover = follicle_footprint(a, root);
+                if (!cover || (!curve.thin_tier && isolated_thin_tier(a, root, *cover)))
+                    continue;
+                offset.assign(span.begin(), span.end());
+                bool clear = true;
+                for (unsigned j = 0; j <= curve.scalp_gather_end; ++j) {
+                    const auto fade = 1.f - smooth(float(j) / curve.scalp_gather_end);
+                    offset[j].sample.position = offset[j].sample.position + (root - original) * fade;
+                    if (j == 0)
+                        continue;
+                    const auto from = offset[j - 1].sample.position, to = offset[j].sample.position;
+                    if (length(to - from) < .25f * mm || crosses_cavity(a, from, to) ||
+                        (a.explicit_head && solid_gap(a, to) < 0.f)) {
+                        clear = false;
+                        break;
+                    }
+                }
+                if (!clear)
+                    continue;
+                curve.pin = *pin;
+                curve.points = {std::uint32_t(reserve.points.size()), std::uint32_t(offset.size())};
+                reserve.points.insert(reserve.points.end(), offset.begin(), offset.end());
+                reserve.curves.push_back(curve);
+                occupied.add(root);
+            }
+        }
+        batches.push_back(std::move(reserve));
+    }
+    batches.push_back(std::move(undercoat));
     d.scalp_routes.clear();
     std::vector<DraftPoint>().swap(d.points);
     d.curves.clear();
     std::vector<bool> used_stream(streams.size());
+    std::vector<bool> covered_stream(streams.size());
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        if (streams[i].fiber.points.empty())
+            continue;
+        const auto root = streams[i].fiber.points.front().sample.position;
+        const auto cover = follicle_footprint(a, root);
+        covered_stream[i] = cover && !isolated_thin_tier(a, root, *cover);
+    }
     std::size_t point_count = 0;
     for (const auto &batch : batches) {
         for (const auto &curve : batch.curves) {
             point_count += curve.points.count;
-            used_stream[curve.guide_curve_index] = true;
+            const auto id = curve.guide_curve_index;
+            if (!covered_stream[id]) {
+                auto &stream = streams[id];
+                stream.curve = curve;
+                stream.curve.kind = CurveKind::macro_guide;
+                const auto span = std::span(batch.points).subspan(curve.points.first, curve.points.count);
+                stream.fiber.points.assign(span.begin(), span.end());
+                stream.fiber.gather = curve.scalp_gather_end;
+                covered_stream[id] = true;
+            }
+            used_stream[id] = true;
         }
     }
     for (std::size_t i = 0; i < streams.size(); ++i)
@@ -6255,7 +7170,7 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
     if (!d.guide_curve_count || d.curves.size() == d.guide_curve_count)
         throw SolveError(MTG_NO_GROOM, "No complete scalp-to-tip streams with cavity clearance");
     group_motion_locks(a, d);
-    d.rejected_render_curves = std::uint32_t(render_candidates - viable);
+    d.rejected_candidate_curves = std::uint32_t(render_candidates - viable);
 }
 
 } // namespace mtg

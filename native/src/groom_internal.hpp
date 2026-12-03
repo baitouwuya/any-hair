@@ -381,6 +381,8 @@ struct FlowAndFeatures {
     std::vector<FaceId> raised_stems;
     std::vector<std::int32_t> raised_region_by_face;
     Vec3f updo_gather{};
+    Vec3f updo_center{};
+    float updo_coil_reach{};
     bool has_updo_bun{};
 };
 
@@ -465,7 +467,7 @@ struct TraceSet {
     std::uint32_t refill_paths{};
 };
 
-enum class CurveKind : std::uint8_t { macro_guide, fiber, lateral_fill, posterior_undercoat, crown_bridge };
+enum class CurveKind : std::uint8_t { macro_guide, fiber, lateral_fill, posterior_undercoat, crown_bridge, conformal_undercoat };
 
 struct DraftCurve {
     IndexRange points;
@@ -484,6 +486,7 @@ struct DraftCurve {
     CurveKind kind{CurveKind::fiber};
     std::uint8_t feather_tip{};
     bool stem_routed{};
+    bool thin_tier{};
     Vec3f plume_width_axis{}; // Measured lateral axis at the stem exit, zero for ordinary lanes.
     std::uint32_t scalp_gather_end{}; // Local index of the departure from the scalp gather.
     std::uint32_t scalp_route{}; // Lane route, shared by fibers with the same exterior patch.
@@ -509,7 +512,11 @@ struct GroomDraft {
     std::vector<DraftPoint> points;
     std::vector<ScalpRoute> scalp_routes;
     std::uint32_t guide_curve_count{};
-    std::uint32_t rejected_render_curves{};
+    std::uint32_t rejected_candidate_curves{};
+    std::uint32_t footprint_rejections{};
+    std::uint32_t undercoat_curves{};
+    std::uint32_t thin_shell_curves{};
+    std::uint32_t unresolved_sampling_curves{};
 };
 
 struct ExteriorLaneLimits {

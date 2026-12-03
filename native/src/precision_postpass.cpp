@@ -1236,10 +1236,10 @@ bool reseat_crown_span(const SourceAnalysis &a, std::span<const DraftPoint> path
 }
 
 bool trim_free_tip(std::span<const DraftPoint> path, const ArcStations &arc, unsigned join, float end,
-                   float mm, std::vector<DraftPoint> &out) {
+                   float mm, std::vector<DraftPoint> &out, bool compact = false) {
     const auto split = std::upper_bound(arc.distance.begin(), arc.distance.end(), end);
     const auto count = std::size_t(split - arc.distance.begin());
-    if (count <= join + 2 || end >= arc.distance.back())
+    if (count <= join + (compact ? 1u : 2u) || end >= arc.distance.back())
         return false;
     out.assign(path.begin(), path.begin() + count);
     const auto tip = arc.sample_at(path, end);
@@ -1378,6 +1378,34 @@ unsigned distal_retrace_cap(const SourceAnalysis &a, std::span<const DraftPoint>
 
 // Find a coherent spatial return. Opposite bends of an S cancel in the
 // rotation vector; projecting into any fixed view would conflate the two.
+bool open_compact_crown_return(const SourceAnalysis &a, const DraftCurve &curve,
+                               std::span<const DraftPoint> path, const ArcStations &arc,
+                               unsigned join, float mm, std::vector<DraftPoint> &out) {
+    if (length(curve.plume_width_axis) > .5f || curve.braid_bundle >= 0 ||
+        curve.updo_region == MTG_UPDO_COIL || path.size() < join + 4)
+        return false;
+    const float r = a.cranial.skull_radius;
+    if (arc.distance.back() - arc.distance[join] > .70f * r || arc.distance.back() > 1.12f * r)
+        return false;
+    const auto pos = [&](unsigned j) { return path[j].sample.position; };
+    unsigned apex = join;
+    for (unsigned j = join + 1; j < path.size(); ++j)
+        if (pos(j).z > pos(apex).z)
+            apex = j;
+    const auto tail = unsigned(path.size() - 1);
+    const auto roof = a.scalp.bvh.nodes.front().bounds.max.z;
+    // The gather can end high on the rising side. Use the whole rooted
+    // approach to identify the arch and require the tip to land back at its base.
+    if (apex <= join || apex + 1 >= tail || pos(apex).z < roof + .075f * r ||
+        pos(apex).z - pos(join).z < .027f * r || pos(apex).z - pos(0).z < .115f * r ||
+        pos(apex).z - pos(tail).z < .126f * r || pos(tail).z > pos(0).z + .045f * r ||
+        length(pos(tail) - pos(0)) > .255f * r || unit(pos(tail) - pos(tail - 1)).z > -.45f)
+        return false;
+    const float cap = std::lerp(arc.distance[apex], arc.distance[apex + 1],
+                                std::lerp(.20f, .50f, curve.flyaway_key));
+    return trim_free_tip(path, arc, join, cap, mm, out, true);
+}
+
 float closed_return_station(const SourceAnalysis &a, std::span<const DraftPoint> path,
                             const ArcStations &arc, unsigned join, bool raised, float mm, float phase) {
     const float end = arc.distance.back();
@@ -1395,6 +1423,31 @@ float closed_return_station(const SourceAnalysis &a, std::span<const DraftPoint>
     const float r = a.cranial.skull_radius;
     const float foot = a.cranial.head_center.z - 1.80f * r;
     float cap = end;
+    if (end - arc.distance[join] < 1.15f * r) {
+        unsigned apex = join;
+        for (unsigned j = join + 1; j < path.size(); ++j)
+            if (pos(j).z > pos(apex).z)
+                apex = j;
+        const auto peak = pos(apex);
+        const float rise = peak.z - pos(join).z;
+        const auto scalp_top = a.scalp.bvh.nodes.front().bounds.max.z;
+        if (apex > join && rise > .035f * r && rise < .37f * r &&
+            peak.z > scalp_top + (raised ? .055f : .105f) * r) {
+            for (unsigned j = apex + 2; j < path.size(); ++j) {
+                if (peak.z - pos(j).z < .031f * r)
+                    continue;
+                for (unsigned k = join; k < apex; ++k) {
+                    const auto walked = arc.distance[j] - arc.distance[k];
+                    if (walked > 8.f * mm && walked < .73f * r &&
+                        length(pos(j) - pos(k)) < .34f * walked && dot(tangents[k], tangents[j - 1]) < -.38f) {
+                        const float cap_station = std::lerp(arc.distance[apex], arc.distance[j],
+                                                           std::lerp(.12f, .36f, phase));
+                        return cap_station;
+                    }
+                }
+            }
+        }
+    }
     if (!raised) {
         unsigned low = join;
         for (unsigned j = join + 1; j < path.size(); ++j) {
@@ -2047,7 +2100,7 @@ class CurveRefiner {
         return seat.position + delta;
     }
 
-    void trim_return(const DraftCurve &curve, unsigned pre, unsigned gather_station) {
+    void trim_return(const DraftCurve &curve, unsigned pre) {
         if (curve.stem_routed || curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_COIL)
             return;
         // Reversing along the same stroke after a sharp turn is an ambiguous
@@ -2059,15 +2112,16 @@ class CurveRefiner {
         const float radius = source.cranial.skull_radius;
         const auto &box = source.exterior_bvh.nodes.front().bounds;
         const float route_reach = std::min(1.54f * (box.max.z - box.min.z), 1195.f * mm);
+        arc.set(work);
         const float full_length = arc.distance.back();
-        const float exterior_length = full_length - arc.distance[gather_station];
+        const float exterior_length = full_length - arc.distance[pre];
         const bool extended = exterior_length > 4.8f * radius;
         const bool exceeds_reach = full_length > route_reach;
-        float walked = arc.distance[gather_station], best = -INFINITY;
+        float best = -INFINITY;
         unsigned terminal = unsigned(work.size() - 1);
         float farthest = -INFINITY;
         unsigned high_station = pre;
-        float high_walked = walked;
+        float high_walked = arc.distance[pre];
         unsigned outer_hem = pre;
         float outermost = 0.f;
         const auto progress = [&](unsigned i) {
@@ -2116,7 +2170,7 @@ class CurveRefiner {
             const auto &a = work[j - 2].sample;
             const auto &b = work[j].sample;
             const auto &c = work[j + 2].sample;
-            walked += length(b.position - work[j-1].sample.position);
+            const float walked = arc.distance[j];
             if (b.position.z > head.z + .32f * radius || walked < .18f * radius)
                 continue;
             const auto u = unit(b.position - a.position);
@@ -4117,7 +4171,7 @@ public:
             work.push_back(arc.sample_at(path, std::lerp(entry, total, float(i) / post), edge));
         work.front() = path.front();
         work.back() = path.back();
-        trim_return(curve, pre, gather);
+        trim_return(curve, pre);
         if (curve.braid_bundle < 0 && curve.updo_region != MTG_UPDO_COIL)
             remove_repeated_stroke(pre, ribbon);
         post = unsigned(work.size() - pre - 1);
@@ -4400,6 +4454,142 @@ float curve_residual(std::span<const DraftPoint> path, unsigned join, float mm, 
     return score;
 }
 
+
+// Leave room for conversion to float32 world positions and check the gather exit.
+constexpr float min_exterior_mm = 2.001f, max_exterior_mm = 25.999f;
+constexpr float turn_limit_cos = .744f;
+
+struct SamplingFault {
+    unsigned station{};
+    float error{};
+};
+SamplingFault sampling_fault(std::span<const DraftPoint> path, unsigned join, float mm,
+                             unsigned first = 0, unsigned last = UINT_MAX) {
+    SamplingFault fault;
+    Vec3f before{};
+    for (unsigned j = std::max(1u, first); j < path.size() && j <= last + (last != UINT_MAX); ++j) {
+        const auto step = path[j].sample.position - path[j - 1].sample.position;
+        const float chord = length(step) / mm;
+        const auto direction = unit(step);
+        const auto note = [&](float error) {
+            if (error > fault.error)
+                fault = {j - 1, error};
+        };
+        if (j > join)
+            note(std::max(chord / max_exterior_mm, min_exterior_mm / std::max(.001f, chord)) - 1.f);
+        if (j > std::max(1u, first) && (j > join ||
+            (path[j - 2].radius > 0.f && path[j - 1].radius > 0.f && path[j].radius > 0.f)))
+            note(2.f * (turn_limit_cos - dot(before, direction)));
+        before = direction;
+    }
+    return fault;
+}
+
+DraftPoint blend_control(const DraftPoint &p, const DraftPoint &q, float t) {
+    return {interpolate(p.sample, q.sample, t), std::lerp(p.radius, q.radius, t),
+            std::lerp(p.volume_depth, q.volume_depth, t), std::lerp(p.stream_u, q.stream_u, t)};
+}
+
+// Fair a local neighborhood with fixed entry/exit directions. Additional
+// samples resolve tight turns without resampling or shrinking the whole lock.
+bool finish_sampling(const SourceAnalysis &a, std::span<const DraftPoint> input, unsigned &join,
+                     float mm, std::vector<DraftPoint> &out) {
+    out.clear();
+    out.push_back(input.front());
+    for (unsigned j = 1; j < input.size(); ++j) {
+        const auto &p = input[j - 1], &q = input[j];
+        const auto chord = length(q.sample.position - p.sample.position);
+        const unsigned count = j > join && chord > max_exterior_mm * mm ?
+            unsigned(std::ceil(chord / (25.8f * mm))) : 1;
+        for (unsigned k = 1; k < count; ++k)
+            out.push_back(blend_control(p, q, float(k) / count));
+        out.push_back(q);
+    }
+    unsigned departure = join;
+    std::vector<DraftPoint> trial, best;
+    for (unsigned pass = 0; pass < 12; ++pass) {
+        const auto fault = sampling_fault(out, departure, mm);
+        if (fault.error == 0.f) {
+            join = departure;
+            return true;
+        }
+        const auto j = fault.station;
+        const auto tail = unsigned(out.size() - 1);
+        float best_cost = INFINITY;
+        unsigned best_join = departure;
+        for (unsigned width = 1; width <= 5; ++width) {
+            const unsigned lo = j > width ? j - width : 0, hi = std::min(tail, j + width + 1);
+            const auto p = out[lo].sample.position, q = out[hi].sample.position;
+            const auto direct = unit(q - p);
+            const auto entry = lo ? unit(p - out[lo - 1].sample.position) : direct;
+            const auto exit = hi < tail ? unit(out[hi + 1].sample.position - q) : direct;
+            float arc = 0.f;
+            for (unsigned k = lo; k < hi; ++k)
+                arc += length(out[k + 1].sample.position - out[k].sample.position);
+            const float gap = length(q - p);
+            if (gap < .1f * mm)
+                continue;
+            const auto base = std::max(1u, unsigned(std::ceil(gap / (25.f * mm))));
+            for (unsigned edges = base; edges <= std::min(12u, base + 7); ++edges) {
+                const auto size = lo + edges + tail - hi + 1;
+                if (size < 4 || size > std::max(std::size_t(max_curve_controls), out.size()))
+                    continue;
+                unsigned next_join = departure;
+                if (hi <= departure)
+                    next_join = departure - (hi - lo) + edges;
+                else if (lo < departure)
+                    next_join = std::clamp(lo + unsigned(std::round(float(edges * (departure - lo)) / (hi - lo))), 2u, size - 2);
+                if (next_join < 2 || next_join + 1 >= size)
+                    continue;
+                for (float softness : {.55f, .34f, .19f}) {
+                    trial.assign(out.begin(), out.begin() + lo + 1);
+                    for (unsigned k = 1; k < edges; ++k) {
+                        const float t = float(k) / edges, v = 1.f - t;
+                        const float handle = softness * std::min(arc, gap * 1.75f);
+                        auto control = blend_control(out[lo], out[hi], t);
+                        control.sample.position = p * (v * v * (1.f + 2.f * t)) + q * (t * t * (3.f - 2.f * t)) +
+                            (entry * v - exit * t) * (3.f * v * t * handle);
+                        trial.push_back(control);
+                    }
+                    trial.insert(trial.end(), out.begin() + hi, out.end());
+                    if (sampling_fault(trial, next_join, mm, lo, lo + edges).error > 0.f)
+                        continue;
+                    float deviation = 0.f;
+                    bool feasible = true;
+                    for (unsigned k = lo; k < lo + edges; ++k) {
+                        const auto x = trial[k].sample.position, y = trial[k + 1].sample.position;
+                        const auto mid = mix(x, y, .5f);
+                        if (crosses_cavity(a, x, y) || (a.explicit_head && (solid_gap(a, mid) < 0.f || solid_gap(a, y) < 0.f))) {
+                            feasible = false;
+                            break;
+                        }
+                        float nearest = INFINITY;
+                        for (unsigned v = lo; v < hi; ++v) {
+                            const auto u = out[v].sample.position, leg = out[v + 1].sample.position - u;
+                            const float t = std::clamp(dot(mid - u, leg) / std::max(1e-20f, dot(leg, leg)), 0.f, 1.f);
+                            nearest = std::min(nearest, length(mid - (u + leg * t)) / mm);
+                        }
+                        deviation = std::max(deviation, nearest);
+                    }
+                    const float cost = deviation + .30f * width + .03f * edges;
+                    if (feasible && cost < best_cost && deviation <= 7.f) {
+                        best = trial;
+                        best_cost = cost;
+                        best_join = next_join;
+                    }
+                }
+            }
+            if (best_cost < 1.5f)
+                break;
+        }
+        if (!std::isfinite(best_cost))
+            break;
+        out.swap(best);
+        departure = best_join;
+    }
+    return false;
+}
+
 DraftPoint at_stream(std::span<const DraftPoint> path, float u) {
     const auto hi = std::upper_bound(path.begin() + 1, path.end(), u,
         [](float u, const DraftPoint &p) { return u < p.stream_u; });
@@ -4558,6 +4748,12 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             const auto offset = out.points.size();
             const auto &c = d.curves[i];
             auto path = path_of(c);
+            if (c.kind == CurveKind::conformal_undercoat || c.thin_tier) {
+                out.points.insert(out.points.end(), path.begin(), path.end());
+                out.joins[i - first] = c.scalp_gather_end;
+                out.spans[i - first] = {std::uint32_t(offset), std::uint32_t(path.size())};
+                continue;
+            }
             const float radius = a.cranial.skull_radius;
             const auto tip = path.back().sample.position;
             const float crown_floor = a.cranial.head_center.z + .40f * radius;
@@ -4883,7 +5079,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         CurveRefiner refine(a, g);
         for (auto i = first; i < last; ++i) {
             const auto &c = d.curves[i];
-            if (residual[i] <= 1.f)
+            if (residual[i] <= 1.f || c.kind == CurveKind::conformal_undercoat || c.thin_tier)
                 continue;
             const auto path = fitted_path(i);
             const auto join = fitted_join(i);
@@ -5705,6 +5901,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             auto span = extras[i].path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extras[i].path);
             const unsigned cur_join = extras[i].path.empty() ? fitted_join(i) : extras[i].join;
             const auto &curve = d.curves[i];
+            if (curve.kind == CurveKind::conformal_undercoat || curve.thin_tier)
+                continue;
             const bool raised = raised_curve(f, curve);
             if (curve.braid_bundle < 0 && curve.updo_region != MTG_UPDO_COIL) {
                 const auto cap = distal_retrace_cap(a, span, cur_join, mm);
@@ -5772,7 +5970,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             terminal.set(span);
             const float phase = curve.kind == CurveKind::macro_guide ? .5f : curve.flyaway_key;
             const float cap = closed_return_station(a, span, terminal, new_join, raised, mm, phase);
-            if (cap < terminal.distance.back() && trim_free_tip(span, terminal, new_join, cap, mm, repaired)) {
+            if (open_compact_crown_return(a, curve, span, terminal, new_join, mm, repaired) ||
+                (cap < terminal.distance.back() && trim_free_tip(span, terminal, new_join, cap, mm, repaired))) {
                 extras[i].path.swap(repaired);
                 extras[i].join = new_join;
                 span = extras[i].path;
@@ -5806,8 +6005,333 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                 extras[i].path.clear();
         }
     }
-    for (std::size_t i = 0; i < d.guide_curve_count; ++i)
-        points += extras[i].path.empty() ? fitted_path(i).size() : extras[i].path.size();
+    // Hard constraints are resolved after the optional silhouette edits and
+    // their point budget. The parent and guide counts are fixed at this stage.
+    parallel_ranges(count, o.thread_count, 96, [&](auto first, auto last) {
+        std::vector<DraftPoint> finished, polished;
+        for (auto i = first; i < last; ++i) {
+            auto &extra = extras[i];
+            auto path = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
+            unsigned join = extra.path.empty() ? fitted_join(i) : extra.join;
+            if (sampling_fault(path, join, mm).error == 0.f)
+                continue;
+            const auto solve = [&](std::span<const DraftPoint> candidate, unsigned departure) {
+                if (sampling_fault(candidate, departure, mm).error == 0.f) {
+                    finished.assign(candidate.begin(), candidate.end());
+                } else if (!finish_sampling(a, candidate, departure, mm, finished)) {
+                    if (candidate.size() > max_curve_controls ||
+                        !polish_residual_angles(candidate, departure, polished, departure, raised_curve(f, d.curves[i])))
+                        return false;
+                    if (sampling_fault(polished, departure, mm).error == 0.f)
+                        finished.swap(polished);
+                    else if (!finish_sampling(a, polished, departure, mm, finished))
+                        return false;
+                }
+                extra.path.swap(finished);
+                extra.join = departure;
+                return true;
+            };
+            if (solve(path, join))
+                continue;
+            const auto &curve = d.curves[i];
+            if (!extra.path.empty() && solve(fitted_path(i), fitted_join(i)))
+                continue;
+            // The pre-edit rooted span has the same pin and authored lock.
+            // It provides a second fit when a later edit overconstrains the
+            // scalp exit or a very tight bend.
+            const auto original = path_of(curve);
+            if (solve(original, curve.scalp_gather_end))
+                continue;
+            std::vector<DraftPoint> shifted;
+            bool matched = false;
+            if (const auto found = siblings.find({curve.lock_id, curve.source_component}); found != siblings.end()) {
+                const auto start = path[join].sample.position;
+                std::vector<std::pair<float, unsigned>> candidates;
+                for (const auto row : found->second) {
+                    if (row == i || d.curves[row].kind == CurveKind::conformal_undercoat)
+                        continue;
+                    const auto donor = fitted_path(row);
+                    const auto d0 = start - donor[fitted_join(row)].sample.position;
+                    const auto d1 = path.back().sample.position - donor.back().sample.position;
+                    candidates.emplace_back(dot(d0, d0) + dot(d1, d1), row);
+                }
+                std::sort(candidates.begin(), candidates.end());
+                const auto attempts = std::min(candidates.size(), std::size_t(12));
+                for (std::size_t k = 0; k < attempts; ++k) {
+                    const auto row = candidates[k].second;
+                    if (align_with_sibling(a, path, join, fitted_path(row), fitted_join(row), mm, false, shifted) &&
+                        solve(shifted, fitted_join(row))) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (matched)
+                continue;
+            const auto fault = sampling_fault(path, join, mm);
+            if (fault.station > join + 1 && fault.station + 5 >= path.size()) {
+                polished.assign(path.begin(), path.begin() + fault.station);
+                if (polished.size() >= join + 2) {
+                    polished.back().radius = path.back().radius;
+                    polished.back().stream_u = 1.f;
+                    if (sampling_fault(polished, join, mm).error == 0.f) {
+                        extra.path.swap(polished);
+                        extra.join = join;
+                    }
+                }
+            }
+        }
+    });
+    const auto final_path = [&](std::size_t row) {
+        return extras[row].path.empty() ? fitted_path(row) : std::span<const DraftPoint>(extras[row].path);
+    };
+    const auto final_join = [&](std::size_t row) { return extras[row].path.empty() ? fitted_join(row) : extras[row].join; };
+    // A folded launch can make the local boundary conditions incompatible.
+    // Refit that slot from a nearby lane in the same measured lock. This
+    // fallback still reconciles an actual pin and validates every new chord.
+    std::vector<std::size_t> unresolved;
+    for (std::size_t row = 0; row < count; ++row)
+        if (sampling_fault(final_path(row), final_join(row), mm).error > 0.f)
+            unresolved.push_back(row);
+    std::vector<DraftPoint> alternate;
+    for (const auto row : unresolved) {
+        auto &curve = d.curves[row];
+        const auto path = final_path(row);
+        const auto join = final_join(row);
+        const auto mid = at_stream(path, .55f).sample.position;
+        std::vector<std::pair<float, std::size_t>> candidates;
+        for (std::size_t id = 0; id < count; ++id) {
+            const auto &near = d.curves[id];
+            if (id == row || near.source_component != curve.source_component ||
+                near.braid_bundle != curve.braid_bundle || near.updo_region != curve.updo_region ||
+                near.stem_routed != curve.stem_routed || (near.kind == CurveKind::conformal_undercoat))
+                continue;
+            const auto donor = final_path(id);
+            const float root_gap = length(path.front().sample.position - donor.front().sample.position) / mm;
+            const float tip_gap = length(path.back().sample.position - donor.back().sample.position) / mm;
+            if (root_gap > 12.f || tip_gap > 21.f)
+                continue;
+            const float center_gap = length(mid - at_stream(donor, .55f).sample.position) / mm;
+            if (center_gap > 17.f || sampling_fault(donor, final_join(id), mm).error > 0.f)
+                continue;
+            const float score = root_gap + 1.4f * tip_gap + 1.7f * center_gap +
+                (curve.lock_id == near.lock_id ? 0.f : 4.f) + (curve.feature == near.feature ? 0.f : 6.f);
+            candidates.emplace_back(score, id);
+        }
+        std::sort(candidates.begin(), candidates.end());
+        bool recovered = false;
+        for (const auto &[score, id] : candidates) {
+            const auto donor = final_path(id);
+            if (align_with_sibling(a, path, join, donor, final_join(id), mm, false, alternate) &&
+                sampling_fault(alternate, final_join(id), mm).error == 0.f) {
+                extras[row].path.swap(alternate);
+                extras[row].join = final_join(id);
+                recovered = true;
+                break;
+            }
+        }
+        if (recovered)
+            continue;
+        for (const auto &[score, id] : candidates) {
+            const auto &near = d.curves[id];
+            const auto donor = final_path(id);
+            const auto start = donor.front().sample.position;
+            const auto direction = unit(donor[1].sample.position - start);
+            const auto normal = donor.front().sample.outward;
+            const Vec3f lateral{direction.y * normal.z - direction.z * normal.y,
+                                direction.z * normal.x - direction.x * normal.z,
+                                direction.x * normal.y - direction.y * normal.x};
+            const auto root_pin = pin_to_scalp(a.scalp, start + unit(lateral) * (.28f * mm));
+            if (!root_pin)
+                continue;
+            const auto root = scalp_pin_position(a.scalp, *root_pin);
+            const auto radial = unit(root - a.cranial.head_center);
+            if (!ray_cast(a.mesh, a.exterior_bvh, root - radial * (.33f * mm), radial, .63f * a.cranial.skull_radius))
+                continue;
+            alternate.assign(donor.begin(), donor.end());
+            const auto departure = final_join(id);
+            bool clear = true;
+            for (unsigned j = 0; j < alternate.size(); ++j) {
+                auto &point = alternate[j];
+                const float u = point.stream_u;
+                point.sample.position = point.sample.position + (root - start) * (1.f - ease(u / .14f));
+                point.radius = at_stream(path, u).radius;
+                if (j && (crosses_cavity(a, alternate[j - 1].sample.position, point.sample.position) ||
+                          (a.explicit_head && solid_gap(a, point.sample.position) < 0.f))) {
+                    clear = false;
+                    break;
+                }
+            }
+            if (!clear || sampling_fault(alternate, departure, mm).error > 0.f)
+                continue;
+            curve.pin = *root_pin;
+            curve.attachment_component = near.attachment_component;
+            extras[row].path.swap(alternate);
+            extras[row].join = departure;
+            recovered = true;
+            break;
+        }
+        d.unresolved_sampling_curves += !recovered;
+    }
+    // Retain local coverage where a recessed shell patch falls between the
+    // refined lanes. Move a few nearby filaments through that measured patch
+    // while keeping their roots, handoff tangents, and lock silhouettes.
+    struct SeamStation { std::uint32_t row, edge; Vec3f position; float t; };
+    const float r = a.cranial.skull_radius;
+    const float pitch = 7.7f * mm;
+    const auto relative = [&](Vec3f p) { return (p - a.cranial.head_center) * (1.f / r); };
+    const auto rear = [](Vec3f q) {
+        return q.x < -.77f && q.z > -1.31f && q.z < .75f && std::abs(q.y) < .54f;
+    };
+    const auto crown_seam = [&](Vec3f p, Vec3f q) {
+        return q.z > .68f && q.z < 1.48f && std::hypot(q.x, q.y) < 1.04f &&
+            (a.parting.split() ? std::abs(a.parting.distance(p)) < .32f * r : std::abs(q.y) < .30f);
+    };
+    std::unordered_map<CellKey, std::vector<SeamStation>, CellHasher> shafts;
+    for (std::size_t i = d.guide_curve_count; i < count; ++i) {
+        const auto &curve = d.curves[i];
+        if (curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_COIL || curve.thin_tier || raised_curve(f, curve))
+            continue;
+        const auto path = final_path(i);
+        for (unsigned j = final_join(i) + 1; j + 1 < path.size(); ++j) {
+            const auto x = path[j].sample.position, y = path[j + 1].sample.position;
+            const auto q = relative(mix(x, y, .5f));
+            if (!rear(q) && !crown_seam(mix(x, y, .5f), q))
+                continue;
+            const auto stations = std::max(1u, unsigned(std::ceil(length(y - x) / (2.2f * mm))));
+            for (unsigned step = 0; step <= stations; ++step) {
+                const auto t = float(step) / stations;
+                const auto at = mix(x, y, t);
+                auto &cell = shafts[cell_at(at, pitch, false)];
+                // Keep a spatially varied set of neighbors even in dense cells.
+                if (cell.size() < 48) {
+                    cell.push_back({std::uint32_t(i), j, at, t});
+                } else {
+                    // Rotate the bounded sample through the occupied cell.
+                    // This retains contributions across multiple locks.
+                    const auto slot = (std::uint32_t(i) * 3299u + j * 3511u + step * 3019u) % 103u;
+                    if (slot < cell.size())
+                        cell[slot] = {std::uint32_t(i), j, at, t};
+                }
+            }
+        }
+    }
+    std::vector<bool> reseated(count);
+    std::unordered_map<CellKey, unsigned, CellHasher> filled;
+    std::vector<DraftPoint> seam;
+    const auto shell_pitch = 1.8f * mm;
+    const auto max_reseat = std::min(std::size_t(1050), (count - d.guide_curve_count) / 48);
+    std::array<std::size_t, 2> stitched{};
+    std::vector<std::uint32_t> visited(count);
+    std::uint32_t sample_id = 0;
+    for (const auto &sample : a.exterior_cloud.samples) {
+        if (stitched[0] >= max_reseat && stitched[1] >= max_reseat)
+            break;
+        const auto q = relative(sample.position);
+        const bool back = rear(q) && sample.normal.x < -.35f;
+        if (stitched[back] >= max_reseat || (!back && (!crown_seam(sample.position, q) || sample.normal.z < .27f)) ||
+            aperture_zone(a, sample.position))
+            continue;
+        const auto tile = cell_at(sample.position, shell_pitch, false);
+        if (const auto seen = filled.find(tile); seen != filled.end() && seen->second >= 12)
+            continue;
+        const auto cell = cell_at(sample.position, pitch, false);
+        const auto component = a.faces[sample.ref.face].component;
+        const auto target = sample.position - sample.normal * (.24f * mm);
+        std::vector<std::pair<float, SeamStation>> neighbors;
+        unsigned covered = 0;
+        ++sample_id;
+        for (int z = -1; z <= 1; ++z)
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) {
+                    const auto found = shafts.find({cell.x + x, cell.y + y, cell.z + z, false});
+                    if (found == shafts.end())
+                        continue;
+                    for (const auto &site : found->second) {
+                        if (reseated[site.row] || d.curves[site.row].source_component != component)
+                            continue;
+                        const auto path = final_path(site.row);
+                        const auto left = path[site.edge].sample.position;
+                        const auto chord = path[site.edge + 1].sample.position - left;
+                        const auto t = std::clamp(dot(target - left, chord) / std::max(1e-20f, dot(chord, chord)), 0.f, 1.f);
+                        const auto on_edge = left + chord * t;
+                        const auto gap = length(target - on_edge);
+                        if (gap < .94f * mm) {
+                            if (visited[site.row] != sample_id) {
+                                ++covered;
+                                visited[site.row] = sample_id;
+                            }
+                            continue;
+                        }
+                        if (gap > (back ? 8.4f : 6.1f) * mm)
+                            continue;
+                        if (dot(path[site.edge].sample.outward, sample.normal) < .43f ||
+                            (back && std::abs(path[site.edge + 1].sample.position.z - path[site.edge].sample.position.z) <
+                                .33f * length(path[site.edge + 1].sample.position - path[site.edge].sample.position)))
+                            continue;
+                        neighbors.emplace_back(gap + (d.curves[site.row].kind == CurveKind::conformal_undercoat ? 0.f : .35f * mm),
+                                               SeamStation{site.row, site.edge, on_edge, t});
+                    }
+                }
+        if (covered >= 8 || neighbors.empty())
+            continue;
+        std::stable_sort(neighbors.begin(), neighbors.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+        unsigned accepted = 0;
+        for (const auto &[distance, site] : neighbors) {
+            if (reseated[site.row])
+                continue;
+            const auto path = final_path(site.row);
+            const auto join = final_join(site.row);
+            ArcStations arc;
+            arc.set(path);
+            const float station = std::lerp(arc.distance[site.edge], arc.distance[site.edge + 1], site.t);
+            const float width = std::min({35.f * mm, station - arc.distance[join], arc.distance.back() - station + 4.f * mm});
+            if (width < 10.f * mm)
+                continue;
+            const auto phase = d.curves[site.row].density_key;
+            const auto shift = target - site.position + sample.normal * (std::lerp(-.23f, .26f, phase) * mm);
+            seam.assign(path.begin(), path.end());
+            unsigned first = unsigned(seam.size()), last = 0;
+            bool valid = true;
+            for (unsigned j = join + 1; j < path.size(); ++j) {
+                const float weight = ease(1.f - std::abs(arc.distance[j] - station) / width);
+                if (weight <= 0.f)
+                    continue;
+                const auto p = path[j].sample.position, moved = p + shift * weight;
+                if (crosses_part(a, p, moved) || crosses_cavity(a, p, moved)) {
+                    valid = false;
+                    break;
+                }
+                seam[j].sample.position = moved;
+                first = std::min(first, j);
+                last = j;
+            }
+            if (!valid || last == 0 || sampling_fault(seam, join, mm).error > 0.f ||
+                curve_residual(seam, join, mm) > std::max(1.015f, curve_residual(path, join, mm)))
+                continue;
+            for (unsigned j = first; j <= std::min(last + 1, unsigned(path.size() - 1)); ++j) {
+                const auto from = seam[j - 1].sample.position, to = seam[j].sample.position;
+                if (crosses_cavity(a, from, to) || !source_span_supported(a, from, to, 4.2f * mm, component) ||
+                    (a.explicit_head && solid_gap(a, to) < 0.f)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid)
+                continue;
+            extras[site.row].path.swap(seam);
+            extras[site.row].join = join;
+            reseated[site.row] = true;
+            ++stitched[back];
+            if (++accepted >= 12 - covered || stitched[back] >= max_reseat)
+                break;
+        }
+        if (accepted)
+            filled[tile] += accepted;
+    }
+    points = 0;
+    for (std::size_t i = 0; i < count; ++i)
+        points += final_path(i).size();
     if (points > INT32_MAX)
         throw SolveError(MTG_LIMIT_EXCEEDED, "Refined groom exceeds Blender's point domain");
     std::vector<DraftPoint> packed;

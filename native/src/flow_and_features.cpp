@@ -626,50 +626,72 @@ std::vector<Piece> describe_pieces(const SourceAnalysis &s, const FlowAndFeature
 void detect_updo_bun(const SourceAnalysis &s, FlowAndFeatures &out) {
     const float r = s.cranial.skull_radius;
     const auto hc = s.cranial.head_center;
-    double protrude_area = 0, overhang_area = 0, gather_weight = 0;
+    const float roof = s.scalp.bvh.nodes.front().bounds.max.z;
+    // Find a compact projection with an exposed underside. Its center can
+    // sit above the crown or off to one side of the rear of the cap.
+    Vec3f peak{};
+    peak.z = roof + .23f * r;
+    for (FaceId i = 0; i < FaceId(s.faces.size()); ++i) {
+        if (s.faces[i].classification != FaceClass::exterior)
+            continue;
+        const auto p = center(s.mesh, i);
+        const auto q = p - hc;
+        if (p.z > peak.z && q.x < .26f * r && q.x > -1.75f * r && std::abs(q.y) < 1.53f * r)
+            peak = p;
+    }
+    if (peak.z <= roof + .23f * r)
+        return;
+    double area = 0., overhang = 0., rear_underside = 0.;
     Vec3f sum{};
-    Aabb bounds = empty_bounds();
-    for (std::size_t i = 0; i < s.faces.size(); ++i) {
-        const auto &f = s.faces[i];
-        if (f.classification != FaceClass::exterior)
+    auto box = empty_bounds();
+    for (FaceId i = 0; i < FaceId(s.faces.size()); ++i) {
+        const auto &face = s.faces[i];
+        if (face.classification != FaceClass::exterior)
             continue;
-        const auto p = center(s.mesh, static_cast<int>(i));
+        const auto p = center(s.mesh, i);
         const auto rel = p - hc;
-        const float dist = norm(rel);
-        if (rel.x > -.55f * r || std::abs(rel.y) > 1.48f * r || rel.z < .25f * r || dist < 1.40f * r)
+        if (rel.x < -.52f * r && rel.z > .26f * r && std::abs(rel.y) < 1.5f * r &&
+            norm(rel) > 1.37f * r && face.normal.z < -.23f && dot(face.normal, unit(rel)) > .05f)
+            rear_underside += face.twice_area;
+        if (p.z < std::max(roof + .10f * r, peak.z - .99f * r) ||
+            std::hypot(p.x - peak.x, p.y - peak.y) > .82f * r)
             continue;
-        protrude_area += f.twice_area;
-        expand(bounds, p);
-        if (f.normal.z < -.22f && dot(f.normal, unit(rel)) > .05f)
-            overhang_area += f.twice_area;
-        const float w = f.twice_area * (dist < 1.75f * r ? 1.5f : .8f);
-        sum = sum + p * w;
-        gather_weight += w;
+        expand(box, p);
+        area += face.twice_area;
+        sum = sum + p * face.twice_area;
+        if (face.normal.z < -.18f)
+            overhang += face.twice_area;
     }
-    if (protrude_area > 6.5 * r * r && overhang_area > .65 * r * r && gather_weight > 0) {
-        const auto centroid = sum * static_cast<float>(1.0 / gather_weight);
-        const auto rel_c = centroid - hc;
-        const auto extent = bounds.max - bounds.min;
-        if (std::abs(rel_c.y) > .26f * r || extent.y > 1.82f * r || extent.z > 1.68f * r ||
-            overhang_area < .18 * protrude_area)
-            return;
-        // A compact posterior coil closes around its own axis. Loose curls
-        // can have overhangs but do not enclose a common bun center.
-        const auto axis = unit(Vec3f{rel_c.x, 0, rel_c.z});
-        const auto u = unit(cross(axis, {0, 1, 0}));
+    const auto extent = box.max - box.min;
+    if (rear_underside < .70 * r * r || area < 1.12 * r * r || overhang < .14 * r * r || overhang < .043 * area ||
+        std::min(extent.x, extent.y) < .33f * r || extent.z < .23f * r)
+        return;
+    const auto axis = unit(peak - hc);
+    const auto side = unit(project({0, 1, 0}, axis));
+    const auto cross_axis = cross(axis, side);
+    const auto centroid = sum * float(1. / area);
+    Vec3f coil_center{};
+    unsigned best = 0;
+    for (float delta : {0.f, -.12f, .12f, -.24f}) {
+        const auto p = centroid + axis * (delta * r);
         unsigned occupied = 0;
-        for (int j = 0; j < 8; ++j) {
-            const float angle = float(j) * (.25f * pi);
-            const auto dir = u * std::cos(angle) + Vec3f{0, std::sin(angle), 0};
-            if (const auto wall = ray_cast(s.mesh, s.exterior_bvh, centroid, dir, .83f * r);
-                wall && dot(wall->normal, dir) > .38f)
-                ++occupied;
+        for (int j = 0; j < 12; ++j) {
+            const float angle = float(j) * pi / 6.f;
+            const auto direction = side * std::cos(angle) + cross_axis * std::sin(angle);
+            const auto wall = ray_cast(s.mesh, s.exterior_bvh, p, direction, .78f * r);
+            occupied += wall && dot(wall->normal, direction) > .23f;
         }
-        if (occupied >= 7) {
-            out.has_updo_bun = true;
-            out.updo_gather = hc + rel_c * .78f;
+        if (occupied > best) {
+            coil_center = p;
+            best = occupied;
         }
     }
+    if (best < 7)
+        return;
+    out.has_updo_bun = true;
+    out.updo_center = coil_center;
+    out.updo_gather = coil_center - axis * (.36f * r);
+    out.updo_coil_reach = std::clamp(.60f * norm(extent), .45f * r, .85f * r);
 }
 void find_raised_stems(const SourceAnalysis &s, const std::vector<Piece> &pieces, FlowAndFeatures &out) {
     const float r = s.cranial.skull_radius;
@@ -785,12 +807,9 @@ FeatureKind classify_feature(Vec3f p, Vec3f n, const FaceFlow &flow, const Piece
     const auto line = flow.tangent_axis;
     float width = std::min(ext.x, ext.y);
     bool appendage = std::abs(mid.y) > .62f * r && ext.z > .70f * r && width < 1.6f * r;
-    if (out.has_updo_bun) {
-        const auto rel = p - s.cranial.head_center;
-        if (rel.x < -.50f * r && std::abs(rel.y) < 1.52f * r && rel.z > .20f * r &&
-            norm(rel) > 1.38f * r && norm(p - out.updo_gather) < .95f * r)
-            return FeatureKind::updo_coil;
-    }
+    if (out.has_updo_bun && p.z > s.scalp.bvh.nodes.front().bounds.max.z + .09f * r &&
+        norm(p - out.updo_center) < out.updo_coil_reach)
+        return FeatureKind::updo_coil;
     // Distinguish a projecting lock from the crown itself. The ellipsoid
     // fitted inside the cavity can sit below every strand on a thick wig.
     float crown = s.scalp.bvh.nodes.front().bounds.max.z + .18f * r;
@@ -998,12 +1017,129 @@ void classify_branches(const SourceAnalysis &s, const FlowAndFeatures &flow, uns
         for (auto i = order.rbegin(); i != order.rend(); ++i)
             for (auto v : successors[*i])
                 falling[*i] = std::max(falling[*i], falling[v] + lobed[*i]);
-        for (std::size_t i = 0; i < sections.size(); ++i)
-            braid[i] = tubular[i] && rising[i] + falling[i] >= 4u + lobed[i];
+        const auto phase = [&](unsigned i) {
+            return (sections[i].plus - sections[i].minus) / std::max(1e-20f, sections[i].area);
+        };
+        // When a braid is remeshed as one watertight cord, a section can
+        // contain the entire weave. Look for opposed phases in paired cords
+        // through several shared stations, even when the lobe cuts disappear.
+        std::map<int, std::array<std::vector<unsigned>, 2>> paired;
+        for (unsigned i : order) {
+            const auto &sec = sections[i];
+            const auto p = (sec.sum - s.cranial.head_center) * (1.f / r);
+            const auto ext = (sec.bounds.max - sec.bounds.min) * (1.f / r);
+            const float trace = sec.normal_xx + sec.normal_yy;
+            const float det = sec.normal_xx * sec.normal_yy - sec.normal_xy * sec.normal_xy;
+            const bool narrow = tubular[i] && rising[i] + falling[i] >= 4u + lobed[i];
+            const bool fused = ext.x > .77f && ext.y > .75f && std::max(ext.x, ext.y) < 1.57f &&
+                sec.area > .67f * r * r && sec.alignment > .47f * sec.area &&
+                std::min(sec.plus, sec.minus) > .10f * sec.area && det > .220f * trace * trace;
+            if ((narrow || fused) && p.z > -2.80f && p.z < .42f && p.x < -.32f && p.x > -1.45f &&
+                std::abs(p.y) > .67f && std::abs(p.y) < 2.48f)
+                paired[sec.station][p.y > 0.f].push_back(i);
+        }
+        struct Pair { int station; unsigned left, right; };
+        std::vector<Pair> partners;
+        for (const auto &[station, sides] : paired) {
+            float best = INFINITY;
+            Pair pick{};
+            for (const auto left : sides[0])
+                for (const auto right : sides[1]) {
+                    const auto l = sections[left].sum - s.cranial.head_center;
+                    const auto rgt = sections[right].sum - s.cranial.head_center;
+                    const float dy = std::abs(l.y + rgt.y) / r;
+                    const float dx = std::abs(l.x - rgt.x) / r;
+                    const float ratio = sections[left].area / sections[right].area;
+                    if (dy > .49f || dx > .45f || ratio < .39f || ratio > 2.55f)
+                        continue;
+                    const float score = dx + dy + .24f * std::abs(std::log(ratio));
+                    if (score < best) {
+                        best = score;
+                        pick = {station, left, right};
+                    }
+                }
+            if (std::isfinite(best))
+                partners.push_back(pick);
+        }
+        for (auto start = partners.begin(); start != partners.end();) {
+            auto end = start + 1;
+            while (end != partners.end() && end->station - (end - 1)->station <= 2 &&
+                   norm(sections[end->left].sum - sections[(end - 1)->left].sum) < .34f * r &&
+                   norm(sections[end->right].sum - sections[(end - 1)->right].sum) < .34f * r)
+                ++end;
+            unsigned opposed = 0;
+            bool positive = false, negative = false;
+            for (auto p = start; p != end; ++p) {
+                const float l = phase(p->left), rgt = phase(p->right);
+                if (l * rgt < -.0028f) {
+                    ++opposed;
+                    positive |= l > .05f;
+                    negative |= l < -.05f;
+                }
+            }
+            if (end - start >= 5 && opposed >= 3 && positive && negative)
+                for (auto p = start; p != end; ++p)
+                    braid[p->left] = braid[p->right] = true;
+            start = end;
+        }
+
+        // On a single rear plait, the three lanes join at successive
+        // expanded sections and split at the narrow necks. Run along the
+        // widest connected lumen and count these repeated area peaks.
+        if (flow.has_updo_bun) {
+            std::map<int, std::vector<unsigned>> rear_sections;
+            for (const auto id : order) {
+                const auto p = sections[id].sum - s.cranial.head_center;
+                if (tubular[id] && p.x < -.65f * r && p.z < .37f * r)
+                    rear_sections[sections[id].station].push_back(id);
+            }
+            std::vector<unsigned char> matched(sections.size());
+            for (const auto begin : order) {
+                const auto rel = sections[begin].sum - s.cranial.head_center;
+                if (!tubular[begin] || matched[begin] || rel.x > -.65f * r || rel.z > -.39f * r)
+                    continue;
+                std::vector<unsigned> chain{begin};
+                for (;;) {
+                    const auto u = chain.back();
+                    const auto next = rear_sections.find(sections[u].station + 1);
+                    if (next == rear_sections.end())
+                        break;
+                    auto best = sections.size();
+                    float score = -INFINITY;
+                    for (const auto v : next->second) {
+                        const auto shift = sections[v].sum - sections[u].sum;
+                        if (std::abs(shift.x) > .10f * r || std::abs(shift.y) > .155f * r)
+                            continue;
+                        const auto value = sections[v].area / (r * r) - .90f * std::hypot(shift.x, shift.y) / r;
+                        if (value > score) {
+                            best = v;
+                            score = value;
+                        }
+                    }
+                    if (best == sections.size())
+                        break;
+                    chain.push_back(unsigned(best));
+                }
+                if (chain.size() < 10)
+                    continue;
+                unsigned bulges = 0;
+                for (std::size_t i = 1; i + 1 < chain.size(); ++i) {
+                    const auto u = chain[i];
+                    const auto before = sections[chain[i - 1]].area, after = sections[chain[i + 1]].area;
+                    if (sections[u].area > 1.075f * std::max(before, after) &&
+                        sections[u].area > 1.22f * std::min(before, after) && radial_wall[u] < .93f * sections[u].area)
+                        ++bulges;
+                }
+                if (bulges >= 3)
+                    for (const auto u : chain)
+                        braid[u] = matched[u] = true;
+            }
+        }
 
     }
     parallel(n, threads, [&](std::size_t i) {
-        if (band[i] == absent || kind[i] == FeatureKind::ahoge)
+        if (band[i] == absent || kind[i] == FeatureKind::ahoge || kind[i] == FeatureKind::updo_coil ||
+            (lateral && kind[i] == FeatureKind::braid_lobe))
             return;
         const auto &sec = sections[band[i]];
         if (sec.count < 4 || sec.area <= 0)

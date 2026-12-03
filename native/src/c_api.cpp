@@ -407,7 +407,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             };
             const bool plume = length(c.plume_width_axis) > .5f;
             const auto end = path.back().sample.position - a.cranial.head_center;
-            const bool free_curl = !plume && !c.stem_routed && c.braid_bundle < 0 && c.updo_region < 0 &&
+            const bool undercoat = c.kind == CurveKind::conformal_undercoat;
+            const bool free_curl = !undercoat && !plume && !c.stem_routed && c.braid_bundle < 0 && c.updo_region < 0 &&
                 f.features[c.feature].kind != FeatureKind::ahoge && end.z < -2.05f * a.cranial.skull_radius &&
                 std::abs(end.y) > .48f * a.cranial.skull_radius;
             std::vector<Vec3f> ribbon_axes;
@@ -522,7 +523,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 pt.inner_ao[k] = std::clamp(.70f + .30f * p.volume_depth - .14f * rear, 0.f, 1.f);
                 const bool structured = c.braid_bundle >= 0 || c.updo_region == MTG_UPDO_COIL;
                 const bool aperture = aperture_zone(a, x);
-                const float margin = structured || c.kind == CurveKind::crown_bridge ? .50f : 1.f;
+                const float margin = undercoat ? .18f : (structured || c.kind == CurveKind::crown_bridge ? .50f : 1.f);
                 const float exit = ramp((cumulative - gather_distance) / (8.f * mm));
                 const float scalp_fan = .52f * ramp(cumulative / (8.f * mm)) *
                     ramp((x.z - a.cranial.head_center.z) / (.60f * a.cranial.skull_radius));
@@ -541,7 +542,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                     const float width = max_spread * (aperture ? .35f : 1.f);
                     const float clearance = plume ? std::min(room, plume_room[j]) : room;
                     spread_finish = std::min(width, clearance) * fade;
-                    normal_finish = !plume && !aperture && hit ? std::min(room, .80f * mm) * exit * fade : 0.f;
+                    normal_finish = !undercoat && !plume && !aperture && hit ? std::min(room, .80f * mm) * exit * fade : 0.f;
                 }
                 // Test world-space offset reach only at a genuinely open rim.
                 // Small triangles and internal flow cuts do not bound a fiber.
@@ -575,7 +576,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 relief[j] = normal_finish;
                 pt.ribbon_finish[k] = fade;
                 pt.flyaway_gain[k] =
-                    c.kind == CurveKind::posterior_undercoat ? 0.f : (.04f + .10f * p.volume_depth) * fade;
+                    (undercoat || c.kind == CurveKind::posterior_undercoat) ? 0.f : (.04f + .10f * p.volume_depth) * fade;
             }
             // A one-sided envelope filters local reach while staying below
             // every certified clearance. It is independent of tessellation.
@@ -672,7 +673,7 @@ MtgOutputGroom views(GroomStorage &owner, const CanonicalFrame &frame, const Mtg
 struct FeatureCounts {
     std::size_t wisp_regions{}, emitted_wisp_regions{};
 };
-std::string make_stats_json(const MtgSolveStats &s, std::uint32_t rejected_render, const FeatureCounts &features,
+std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, const FeatureCounts &features,
                             const FlowAndFeatures &flow, double dijkstra_ms,
                             double tracing_ms, double crown_flow_ms, const SourceAnalysis &a, std::size_t paths, std::uint32_t refill) {
     std::ostringstream json;
@@ -712,7 +713,12 @@ std::string make_stats_json(const MtgSolveStats &s, std::uint32_t rejected_rende
          << ",\"surface_trace_count\":" << paths << ",\"coverage_refill_count\":" << refill
          << ",\"skull_radius_world\":" << a.frame.world_length(a.cranial.skull_radius)
          << ",\"groom_mm_world\":" << a.frame.world_length(a.frame.canonical_mm(1))
-         << ",\"rejected_render_curves\":" << rejected_render
+         << ",\"rejected_render_curves\":0"
+         << ",\"rejected_candidate_curves\":" << draft.rejected_candidate_curves
+         << ",\"footprint_rejected_candidates\":" << draft.footprint_rejections
+         << ",\"conformal_undercoat_curves\":" << draft.undercoat_curves
+         << ",\"thin_shell_undercoat_curves\":" << draft.thin_shell_curves
+         << ",\"unresolved_sampling_curves\":" << draft.unresolved_sampling_curves
          << ",\"cranial_center_world\":[" << a.frame.world_position(a.cranial.head_center).x
          << ',' << a.frame.world_position(a.cranial.head_center).y
          << ',' << a.frame.world_position(a.cranial.head_center).z << ']'
@@ -817,7 +823,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
         }
     stats.bake_pack_ms = elapsed(stage);
     stats.elapsed_ms = elapsed(start);
-    storage->stats_json = make_stats_json(stats, draft.rejected_render_curves, features, f, dijkstra_ms, tracing_ms, crown_flow_ms, a, path_count, refill_count);
+    storage->stats_json = make_stats_json(stats, draft, features, f, dijkstra_ms, tracing_ms, crown_flow_ms, a, path_count, refill_count);
     *out = views(*storage, a.frame, stats);
     storage.release();
 }
