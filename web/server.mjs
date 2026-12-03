@@ -91,8 +91,10 @@ const server = http.createServer(async (req, res) => {
         const ext = path.extname(resolved.cleaned).toLowerCase();
         const ct = upstream.headers.get('content-type') || MIME[ext] || 'application/octet-stream';
         const cl = upstream.headers.get('content-length');
+        const encoding = upstream.headers.get('content-encoding');
         res.setHeader('Content-Type', ct);
-        if (cl) res.setHeader('Content-Length', cl);
+        // Node fetch automatically decodes compressed bodies, so only forward Content-Length when uncompressed
+        if (cl && !encoding) res.setHeader('Content-Length', cl);
         res.setHeader('Cache-Control', ext === '.json' ? 'public, max-age=300' : 'public, max-age=86400');
         res.writeHead(200);
         if (req.method === 'HEAD' || !upstream.body) {
