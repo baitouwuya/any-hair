@@ -1,0 +1,872 @@
+import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
+import { LiquidLandingStage, type SampleItem } from './landingStage';
+import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl } from './meshLoader';
+import type { FinishParams, GroomBuffers, LoadedMesh, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
+import { WebGPUGroomRenderer } from './webgpuRenderer';
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function hexToLinearRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.replace('#', ''), 16);
+  const toLin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return [toLin((n >> 16) & 255), toLin((n >> 8) & 255), toLin(n & 255)];
+}
+
+const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y' };
+
+async function bootstrap() {
+  const app = $('app');
+  const canvas = $<HTMLCanvasElement>('gpu-canvas');
+  const viewportHit = $('viewport-hit');
+
+  // Assign every browser visit / tab its own completely isolated workspace session ID
+  // (stored only in tab-scoped sessionStorage; zero shared state across visitors or tabs!)
+  let sessionId = sessionStorage.getItem('mtg_tab_session_id');
+  if (!sessionId) {
+    sessionId = Math.random().toString(16).slice(2, 6).toUpperCase();
+    sessionStorage.setItem('mtg_tab_session_id', sessionId);
+  }
+  const sessionBadge = document.getElementById('session-badge');
+  if (sessionBadge) sessionBadge.textContent = `独立空间 #${sessionId}`;
+  document.getElementById('btn-new-session')?.addEventListener('click', () => {
+    const freshUrl = new URL(window.location.href);
+    freshUrl.searchParams.set('space', Math.random().toString(16).slice(2, 6).toUpperCase());
+    window.open(freshUrl.toString(), '_blank', 'noopener');
+  });
+  const statsBar = $('stats-bar');
+  const statusPill = $('status-pill');
+  const statusText = $('status-text');
+  const statusPct = $('status-pct');
+  const statusTime = $('status-time');
+  const statusProgressWrap = $('status-progress-wrap');
+  const statusProgressBar = $('status-progress-bar');
+  const meshMeta = $('mesh-meta');
+  const btnSolve = $<HTMLButtonElement>('btn-solve');
+  const btnDockSolve = document.getElementById('btn-dock-solve') as HTMLButtonElement | null;
+  const bottomSolverModule = document.getElementById('bottom-solver-module');
+  const solverBottomLabel = document.getElementById('solver-bottom-label');
+  const btnExportAbc = $<HTMLButtonElement>('btn-export-abc');
+  const btnExportGuides = $<HTMLButtonElement>('btn-export-guides');
+  const btnExportScalp = $<HTMLButtonElement>('btn-export-scalp');
+  const btnHeadShake = $<HTMLButtonElement>('btn-head-shake');
+  const btnDockShake = document.getElementById('btn-dock-shake') as HTMLButtonElement | null;
+  const btnXpbdReset = $<HTMLButtonElement>('btn-xpbd-reset');
+  const btnModeRadial = document.getElementById('btn-mode-radial') as HTMLButtonElement | null;
+  const btnModeDrawer = document.getElementById('btn-mode-drawer') as HTMLButtonElement | null;
+  const btnDockCollapse = document.getElementById('btn-dock-collapse') as HTMLButtonElement | null;
+  const btnDockResetCam = document.getElementById('btn-dock-reset-cam') as HTMLButtonElement | null;
+  const btnDrawerToRadial = document.getElementById('btn-drawer-to-radial') as HTMLButtonElement | null;
+  const btnDrawerClose = document.getElementById('btn-drawer-close') as HTMLButtonElement | null;
+
+  const bentoModules = Array.from(document.querySelectorAll<HTMLElement>('.bento-module'));
+
+  const setModuleExpanded = (mod: HTMLElement, expanded: boolean) => {
+    mod.classList.toggle('expanded', expanded);
+    mod.classList.toggle('collapsed', !expanded);
+    const trigger = mod.querySelector<HTMLButtonElement>('.bento-trigger');
+    if (trigger) trigger.setAttribute('aria-expanded', String(expanded));
+  };
+
+  const collapseAllModules = () => {
+    bentoModules.forEach((m) => setModuleExpanded(m, false));
+  };
+
+  const setSpatialLayout = (layout: 'radial' | 'drawer', openDrawer = true) => {
+    app.dataset.layout = layout;
+    app.dataset.drawerOpen = String(openDrawer);
+    btnModeRadial?.classList.toggle('active', layout === 'radial');
+    btnModeDrawer?.classList.toggle('active', layout === 'drawer' && openDrawer);
+  };
+
+  bentoModules.forEach((mod) => {
+    if (mod.classList.contains('bento-action-card')) return;
+    const trigger = mod.querySelector<HTMLButtonElement>('.bento-trigger');
+    if (!trigger) return;
+    trigger.addEventListener('click', () => {
+      if (mod.classList.contains('is-solving')) return;
+      const willExpand = !mod.classList.contains('expanded');
+      if (willExpand && app.dataset.layout === 'radial') {
+        const side = mod.dataset.side;
+        bentoModules.forEach((other) => {
+          if (other !== mod && other.dataset.side === side) {
+            setModuleExpanded(other, false);
+          }
+        });
+      }
+      setModuleExpanded(mod, willExpand);
+    });
+  });
+
+  btnModeRadial?.addEventListener('click', () => setSpatialLayout('radial', true));
+  btnModeDrawer?.addEventListener('click', () => {
+    if (app.dataset.layout === 'drawer') {
+      const nextOpen = app.dataset.drawerOpen !== 'true';
+      setSpatialLayout('drawer', nextOpen);
+    } else {
+      setSpatialLayout('drawer', true);
+    }
+  });
+  btnDrawerToRadial?.addEventListener('click', () => setSpatialLayout('radial', true));
+  btnDrawerClose?.addEventListener('click', () => setSpatialLayout('drawer', false));
+  btnDockCollapse?.addEventListener('click', collapseAllModules);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') collapseAllModules();
+  });
+
+  let solveStartMs = 0;
+  let solveProgressTimer: number | null = null;
+  let solveDoneHideTimer: number | null = null;
+  let solveEstSec = 9.0;
+  let solveCurrentPct = 0;
+  let solveStageIdx = 1;
+
+  // Bottom Bento Box morphs directly into an elongated frosted progress bar while solving
+  const bottomSolveFill = document.getElementById('bottom-solve-fill');
+  const bottomStageBadge = document.getElementById('bottom-stage-badge');
+  const bottomStageName = document.getElementById('bottom-stage-name');
+  const bottomStagePct = document.getElementById('bottom-stage-pct');
+  const bottomStageTime = document.getElementById('bottom-stage-time');
+
+  const updateBottomProgress = (visible: boolean, stageIdx: number, stageLabel: string, pct: number, elapsedSec: number) => {
+    if (!bottomSolverModule) return;
+    if (!visible) {
+      bottomSolverModule.classList.remove('is-solving');
+      if (bottomSolveFill) bottomSolveFill.style.width = '0%';
+      return;
+    }
+    setModuleExpanded(bottomSolverModule, false);
+    bottomSolverModule.classList.add('is-solving');
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    if (bottomSolveFill) bottomSolveFill.style.width = `${clamped}%`;
+    if (bottomStageBadge) bottomStageBadge.textContent = clamped >= 100 ? '完成' : `${stageIdx}/5`;
+    if (bottomStageName) bottomStageName.textContent = stageLabel;
+    if (bottomStagePct) bottomStagePct.textContent = `${clamped}%`;
+    if (bottomStageTime) bottomStageTime.textContent = `${elapsedSec.toFixed(1)}s`;
+  };
+
+  const stopProgressTimers = () => {
+    if (solveProgressTimer !== null) {
+      window.clearInterval(solveProgressTimer);
+      solveProgressTimer = null;
+    }
+    if (solveDoneHideTimer !== null) {
+      window.clearTimeout(solveDoneHideTimer);
+      solveDoneHideTimer = null;
+    }
+  };
+
+  const setDockSolveLabel = (text: string) => {
+    if (btnDockSolve) {
+      const span = btnDockSolve.querySelector('span');
+      if (span) span.textContent = text;
+      else btnDockSolve.textContent = text;
+    }
+    const isBusy = text !== '开始解算';
+    btnSolve.textContent = isBusy ? text : '确认生成毛发';
+    if (solverBottomLabel) {
+      solverBottomLabel.textContent = isBusy ? text : '发丝解算';
+    }
+  };
+
+  const setStatus = (msg: string | null, isError = false, progressPct: number | null = null, stageIdx?: number) => {
+    if (!msg) {
+      statusPill.classList.add('hidden');
+      statusPill.classList.remove('error');
+      statusPct.classList.add('hidden');
+      statusTime.classList.add('hidden');
+      statusProgressWrap.classList.add('hidden');
+      statusProgressBar.style.width = '0%';
+      updateBottomProgress(false, 1, '', 0, 0);
+      renderer?.setSolveVisual(false);
+      return;
+    }
+
+    if (progressPct !== null && !isError) {
+      const clamped = Math.max(0, Math.min(100, Math.round(progressPct)));
+      solveCurrentPct = Math.max(solveCurrentPct, clamped);
+      const displayPct = clamped === 100 ? 100 : solveCurrentPct;
+      const elapsedSec = solveStartMs > 0 ? (performance.now() - solveStartMs) / 1000 : 0;
+      const activeStage = stageIdx ?? solveStageIdx;
+      solveStageIdx = activeStage;
+      // Strip leading "N/5 " prefix for clean bottom progress bar badge + label display
+      const cleanLabel = msg.replace(/^\d\/5\s*/, '');
+      statusPill.classList.add('hidden');
+      updateBottomProgress(true, activeStage, cleanLabel, displayPct, elapsedSec);
+      if (solving && displayPct < 100) {
+        renderer?.setSolveVisual(true, activeStage, displayPct / 100);
+      } else if (displayPct >= 100) {
+        renderer?.setSolveVisual(false);
+      }
+      return;
+    }
+
+    // Errors or brief non-solve status messages (e.g. loading head mesh) use compact top pill
+    updateBottomProgress(false, 1, '', 0, 0);
+    if (isError) renderer?.setSolveVisual(false);
+    statusText.textContent = msg;
+    statusPill.classList.remove('hidden');
+    statusPill.classList.toggle('error', isError);
+    const spinner = statusPill.querySelector('.spinner') as HTMLElement | null;
+    if (spinner) spinner.style.display = isError ? 'none' : 'inline-block';
+    statusPct.classList.add('hidden');
+    statusTime.classList.add('hidden');
+    statusProgressWrap.classList.add('hidden');
+  };
+
+  const startSolveStageTicker = (strandCount: number, triCount: number, threadCount: number) => {
+    stopProgressTimers();
+    // Estimate expected solve duration from strand budget, mesh density, and core count
+    const baseSec = 3.2 + (strandCount / 20000) * 4.4 + (triCount / 50000) * 2.4;
+    const threadScale = 24 / Math.max(4, Math.min(24, threadCount || 16));
+    solveEstSec = Math.max(3.5, baseSec * Math.pow(threadScale, 0.55));
+    const solveBegin = performance.now();
+    const phases: Array<[number, number, string]> = [
+      [0.18, 1, '网格拓扑与颅骨拟合'],
+      [0.40, 2, '表面流场与发簇特征提取'],
+      [0.68, 3, '测地路径与立体发丝追踪'],
+      [0.86, 4, '精度后处理与发束轮廓贴合'],
+      [1.0,  5, '体积发丝烘培与曲线组装'],
+    ];
+    solveProgressTimer = window.setInterval(() => {
+      if (!solving) {
+        stopProgressTimers();
+        return;
+      }
+      const elapsedSec = (performance.now() - solveBegin) / 1000;
+      const ratio = elapsedSec / solveEstSec;
+      // Smooth asymptotic curve in [14%, 88%]: never stalls at 99% and never exceeds 88% before C++ finishes
+      const eased = 1 - Math.exp(-1.85 * ratio);
+      const pct = 14 + 74 * eased;
+      let phaseIdx = 5;
+      let phaseText = phases[phases.length - 1][2];
+      for (const [lim, idx, label] of phases) {
+        if (eased <= lim) {
+          phaseIdx = idx;
+          phaseText = label;
+          break;
+        }
+      }
+      setStatus(`${phaseText} (${threadCount}T)`, false, pct, phaseIdx);
+    }, 90);
+  };
+
+  const renderer = new WebGPUGroomRenderer(canvas, viewportHit);
+  renderer.onGpuError = (msg) => setStatus(`WebGPU: ${msg}`, true);
+  btnDockResetCam?.addEventListener('click', () => renderer.resetView());
+  try {
+    await renderer.init();
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : String(err), true);
+    return;
+  }
+
+  let sourceMesh: LoadedMesh | null = null;
+  let headMesh: LoadedMesh | null = null;
+  let currentGroom: GroomBuffers | null = null;
+  let pendingPresetChildren: number | null = null;
+  let solving = false;
+  let reqId = 0;
+  let workerAckTimer: number | null = null;
+  let workerBooted = false;
+  let workerBootError: string | null = null;
+  let worker: Worker;
+
+  const clearWorkerAckTimer = () => {
+    if (workerAckTimer !== null) {
+      window.clearTimeout(workerAckTimer);
+      workerAckTimer = null;
+    }
+  };
+
+  const failSolve = (message: string, recreateWorker = false) => {
+    clearWorkerAckTimer();
+    stopProgressTimers();
+    solving = false;
+    btnSolve.disabled = !sourceMesh;
+    if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
+    setDockSolveLabel('开始解算');
+    setStatus(message, true);
+    if (recreateWorker) {
+      try {
+        worker.terminate();
+      } catch {
+        // ignore
+      }
+      worker = createSolverWorker();
+    }
+  };
+
+  const handleWorkerMessage = (ev: MessageEvent) => {
+    const data = ev.data;
+    if (!data) return;
+    if (data.type === 'boot' || data.type === 'pong') {
+      workerBooted = true;
+      workerBootError = null;
+      return;
+    }
+    if (data.id !== reqId) return;
+    clearWorkerAckTimer();
+    if (data.type === 'progress') {
+      const pct = typeof data.percent === 'number' ? data.percent : null;
+      if (data.stage === 'solving') {
+        setStatus(data.message, false, pct ?? 14, 1);
+        startSolveStageTicker(
+          data.strandCount ?? 20000,
+          data.triangleCount ?? 40000,
+          data.threadCount ?? 16,
+        );
+      } else {
+        if (data.stage === 'pack_gpu' || data.stage === 'transfer') {
+          stopProgressTimers();
+          setStatus(data.message, false, pct, 5);
+        } else {
+          setStatus(data.message, false, pct, 1);
+        }
+      }
+    } else if (data.type === 'done') {
+      stopProgressTimers();
+      solving = false;
+      btnSolve.disabled = false;
+      if (btnDockSolve) btnDockSolve.disabled = false;
+      setDockSolveLabel('开始解算');
+      currentGroom = data.groom as GroomBuffers;
+      if (pendingPresetChildren !== null) {
+        $<HTMLInputElement>('inp-children').value = String(pendingPresetChildren);
+        pendingPresetChildren = null;
+        $('val-children').textContent = $<HTMLInputElement>('inp-children').value;
+        const fpSync = readFinishParams();
+        $('sum-finish').textContent = `×${fpSync.children} · 密度 ${Math.round(fpSync.density * 100)}% · 聚束 ${fpSync.clump.toFixed(2)}`;
+      }
+      renderer.updateFinish(readFinishParams());
+      renderer.updateShader(readShaderParams());
+      renderer.updateXpbd(readXpbdParams());
+      renderer.setGroom(currentGroom);
+      btnExportAbc.disabled = false;
+      btnExportGuides.disabled = false;
+      btnExportScalp.disabled = false;
+      btnHeadShake.disabled = false;
+      if (btnDockShake) btnDockShake.disabled = false;
+      btnXpbdReset.disabled = false;
+      $('sum-export').textContent = `${currentGroom.renderCount.toLocaleString()} 发丝就绪`;
+      setStatus(`解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`, false, 100);
+      solveDoneHideTimer = window.setTimeout(() => {
+        if (!solving) setStatus(null);
+      }, 650);
+      updateHud();
+    } else if (data.type === 'error') {
+      failSolve(`求解失败: ${data.error}`, false);
+    }
+  };
+
+  const createSolverWorker = (): Worker => {
+    workerBooted = false;
+    workerBootError = null;
+    const workerUrl = new URL('/wasm/solver-worker.js?v=v471_20261203_1258', window.location.origin).href;
+    const w = new Worker(workerUrl, { type: 'module' });
+    w.onmessage = handleWorkerMessage;
+    w.onerror = (ev: ErrorEvent) => {
+      const loc = ev.filename ? ` (${ev.filename.split('/').pop()}:${ev.lineno})` : '';
+      const detail = `${ev.message || 'Worker script error'}${loc}`;
+      workerBootError = detail;
+      console.error('[SolverWorker error]', ev);
+      if (solving) {
+        failSolve(`求解器初始化失败: ${detail}`, true);
+      }
+    };
+    w.onmessageerror = (ev: MessageEvent) => {
+      workerBootError = '求解器消息反序列化失败';
+      console.error('[SolverWorker messageerror]', ev);
+      if (solving) {
+        failSolve('求解器消息传递失败，请重试', true);
+      }
+    };
+    return w;
+  };
+
+  worker = createSolverWorker();
+
+  // Label dynamic CPU thread options with actual host core counts
+  const hwCores = navigator.hardwareConcurrency || 4;
+  const selThreads = $<HTMLSelectElement>('sel-threads');
+  const autoT = self.crossOriginIsolated ? Math.max(1, Math.min(hwCores, 24)) : 1;
+  const maxT = self.crossOriginIsolated ? Math.max(1, Math.min(hwCores, 32)) : 1;
+  const halfT = self.crossOriginIsolated ? Math.max(1, Math.min(16, Math.floor(hwCores / 2))) : 1;
+  selThreads.options[0].text = `自动最优 (${autoT}T)`;
+  selThreads.options[1].text = `满核极限 (${maxT}T)`;
+  selThreads.options[2].text = `均衡半核 (${halfT}T)`;
+
+  // Scale lossless viewport point budget to GPU's actual storage binding limit
+  const gpuMaxLossless = renderer.maxStorageBindingBytes >= 256 * 1024 * 1024 ? 2_400_000 : 1_600_000;
+
+  const readSolveParams = (): SolveParams => ({
+    frontAxis: Number($<HTMLSelectElement>('sel-front').value),
+    partingMode: Number($<HTMLSelectElement>('sel-parting').value),
+    seed: 519201,
+    strandCount: Number($<HTMLInputElement>('inp-strands').value),
+    pointsPerCurve: Number($<HTMLInputElement>('inp-points').value),
+    flowPrecision: Number($<HTMLSelectElement>('sel-flow').value),
+    threadMode: selThreads.value as ThreadMode,
+    maxLosslessPts: gpuMaxLossless,
+    rootRadiusMm: 0.108,
+    tipRadiusMm: 0.028,
+    volumeLoft: Number($<HTMLInputElement>('inp-loft').value),
+    headClearanceMm: 1.5,
+  });
+
+  const readFinishParams = (): FinishParams => ({
+    children: Number($<HTMLInputElement>('inp-children').value),
+    density: Number($<HTMLInputElement>('inp-density').value),
+    radiusScale: Number($<HTMLInputElement>('inp-radius').value),
+    clump: Number($<HTMLInputElement>('inp-clump').value),
+    flyaways: Number($<HTMLInputElement>('inp-flyaways').value),
+  });
+
+  const readXpbdParams = (): XpbdParams => ({
+    enabled: $<HTMLInputElement>('chk-xpbd').checked,
+    inertia: Number($<HTMLInputElement>('inp-inertia').value),
+    stiffness: Number($<HTMLInputElement>('inp-stiffness').value),
+    damping: Number($<HTMLInputElement>('inp-damping').value),
+    wind: Number($<HTMLInputElement>('inp-wind').value),
+  });
+
+  const readShaderParams = (): ShaderParams => ({
+    mode: Number($<HTMLSelectElement>('sel-shader').value),
+    rootColor: hexToLinearRgb($<HTMLInputElement>('col-root').value),
+    midColor: hexToLinearRgb($<HTMLInputElement>('col-mid').value),
+    tipColor: hexToLinearRgb($<HTMLInputElement>('col-tip').value),
+    lightAngleDeg: Number($<HTMLInputElement>('inp-light').value),
+    roughness: Number($<HTMLInputElement>('inp-roughness').value),
+    shadowStrength: Number($<HTMLInputElement>('inp-shadow').value),
+    enableAo: $<HTMLInputElement>('chk-ao').checked,
+    enableCavity: $<HTMLInputElement>('chk-cavity').checked,
+    showHair: $<HTMLInputElement>('chk-show-hair').checked,
+    showScalp: $<HTMLInputElement>('chk-show-scalp').checked,
+    showSource: $<HTMLInputElement>('chk-show-source').checked,
+    showGuides: $<HTMLInputElement>('chk-show-guides').checked,
+  });
+
+  let lastIdle = false;
+  const updateHud = (fps = renderer.currentFps, idle = lastIdle) => {
+    lastIdle = idle;
+    const fpsText = idle ? `待机 · ${fps || 60} FPS` : `${fps} FPS`;
+    if (!currentGroom) {
+      if (!sourceMesh) {
+        statsBar.innerHTML = `<span>WebGPU 就绪 · <strong>${fpsText}</strong></span>`;
+      } else {
+        statsBar.innerHTML =
+          `<span>源网格 <strong>${sourceMesh.triangleCount.toLocaleString()}</strong> 三角面</span>` +
+          `<span><strong>${fpsText}</strong></span>`;
+      }
+      return;
+    }
+    const fp = readFinishParams();
+    const visibleFibers = Math.round(currentGroom.renderCount * fp.density * fp.children);
+    statsBar.innerHTML =
+      `<span>渲染发丝 <strong>${visibleFibers.toLocaleString()}</strong> (${currentGroom.renderCount.toLocaleString()}×${fp.children})</span>` +
+      `<span>导发 <strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
+      `<span>正脸 <strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'}</strong></span>` +
+      `<span>求解 <strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s</strong> (${currentGroom.threadsUsed}T)</span>` +
+      `<span><strong>${fpsText}</strong></span>`;
+  };
+  renderer.onFps = (fps, idle) => updateHud(fps, idle);
+
+  const updateMeshMeta = () => {
+    if (!sourceMesh) {
+      meshMeta.textContent = '待选择源网格';
+      $('sum-input').textContent = '待选择模型';
+      return;
+    }
+    const texNote = sourceMesh.baseColorTex ? ` · 贴图 ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}` : '';
+    const headNote = headMesh ? ` | 头模: ${headMesh.name}` : '';
+    meshMeta.textContent = `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} 顶点, ${sourceMesh.triangleCount.toLocaleString()} 面${texNote})${headNote}`;
+    const shortName = sourceMesh.name.replace(/_No_Headband_P2|_P2|\.[^.]+$/g, '').replace(/_/g, ' ');
+    $('sum-input').textContent = `${shortName} · ${(sourceMesh.triangleCount / 1000).toFixed(0)}k 面`;
+  };
+
+  const runSolve = () => {
+    if (!sourceMesh || solving) return;
+    if (workerBootError) {
+      failSolve(`求解器线程启动失败: ${workerBootError}`, true);
+      return;
+    }
+    if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
+    solving = true;
+    solveStartMs = performance.now();
+    solveCurrentPct = 0;
+    solveStageIdx = 1;
+    stopProgressTimers();
+    btnSolve.disabled = true;
+    if (btnDockSolve) btnDockSolve.disabled = true;
+    setDockSolveLabel('解算中 2%');
+    setStatus('网格拓扑与颅骨拟合', false, 2, 1);
+    const id = ++reqId;
+    clearWorkerAckTimer();
+    workerAckTimer = window.setTimeout(() => {
+      if (solving && id === reqId) {
+        const diag = workerBootError
+          ? ` (${workerBootError})`
+          : ` (booted=${workerBooted}, isolated=${self.crossOriginIsolated})`;
+        failSolve(`求解器线程无响应${diag}，已自动重建，请重试`, true);
+      }
+    }, 10000);
+    try {
+      worker.postMessage({
+        id,
+        mesh: sourceMesh,
+        headMesh,
+        params: readSolveParams(),
+      });
+    } catch (err) {
+      failSolve(`发送求解任务失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  };
+
+  const loadSource = async (loader: Promise<LoadedMesh>, autoSolve = false) => {
+    try {
+      if (solving) {
+        ++reqId;
+        clearWorkerAckTimer();
+        stopProgressTimers();
+        solving = false;
+        setDockSolveLabel('开始解算');
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        worker = createSolverWorker();
+      }
+      const fromLanding = app.dataset.stage === 'landing';
+      if (!fromLanding) {
+        setStatus('解析三维发模中...');
+      }
+      sourceMesh = await loader;
+      currentGroom = null;
+      btnExportAbc.disabled = true;
+      btnExportGuides.disabled = true;
+      btnExportScalp.disabled = true;
+      btnHeadShake.disabled = true;
+      if (btnDockShake) btnDockShake.disabled = true;
+      btnXpbdReset.disabled = true;
+      $('sum-export').textContent = '待解算生成';
+      // Default untextured clay meshes to Golden Champagne for rich preview; textured meshes use Source Color
+      const hasColorData = Boolean(sourceMesh.baseColorTex || sourceMesh.vertexColors);
+      $<HTMLSelectElement>('sel-shader').value = hasColorData ? '0' : '2';
+      $('custom-colors').classList.add('hidden');
+      renderer.updateShader(readShaderParams());
+      renderer.setSourceMesh(sourceMesh);
+      if (!fromLanding) {
+        canvas.classList.remove('canvas-pop-in');
+        void canvas.offsetWidth;
+        canvas.classList.add('canvas-pop-in');
+      }
+      btnSolve.disabled = false;
+      if (btnDockSolve) btnDockSolve.disabled = false;
+      updateMeshMeta();
+      updateHud();
+      if (autoSolve) {
+        runSolve();
+      } else {
+        setStatus(null);
+      }
+    } catch (err) {
+      setStatus(`加载失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  };
+
+  // File inputs (load preview only; user starts solve manually)
+  const fileSourceInput = $<HTMLInputElement>('file-source');
+  fileSourceInput.addEventListener('change', async (e) => {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    if (!f) return;
+    fileSourceInput.value = '';
+    if (app.dataset.stage === 'landing') {
+      await landing.triggerFileTransition(f);
+    } else {
+      await loadSource(f.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, f.name)), false);
+    }
+  });
+
+  $<HTMLInputElement>('file-head').addEventListener('change', async (e) => {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    if (!f) return;
+    try {
+      setStatus('解析头模网格...');
+      headMesh = await loadMeshFromArrayBuffer(await f.arrayBuffer(), f.name);
+      updateMeshMeta();
+      setStatus(null);
+    } catch (err) {
+      setStatus(`头模加载失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  });
+
+  $('btn-clear-head').addEventListener('click', () => {
+    headMesh = null;
+    updateMeshMeta();
+  });
+
+  // Dynamic P2.0 & H3.5 Sample Catalog + 3-Column Visual Thumbnail Grid (no names, top-left P2.0/H3.5 badge)
+  const sampleGrid = $('sample-grid');
+  const filterButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.sample-filter-btn'));
+  let allSamples: SampleItem[] = [];
+  let activeSampleId = '';
+  let activeFilter: 'ALL' | 'P2.0' | 'H3.5' = 'ALL';
+
+  const syncSampleGridActive = () => {
+    sampleGrid.querySelectorAll<HTMLButtonElement>('.sample-tile').forEach((tile) => {
+      tile.classList.toggle('active', tile.dataset.id === activeSampleId);
+    });
+    const cur = allSamples.find((s) => s.id === activeSampleId);
+    if (cur) {
+      $('sum-sample').textContent = cur.tag;
+    }
+  };
+
+  const selectSample = async (sample: SampleItem) => {
+    activeSampleId = sample.id;
+    syncSampleGridActive();
+    const filename = sample.model.split('/').pop() || `${sample.id}.glb`;
+    await loadSource(loadMeshFromUrl(sample.model, filename), false);
+  };
+
+  const renderSampleGrid = () => {
+    sampleGrid.innerHTML = '';
+    const list = activeFilter === 'ALL' ? allSamples : allSamples.filter((s) => s.tag === activeFilter);
+    for (const sample of list) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sample-tile' + (sample.id === activeSampleId ? ' active' : '');
+      btn.dataset.id = sample.id;
+      btn.dataset.tag = sample.tag;
+      btn.setAttribute('aria-label', `${sample.tag} 参考案例`);
+      btn.innerHTML =
+        `<span class="sample-badge ${sample.tag === 'H3.5' ? 'badge-h35' : 'badge-p2'}">${sample.tag}</span>` +
+        `<img src="${sample.thumb}" alt="" loading="lazy" draggable="false" />`;
+      btn.addEventListener('click', () => {
+        if (sample.id === activeSampleId && sourceMesh) return;
+        void selectSample(sample);
+      });
+      sampleGrid.appendChild(btn);
+    }
+  };
+
+  filterButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeFilter = (btn.dataset.filter as 'ALL' | 'P2.0' | 'H3.5') || 'ALL';
+      filterButtons.forEach((b) => b.classList.toggle('active', b === btn));
+      renderSampleGrid();
+    });
+  });
+
+  // Liquid-Glass Start Screen (Centered "+" Hub + Colliding Floating Sample Blocks)
+  renderer.setPaused(true);
+  const landing = new LiquidLandingStage(
+    $('landing-stage'),
+    $('landing-field'),
+    $('landing-hub'),
+    $('landing-liquid-layer'),
+    {
+      onSelectSample: (sample) => selectSample(sample),
+      onPrefetchSample: (sample) => {
+        void prefetchMeshUrl(sample.model);
+      },
+      onSelectLocalFile: (file) =>
+        loadSource(file.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, file.name)), false),
+      onRequestFileDialog: () => fileSourceInput.click(),
+      onStageChange: (stage) => renderer.setPaused(stage === 'landing'),
+    },
+  );
+
+  // Clicking the Left Radial "返回主页" card or brand title gathers ALL Studio controls to center, then scatters back to Start Screen!
+  const goHomeLanding = () => {
+    collapseAllModules();
+    void landing.show();
+  };
+  document.getElementById('btn-home-landing')?.addEventListener('click', goHomeLanding);
+  document.getElementById('btn-back-home')?.addEventListener('click', goHomeLanding);
+
+  // Drag & Drop (supports dropping onto both Start Screen and Studio!)
+  const dropOverlay = $('drop-overlay');
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragDepth++;
+    dropOverlay.classList.remove('hidden');
+  });
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropOverlay.classList.add('hidden');
+  });
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.add('hidden');
+    const f = e.dataTransfer?.files?.[0];
+    if (!f) return;
+    if (app.dataset.stage === 'landing') {
+      await landing.triggerFileTransition(f);
+    } else {
+      await loadSource(f.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, f.name)), false);
+    }
+  });
+
+  // Presets & solver settings: stage changes only — never mutate already-solved hair until user re-solves!
+  const presetButtons = document.querySelectorAll<HTMLButtonElement>('.btn-preset');
+  const markSolverSettingsPending = () => {
+    if (currentGroom && !solving) {
+      btnSolve.textContent = '重新生成毛发';
+    }
+  };
+  const syncSolverLabels = () => {
+    const strands = Number($<HTMLInputElement>('inp-strands').value);
+    const pts = $<HTMLInputElement>('inp-points').value;
+    const loft = Number($<HTMLInputElement>('inp-loft').value).toFixed(2);
+    $('val-strands').textContent = String(strands);
+    $('val-points').textContent = pts;
+    $('val-loft').textContent = loft;
+    const sumSolver = document.getElementById('sum-solver');
+    if (sumSolver) sumSolver.textContent = `${Math.round(strands / 1000)}k · ${pts}pt · Loft ${loft}`;
+    markSolverSettingsPending();
+  };
+  presetButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      presetButtons.forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      const p = btn.dataset.preset;
+      if (p === 'light') {
+        $<HTMLInputElement>('inp-strands').value = '20000';
+        $<HTMLInputElement>('inp-points').value = '24';
+        pendingPresetChildren = 2;
+      } else if (p === 'standard') {
+        $<HTMLInputElement>('inp-strands').value = '42000';
+        $<HTMLInputElement>('inp-points').value = '28';
+        pendingPresetChildren = 3;
+      } else {
+        $<HTMLInputElement>('inp-strands').value = '64000';
+        $<HTMLInputElement>('inp-points').value = '32';
+        pendingPresetChildren = 3;
+      }
+      syncSolverLabels();
+    });
+  });
+
+  ['inp-strands', 'inp-points', 'inp-loft'].forEach((id) => {
+    $(id).addEventListener('input', syncSolverLabels);
+  });
+  ['sel-front', 'sel-parting', 'sel-flow', 'sel-threads'].forEach((id) => {
+    $(id).addEventListener('change', markSolverSettingsPending);
+  });
+  btnSolve.addEventListener('click', runSolve);
+  btnDockSolve?.addEventListener('click', runSolve);
+
+  // Real-time WebGPU Finish controls (instant 60 FPS update!)
+  const syncFinish = () => {
+    const fp = readFinishParams();
+    $('val-children').textContent = String(fp.children);
+    $('val-density').textContent = fp.density.toFixed(2);
+    $('val-radius').textContent = fp.radiusScale.toFixed(2);
+    $('val-clump').textContent = fp.clump.toFixed(2);
+    $('val-flyaways').textContent = fp.flyaways.toFixed(2);
+    $('sum-finish').textContent = `×${fp.children} · 密度 ${Math.round(fp.density * 100)}% · 聚束 ${fp.clump.toFixed(2)}`;
+    renderer.updateFinish(fp);
+    updateHud();
+  };
+  ['inp-children', 'inp-density', 'inp-radius', 'inp-clump', 'inp-flyaways'].forEach((id) => {
+    $(id).addEventListener('input', () => {
+      if (id === 'inp-children') pendingPresetChildren = null;
+      syncFinish();
+    });
+  });
+
+  // Shader & display controls
+  const SHADER_SHORT: Record<number, string> = {
+    0: '源采样色',
+    1: '意式深棕',
+    2: '香槟金',
+    3: '三段渐变',
+    4: '宝石蓝',
+  };
+  const syncShader = () => {
+    const sp = readShaderParams();
+    $('val-light').textContent = `${sp.lightAngleDeg}°`;
+    $('val-roughness').textContent = sp.roughness.toFixed(2);
+    $('val-shadow').textContent = sp.shadowStrength.toFixed(2);
+    $('sum-shader').textContent = `${SHADER_SHORT[sp.mode] ?? '源采样色'} · ${sp.lightAngleDeg}° · R ${sp.roughness.toFixed(2)}`;
+    $('custom-colors').classList.toggle('hidden', sp.mode !== 3);
+    renderer.updateShader(sp);
+  };
+  [
+    'sel-shader', 'col-root', 'col-mid', 'col-tip', 'inp-light', 'inp-roughness', 'inp-shadow',
+    'chk-ao', 'chk-cavity', 'chk-show-hair', 'chk-show-scalp', 'chk-show-source', 'chk-show-guides',
+  ].forEach((id) => {
+    $(id).addEventListener('input', syncShader);
+    $(id).addEventListener('change', syncShader);
+  });
+
+  // Real-time WebGPU XPBD physics controls
+  const syncXpbd = () => {
+    const xp = readXpbdParams();
+    $('val-inertia').textContent = xp.inertia.toFixed(2);
+    $('val-stiffness').textContent = xp.stiffness.toFixed(2);
+    $('val-damping').textContent = xp.damping.toFixed(3);
+    $('val-wind').textContent = xp.wind.toFixed(2);
+    $('sum-xpbd').textContent = xp.enabled
+      ? `XPBD 开启 · 惯性 ${xp.inertia.toFixed(2)}`
+      : 'XPBD 已关闭';
+    renderer.updateXpbd(xp);
+  };
+  ['chk-xpbd', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind'].forEach((id) => {
+    $(id).addEventListener('input', syncXpbd);
+    $(id).addEventListener('change', syncXpbd);
+  });
+  const triggerShake = () => {
+    $<HTMLInputElement>('chk-xpbd').checked = true;
+    syncXpbd();
+    renderer.triggerHeadShake();
+  };
+  btnHeadShake.addEventListener('click', triggerShake);
+  btnDockShake?.addEventListener('click', triggerShake);
+  btnXpbdReset.addEventListener('click', () => {
+    renderer.resetXpbd();
+  });
+
+  // Export buttons
+  btnExportAbc.addEventListener('click', () => {
+    if (!currentGroom) return;
+    const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
+    const blob = exportGroomAlembic(currentGroom, false);
+    triggerDownload(blob, `${base}_ue_groom.abc`);
+  });
+  btnExportGuides.addEventListener('click', () => {
+    if (!currentGroom) return;
+    const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
+    const blob = exportGroomAlembic(currentGroom, true);
+    triggerDownload(blob, `${base}_guides.abc`);
+  });
+  btnExportScalp.addEventListener('click', () => {
+    if (!currentGroom) return;
+    const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
+    const blob = exportScalpObj(currentGroom);
+    triggerDownload(blob, `${base}_scalp.obj`);
+  });
+
+  // Load the full P2.0 & H3.5 test-set catalog and launch the interactive Liquid-Glass Start Screen!
+  try {
+    const res = await fetch('/samples/manifest.json', { cache: 'no-store' });
+    if (res.ok) {
+      allSamples = (await res.json()) as SampleItem[];
+    }
+  } catch {
+    allSamples = [];
+  }
+  const sumCount = document.getElementById('sum-sample-count');
+  if (sumCount) sumCount.textContent = `${allSamples.length} 案例`;
+  renderSampleGrid();
+  landing.setSamples(allSamples);
+}
+
+bootstrap();

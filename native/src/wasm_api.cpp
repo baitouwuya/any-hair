@@ -1,0 +1,1083 @@
+#include "mesh_to_groom_c_api.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <utility>
+#include <vector>
+
+#ifdef __EMSCRIPTEN__
+#  include <emscripten/emscripten.h>
+#  define MTG_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
+#else
+#  define MTG_WASM_EXPORT extern "C"
+#endif
+
+// Worker validates this packed WebGPU contract independently of MTG_ABI_VERSION.
+constexpr uint32_t GPU_PHYSICS_LAYOUT = 1u;
+constexpr uint32_t XPBD_GUIDE_PTS = 16u;
+constexpr uint32_t XPBD_GUIDES_PER_GROUP = 32u;
+constexpr uint32_t XPBD_GUIDE_BUDGET = 1800u;
+static_assert(sizeof(float) == 4 && sizeof(uint32_t) == 4 && sizeof(int32_t) == 4);
+#ifdef __EMSCRIPTEN__
+static_assert(sizeof(void*) == 4, "Worker pointers are unsigned wasm32 addresses");
+#endif
+
+struct MtgGpuPack {
+    uint32_t point_count{};
+    uint32_t curve_count{};
+    uint32_t strip_index_count{};
+    uint32_t xpbd_guide_count{};
+    std::vector<float> parent_pts;       // 16 floats (64B) per point
+    std::vector<float> shade_pts;        // 12 floats (48B) per point
+    std::vector<uint32_t> links;         // 4 uint32 (16B) per point
+    std::vector<float> curves_meta;      // 4 floats (16B) per curve
+    std::vector<uint32_t> strip_indices; // triangle-strip indices with 0xFFFFFFFF restart
+    std::array<uint32_t, 101> density_index_counts{}; // O(1) drawIndexed count for density in [0..100]%
+    std::vector<float> guide_lines;      // 3 floats per vertex (line-list)
+    // Two vec4<f32> per station: (world rest position, inverse line mass),
+    // (next edge length, arc back to the last hard pin, pin weight, cohesion mate + 1).
+    std::vector<float> xpbd_guides;
+    // Two vec4<f32> per parent point: (guide index, fractional knot, surface hold,
+    // local-swing flag), (world rest offset from the interpolated guide center, 0).
+    std::vector<float> xpbd_skin_binds;
+    float reference_color[3]{0.08f, 0.06f, 0.05f};
+    float tip_radius_world{0.0001f};
+};
+
+struct MtgWasmSession {
+    MtgOutputGroom groom{};
+    MtgGpuPack gpu{};
+    ~MtgWasmSession() {
+        if (groom.owner) {
+            mtg_free_groom(&groom);
+        }
+    }
+};
+
+static std::vector<float> rgba8_to_rgba32f(const uint8_t* src, uint32_t w, uint32_t h) {
+    const std::size_t count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u;
+    std::vector<float> out(count);
+    constexpr float inv = 1.0f / 255.0f;
+    for (std::size_t i = 0; i < count; ++i) {
+        out[i] = static_cast<float>(src[i]) * inv;
+    }
+    return out;
+}
+
+struct V3 {
+    float x{}, y{}, z{};
+};
+static inline V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+static inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+static inline V3 operator*(V3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+static inline float vdot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline float vlen(V3 a) { return std::sqrt(vdot(a, a)); }
+static V3 vnorm(V3 a, V3 fallback) {
+    const float l = vlen(a);
+    return l > 1e-8f ? a * (1.f / l) : fallback;
+}
+static V3 point(const float* pos, uint32_t i) {
+    return {pos[3u * i], pos[3u * i + 1u], pos[3u * i + 2u]};
+}
+
+static float smoother01(float x) {
+    const float t = std::clamp(x, 0.f, 1.f);
+    return t * t * t * (10.f + t * (-15.f + t * 6.f));
+}
+
+struct PhysicsGuide {
+    std::array<V3, XPBD_GUIDE_PTS> points{};
+    std::array<float, XPBD_GUIDE_PTS> arc{};
+    std::array<uint32_t, XPBD_GUIDE_PTS> mate{}; // global particle index + 1
+    float gather_u{};
+    uint32_t pin_end{};
+    bool rigid{};
+
+    float knot(float u) const {
+        const float last = float(XPBD_GUIDE_PTS - 1u);
+        if (u <= gather_u) return float(pin_end) * u / gather_u;
+        return float(pin_end) + (last - float(pin_end)) * (u - gather_u) / (1.f - gather_u);
+    }
+};
+
+static bool rigid_mount(const MtgCurveBuffers& curves, uint32_t ci) {
+    return curves.updo_region[ci] == MTG_UPDO_CAP || curves.updo_region[ci] == MTG_UPDO_COIL;
+}
+
+// V046's three implicit heat steps on the deviation from the free-span chord.
+// The hard pin prefix and tip are Dirichlet boundaries, so resampling and
+// fairing never shift either attachment or authored end point.
+static void fair_free_spine(PhysicsGuide& guide) {
+    const uint32_t span = XPBD_GUIDE_PTS - 1u - guide.pin_end;
+    if (guide.rigid || span < 2u) return;
+    const float ratio = float(span) / 5.f;
+    const float weight = .18f * ratio * ratio;
+    const float diagonal = 1.f + 2.f * weight;
+    const V3 a = guide.points[guide.pin_end], b = guide.points.back();
+    std::array<V3, XPBD_GUIDE_PTS> chord{}, residual{};
+    std::array<float, XPBD_GUIDE_PTS> upper{};
+    upper[0] = -weight / diagonal;
+    for (uint32_t i = 1; i < span; ++i) {
+        chord[i] = a + (b - a) * (float(i) / float(span));
+        residual[i] = guide.points[guide.pin_end + i] - chord[i];
+        upper[i] = -weight / (diagonal + weight * upper[i - 1u]);
+    }
+    for (uint32_t step = 0; step < 3u; ++step) {
+        for (uint32_t i = 1; i < span; ++i) {
+            const float denom = i == 1u ? diagonal : (diagonal + weight * upper[i - 2u]);
+            residual[i] = (residual[i] + residual[i - 1u] * weight) * (1.f / denom);
+        }
+        for (uint32_t i = span - 1u; i > 1u; --i) {
+            residual[i - 1u] = residual[i - 1u] - residual[i] * upper[i - 2u];
+        }
+    }
+    for (uint32_t i = 1; i < span; ++i) guide.points[guide.pin_end + i] = chord[i] + residual[i];
+}
+
+static PhysicsGuide build_physics_guide(const MtgOutputGroom& groom, uint32_t ci) {
+    const auto& curves = groom.curves;
+    const auto& points = groom.points;
+    const uint32_t start = uint32_t(curves.offsets[ci]);
+    const uint32_t last = uint32_t(curves.offsets[ci + 1]) - 1u;
+    const uint32_t gather = start + uint32_t(std::clamp(curves.scalp_gather_end[ci], 0, int32_t(last - start - 1u)));
+    constexpr uint32_t knots = XPBD_GUIDE_PTS - 1u;
+    PhysicsGuide guide;
+    // Pin at least two knots and put an actual knot at the end of the scalp gather.
+    // Both donors and followers use the native frozen station, with this same remap.
+    guide.gather_u = std::clamp(points.xpbd_bind_u[gather], 1.f / float(knots), 0.999f);
+    guide.pin_end = std::clamp(uint32_t(std::lround(guide.gather_u * float(knots))), 1u, knots - 1u);
+    guide.rigid = rigid_mount(curves, ci) || guide.pin_end >= knots - 2u;
+    uint32_t lo = start;
+    for (uint32_t k = 0; k <= knots; ++k) {
+        const float u = k <= guide.pin_end
+            ? guide.gather_u * float(k) / float(guide.pin_end)
+            : std::lerp(guide.gather_u, 1.f, float(k - guide.pin_end) / float(knots - guide.pin_end));
+        while (lo + 1u < last && points.xpbd_bind_u[lo + 1u] < u) ++lo;
+        const float u0 = points.xpbd_bind_u[lo], u1 = points.xpbd_bind_u[lo + 1u];
+        const float t = std::clamp((u - u0) / std::max(u1 - u0, 1e-8f), 0.f, 1.f);
+        const V3 a = point(points.positions_xyz, lo), b = point(points.positions_xyz, lo + 1u);
+        guide.points[k] = k == knots ? point(points.positions_xyz, last) : a + (b - a) * t;
+    }
+    fair_free_spine(guide);
+    for (uint32_t k = 1; k < XPBD_GUIDE_PTS; ++k) {
+        guide.arc[k] = guide.arc[k - 1u] + vlen(guide.points[k] - guide.points[k - 1u]);
+    }
+    return guide;
+}
+
+// The source groom ABI can expose more guides than the V046 live budget.
+// Preserve the producer mapping at ordinary counts. Above budget, cover the
+// launch, middle and tip geometry with a deterministic farthest-point subset.
+static void limit_physics_guides(std::vector<PhysicsGuide>& guides,
+                                 std::vector<std::pair<int32_t, int32_t>>& groups,
+                                 std::vector<int32_t>& donor_to_sim, float skull_radius) {
+    const uint32_t count = uint32_t(guides.size());
+    if (count <= XPBD_GUIDE_BUDGET) return;
+    struct Shape { V3 launch, middle, tip; float length; };
+    std::vector<Shape> shapes;
+    shapes.reserve(count);
+    for (const auto& guide : guides) {
+        shapes.push_back({guide.points[guide.pin_end], guide.points[(guide.pin_end + 15u) / 2u],
+                          guide.points.back(), guide.arc.back() - guide.arc[guide.pin_end]});
+    }
+    const float plait_penalty = 16.f * skull_radius * skull_radius;
+    std::vector<float> distance(count, std::numeric_limits<float>::infinity());
+    std::vector<uint32_t> nearest(count, 0u);
+    std::vector<uint32_t> chosen(count, 0u);
+    uint32_t pick = 0u;
+    for (uint32_t k = 0; k < XPBD_GUIDE_BUDGET; ++k) {
+        chosen[pick] = 1u;
+        nearest[pick] = pick;
+        const auto& a = shapes[pick];
+        float farthest = -1.f;
+        uint32_t next = pick;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (chosen[i]) continue;
+            const auto& b = shapes[i];
+            const V3 dp = a.launch - b.launch, dm = a.middle - b.middle, dt = a.tip - b.tip;
+            const float length_delta = a.length - b.length;
+            float d = 2.f * vdot(dp, dp) + vdot(dm, dm) + vdot(dt, dt) + length_delta * length_delta;
+            if ((groups[pick].first == 0 || groups[i].first == 0) && groups[pick] != groups[i]) d += plait_penalty;
+            if (d < distance[i]) {
+                distance[i] = d;
+                nearest[i] = pick;
+            }
+            if (distance[i] > farthest) {
+                farthest = distance[i];
+                next = i;
+            }
+        }
+        pick = next;
+    }
+    // Compact in group order so cross-guide constraints remain workgroup-local.
+    uint32_t kept = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!chosen[i]) continue;
+        chosen[i] = kept + 1u;
+        guides[kept] = guides[i];
+        groups[kept] = groups[i];
+        ++kept;
+    }
+    for (auto& slot : donor_to_sim) {
+        if (slot >= 0) slot = int32_t(chosen[nearest[uint32_t(slot)]] - 1u);
+    }
+    guides.resize(kept);
+    groups.resize(kept);
+}
+
+// V046 links only designated groups. Within each GPU batch, match an unpaired
+// station to a nearby, aligned station of another donor in the same lock/plait.
+// A station is in at most one pair, so the unilateral Jacobi update is symmetric.
+static void pair_guide_stations(std::vector<PhysicsGuide>& guides,
+                                const std::vector<std::pair<int32_t, int32_t>>& groups) {
+    struct Candidate { uint32_t a, b; float cost; };
+    std::vector<Candidate> candidates;
+    for (uint32_t first = 0; first < guides.size(); first += XPBD_GUIDES_PER_GROUP) {
+        const uint32_t end = std::min(uint32_t(guides.size()), first + XPBD_GUIDES_PER_GROUP);
+        candidates.clear();
+        for (uint32_t i = first; i < end; ++i) {
+            const auto& a = guides[i];
+            for (uint32_t j = i + 1u; j < end && groups[i] == groups[j]; ++j) {
+                const auto& b = guides[j];
+                const float span = std::min(a.arc.back() - a.arc[a.pin_end], b.arc.back() - b.arc[b.pin_end]);
+                if (span <= 1e-6f) continue;
+                const float radius = (groups[i].first == 0 ? .18f : .22f) * span;
+                for (uint32_t k = a.pin_end + 1u; k <= 12u; ++k) {
+                    const V3 ta = a.points[k + 1u] - a.points[k - 1u];
+                    for (uint32_t l = b.pin_end + 1u; l <= 12u; ++l) {
+                        const float arc_gap = (a.arc[k] - a.arc[a.pin_end]) - (b.arc[l] - b.arc[b.pin_end]);
+                        if (std::abs(arc_gap) >= .22f * span) continue;
+                        const V3 d = a.points[k] - b.points[l];
+                        const float sq = vdot(d, d);
+                        if (sq <= 1e-12f || sq >= radius * radius) continue;
+                        const V3 tb = b.points[l + 1u] - b.points[l - 1u];
+                        const float la = vlen(ta);
+                        if (la <= 1e-7f || vdot(ta, tb) < .40f * la * vlen(tb)) continue;
+                        const float axial = vdot(d, ta) / la;
+                        candidates.push_back({i * XPBD_GUIDE_PTS + k, j * XPBD_GUIDE_PTS + l,
+                                              sq + .45f * arc_gap * arc_gap + 2.f * axial * axial});
+                    }
+                }
+            }
+        }
+        std::stable_sort(candidates.begin(), candidates.end(), [](auto a, auto b) { return a.cost < b.cost; });
+        for (const auto& pair : candidates) {
+            auto& a = guides[pair.a / XPBD_GUIDE_PTS].mate[pair.a % XPBD_GUIDE_PTS];
+            auto& b = guides[pair.b / XPBD_GUIDE_PTS].mate[pair.b % XPBD_GUIDE_PTS];
+            if (a == 0u && b == 0u) { a = pair.b + 1u; b = pair.a + 1u; }
+        }
+    }
+}
+
+MTG_WASM_EXPORT void* mtg_wasm_alloc(uint32_t bytes) {
+    return std::malloc(bytes ? bytes : 1u);
+}
+
+MTG_WASM_EXPORT void mtg_wasm_free_buf(void* ptr) {
+    std::free(ptr);
+}
+
+MTG_WASM_EXPORT const char* mtg_wasm_last_error(void) {
+    return mtg_last_error();
+}
+
+MTG_WASM_EXPORT int32_t mtg_wasm_abi_version(void) {
+    return static_cast<int32_t>(mtg_abi_version());
+}
+
+MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve(
+    uint32_t vertex_count,
+    uint32_t triangle_count,
+    const float* positions_xyz,
+    const int32_t* triangle_indices,
+    const float* triangle_uv,
+    const float* colors_rgba,
+    uint32_t color_domain,
+    uint32_t base_tex_w,
+    uint32_t base_tex_h,
+    const uint8_t* base_tex_rgba8,
+    uint32_t norm_tex_w,
+    uint32_t norm_tex_h,
+    const uint8_t* norm_tex_rgba8,
+    float base_r,
+    float base_g,
+    float base_b,
+    uint32_t head_vertex_count,
+    uint32_t head_triangle_count,
+    const float* head_positions_xyz,
+    const int32_t* head_triangle_indices,
+    uint32_t front_axis,
+    uint32_t parting_mode,
+    uint32_t seed,
+    uint32_t strand_count,
+    uint32_t points_per_curve,
+    uint32_t flow_precision,
+    uint32_t thread_count,
+    float root_radius_mm,
+    float tip_radius_mm,
+    float volume_loft,
+    float head_clearance_mm
+) {
+    std::vector<float> base_tex_f32;
+    std::vector<float> norm_tex_f32;
+
+    MtgTextureView base_tex{};
+    MtgTextureView norm_tex{};
+    MtgMaterialView mat{};
+    bool has_material = false;
+
+    if (base_tex_rgba8 && base_tex_w > 0 && base_tex_h > 0 && triangle_uv) {
+        base_tex_f32 = rgba8_to_rgba32f(base_tex_rgba8, base_tex_w, base_tex_h);
+        base_tex.struct_size = sizeof(MtgTextureView);
+        base_tex.width = base_tex_w;
+        base_tex.height = base_tex_h;
+        base_tex.row_order = MTG_ROW_V1_FIRST;
+        base_tex.row_stride_bytes = static_cast<uint64_t>(base_tex_w) * 16u;
+        base_tex.byte_count = static_cast<uint64_t>(base_tex_f32.size()) * sizeof(float);
+        base_tex.pixels_rgba = base_tex_f32.data();
+        base_tex.encoding = MTG_RGB_SRGB;
+        base_tex.wrap_u = MTG_WRAP_REPEAT;
+        base_tex.wrap_v = MTG_WRAP_REPEAT;
+        mat.base_color = &base_tex;
+        has_material = true;
+    }
+
+    if (norm_tex_rgba8 && norm_tex_w > 0 && norm_tex_h > 0 && triangle_uv) {
+        norm_tex_f32 = rgba8_to_rgba32f(norm_tex_rgba8, norm_tex_w, norm_tex_h);
+        norm_tex.struct_size = sizeof(MtgTextureView);
+        norm_tex.width = norm_tex_w;
+        norm_tex.height = norm_tex_h;
+        norm_tex.row_order = MTG_ROW_V1_FIRST;
+        norm_tex.row_stride_bytes = static_cast<uint64_t>(norm_tex_w) * 16u;
+        norm_tex.byte_count = static_cast<uint64_t>(norm_tex_f32.size()) * sizeof(float);
+        norm_tex.pixels_rgba = norm_tex_f32.data();
+        norm_tex.encoding = MTG_RGB_NORMAL_GL;
+        norm_tex.wrap_u = MTG_WRAP_REPEAT;
+        norm_tex.wrap_v = MTG_WRAP_REPEAT;
+        mat.normal_gl = &norm_tex;
+        has_material = true;
+    }
+
+    if (base_r >= 0.0f && base_g >= 0.0f && base_b >= 0.0f) {
+        mat.base_color_linear_rgb[0] = base_r;
+        mat.base_color_linear_rgb[1] = base_g;
+        mat.base_color_linear_rgb[2] = base_b;
+        has_material = true;
+    } else {
+        mat.base_color_linear_rgb[0] = 0.03f;
+        mat.base_color_linear_rgb[1] = 0.02f;
+        mat.base_color_linear_rgb[2] = 0.02f;
+    }
+
+    MtgInputMesh src{};
+    src.struct_size = sizeof(MtgInputMesh);
+    src.abi_version = MTG_ABI_VERSION;
+    src.vertex_count = vertex_count;
+    src.triangle_count = triangle_count;
+    src.positions_xyz = positions_xyz;
+    src.triangle_indices = triangle_indices;
+    src.triangle_uv = triangle_uv;
+    src.normal_triangle_uv = nullptr;
+    src.colors_rgba = color_domain ? colors_rgba : nullptr;
+    src.materials = has_material ? &mat : nullptr;
+    src.triangle_material_slot = nullptr;
+    src.material_count = has_material ? 1u : 0u;
+    src.color_domain = color_domain;
+
+    MtgInputMesh head{};
+    const MtgInputMesh* head_ptr = nullptr;
+    if (head_vertex_count > 0 && head_triangle_count > 0 && head_positions_xyz && head_triangle_indices) {
+        head.struct_size = sizeof(MtgInputMesh);
+        head.abi_version = MTG_ABI_VERSION;
+        head.vertex_count = head_vertex_count;
+        head.triangle_count = head_triangle_count;
+        head.positions_xyz = head_positions_xyz;
+        head.triangle_indices = head_triangle_indices;
+        head_ptr = &head;
+    }
+
+    MtgSolveConfig cfg{};
+    cfg.struct_size = sizeof(MtgSolveConfig);
+    cfg.abi_version = MTG_ABI_VERSION;
+    cfg.front_axis = front_axis;
+    cfg.parting_mode = parting_mode;
+    cfg.seed = seed ? seed : 519201u;
+    cfg.strand_count = strand_count;
+    cfg.points_per_curve = points_per_curve ? points_per_curve : 24u;
+    cfg.max_macro_locks = 0u;
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    cfg.thread_count = thread_count ? thread_count : 8u;
+#else
+    (void)thread_count;
+    cfg.thread_count = 1u;
+#endif
+    cfg.flow_precision = flow_precision;
+    cfg.meters_per_world_unit = 1.0;
+    cfg.root_radius_mm = root_radius_mm > 0.0f ? root_radius_mm : 0.108f;
+    cfg.tip_radius_mm = tip_radius_mm > 0.0f ? tip_radius_mm : 0.028f;
+    cfg.volume_loft = volume_loft > 0.0f ? volume_loft : 1.0f;
+    cfg.scalp_inset_ratio = 0.022f;
+    cfg.head_clearance_mm = head_clearance_mm >= 0.0f ? head_clearance_mm : 1.5f;
+    cfg.depth_step_mm = 2.5f;
+    cfg.fallback_color_linear_rgb[0] = 0.0033f;
+    cfg.fallback_color_linear_rgb[1] = 0.0024f;
+    cfg.fallback_color_linear_rgb[2] = 0.0027f;
+    cfg.head_mesh = head_ptr;
+
+    auto session = std::make_unique<MtgWasmSession>();
+    session->groom.struct_size = sizeof(MtgOutputGroom);
+    session->groom.abi_version = MTG_ABI_VERSION;
+
+    const MtgStatus st = mtg_solve_groom(&src, &cfg, &session->groom);
+    if (st != MTG_OK) {
+        return nullptr;
+    }
+    return session.release();
+}
+
+/**
+ * Pack WebGPU viewport buffers directly in C++20 SIMD:
+ * - Sorts render curves by density_key ascending for O(1) GPU drawIndexed culling.
+ * - Keeps 100% lossless native curves up to max_lossless_pts (default 1.8M pts),
+ *   falling back to strict 8-deg / 0.6mm look-ahead adaptive decimation only for huge 42k-64k budgets.
+ * - Generates indexed triangle-strip buffers with 0xFFFFFFFF primitive restart (3x fewer vertices!).
+ */
+MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, uint32_t max_lossless_pts,
+                                          float world_units_per_meter, float skull_rad) {
+    if (!s || !s->groom.owner) return;
+    const auto& g = s->groom;
+    auto& out = s->gpu;
+    out = {};
+
+    const uint32_t guide_count = g.stats.guide_curve_count;
+    const uint32_t render_count = g.stats.render_curve_count;
+    const uint32_t total_curves = g.curve_count;
+    if (render_count == 0 || guide_count + render_count > total_curves) return;
+
+    const auto* offsets = g.curves.offsets;
+    const auto* pos = g.points.positions_xyz;
+    const auto* rad = g.points.radius;
+    const auto* col = g.points.source_color_rgba;
+    const auto* clump = g.points.clump_offset_xyz;
+    const auto* fin = g.points.finish_allowance;
+    const auto* outw = g.points.outward_allowance;
+    const auto* ombre = g.points.ombre_factor;
+    const auto* ao = g.points.inner_ao;
+    const auto* surf_n = g.points.surf_normal_xyz;
+    const auto* cav_e = g.points.cav_eligible;
+    const auto* cav_3q = g.points.cav_3q;
+    const auto* dkey = g.curves.density_key;
+    const auto* fkey = g.curves.flyaway_key;
+    const auto* lock_id = g.curves.lock_id;
+    const auto* gather_end = g.curves.scalp_gather_end;
+
+    const float frame_scale = static_cast<float>(g.frame.world_units_per_canonical_unit);
+    const float tip_world = (tip_radius_mm * 0.001f) * (frame_scale > 0.11f ? (frame_scale / 0.095f) : 1.0f);
+    const float core_thresh = tip_world * 0.01f;
+    const float emergence_len = 0.00475f * world_units_per_meter;
+    out.tip_radius_world = tip_world;
+
+    // 1. Identify all braid curves (native braid_bundle >= 0 or MTG_UPDO_PLAIT) and
+    //    cluster spatially adjacent braid lobes into ONE unified physical braid spine per braid!
+    //    (Native FeatureKind::braid_lobe assigns a separate feature ID per zig-zag lobe, so
+    //    clustering by horizontal XY proximity merges all lobes of one braid into a single rope
+    //    while keeping twin left/right braids as two independent ropes.)
+    std::vector<int32_t> curve_braid_cluster(total_curves, -1);
+    struct BraidClusterInfo {
+        std::vector<uint32_t> guide_curves;
+        std::vector<uint32_t> all_curves;
+        float z_top{-std::numeric_limits<float>::infinity()};
+        float z_bot{std::numeric_limits<float>::infinity()};
+        int32_t sim_gi{-1};
+    };
+    std::vector<BraidClusterInfo> braid_clusters;
+    {
+        struct BraidSeed {
+            uint32_t ci;
+            V3 mid;
+            V3 tip;
+        };
+        std::vector<BraidSeed> seeds;
+        seeds.reserve(total_curves / 4u + 16u);
+        for (uint32_t ci = 0; ci < total_curves; ++ci) {
+            if (rigid_mount(g.curves, ci)) continue;
+            if (g.curves.braid_bundle[ci] < 0 && g.curves.updo_region[ci] != MTG_UPDO_PLAIT) continue;
+            const uint32_t s0 = uint32_t(offsets[ci]);
+            const uint32_t s1 = uint32_t(offsets[ci + 1u]);
+            if (s1 <= s0 + 1u) continue;
+            seeds.push_back({ci, point(pos, (s0 + s1) / 2u), point(pos, s1 - 1u)});
+        }
+        if (!seeds.empty()) {
+            // Cluster by native braid_bundle first into super-nodes, then merge spatially touching lobes
+            std::vector<int32_t> feat_ids;
+            feat_ids.reserve(seeds.size());
+            for (const auto& sd : seeds) {
+                const int32_t fid = g.curves.braid_bundle[sd.ci] >= 0 ? g.curves.braid_bundle[sd.ci] : -1;
+                if (std::find(feat_ids.begin(), feat_ids.end(), fid) == feat_ids.end()) feat_ids.push_back(fid);
+            }
+            const uint32_t nf = uint32_t(feat_ids.size());
+            std::vector<V3> f_mid(nf), f_tip(nf);
+            std::vector<uint32_t> f_cnt(nf, 0u);
+            for (const auto& sd : seeds) {
+                const int32_t fid = g.curves.braid_bundle[sd.ci] >= 0 ? g.curves.braid_bundle[sd.ci] : -1;
+                const uint32_t fi = uint32_t(std::find(feat_ids.begin(), feat_ids.end(), fid) - feat_ids.begin());
+                f_mid[fi] = f_mid[fi] + sd.mid;
+                f_tip[fi] = f_tip[fi] + sd.tip;
+                ++f_cnt[fi];
+            }
+            for (uint32_t fi = 0; fi < nf; ++fi) {
+                if (f_cnt[fi] > 0u) {
+                    const float inv = 1.f / float(f_cnt[fi]);
+                    f_mid[fi] = f_mid[fi] * inv;
+                    f_tip[fi] = f_tip[fi] * inv;
+                }
+            }
+            std::vector<uint32_t> uf(nf);
+            std::iota(uf.begin(), uf.end(), 0u);
+            auto find_root = [&](uint32_t x) {
+                while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; }
+                return x;
+            };
+            const float merge_xy = 0.85f * std::max(skull_rad, 1e-4f);
+            const float merge_xy2 = merge_xy * merge_xy;
+            for (uint32_t i = 0; i < nf; ++i) {
+                for (uint32_t j = i + 1u; j < nf; ++j) {
+                    const float dmx = f_mid[i].x - f_mid[j].x, dmy = f_mid[i].y - f_mid[j].y;
+                    const float dtx = f_tip[i].x - f_tip[j].x, dty = f_tip[i].y - f_tip[j].y;
+                    if (dmx * dmx + dmy * dmy <= merge_xy2 || dtx * dtx + dty * dty <= merge_xy2) {
+                        const uint32_t ri = find_root(i), rj = find_root(j);
+                        if (ri != rj) uf[rj] = ri;
+                    }
+                }
+            }
+            std::vector<int32_t> root_to_cluster(nf, -1);
+            for (const auto& sd : seeds) {
+                const int32_t fid = g.curves.braid_bundle[sd.ci] >= 0 ? g.curves.braid_bundle[sd.ci] : -1;
+                const uint32_t fi = uint32_t(std::find(feat_ids.begin(), feat_ids.end(), fid) - feat_ids.begin());
+                const uint32_t root = find_root(fi);
+                if (root_to_cluster[root] < 0) {
+                    root_to_cluster[root] = int32_t(braid_clusters.size());
+                    braid_clusters.emplace_back();
+                }
+                const int32_t cid = root_to_cluster[root];
+                curve_braid_cluster[sd.ci] = cid;
+                auto& bc = braid_clusters[uint32_t(cid)];
+                bc.all_curves.push_back(sd.ci);
+                if (sd.ci < guide_count) bc.guide_curves.push_back(sd.ci);
+                const uint32_t s0 = uint32_t(offsets[sd.ci]);
+                const uint32_t s1 = uint32_t(offsets[sd.ci + 1u]);
+                for (uint32_t p = s0; p < s1; ++p) {
+                    const float pz = pos[3u * p + 2u];
+                    bc.z_top = std::max(bc.z_top, pz);
+                    bc.z_bot = std::min(bc.z_bot, pz);
+                }
+            }
+        }
+    }
+
+    // guide_curve_index is a row in the authored guide prefix. lock_id alone is
+    // many-to-one and can collapse dissimilar lengths, curls or layered mounts.
+    std::vector<uint32_t> donors(guide_count);
+    std::iota(donors.begin(), donors.end(), 0u);
+    auto group = [&](uint32_t ci) -> std::pair<int32_t, int32_t> {
+        if (curve_braid_cluster[ci] >= 0) return {0, curve_braid_cluster[ci]};
+        if (lock_id[ci] >= 0) return {1, lock_id[ci]};
+        return {2, int32_t(ci)};
+    };
+    std::stable_sort(donors.begin(), donors.end(), [&](uint32_t a, uint32_t b) { return group(a) < group(b); });
+    std::vector<int32_t> donor_to_sim(guide_count, -1);
+    std::vector<PhysicsGuide> sim_guides;
+    std::vector<std::pair<int32_t, int32_t>> groups;
+    sim_guides.reserve(guide_count);
+    groups.reserve(guide_count);
+
+    // Emit ONE unified centerline spine PhysicsGuide for each detected braid cluster
+    for (uint32_t bc_idx = 0; bc_idx < braid_clusters.size(); ++bc_idx) {
+        auto& bc = braid_clusters[bc_idx];
+        const auto& src_list = !bc.guide_curves.empty() ? bc.guide_curves : bc.all_curves;
+        if (src_list.empty() || bc.z_top - bc.z_bot < 1e-4f) continue;
+        PhysicsGuide spine{};
+        spine.gather_u = 2.f / float(XPBD_GUIDE_PTS - 1u);
+        spine.pin_end = 2u;
+        spine.rigid = false;
+        const float z_span = bc.z_top - bc.z_bot;
+        std::array<V3, XPBD_GUIDE_PTS> sum{};
+        std::array<float, XPBD_GUIDE_PTS> wsum{};
+        for (const uint32_t ci : src_list) {
+            const uint32_t s0 = uint32_t(offsets[ci]);
+            const uint32_t s1 = uint32_t(offsets[ci + 1u]);
+            if (s1 <= s0 + 1u) continue;
+            for (uint32_t p = s0; p < s1; ++p) {
+                const V3 wp = point(pos, p);
+                const float u = std::clamp((bc.z_top - wp.z) / z_span, 0.f, 1.f);
+                const float fk = u * float(XPBD_GUIDE_PTS - 1u);
+                const uint32_t k0 = std::min(XPBD_GUIDE_PTS - 2u, uint32_t(fk));
+                const float frac = fk - float(k0);
+                sum[k0] = sum[k0] + wp * (1.f - frac);
+                wsum[k0] += (1.f - frac);
+                sum[k0 + 1u] = sum[k0 + 1u] + wp * frac;
+                wsum[k0 + 1u] += frac;
+            }
+        }
+        // Fill any empty bins by linear interpolation between populated neighbors
+        for (uint32_t k = 0; k < XPBD_GUIDE_PTS; ++k) {
+            if (wsum[k] > 1e-6f) {
+                spine.points[k] = sum[k] * (1.f / wsum[k]);
+            }
+        }
+        for (uint32_t k = 0; k < XPBD_GUIDE_PTS; ++k) {
+            if (wsum[k] > 1e-6f) continue;
+            int32_t lo = int32_t(k) - 1, hi = int32_t(k) + 1;
+            while (lo >= 0 && wsum[uint32_t(lo)] <= 1e-6f) --lo;
+            while (hi < int32_t(XPBD_GUIDE_PTS) && wsum[uint32_t(hi)] <= 1e-6f) ++hi;
+            if (lo >= 0 && hi < int32_t(XPBD_GUIDE_PTS)) {
+                const float t = float(int32_t(k) - lo) / float(hi - lo);
+                spine.points[k] = spine.points[uint32_t(lo)] * (1.f - t) + spine.points[uint32_t(hi)] * t;
+            } else if (lo >= 0) {
+                spine.points[k] = spine.points[uint32_t(lo)];
+            } else if (hi < int32_t(XPBD_GUIDE_PTS)) {
+                spine.points[k] = spine.points[uint32_t(hi)];
+            }
+        }
+        fair_free_spine(spine);
+        spine.arc[0] = 0.f;
+        for (uint32_t k = 1; k < XPBD_GUIDE_PTS; ++k) {
+            spine.arc[k] = spine.arc[k - 1u] + vlen(spine.points[k] - spine.points[k - 1u]);
+        }
+        if (spine.arc.back() < 1e-4f) continue;
+        bc.sim_gi = int32_t(sim_guides.size());
+        sim_guides.push_back(spine);
+        groups.push_back({0, int32_t(bc_idx)});
+        for (const uint32_t ci : bc.guide_curves) {
+            donor_to_sim[ci] = bc.sim_gi;
+        }
+    }
+
+    // Add remaining non-braid guides normally
+    for (const uint32_t ci : donors) {
+        if (curve_braid_cluster[ci] >= 0) continue;
+        if (offsets[ci + 1u] - offsets[ci] < 2) continue;
+        const auto guide = build_physics_guide(g, ci);
+        if (guide.rigid) continue;
+        donor_to_sim[ci] = int32_t(sim_guides.size());
+        sim_guides.push_back(guide);
+        groups.push_back(group(ci));
+    }
+    limit_physics_guides(sim_guides, groups, donor_to_sim, skull_rad);
+    // Keep braid cluster indices synced after any budget compaction
+    for (auto& bc : braid_clusters) {
+        if (bc.sim_gi >= 0 && !bc.guide_curves.empty()) {
+            bc.sim_gi = donor_to_sim[bc.guide_curves[0]];
+        }
+    }
+    pair_guide_stations(sim_guides, groups);
+    out.xpbd_guide_count = uint32_t(sim_guides.size());
+    out.xpbd_guides.reserve(sim_guides.size() * XPBD_GUIDE_PTS * 8u);
+    for (const auto& guide : sim_guides) {
+        const float free_m = (guide.arc.back() - guide.arc[guide.pin_end]) / world_units_per_meter;
+        const float bang_keep = std::clamp(.18f / std::max(free_m, .09f), 1.f, 1.85f);
+        for (uint32_t k = 0; k < XPBD_GUIDE_PTS; ++k) {
+            const bool pinned = k <= guide.pin_end;
+            const float left = k > 0 ? guide.arc[k] - guide.arc[k - 1u] : 0.f;
+            const float right = k + 1u < XPBD_GUIDE_PTS ? guide.arc[k + 1u] - guide.arc[k] : 0.f;
+            // The native strand topology uses a 2.5 mm effective width and
+            // 0.18 kg/m². Lump half of each incident segment onto the knot.
+            const float line_length_m = .5f * (left + right) / world_units_per_meter;
+            const float inv_mass = pinned ? 0.f : 1.f / (.0025f * .18f * std::max(line_length_m, .0001f));
+            float pin = 1.f;
+            if (!pinned) {
+                const uint32_t j = k - guide.pin_end;
+                if (j == 1u) pin = .030f;
+                else if (j == 2u) pin = .0088f;
+                else {
+                    const uint32_t n = XPBD_GUIDE_PTS - 1u - guide.pin_end;
+                    pin = std::lerp(.0017f, .00060f, float(j - 3u) / float(std::max(1u, n - 3u)));
+                }
+                pin *= bang_keep;
+            }
+            const V3 p = guide.points[k];
+            out.xpbd_guides.insert(out.xpbd_guides.end(), {p.x, p.y, p.z, inv_mass, right,
+                std::max(0.f, guide.arc[k] - guide.arc[guide.pin_end]), pin, float(guide.mate[k])});
+        }
+    }
+
+    // Median reference color for matte scalp shading
+    const uint32_t r_start_all = static_cast<uint32_t>(offsets[guide_count]);
+    const uint32_t r_stop_all = static_cast<uint32_t>(offsets[total_curves]);
+    const uint32_t raw_render_pts = r_stop_all - r_start_all;
+    const bool dense_viewport = raw_render_pts > 1'200'000u;
+    {
+        const uint32_t step = std::max(1u, raw_render_pts / 2048u);
+        std::vector<float> rs, gs, bs;
+        rs.reserve(2048); gs.reserve(2048); bs.reserve(2048);
+        for (uint32_t p = r_start_all; p < r_stop_all; p += step) {
+            rs.push_back(col[4 * p]);
+            gs.push_back(col[4 * p + 1]);
+            bs.push_back(col[4 * p + 2]);
+        }
+        if (!rs.empty()) {
+            const std::size_t mid = rs.size() / 2;
+            std::nth_element(rs.begin(), rs.begin() + mid, rs.end());
+            std::nth_element(gs.begin(), gs.begin() + mid, gs.end());
+            std::nth_element(bs.begin(), bs.begin() + mid, bs.end());
+            out.reference_color[0] = rs[mid];
+            out.reference_color[1] = gs[mid];
+            out.reference_color[2] = bs[mid];
+        }
+    }
+
+    // Sort render curves by density_key ascending for O(1) GPU drawIndexed culling
+    std::vector<uint32_t> order(render_count);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        const float da = dkey[guide_count + a];
+        const float db = dkey[guide_count + b];
+        return da != db ? da < db : a < b;
+    });
+
+    const uint32_t lossless_cap = max_lossless_pts ? max_lossless_pts : 1800000u;
+    const bool need_adaptive = raw_render_pts > lossless_cap;
+    const float cos_lim = std::cos(8.0f * 3.1415926535f / 180.0f);
+    const float eff_scale = std::max(frame_scale, 0.1f);
+    const float max_seg = 0.014f * eff_scale;
+    const float max_err_sq = (0.0006f * eff_scale) * (0.0006f * eff_scale);
+
+    // Pre-reserve generous space
+    const uint32_t est_pts = need_adaptive ? std::min(raw_render_pts, lossless_cap) : raw_render_pts;
+    out.parent_pts.reserve(static_cast<std::size_t>(est_pts) * 16u);
+    out.shade_pts.reserve(static_cast<std::size_t>(est_pts) * 12u);
+    out.links.reserve(static_cast<std::size_t>(est_pts) * 4u);
+    out.xpbd_skin_binds.reserve(static_cast<std::size_t>(est_pts) * 8u);
+    out.curves_meta.resize(static_cast<std::size_t>(render_count) * 4u);
+    // Reserve for 2x-3x adaptive Catmull-Rom spline strip indices per curve segment
+    out.strip_indices.reserve(static_cast<std::size_t>(est_pts) * 6u + render_count);
+
+    std::vector<uint32_t> kept;
+    kept.reserve(512);
+    uint32_t dst_p = 0;
+    uint32_t next_bucket = 0; // 0..100 -> density threshold bucket / 100.0f
+
+    constexpr uint32_t RESTART = 0xFFFFFFFFu;
+
+    for (uint32_t ci = 0; ci < render_count; ++ci) {
+        const uint32_t orig_c = guide_count + order[ci];
+        const float dk = dkey[orig_c];
+        while (next_bucket <= 100u && dk > static_cast<float>(next_bucket) * 0.01f) {
+            out.density_index_counts[next_bucket++] = static_cast<uint32_t>(out.strip_indices.size());
+        }
+
+        const uint32_t start = static_cast<uint32_t>(offsets[orig_c]);
+        const uint32_t orig_len = static_cast<uint32_t>(offsets[orig_c + 1]) - start;
+        const float fly = fkey[orig_c];
+
+        out.curves_meta[4 * ci + 0] = dk;
+        out.curves_meta[4 * ci + 1] = fly;
+        kept.clear();
+        if (!need_adaptive || orig_len <= 4u) {
+            kept.resize(orig_len);
+            std::iota(kept.begin(), kept.end(), 0u);
+        } else {
+            kept.push_back(0u);
+            uint32_t last = 0u;
+            for (uint32_t k = 2u; k < orig_len; ++k) {
+                const uint32_t p_last = start + last;
+                const uint32_t p_prev = start + k - 1u;
+                const uint32_t p_cur = start + k;
+                const float abx = pos[3 * p_cur] - pos[3 * p_last];
+                const float aby = pos[3 * p_cur + 1] - pos[3 * p_last + 1];
+                const float abz = pos[3 * p_cur + 2] - pos[3 * p_last + 2];
+                const float ab_len = std::sqrt(abx * abx + aby * aby + abz * abz);
+                bool bad = ab_len > max_seg;
+                if (!bad && ab_len > 1e-8f) {
+                    const float v1x = pos[3 * p_prev] - pos[3 * p_last];
+                    const float v1y = pos[3 * p_prev + 1] - pos[3 * p_last + 1];
+                    const float v1z = pos[3 * p_prev + 2] - pos[3 * p_last + 2];
+                    const float l1 = std::sqrt(v1x * v1x + v1y * v1y + v1z * v1z);
+                    const float v2x = pos[3 * p_cur] - pos[3 * p_prev];
+                    const float v2y = pos[3 * p_cur + 1] - pos[3 * p_prev + 1];
+                    const float v2z = pos[3 * p_cur + 2] - pos[3 * p_prev + 2];
+                    const float l2 = std::sqrt(v2x * v2x + v2y * v2y + v2z * v2z);
+                    if (l1 > 1e-8f && l2 > 1e-8f && (v1x * v2x + v1y * v2y + v1z * v2z) / (l1 * l2) < cos_lim) {
+                        bad = true;
+                    } else {
+                        const float inv_ab = 1.0f / ab_len;
+                        const float dx = abx * inv_ab, dy = aby * inv_ab, dz = abz * inv_ab;
+                        const uint32_t checks[2] = {k - 1u, (last + k) >> 1u};
+                        for (uint32_t m : checks) {
+                            const uint32_t pm = start + m;
+                            const float amx = pos[3 * pm] - pos[3 * p_last];
+                            const float amy = pos[3 * pm + 1] - pos[3 * p_last + 1];
+                            const float amz = pos[3 * pm + 2] - pos[3 * p_last + 2];
+                            const float proj = amx * dx + amy * dy + amz * dz;
+                            const float px = amx - proj * dx, py = amy - proj * dy, pz = amz - proj * dz;
+                            if (px * px + py * py + pz * pz > max_err_sq) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (bad) {
+                    kept.push_back(k - 1u);
+                    last = k - 1u;
+                }
+            }
+            if (kept.back() != orig_len - 1u) {
+                kept.push_back(orig_len - 1u);
+            }
+        }
+
+        if (gather_end[orig_c] > 0 && uint32_t(gather_end[orig_c]) < orig_len - 1u) {
+            const uint32_t gather = uint32_t(gather_end[orig_c]);
+            const auto it = std::lower_bound(kept.begin(), kept.end(), gather);
+            if (it == kept.end() || *it != gather) kept.insert(it, gather);
+        }
+        const uint32_t new_len = static_cast<uint32_t>(kept.size());
+        const uint32_t dst_start = dst_p;
+        const float denom = static_cast<float>(std::max(1u, orig_len - 1u));
+
+        // Precompute per-curve cumulative arc distance for exact scalp surface_hold transition
+        const int32_t donor = g.curves.guide_curve_index[orig_c];
+        const bool mounted = rigid_mount(g.curves, orig_c);
+        const int32_t b_cid = curve_braid_cluster[orig_c];
+        const bool sculpted = b_cid >= 0 && braid_clusters[uint32_t(b_cid)].sim_gi >= 0;
+        const int32_t sim_gi = sculpted
+            ? braid_clusters[uint32_t(b_cid)].sim_gi
+            : (!mounted && donor >= 0 && uint32_t(donor) < guide_count ? donor_to_sim[donor] : -1);
+        const uint32_t c_ge = uint32_t(std::clamp(gather_end[orig_c], 0, int32_t(orig_len) - 2));
+        std::vector<float> curve_cum(orig_len, 0.f);
+        for (uint32_t k = 1; k < orig_len; ++k) {
+            curve_cum[k] = curve_cum[k - 1u] + vlen(point(pos, start + k) - point(pos, start + k - 1u));
+        }
+        const float c_gather_dist = curve_cum[c_ge];
+        const float hold_width = std::max(1e-8f, std::min(emergence_len, 0.4f * (curve_cum.back() - c_gather_dist)));
+        // Numeric f32 indices are exact at Studio's point budget (< 2^24).
+        out.curves_meta[4u * ci + 2u] = float(dst_start);
+        out.curves_meta[4u * ci + 3u] = float(new_len);
+
+        bool in_strip = false;
+        float prev_braid_u = 0.f;
+        for (uint32_t k = 0; k < new_len; ++k) {
+            const uint32_t src_k = kept[k];
+            const uint32_t p = start + src_k;
+            const float r = rad[p];
+            const float arc = static_cast<float>(src_k) / denom;
+            // Encode endpoint sentinel in shade_pts.aux.w:
+            //   0.0f for k == 0, positive arc (0..1) for interior, -1.0f for k == new_len - 1
+            const float arc_encoded = (k == 0u) ? 0.0f : (k + 1u == new_len ? -1.0f : std::max(arc, 1e-5f));
+
+            const float nx = surf_n[3 * p], ny = surf_n[3 * p + 1], nz = surf_n[3 * p + 2];
+            const V3 wp{pos[3 * p], pos[3 * p + 1], pos[3 * p + 2]};
+
+            float knot = 0.f;
+            float hold = 1.f;
+            V3 relative{};
+            if (sim_gi >= 0) {
+                const auto& guide = sim_guides[uint32_t(sim_gi)];
+                if (sculpted) {
+                    // Axial vertical station (matches V046 _axial_stations): interlaced left/right
+                    // lobes at the same height share the exact same braid spine station!
+                    const auto& bc = braid_clusters[uint32_t(b_cid)];
+                    const float z_span = std::max(bc.z_top - bc.z_bot, 1e-5f);
+                    const float axial_u = std::clamp((bc.z_top - wp.z) / z_span, 0.f, 1.f);
+                    prev_braid_u = std::max(prev_braid_u, axial_u);
+                    knot = prev_braid_u * float(XPBD_GUIDE_PTS - 1u);
+                    const uint32_t k0 = std::min(XPBD_GUIDE_PTS - 2u, uint32_t(knot));
+                    const V3 a = guide.points[k0], b = guide.points[k0 + 1u];
+                    relative = wp - (a + (b - a) * (knot - float(k0)));
+                    // Smooth collar hold near the top of the braid so it locks seamlessly to the bun/scalp
+                    hold = 1.f - smoother01((prev_braid_u - 0.06f) / 0.14f);
+                } else {
+                    const float station = std::clamp(g.points.xpbd_bind_u[p], 0.f, 1.f);
+                    knot = guide.knot(station);
+                    const uint32_t k0 = std::min(XPBD_GUIDE_PTS - 2u, uint32_t(knot));
+                    const V3 a = guide.points[k0], b = guide.points[k0 + 1u];
+                    relative = wp - (a + (b - a) * (knot - float(k0)));
+                    hold = 1.f - smoother01((curve_cum[src_k] - c_gather_dist) / hold_width);
+                }
+            }
+            out.xpbd_skin_binds.insert(out.xpbd_skin_binds.end(), {
+                float(sim_gi), knot, hold, sculpted ? 1.f : 0.f, relative.x, relative.y, relative.z, 0.f});
+
+            out.parent_pts.push_back(pos[3 * p]);
+            out.parent_pts.push_back(pos[3 * p + 1]);
+            out.parent_pts.push_back(pos[3 * p + 2]);
+            out.parent_pts.push_back(r);
+            out.parent_pts.push_back(nx);
+            out.parent_pts.push_back(ny);
+            out.parent_pts.push_back(nz);
+            out.parent_pts.push_back(fin[p]);
+            out.parent_pts.push_back(clump[3 * p]);
+            out.parent_pts.push_back(clump[3 * p + 1]);
+            out.parent_pts.push_back(clump[3 * p + 2]);
+            out.parent_pts.push_back(outw[p]);
+            out.parent_pts.push_back(arc);
+            out.parent_pts.push_back(0.0f);
+            out.parent_pts.push_back(0.0f);
+            out.parent_pts.push_back(0.0f);
+
+            out.shade_pts.push_back(nx);
+            out.shade_pts.push_back(ny);
+            out.shade_pts.push_back(nz);
+            out.shade_pts.push_back(fly);
+            out.shade_pts.push_back(col[4 * p]);
+            out.shade_pts.push_back(col[4 * p + 1]);
+            out.shade_pts.push_back(col[4 * p + 2]);
+            out.shade_pts.push_back(ao[p]);
+            out.shade_pts.push_back(ombre[p]);
+            out.shade_pts.push_back(cav_e[p]);
+            out.shade_pts.push_back(cav_3q[p]);
+            out.shade_pts.push_back(arc_encoded);
+
+            out.links.push_back(ci);
+            out.links.push_back(k);
+            out.links.push_back(dst_start);
+            out.links.push_back(new_len);
+
+            // Emit visible exterior vertices with adaptive 2x-3x GPU Centripetal Catmull-Rom spline indices!
+            // Bit layout: [ptIdx (29b) | subCode (2b) | side (1b)], where subCode: 0->0.0, 1->1/3, 2->1/2, 3->2/3.
+            const bool prev_vis = k > 0u && rad[start + kept[k - 1u]] >= core_thresh;
+            const bool next_vis = (k + 1u < new_len) && rad[start + kept[k + 1u]] >= core_thresh;
+            const bool vis = (r >= core_thresh) || prev_vis || next_vis;
+            if (vis) {
+                const uint32_t base_v = dst_p << 3u;
+                out.strip_indices.push_back(base_v);
+                out.strip_indices.push_back(base_v | 1u);
+                in_strip = true;
+
+                // Emit curved spline interior stations between k and k+1 whenever next point is also in strip
+                if (k + 1u < new_len && ((r >= core_thresh) || next_vis)) {
+                    const uint32_t p_next = start + kept[k + 1u];
+                    const V3 p1_v{pos[3 * p], pos[3 * p + 1], pos[3 * p + 2]};
+                    const V3 p2_v{pos[3 * p_next], pos[3 * p_next + 1], pos[3 * p_next + 2]};
+                    const V3 seg_v = p2_v - p1_v;
+                    const float seg_l = vlen(seg_v);
+                    float min_cos = 1.f;
+                    if (seg_l > 1e-7f) {
+                        const V3 dir = seg_v * (1.f / seg_l);
+                        if (k > 0u) {
+                            const V3 prev = point(pos, start + kept[k - 1u]);
+                            min_cos = std::min(min_cos, vdot(vnorm(p1_v - prev, dir), dir));
+                        }
+                        if (k + 2u < new_len) {
+                            const V3 next = point(pos, start + kept[k + 2u]);
+                            min_cos = std::min(min_cos, vdot(dir, vnorm(next - p2_v, dir)));
+                        }
+                    }
+                    // Long straight spans at high density do not need extra
+                    // vertices in both the ribbon and shadow draws. Estimate
+                    // the spline deviation from the segment's endpoint turns.
+                    const float deviation = .125f * seg_l * std::sqrt(std::max(0.f, 2.f * (1.f - min_cos)));
+                    const bool need_mid = !dense_viewport || deviation > .0025f * skull_rad;
+                    const bool need_3x = dense_viewport ? deviation > .008f * skull_rad
+                                                       : (seg_l > .045f * skull_rad || min_cos < .992f);
+                    if (need_3x) {
+                        // 3x Centripetal Catmull-Rom: u = 1/3 (code 1), u = 2/3 (code 3)
+                        out.strip_indices.push_back(base_v | 2u);
+                        out.strip_indices.push_back(base_v | 3u);
+                        out.strip_indices.push_back(base_v | 6u);
+                        out.strip_indices.push_back(base_v | 7u);
+                    } else if (need_mid) {
+                        // 2x Centripetal Catmull-Rom: u = 1/2 (code 2)
+                        out.strip_indices.push_back(base_v | 4u);
+                        out.strip_indices.push_back(base_v | 5u);
+                    }
+                }
+            } else if (in_strip) {
+                out.strip_indices.push_back(RESTART);
+                in_strip = false;
+            }
+            ++dst_p;
+        }
+        if (in_strip) {
+            out.strip_indices.push_back(RESTART);
+        }
+    }
+
+    while (next_bucket <= 100u) {
+        out.density_index_counts[next_bucket++] = static_cast<uint32_t>(out.strip_indices.size());
+    }
+
+    out.point_count = dst_p;
+    out.curve_count = render_count;
+    out.strip_index_count = static_cast<uint32_t>(out.strip_indices.size());
+
+    // Build compact guide line-list preview in C++
+    const uint32_t guide_step = std::max(1u, (guide_count + 1599u) / 1600u);
+    for (uint32_t gi = 0; gi < guide_count; gi += guide_step) {
+        const uint32_t a = static_cast<uint32_t>(offsets[gi]);
+        const uint32_t b = static_cast<uint32_t>(offsets[gi + 1]);
+        const uint32_t step = std::max(1u, (b - a) / 24u);
+        for (uint32_t p = a; p + step < b; p += step) {
+            const uint32_t pn = std::min(b - 1u, p + step);
+            if (rad[p] < core_thresh && rad[pn] < core_thresh) continue;
+            out.guide_lines.push_back(pos[3 * p]);
+            out.guide_lines.push_back(pos[3 * p + 1]);
+            out.guide_lines.push_back(pos[3 * p + 2]);
+            out.guide_lines.push_back(pos[3 * pn]);
+            out.guide_lines.push_back(pos[3 * pn + 1]);
+            out.guide_lines.push_back(pos[3 * pn + 2]);
+        }
+    }
+}
+
+MTG_WASM_EXPORT void mtg_wasm_destroy(MtgWasmSession* s) {
+    delete s;
+}
+
+/* Metadata & stats */
+MTG_WASM_EXPORT uint32_t mtg_wasm_curve_count(const MtgWasmSession* s) { return s ? s->groom.curve_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_point_count(const MtgWasmSession* s) { return s ? s->groom.point_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_guide_count(const MtgWasmSession* s) { return s ? s->groom.stats.guide_curve_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_render_count(const MtgWasmSession* s) { return s ? s->groom.stats.render_curve_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_scalp_vertex_count(const MtgWasmSession* s) { return s ? s->groom.scalp.vertex_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_scalp_triangle_count(const MtgWasmSession* s) { return s ? s->groom.scalp.triangle_count : 0; }
+MTG_WASM_EXPORT const char* mtg_wasm_stats_json_ptr(const MtgWasmSession* s) { return s ? s->groom.stats_json : ""; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_stats_json_len(const MtgWasmSession* s) { return s ? s->groom.stats_json_byte_count : 0; }
+
+/* Canonical frame */
+MTG_WASM_EXPORT uint32_t mtg_wasm_frame_front_axis(const MtgWasmSession* s) { return s ? s->groom.frame.front_axis : 0; }
+MTG_WASM_EXPORT float mtg_wasm_frame_origin_x(const MtgWasmSession* s) { return s ? static_cast<float>(s->groom.frame.origin_world[0]) : 0.0f; }
+MTG_WASM_EXPORT float mtg_wasm_frame_origin_y(const MtgWasmSession* s) { return s ? static_cast<float>(s->groom.frame.origin_world[1]) : 0.0f; }
+MTG_WASM_EXPORT float mtg_wasm_frame_origin_z(const MtgWasmSession* s) { return s ? static_cast<float>(s->groom.frame.origin_world[2]) : 0.0f; }
+MTG_WASM_EXPORT float mtg_wasm_frame_scale(const MtgWasmSession* s) { return s ? static_cast<float>(s->groom.frame.world_units_per_canonical_unit) : 1.0f; }
+MTG_WASM_EXPORT double mtg_wasm_elapsed_ms(const MtgWasmSession* s) { return s ? s->groom.stats.elapsed_ms : 0.0; }
+
+/* Raw curve/point/scalp buffers (for lossless Alembic & Scalp export) */
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_offsets(const MtgWasmSession* s) { return s ? s->groom.curves.offsets : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_curve_root_uv(const MtgWasmSession* s) { return s ? s->groom.curves.root_uv : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_lock_id(const MtgWasmSession* s) { return s ? s->groom.curves.lock_id : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_point_positions_xyz(const MtgWasmSession* s) { return s ? s->groom.points.positions_xyz : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_point_radius(const MtgWasmSession* s) { return s ? s->groom.points.radius : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_point_source_color_rgba(const MtgWasmSession* s) { return s ? s->groom.points.source_color_rgba : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_scalp_positions_xyz(const MtgWasmSession* s) { return s ? s->groom.scalp.positions_xyz : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_scalp_triangle_indices(const MtgWasmSession* s) { return s ? s->groom.scalp.triangle_indices : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_scalp_vertex_uv(const MtgWasmSession* s) { return s ? s->groom.scalp.vertex_uv : nullptr; }
+
+/* Pre-packed GPU viewport getters */
+MTG_WASM_EXPORT uint32_t mtg_wasm_gpu_point_count(const MtgWasmSession* s) { return s ? s->gpu.point_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_gpu_curve_count(const MtgWasmSession* s) { return s ? s->gpu.curve_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_gpu_strip_index_count(const MtgWasmSession* s) { return s ? s->gpu.strip_index_count : 0; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_gpu_guide_line_floats(const MtgWasmSession* s) { return s ? static_cast<uint32_t>(s->gpu.guide_lines.size()) : 0; }
+MTG_WASM_EXPORT const float* mtg_wasm_gpu_parent_pts(const MtgWasmSession* s) { return s ? s->gpu.parent_pts.data() : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_gpu_shade_pts(const MtgWasmSession* s) { return s ? s->gpu.shade_pts.data() : nullptr; }
+MTG_WASM_EXPORT const uint32_t* mtg_wasm_gpu_links(const MtgWasmSession* s) { return s ? s->gpu.links.data() : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_gpu_curves_meta(const MtgWasmSession* s) { return s ? s->gpu.curves_meta.data() : nullptr; }
+MTG_WASM_EXPORT const uint32_t* mtg_wasm_gpu_strip_indices(const MtgWasmSession* s) { return s ? s->gpu.strip_indices.data() : nullptr; }
+MTG_WASM_EXPORT const uint32_t* mtg_wasm_gpu_density_counts(const MtgWasmSession* s) { return s ? s->gpu.density_index_counts.data() : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_gpu_guide_lines(const MtgWasmSession* s) { return s ? s->gpu.guide_lines.data() : nullptr; }
+MTG_WASM_EXPORT float mtg_wasm_gpu_ref_r(const MtgWasmSession* s) { return s ? s->gpu.reference_color[0] : 0.08f; }
+MTG_WASM_EXPORT float mtg_wasm_gpu_ref_g(const MtgWasmSession* s) { return s ? s->gpu.reference_color[1] : 0.06f; }
+MTG_WASM_EXPORT float mtg_wasm_gpu_ref_b(const MtgWasmSession* s) { return s ? s->gpu.reference_color[2] : 0.05f; }
+MTG_WASM_EXPORT float mtg_wasm_gpu_tip_radius_world(const MtgWasmSession* s) { return s ? s->gpu.tip_radius_world : 0.0001f; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_gpu_physics_layout() { return GPU_PHYSICS_LAYOUT; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_gpu_xpbd_guide_count(const MtgWasmSession* s) { return s ? s->gpu.xpbd_guide_count : 0; }
+MTG_WASM_EXPORT const float* mtg_wasm_gpu_xpbd_guides(const MtgWasmSession* s) { return s ? s->gpu.xpbd_guides.data() : nullptr; }
+MTG_WASM_EXPORT const float* mtg_wasm_gpu_xpbd_skin_binds(const MtgWasmSession* s) { return s ? s->gpu.xpbd_skin_binds.data() : nullptr; }
