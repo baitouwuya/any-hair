@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Measure outgoing collar sections on the rooted 3D groom, in skull radii."""
 
 from dataclasses import dataclass

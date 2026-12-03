@@ -39,3 +39,8 @@ pnpm dev
 For tied hairstyles, curve-domain `xpbd_tie_group` and `xpbd_tie_index` encode each gathered bundle and its last scalp-bound control point; `xpbd_tail_u` aligns varying strand lengths across shared longitudinal tail sections; `xpbd_structure_id` binds sculpted locks, braid strands, and outer tail shells to macro guides; and `xpbd_structure_mount` records additional local attachment points. During baking, the fully pinned `xpbd_surface_hold` prefix is preserved while the released segment transitions smoothly into guide-driven pendulum motion.
 
 Native GPU baking pairs with **GPU XPBD Cloth 1.0.4** (`HAIR_GUIDE_BAKE_ABI = 4`): enable both extensions, generate a groom, and attach **GPU Hair Dynamics** from the `AnyHair` panel (defaults: 1,536 guides, 16 points per guide, 2 hard-pinned root points, and 0.85 intrinsic curvature retention with `XPBD_HAIR_FLAG_REST_CHORDS` and vectorized `HairBundleStabilizer`). The modifier stack is ordered `Finish → UV Deform → GPU Hair Dynamics`. Set your frame range and colliders, then run **Bake GPU Cache** in GPU XPBD.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
