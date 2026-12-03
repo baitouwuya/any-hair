@@ -828,7 +828,7 @@ CanonicalFrame rough_frame(const MeshView &source, const SolveOptions &o) {
     if (!(width > 0))
         throw SolveError(MTG_NO_GROOM, "The proximal crown has zero width");
     double scale = static_cast<double>(width) / .68;
-    return {{{(static_cast<double>(quantile(coord[0], .02f)) + quantile(coord[0], .98f)) * .5},
+    return {{(static_cast<double>(quantile(coord[0], .02f)) + quantile(coord[0], .98f)) * .5,
              (static_cast<double>(quantile(coord[1], .02f)) + quantile(coord[1], .98f)) * .5,
              top - .328 * scale},
             scale,

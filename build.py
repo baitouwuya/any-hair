@@ -7,9 +7,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
 
 VERSION = '1.0.0'
 ROOT = Path(__file__).resolve().parent
@@ -74,14 +81,39 @@ def build(work, binary, tbb=None):
         cxx = os.environ.get('CXX') or shutil.which('clang++') or shutil.which('g++')
         if not cxx:
             raise FileNotFoundError('Install clang++ or g++, or set CXX')
-        link = '-dynamiclib' if sys.platform == 'darwin' else '-shared'
+        platform_flags = ['-shared']
+        if sys.platform == 'darwin':
+            min_macos = os.environ.get('MACOSX_DEPLOYMENT_TARGET', '13.0')
+            platform_flags = [
+                '-dynamiclib',
+                f'-mmacosx-version-min={min_macos}',
+                f'-Wl,-install_name,@loader_path/{binary.name}',
+            ]
         subprocess.run([cxx, '-std=c++20', '-O2', '-DNDEBUG', '-DMTG_BUILD_DLL', '-fPIC', '-pthread',
-                        '-fvisibility=hidden', link, '-I' + include, *sources, '-o', binary], cwd=work, check=True)
+                        '-fvisibility=hidden', *platform_flags, '-I' + include, *sources, '-o', binary],
+                       cwd=work, check=True)
+        if sys.platform == 'darwin':
+            codesign = shutil.which('codesign')
+            if codesign:
+                subprocess.run([codesign, '--force', '--sign', '-', str(binary)], check=True)
+
+
+def _parse_manifest(manifest):
+    if tomllib is not None:
+        return tomllib.loads(manifest)
+    version = re.search(r'^version\s*=\s*"([^"]+)"', manifest, flags=re.M)
+    platforms = re.search(r'^platforms\s*=\s*\[([^\]]*)\]', manifest, flags=re.M)
+    if not version or not platforms:
+        raise ValueError('Unable to parse version/platforms from blender_manifest.toml')
+    return {
+        'version': version.group(1),
+        'platforms': re.findall(r'"([^"]+)"', platforms.group(1)),
+    }
 
 
 def package(binary, tag, dest, tbb=None):
     manifest = (ADDON / 'blender_manifest.toml').read_text(encoding='utf-8')
-    parsed = tomllib.loads(manifest)
+    parsed = _parse_manifest(manifest)
     if parsed['version'] != VERSION or tag not in parsed['platforms']:
         raise ValueError('Manifest disagrees with build version/platform')
     with ZipFile(dest, 'w', ZIP_DEFLATED) as archive:

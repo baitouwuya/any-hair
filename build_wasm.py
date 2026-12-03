@@ -18,16 +18,19 @@ SOURCES = (
 
 
 def find_emsdk() -> Path | None:
-    candidates = [
-        os.environ.get("EMSDK"),
-        r"D:\Environments\SDK\emsdk",
-        r"C:\emsdk",
-        r"D:\emsdk",
-        str(Path.home() / "emsdk"),
-    ]
+    env_script = "emsdk_env.bat" if os.name == "nt" else "emsdk_env.sh"
+    candidates = [os.environ.get("EMSDK")]
+    if os.name == "nt":
+        candidates.extend([r"D:\Environments\SDK\emsdk", r"C:\emsdk", r"D:\emsdk"])
+    else:
+        candidates.extend(["/opt/homebrew/opt/emscripten", "/usr/local/emsdk"])
+    candidates.append(str(Path.home() / "emsdk"))
     for c in candidates:
-        if c and (Path(c) / "emsdk_env.bat").is_file():
-            return Path(c)
+        if not c:
+            continue
+        root = Path(c)
+        if (root / env_script).is_file() or (root / "upstream" / "emscripten" / "em++").is_file() or (root / "bin" / "em++").is_file():
+            return root
     return None
 
 
@@ -71,21 +74,41 @@ def main() -> None:
         emsdk = find_emsdk()
         if not emsdk:
             raise FileNotFoundError("Emscripten (em++) not found in PATH or standard EMSDK locations.")
-        env_bat = emsdk / "emsdk_env.bat"
-        data = subprocess.check_output(
-            f'cmd.exe /d /u /v:off /c call "{env_bat}" >nul 2>&1 && set',
-            env=dict(os.environ),
-        )
-        env = {
-            k.upper(): v
-            for k, v in (
-                line.split("=", 1)
-                for line in data.decode("utf-16le").splitlines()
-                if "=" in line and not line.startswith("=")
+        if os.name == "nt":
+            env_bat = emsdk / "emsdk_env.bat"
+            data = subprocess.check_output(
+                f'cmd.exe /d /u /v:off /c call "{env_bat}" >nul 2>&1 && set',
+                env=dict(os.environ),
             )
-        }
-        empp_exe = shutil.which("em++", path=env.get("PATH", "")) or str(emsdk / "upstream" / "emscripten" / "em++.bat")
-        subprocess.run([empp_exe, *flags], cwd=ROOT, env=env, check=True)
+            env = {
+                k.upper(): v
+                for k, v in (
+                    line.split("=", 1)
+                    for line in data.decode("utf-16le").splitlines()
+                    if "=" in line and not line.startswith("=")
+                )
+            }
+            empp_exe = shutil.which("em++", path=env.get("PATH", "")) or str(emsdk / "upstream" / "emscripten" / "em++.bat")
+            subprocess.run([empp_exe, *flags], cwd=ROOT, env=env, check=True)
+        else:
+            env = dict(os.environ)
+            env_sh = emsdk / "emsdk_env.sh"
+            if env_sh.is_file():
+                raw = subprocess.check_output(
+                    ["/bin/bash", "-c", 'source "$1" >/dev/null 2>&1 && env -0', "_", str(env_sh)],
+                    env=env,
+                )
+                env = {
+                    k: v
+                    for entry in raw.decode("utf-8", "surrogateescape").split("\0")
+                    if "=" in entry
+                    for k, v in (entry.split("=", 1),)
+                }
+            empp_exe = (
+                shutil.which("em++", path=env.get("PATH", ""))
+                or (str(emsdk / "bin" / "em++") if (emsdk / "bin" / "em++").is_file() else str(emsdk / "upstream" / "emscripten" / "em++"))
+            )
+            subprocess.run([empp_exe, *flags], cwd=ROOT, env=env, check=True)
 
     wasm_path = OUT_DIR / "mesh_to_groom.wasm"
     print(f"Built WASM successfully:")

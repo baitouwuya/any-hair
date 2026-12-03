@@ -21,16 +21,17 @@ VIEWS = {"Front": "Front", "ThreeQuarter": "Three Quarter", "Side": "Side", "Bac
 
 
 def _configure_cycles(scene, draft):
+    backend = "METAL" if sys.platform == "darwin" else "OPTIX"
     prefs = bpy.context.preferences.addons["cycles"].preferences
-    prefs.compute_device_type = "OPTIX"
+    prefs.compute_device_type = backend
     prefs.refresh_devices()
     devices = []
     for device in prefs.devices:
-        device.use = device.type == "OPTIX"
+        device.use = device.type == backend
         if device.use:
             devices.append(device.name)
     if not devices:
-        raise RuntimeError("No OptiX device found for this benchmark")
+        raise RuntimeError(f"No {backend} device found for this benchmark")
     scene.render.engine = "CYCLES"
     scene.cycles.device = "GPU"
     scene.cycles.samples = 24 if draft else 128

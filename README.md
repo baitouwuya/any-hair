@@ -18,13 +18,19 @@ A **zero-barrier live hair toolkit** for **Blender 5.3+** and **WebGPU**: conver
 
 ## Build & Installation (`v1.0.0`)
 
-Run from the repository root (Python 3.11+):
+Run from the repository root (Python 3.11+ recommended; macOS system Python 3.9+ is also supported):
 
 ```bash
-python build.py
+python3 build.py
 ```
 
-The Windows Blender extension package is written to `dist/any_hair-1.0.0-windows-x64.zip`. Install it in Blender 5.3 via `Preferences > Get Extensions > Install from Disk`.
+Platform-specific Blender extension packages are written to `dist/`:
+
+- Windows (`x64`): `dist/any_hair-1.0.0-windows-x64.zip`
+- macOS (`arm64` / Apple Silicon, requires Xcode Command Line Tools): `dist/any_hair-1.0.0-macos-arm64.zip`
+- Linux (`x64`): `dist/any_hair-1.0.0-linux-x64.zip`
+
+Install the matching archive in Blender 5.3 via `Preferences > Get Extensions > Install from Disk`.
 
 ### Running WebGPU Studio Locally
 

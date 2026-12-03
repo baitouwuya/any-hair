@@ -28,7 +28,28 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-BLENDER_EXE = Path(r"C:\Programs\Blender\blender-5.3.0-windows-x64\blender.exe")
+def _default_blender_exe() -> Path:
+    candidates: list[Path] = []
+    if os.environ.get("BLENDER_EXE"):
+        candidates.append(Path(os.environ["BLENDER_EXE"]))
+    if sys.platform == "darwin":
+        candidates.extend([
+            Path("/Applications/Blender.app/Contents/MacOS/Blender"),
+            Path.home() / "Applications" / "Blender.app" / "Contents" / "MacOS" / "Blender",
+        ])
+    elif sys.platform == "win32":
+        candidates.append(Path(r"C:\Programs\Blender\blender-5.3.0-windows-x64\blender.exe"))
+    which_blender = shutil.which("blender")
+    if which_blender:
+        candidates.append(Path(which_blender))
+    for candidate in candidates:
+        resolved = candidate.expanduser().resolve()
+        if resolved.is_file():
+            return resolved
+    return Path(r"C:\Programs\Blender\blender-5.3.0-windows-x64\blender.exe")
+
+
+BLENDER_EXE = _default_blender_exe()
 RENDER_HELPER = Path(__file__).resolve().with_name("_batch_render_one.py")
 
 FRONT_PROMPT = (

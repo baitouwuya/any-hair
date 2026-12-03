@@ -116,14 +116,17 @@ FLAGSHIP_DENOISER = "OPENIMAGEDENOISE"
 
 
 def _configure_gpu(scene, size=1024, samples=48, *, denoiser="OPTIX"):
+    backend = "METAL" if sys.platform == "darwin" else "OPTIX"
+    if backend == "METAL" and denoiser == "OPTIX":
+        denoiser = FLAGSHIP_DENOISER
     cycles = bpy.context.preferences.addons["cycles"].preferences
-    cycles.compute_device_type = "OPTIX"
+    cycles.compute_device_type = backend
     cycles.refresh_devices()
-    devices = [d.name for d in cycles.devices if d.type == "OPTIX"]
+    devices = [d.name for d in cycles.devices if d.type == backend]
     if not devices:
-        raise RuntimeError("No OptiX GPU; benchmark does not fall back to CPU")
+        raise RuntimeError(f"No {backend} GPU; benchmark does not fall back to CPU")
     for device in cycles.devices:
-        device.use = device.type == "OPTIX"
+        device.use = device.type == backend
     scene.cycles.device = "GPU"
     scene.cycles.samples = samples
     scene.cycles.use_denoising = True
@@ -167,8 +170,9 @@ def _render(output, *, flagship=False):
         scene.render.filepath = "//Blue_Preview_ThreeQuarter.png"
         bpy.context.preferences.filepaths.save_version = 0
         bpy.ops.wm.save_as_mainfile(filepath=str(output / "Blue_Hair_Groom.blend"), compress=True)
+        backend = "METAL" if sys.platform == "darwin" else "OPTIX"
         write_json(output / "render.json", dict(devices=devices, samples=samples, size=size, views=list(VIEWS),
-                                                compute_device_type="OPTIX", denoiser=denoiser,
+                                                compute_device_type=backend, denoiser=scene.cycles.denoiser,
                                                 denoising_prefilter=scene.cycles.denoising_prefilter,
                                                 denoising_input_passes=scene.cycles.denoising_input_passes))
         return

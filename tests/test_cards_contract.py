@@ -529,7 +529,14 @@ class CardContract(unittest.TestCase):
 
 class RealFixtures(unittest.TestCase):
     def run_fixture(self, name):
-        blender = os.environ.get('BLENDER_EXE') or shutil.which('blender')
+        candidates = [os.environ.get('BLENDER_EXE')]
+        if sys.platform == 'darwin':
+            candidates.extend([
+                '/Applications/Blender.app/Contents/MacOS/Blender',
+                str(Path.home() / 'Applications' / 'Blender.app' / 'Contents' / 'MacOS' / 'Blender'),
+            ])
+        candidates.append(shutil.which('blender'))
+        blender = next((str(Path(c).expanduser().resolve()) for c in candidates if c and Path(c).expanduser().resolve().is_file()), None)
         self.assertTrue(blender, 'Set BLENDER_EXE to a Blender executable with glTF import support')
         command = [blender, '--background', '--factory-startup', '--python-exit-code', '1',
                    '--python', str(Path(__file__).resolve()), '--', '--fixture-worker', name]

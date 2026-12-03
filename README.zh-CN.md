@@ -18,13 +18,19 @@
 
 ## 打包与安装（v1.0.0）
 
-在项目根目录运行：
+在项目根目录运行（推荐 Python 3.11+，macOS 自带 Python 3.9 亦可直接运行）：
 
 ```bash
-python build.py
+python3 build.py
 ```
 
-Windows 扩展安装包输出为 `dist/any_hair-1.0.0-windows-x64.zip`。在 Blender 5.3 的 `Preferences > Get Extensions` 中选择 **Install from Disk** 安装即可。
+各平台扩展安装包输出至 `dist/` 目录：
+
+- Windows（`x64`）：`dist/any_hair-1.0.0-windows-x64.zip`
+- macOS（`arm64` / Apple Silicon，需安装 Xcode Command Line Tools）：`dist/any_hair-1.0.0-macos-arm64.zip`
+- Linux（`x64`）：`dist/any_hair-1.0.0-linux-x64.zip`
+
+在 Blender 5.3 的 `Preferences > Get Extensions` 中选择 **Install from Disk** 安装对应平台压缩包即可。
 
 ### WebGPU Studio 本地启动
 
