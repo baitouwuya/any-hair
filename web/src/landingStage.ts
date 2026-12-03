@@ -68,6 +68,7 @@ export class LiquidLandingStage {
 
   private dragged: FloatingBody | null = null;
   private dragPointerId = -1;
+  private hubHot = false;
   private dragOffsetX = 0;
   private dragOffsetY = 0;
   private dragDownX = 0;
@@ -326,6 +327,7 @@ export class LiquidLandingStage {
     e.stopPropagation();
     body.dragging = true;
     body.el.classList.add('is-dragging');
+    this.field.classList.add('is-dragging-any');
     body.el.setPointerCapture(e.pointerId);
     this.dragged = body;
     this.dragPointerId = e.pointerId;
@@ -359,11 +361,14 @@ export class LiquidLandingStage {
     this.dragLastY = e.clientY;
     this.dragLastTime = now;
 
-    // Highlight centered "+" hub when dragging a sample block close to it
-    const cx = window.innerWidth * 0.5;
-    const cy = window.innerHeight * 0.5;
+    // Highlight centered "+" hub when dragging a sample block close to it (cached metrics, zero reflow)
+    const cx = this.lastW * 0.5;
+    const cy = this.lastH * 0.5;
     const nearHub = Math.hypot(this.dragged.x - cx, this.dragged.y - cy) < this.hubRadius() + this.dragged.radius * 0.85;
-    this.hub.classList.toggle('hub-hot', nearHub);
+    if (nearHub !== this.hubHot) {
+      this.hubHot = nearHub;
+      this.hub.classList.toggle('hub-hot', nearHub);
+    }
   }
 
   private onPointerUp(e: PointerEvent): void {
@@ -373,12 +378,16 @@ export class LiquidLandingStage {
     this.dragPointerId = -1;
     body.dragging = false;
     body.el.classList.remove('is-dragging');
-    this.hub.classList.remove('hub-hot');
+    this.field.classList.remove('is-dragging-any');
+    if (this.hubHot) {
+      this.hubHot = false;
+      this.hub.classList.remove('hub-hot');
+    }
 
     const moved = Math.hypot(e.clientX - this.dragDownX, e.clientY - this.dragDownY);
     const heldMs = performance.now() - this.dragDownTime;
-    const cx = window.innerWidth * 0.5;
-    const cy = window.innerHeight * 0.5;
+    const cx = this.lastW * 0.5;
+    const cy = this.lastH * 0.5;
     const droppedOnHub = Math.hypot(body.x - cx, body.y - cy) < this.hubRadius() + body.radius * 0.92;
     const isClick = moved < 12 && heldMs < 420;
 
@@ -438,6 +447,7 @@ export class LiquidLandingStage {
     prefetchAction?.();
 
     // Build glistening liquid metaball droplets that stream from every block into the center "+" hub
+    this.root.classList.add('is-transitioning');
     this.liquidLayer.innerHTML = '';
     this.liquidLayer.classList.add('active');
     this.hub.classList.add('hub-absorbing');
@@ -597,6 +607,7 @@ export class LiquidLandingStage {
     this.active = false;
     this.transitioning = false;
     this.root.classList.add('hidden');
+    this.root.classList.remove('is-transitioning');
     this.hub.classList.remove('hub-bursting', 'hub-charging', 'hub-anticipation', 'has-preview');
     if (app) {
       app.dataset.entering = 'false';
@@ -627,7 +638,7 @@ export class LiquidLandingStage {
       app.dataset.stage = 'landing';
     }
     this.callbacks.onStageChange?.('landing');
-    this.root.classList.remove('hidden');
+    this.root.classList.remove('hidden', 'is-transitioning');
     this.hub.classList.remove('hub-absorbing', 'hub-charging', 'hub-anticipation', 'hub-bursting', 'hub-hot', 'has-preview');
     this.hub.classList.add('hub-scattering');
     this.liquidLayer.classList.remove('active');
@@ -734,17 +745,16 @@ export class LiquidLandingStage {
         this.rafId = 0;
         return;
       }
-      // Pace ambient Start Screen drift cleanly at 30 FPS after 15s of inactivity
-      // (instantly back to full 60-120 FPS on any pointer move/drag) to avoid long-session GPU/thermal buildup
-      const idleSec = (now - this.lastInteractionMs) * 0.001;
-      const minStepMs = idleSec > 15 && !this.dragged ? 32 : 0;
-      const elapsedMs = now - this.lastTs;
-      if (elapsedMs >= minStepMs) {
-        const dt = Math.min(0.036, Math.max(0.004, elapsedMs * 0.001));
-        this.lastTs = now;
-        this.stepPhysics(dt, now * 0.001);
-        this.syncDomTransforms();
+      const rawDt = Math.min(0.032, Math.max(0.002, (now - this.lastTs) * 0.001));
+      this.lastTs = now;
+      // Split larger frame deltas into 2 crisp substeps so chain collisions stay rock-solid at any refresh rate
+      const substeps = rawDt > 0.018 ? 2 : 1;
+      const subDt = rawDt / substeps;
+      const tSec = now * 0.001;
+      for (let s = 0; s < substeps; s++) {
+        this.stepPhysics(subDt, tSec);
       }
+      this.syncDomTransforms();
       this.rafId = requestAnimationFrame(step);
     };
     this.rafId = requestAnimationFrame(step);
@@ -772,13 +782,11 @@ export class LiquidLandingStage {
         b.rot *= 0.9;
         continue;
       }
-      // Subtle buoyancy/ambient float so the constellation feels alive & weightless
       const ax = Math.cos(t * 0.48 + b.phase) * 14.0;
       const ay = Math.sin(t * 0.42 + b.phase * 1.3) * 14.0;
       b.vx += ax * dt;
       b.vy += ay * dt;
 
-      // Gentle damping back toward calm floating cruise speed (~26 px/s)
       const damp = Math.exp(-0.62 * dt);
       b.vx *= damp;
       b.vy *= damp;
@@ -796,48 +804,16 @@ export class LiquidLandingStage {
 
       b.x += b.vx * dt;
       b.y += b.vy * dt;
-      // Gentle continuous floating sway + elastic spin from collisions
       const targetRot = Math.sin(t * b.rotFreq + b.phase) * b.rotAmp;
       b.vrot = b.vrot * Math.exp(-1.15 * dt) + (targetRot - b.rot) * 1.45 * dt;
       b.rot = Math.max(-24, Math.min(24, b.rot + b.vrot * dt));
-
-      // Viewport edge elastic bounce
-      const pad = b.radius + 14;
-      if (b.x < pad) {
-        b.x = pad;
-        b.vx = Math.abs(b.vx) * 0.84;
-      } else if (b.x > W - pad) {
-        b.x = W - pad;
-        b.vx = -Math.abs(b.vx) * 0.84;
-      }
-      if (b.y < pad) {
-        b.y = pad;
-        b.vy = Math.abs(b.vy) * 0.84;
-      } else if (b.y > H - pad) {
-        b.y = H - pad;
-        b.vy = -Math.abs(b.vy) * 0.84;
-      }
-
-      // Elastic collision against centered "+" hub exclusion zone
-      const hdx = b.x - cx;
-      const hdy = b.y - cy;
-      const hMin = hubR + b.radius + 18;
-      const hd = Math.hypot(hdx, hdy);
-      if (hd < hMin) {
-        const nx = hd > 1e-4 ? hdx / hd : Math.cos(b.phase);
-        const ny = hd > 1e-4 ? hdy / hd : Math.sin(b.phase);
-        b.x = cx + nx * hMin;
-        b.y = cy + ny * hMin;
-        const vn = b.vx * nx + b.vy * ny;
-        if (vn < 0) {
-          b.vx -= 1.82 * vn * nx;
-          b.vy -= 1.82 * vn * ny;
-        }
-      }
     }
 
-    // 2. Pairwise elastic block-to-block collisions (2 solver iterations for crisp separation)
-    for (let pass = 0; pass < 2; pass++) {
+    // 2. Unified iterative constraint solver (4 passes):
+    //    Resolve block-to-block + hub + viewport boundaries TOGETHER in every pass
+    //    so chain pushes against walls or the center hub never jitter or snap!
+    const restitution = 0.88;
+    for (let pass = 0; pass < 4; pass++) {
       for (let i = 0; i < n; i++) {
         const a = this.bodies[i];
         for (let j = i + 1; j < n; j++) {
@@ -850,7 +826,7 @@ export class LiquidLandingStage {
           const dist = Math.sqrt(Math.max(distSq, 1e-4));
           const nx = dx / dist;
           const ny = dy / dist;
-          const overlap = minDist - dist;
+          const overlap = (minDist - dist) * 0.92;
 
           if (a.dragging && !b.dragging) {
             b.x += nx * overlap;
@@ -865,31 +841,66 @@ export class LiquidLandingStage {
             b.y += ny * overlap * 0.5;
           }
 
-          if (pass === 0) {
-            const rvx = b.vx - a.vx;
-            const rvy = b.vy - a.vy;
-            const vn = rvx * nx + rvy * ny;
-            if (vn < 0) {
-              const restitution = 0.86;
-              if (a.dragging && !b.dragging) {
-                b.vx -= (1 + restitution) * vn * nx;
-                b.vy -= (1 + restitution) * vn * ny;
-                b.vrot += (nx * rvy - ny * rvx) * 0.04;
-              } else if (b.dragging && !a.dragging) {
-                a.vx += (1 + restitution) * vn * nx;
-                a.vy += (1 + restitution) * vn * ny;
-                a.vrot -= (nx * rvy - ny * rvx) * 0.04;
-              } else if (!a.dragging && !b.dragging) {
-                const imp = -(1 + restitution) * vn * 0.5;
-                a.vx -= imp * nx;
-                a.vy -= imp * ny;
-                b.vx += imp * nx;
-                b.vy += imp * ny;
-                const spin = (nx * rvy - ny * rvx) * 0.025;
-                a.vrot -= spin;
-                b.vrot += spin;
-              }
+          const rvx = b.vx - a.vx;
+          const rvy = b.vy - a.vy;
+          const vn = rvx * nx + rvy * ny;
+          if (vn < 0) {
+            if (a.dragging && !b.dragging) {
+              b.vx -= (1 + restitution) * vn * nx;
+              b.vy -= (1 + restitution) * vn * ny;
+              b.vrot += (nx * rvy - ny * rvx) * 0.032;
+            } else if (b.dragging && !a.dragging) {
+              a.vx += (1 + restitution) * vn * nx;
+              a.vy += (1 + restitution) * vn * ny;
+              a.vrot -= (nx * rvy - ny * rvx) * 0.032;
+            } else if (!a.dragging && !b.dragging) {
+              const imp = -(1 + restitution) * vn * 0.5;
+              a.vx -= imp * nx;
+              a.vy -= imp * ny;
+              b.vx += imp * nx;
+              b.vy += imp * ny;
+              const spin = (nx * rvy - ny * rvx) * 0.022;
+              a.vrot -= spin;
+              b.vrot += spin;
             }
+          }
+        }
+      }
+
+      // Enforce viewport walls & center "+" hub exclusion inside every pass
+      for (let i = 0; i < n; i++) {
+        const b = this.bodies[i];
+        if (b.dragging) continue;
+        const pad = b.radius + 14;
+        if (b.x < pad) {
+          b.x = pad;
+          if (b.vx < 0) b.vx = -b.vx * 0.84;
+        } else if (b.x > W - pad) {
+          b.x = W - pad;
+          if (b.vx > 0) b.vx = -b.vx * 0.84;
+        }
+        if (b.y < pad) {
+          b.y = pad;
+          if (b.vy < 0) b.vy = -b.vy * 0.84;
+        } else if (b.y > H - pad) {
+          b.y = H - pad;
+          if (b.vy > 0) b.vy = -b.vy * 0.84;
+        }
+
+        const hdx = b.x - cx;
+        const hdy = b.y - cy;
+        const hMin = hubR + b.radius + 18;
+        const hdSq = hdx * hdx + hdy * hdy;
+        if (hdSq < hMin * hMin) {
+          const hd = Math.sqrt(Math.max(hdSq, 1e-4));
+          const nx = hd > 1e-4 ? hdx / hd : Math.cos(b.phase);
+          const ny = hd > 1e-4 ? hdy / hd : Math.sin(b.phase);
+          b.x = cx + nx * hMin;
+          b.y = cy + ny * hMin;
+          const vn = b.vx * nx + b.vy * ny;
+          if (vn < 0) {
+            b.vx -= 1.84 * vn * nx;
+            b.vy -= 1.84 * vn * ny;
           }
         }
       }

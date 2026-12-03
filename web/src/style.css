@@ -1658,10 +1658,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   text-shadow: 0 1px 0 rgba(255, 255, 255, 0.26);
   transition: opacity 0.36s ease, transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.landing-stage:has(.landing-hub.hub-absorbing) .landing-bg-wordmark,
-.landing-stage:has(.landing-hub.hub-charging) .landing-bg-wordmark,
-.landing-stage:has(.landing-hub.hub-anticipation) .landing-bg-wordmark,
-.landing-stage:has(.landing-hub.hub-bursting) .landing-bg-wordmark {
+.landing-stage.is-transitioning .landing-bg-wordmark {
   opacity: 0;
   transform: translate(-50%, -50%) scale(0.94);
 }
@@ -1730,7 +1727,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
     inset 0 1px 1.5px rgba(255, 255, 255, 0.94),
     0 12px 24px -8px rgba(15, 20, 32, 0.24);
   will-change: transform;
-  transition: box-shadow 0.18s ease, border-color 0.18s ease;
+  transition: border-color 0.16s ease;
 }
 .landing-block::before {
   content: "";
@@ -1740,13 +1737,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: linear-gradient(130deg, rgba(255, 255, 255, 0.52) 0%, rgba(255, 255, 255, 0.06) 44%, rgba(255, 255, 255, 0.0) 68%, rgba(210, 226, 255, 0.18) 100%);
   pointer-events: none;
 }
-.landing-block:hover {
-  border-color: rgba(255, 255, 255, 0.96);
-  box-shadow:
-    inset 0 1px 2px rgba(255, 255, 255, 0.98),
-    0 18px 34px -8px rgba(15, 20, 32, 0.30),
-    0 0 0 2px rgba(59, 130, 246, 0.26);
-  z-index: 8;
+.landing-field:not(.is-dragging-any) .landing-block:hover {
+  border-color: rgba(255, 255, 255, 0.98);
 }
 .landing-block.is-dragging {
   cursor: grabbing;
@@ -1754,7 +1746,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   border-color: rgba(255, 255, 255, 0.98);
   box-shadow:
     inset 0 1px 2px rgba(255, 255, 255, 0.98),
-    0 24px 44px -10px rgba(15, 20, 32, 0.36),
+    0 22px 40px -10px rgba(15, 20, 32, 0.34),
     0 0 0 2.5px rgba(37, 99, 235, 0.45);
 }
 .landing-block.is-converging {
@@ -1775,7 +1767,6 @@ input[type="range"]::-webkit-slider-thumb:hover {
   height: 56%;
   color: #1c2432;
   pointer-events: none;
-  filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.14));
   transition: transform 0.22s ease, color 0.22s ease;
 }
 .landing-block-github:hover svg.landing-gh-logo {
@@ -1797,11 +1788,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
   height: clamp(132px, 14.5vmin, 196px);
   transform: translate(-50%, -50%);
   border-radius: clamp(32px, 3.6vmin, 46px);
-  border: 1.4px solid rgba(255, 255, 255, 0.86);
-  border-bottom-color: rgba(255, 255, 255, 0.46);
-  background-image: var(--glass-noise), linear-gradient(145deg, rgba(255, 255, 255, 0.56), rgba(232, 240, 252, 0.28));
-  backdrop-filter: blur(28px) saturate(200%) brightness(1.08);
-  -webkit-backdrop-filter: blur(28px) saturate(200%) brightness(1.08);
+  border: 1.4px solid rgba(255, 255, 255, 0.88);
+  border-bottom-color: rgba(255, 255, 255, 0.48);
+  /* Pure GPU-composited crystal gradient (no backdrop-filter blur over 28 moving layers!) */
+  background-image: linear-gradient(145deg, rgba(248, 251, 255, 0.88) 0%, rgba(232, 238, 248, 0.76) 54%, rgba(218, 226, 240, 0.72) 100%);
+  contain: layout style;
   box-shadow:
     inset 0 1.5px 2px rgba(255, 255, 255, 0.96),
     inset 0 -3px 10px rgba(190, 210, 245, 0.28),
@@ -2319,6 +2310,12 @@ input[type="range"]::-webkit-slider-thumb:hover {
     inset 0 1px 1px rgba(255, 255, 255, 0.92),
     0 12px 28px -8px rgba(15, 23, 42, 0.24),
     0 3px 8px rgba(15, 23, 42, 0.10);
+}
+/* On Start Screen, disable live backdrop-filter above 28 moving blocks so Chromium compositor runs at locked 120 FPS */
+#app[data-stage="landing"] .lang-switch {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: linear-gradient(155deg, rgba(248, 250, 255, 0.86), rgba(226, 233, 245, 0.74));
 }
 .lang-switch-btn {
   appearance: none;
