@@ -23,15 +23,15 @@ from mathutils import Matrix
 from mathutils.kdtree import KDTree
 
 BUNNY_GLB = Path(r"D:\Projects\Blender\bunny-bob-groom\input\Bunny-Bob-P2.glb")
-BLUE_GLB = Path(r"D:\Projects\Blender\mesh-to-groom\tests\fixtures\blue_hair_3d_model.glb")
+BLUE_GLB = Path(__file__).resolve().parent / "fixtures" / "blue_hair_3d_model.glb"
 FLAGSHIP = Path(r"D:\Output\3D\Blue-Hair-Groom")
 TEST_WORK = Path(r"D:\Staging\mesh-to-groom\TestSet-12\work")
 TEST_SCRATCH = Path(os.environ.get("M2G_TEST_SCRATCH", TEST_WORK.parent.parent))
 TWIN_GLB = Path(os.environ.get("M2G_TEST_TWIN_GLB", r"D:\Output\3D\Blonde-Twintails-Groom\Blonde_Twintails_P2.glb"))
 BUN_BRAID_GLB = Path(os.environ.get("M2G_TEST_UPDO_GLB", r"D:\Output\3D\Bun-Braid-Groom\Bun_Braid_P2.glb"))
-PACKAGE = os.environ.get("M2G_TEST_PACKAGE", "mesh_to_groom")
+PACKAGE = os.environ.get("M2G_TEST_PACKAGE", "any_hair")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-if PACKAGE == "mesh_to_groom":
+if PACKAGE == "any_hair":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 
 
@@ -42,7 +42,7 @@ def _enable_installed_extension() -> None:
     assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "4.2.0", manifest
     assert addon_utils.module_bl_info(addon)["version"] == (4, 2, 0), manifest
     print(f"TEST ADDON {manifest.parent}", flush=True)
-    assert hasattr(bpy.context.scene, "mesh_to_groom"), "Extension PropertyGroup did not register on Scene"
+    assert hasattr(bpy.context.scene, "any_hair"), "Extension PropertyGroup did not register on Scene"
 
 
 def _eval_curves_world(groom_obj: bpy.types.Object) -> np.ndarray:
@@ -59,14 +59,14 @@ def test_case_a_raw_glb() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_installed_extension()
 
-    assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(BUNNY_GLB)) == {"FINISHED"}
-    s = bpy.context.scene.mesh_to_groom
+    assert bpy.ops.any_hair.import_mesh(filepath=str(BUNNY_GLB)) == {"FINISHED"}
+    s = bpy.context.scene.any_hair
     assert s.source_mesh is not None
-    assert bpy.ops.mesh_to_groom.apply_preset(preset="LIGHT") == {"FINISHED"}
+    assert bpy.ops.any_hair.apply_preset(preset="LIGHT") == {"FINISHED"}
     assert s.strand_count == 20000
     s.front_axis = "AUTO"
 
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     assert "POS_X" in s.last_summary, f"Unexpected summary: {s.last_summary}"
 
     groom = bpy.context.view_layer.objects.active
@@ -99,18 +99,18 @@ def test_case_a_raw_glb() -> None:
     # Test shader modes
     for mode in ("CUSTOM_GRADIENT", "MELANIN", "SAPPHIRE_BLUE", "OMBRE"):
         s.shader_mode = mode
-        assert bpy.ops.mesh_to_groom.update_shader() == {"FINISHED"}
+        assert bpy.ops.any_hair.update_shader() == {"FINISHED"}
 
     # Test sculpt mode toggle
-    assert bpy.ops.mesh_to_groom.toggle_sculpt() == {"FINISHED"}
+    assert bpy.ops.any_hair.toggle_sculpt() == {"FINISHED"}
     assert bpy.context.mode == "SCULPT_CURVES"
-    assert bpy.ops.mesh_to_groom.toggle_sculpt() == {"FINISHED"}
+    assert bpy.ops.any_hair.toggle_sculpt() == {"FINISHED"}
     assert bpy.context.mode == "OBJECT"
 
     # Test Alembic export
     with tempfile.TemporaryDirectory(dir=TEST_SCRATCH) as tmp:
         abc_path = Path(tmp) / "test_export.abc"
-        assert bpy.ops.mesh_to_groom.export_alembic(filepath=str(abc_path)) == {"FINISHED"}
+        assert bpy.ops.any_hair.export_alembic(filepath=str(abc_path)) == {"FINISHED"}
         assert abc_path.is_file() and abc_path.stat().st_size > 100_000
 
 
@@ -132,7 +132,7 @@ def test_case_b_human_scale_neg_y_with_head() -> None:
     head.scale = (0.056, 0.062, 0.074)
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
 
-    s = bpy.context.scene.mesh_to_groom
+    s = bpy.context.scene.any_hair
     s.auto_budget = False
     s.source_mesh = hair_src
     s.head_mesh = head
@@ -140,13 +140,13 @@ def test_case_b_human_scale_neg_y_with_head() -> None:
     s.strand_count = 12000
     s.points_per_strand = 24
 
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     assert "NEG_Y" in s.last_summary, f"Expected NEG_Y auto front, got: {s.last_summary}"
 
-    assert bpy.ops.mesh_to_groom.bind_to_head() == {"FINISHED"}
+    assert bpy.ops.any_hair.bind_to_head() == {"FINISHED"}
     scalp = bpy.data.objects.get("Scalp | UV Surface")
     assert scalp is not None and scalp.hide_render, "Bound head groom must hide Scalp | UV Surface in render"
-    assert bpy.ops.mesh_to_groom.create_studio() == {"FINISHED"}
+    assert bpy.ops.any_hair.create_studio() == {"FINISHED"}
     assert bpy.data.objects.get("Groom Studio | Head Occluder") is None, "Occluder must never spawn"
 
     operators = importlib.import_module(f"{PACKAGE}.operators")
@@ -167,14 +167,14 @@ def test_case_c_blue_long_curly_with_accessories() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_installed_extension()
 
-    assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(BLUE_GLB)) == {"FINISHED"}
-    s = bpy.context.scene.mesh_to_groom
+    assert bpy.ops.any_hair.import_mesh(filepath=str(BLUE_GLB)) == {"FINISHED"}
+    s = bpy.context.scene.any_hair
     s.auto_budget = False
     assert s.shader_mode == "SAPPHIRE_BLUE", f"Expected auto SAPPHIRE_BLUE on blue hair, got {s.shader_mode}"
     s.strand_count = 42000
     s.points_per_strand = 32
     s.gn_children = 3
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     assert "NEG_Y" in s.last_summary and "分离配饰 5" in s.last_summary, f"Unexpected summary: {s.last_summary}"
 
     groom = bpy.context.view_layer.objects.active
@@ -197,8 +197,8 @@ def test_case_c_blue_long_curly_with_accessories() -> None:
     assert pts_w[..., 2].min() < 0.06, f"Bottom spiral ringlets missing: z_min={pts_w[..., 2].min()}"
 
     # Verify preview studio has NO fake Head Occluder cutout and rebuilds idempotently
-    assert bpy.ops.mesh_to_groom.create_studio() == {"FINISHED"}
-    assert bpy.ops.mesh_to_groom.create_studio() == {"FINISHED"}
+    assert bpy.ops.any_hair.create_studio() == {"FINISHED"}
+    assert bpy.ops.any_hair.create_studio() == {"FINISHED"}
     assert bpy.data.objects.get("Groom Studio | Head Occluder") is None, "Studio must not punch a transparent Head Occluder hole"
 
 
@@ -269,11 +269,11 @@ def test_bunny_part_and_seed() -> None:
         assert hashlib.file_digest(file, "sha256").hexdigest() == "633063d8a19b32a888bebc6ad871e718fe4e04edb2d084c26a67f12284004a35"
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_installed_extension()
-    assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(BUNNY_GLB)) == {"FINISHED"}
+    assert bpy.ops.any_hair.import_mesh(filepath=str(BUNNY_GLB)) == {"FINISHED"}
     setup = importlib.import_module(f"{PACKAGE}.core.groom_setup")
     config = setup.GroomConfig(auto_budget=False, strand_count=62000, points_per_strand=32, gn_children=3,
                                shader_mode="SAPPHIRE_BLUE")
-    a = setup.analyze_source(bpy.context, bpy.context.scene.mesh_to_groom.source_mesh, None, config)
+    a = setup.analyze_source(bpy.context, bpy.context.scene.any_hair.source_mesh, None, config)
     assert not a.cascade and a.frame.front_axis == "POS_X" and a.cranial_canopy is None and a.updo is None
     s = setup.synthesize_strands(a, config)
     assert s.ribbon_spread is None and s.ribbon_finish is None
@@ -321,8 +321,8 @@ def test_cascade_roof_and_finish() -> None:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_installed_extension()
-    assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(FLAGSHIP / "Blue_Hair_No_Headband_P2.glb")) == {"FINISHED"}
-    s = bpy.context.scene.mesh_to_groom
+    assert bpy.ops.any_hair.import_mesh(filepath=str(FLAGSHIP / "Blue_Hair_No_Headband_P2.glb")) == {"FINISHED"}
+    s = bpy.context.scene.any_hair
     s.auto_budget = False
     s.strand_count, s.points_per_strand, s.gn_children = 62000, 32, 3
     s.front_axis, s.shader_mode = "AUTO", "SAPPHIRE_BLUE"
@@ -331,7 +331,7 @@ def test_cascade_roof_and_finish() -> None:
     synth = importlib.import_module(f"{PACKAGE}.core.strand_synthesis")
     source = setup.analyze_source(bpy.context, s.source_mesh, None, config)
     assert source.frame.front_axis == "POS_X" and source.cranial_canopy is not None and source.updo is None
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     groom = bpy.context.view_layer.objects.active
     assert groom.type == "CURVES" and len(groom.data.curves) == config.strand_count
     assert not groom.data.surface.hide_render and not bpy.data.objects.get("Groom Studio | Head Occluder")
@@ -427,8 +427,8 @@ def test_gathered_twintails() -> None:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_installed_extension()
-    assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(TWIN_GLB)) == {"FINISHED"}
-    s = bpy.context.scene.mesh_to_groom
+    assert bpy.ops.any_hair.import_mesh(filepath=str(TWIN_GLB)) == {"FINISHED"}
+    s = bpy.context.scene.any_hair
     s.auto_budget = False
     s.strand_count, s.points_per_strand, s.gn_children = 62000, 32, 3
     s.front_axis, s.shader_mode = "AUTO", "GOLDEN_CHAMPAGNE"
@@ -458,7 +458,7 @@ def test_gathered_twintails() -> None:
         bpy.data.objects.remove(dressed, do_unlink=True)
         bpy.data.meshes.remove(mesh)
 
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     groom = bpy.context.view_layer.objects.active
     scalp = groom.data.surface
     assert scalp.name == "Scalp | UV Surface" and not scalp.hide_render
@@ -555,7 +555,7 @@ def test_gathered_twintails() -> None:
     assert forehead.sum() > 40000 and opposing[forehead].mean() < .025, opposing[forehead].mean()
     assert np.quantile(gain[:, :-1][forehead], .90) < .25
     assert np.quantile(gain[owners >= 0, -5:], .50) > .90
-    assert bpy.ops.mesh_to_groom.create_studio() == {"FINISHED"}
+    assert bpy.ops.any_hair.create_studio() == {"FINISHED"}
     assert bpy.data.objects.get("Groom Studio | Head Occluder") is None
     print("GATHERED TWIN-TAIL E2E PASSED", a.frame.front_axis, report,
           "opposing fringe fraction", float(opposing[forehead].mean()), flush=True)
@@ -775,9 +775,9 @@ def test_asymmetric_updo() -> None:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_installed_extension()
-    assert bpy.ops.mesh_to_groom.import_mesh(filepath=str(BUN_BRAID_GLB)) == {"FINISHED"}
+    assert bpy.ops.any_hair.import_mesh(filepath=str(BUN_BRAID_GLB)) == {"FINISHED"}
     scene = bpy.context.scene
-    s = scene.mesh_to_groom
+    s = scene.any_hair
     s.auto_budget = False
     s.strand_count, s.points_per_strand, s.gn_children = 62000, 32, 3
     s.front_axis, s.shader_mode = "AUTO", "SOURCE_TEXTURE"
@@ -814,7 +814,7 @@ def test_asymmetric_updo() -> None:
     assert source._hanging_plait(aligned, updo.bun, updo.canopy) is None
     _verify_bun_styles(s, a, synth, source)
 
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     groom = bpy.context.view_layer.objects.active
     assert groom.type == "CURVES" and len(groom.data.curves) == s.strand_count
     assert groom["bun_style"] == "TWISTED_CHIGNON" and "Twisted Chignon" in s.last_summary
@@ -861,7 +861,7 @@ def test_asymmetric_updo() -> None:
     assert len(evaluated_color) == s.gn_children * len(attr.data) and evaluated_color[::43, :3].std() > .02
     for mode in ("OMBRE", "SAPPHIRE_BLUE", "GOLDEN_CHAMPAGNE", "CUSTOM_GRADIENT", "MELANIN", "SOURCE_TEXTURE"):
         s.shader_mode = mode
-        assert bpy.ops.mesh_to_groom.update_shader() == {"FINISHED"}
+        assert bpy.ops.any_hair.update_shader() == {"FINISHED"}
     nodes = data.materials[0].node_tree.nodes
     assert any(node.type == "ATTRIBUTE" and node.attribute_name == attr.name for node in nodes)
     hair, = (node for node in nodes if node.type == "BSDF_HAIR_PRINCIPLED")
@@ -1060,7 +1060,7 @@ def _test_v200_wiring(obj):
     operators = importlib.import_module(f"{PACKAGE}.operators")
     ue = importlib.import_module(f"{PACKAGE}.core.ue_groom_export")
     context = bpy.context
-    s = context.scene.mesh_to_groom
+    s = context.scene.any_hair
     assert s.auto_budget is True
     assert (s.generate_guides, s.guide_count, s.guide_points, s.show_guides) == (True, 300, 32, False)
     s.auto_budget = False
@@ -1069,7 +1069,7 @@ def _test_v200_wiring(obj):
     s.guide_count, s.guide_points = 192, 40
     s.shader_mode = "SOURCE_TEXTURE"
     with patch.object(setup, "sample_source_colors", wraps=source.sample_source_colors) as sample:
-        assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+        assert bpy.ops.any_hair.generate() == {"FINISHED"}
     groom = operators.resolve_active_groom(context)
     guides = setup.find_groom_guides(groom)
     scalp = groom.parent
@@ -1117,10 +1117,10 @@ def _test_v200_wiring(obj):
     assert not guides.hide_viewport and guides.hide_render
     context.view_layer.objects.active = guides
     assert operators.resolve_active_groom(context) == groom
-    assert bpy.ops.mesh_to_groom.update_shader() == {"FINISHED"} and not len(guides.data.materials)
-    assert bpy.ops.mesh_to_groom.toggle_sculpt() == {"FINISHED"}
+    assert bpy.ops.any_hair.update_shader() == {"FINISHED"} and not len(guides.data.materials)
+    assert bpy.ops.any_hair.toggle_sculpt() == {"FINISHED"}
     assert context.mode == "SCULPT_CURVES" and context.view_layer.objects.active == groom
-    assert bpy.ops.mesh_to_groom.toggle_sculpt() == {"FINISHED"}
+    assert bpy.ops.any_hair.toggle_sculpt() == {"FINISHED"}
     s.show_guides = False
     assert guides.hide_viewport and guides.hide_render
 
@@ -1138,7 +1138,7 @@ def _test_v200_wiring(obj):
             raise AssertionError("Expected a transactional generation failure")
     assert inventory() == original and operators.resolve_active_groom(context) == groom
     guide_position = _read_float_attr(guides.data, "position", "vector", 3)
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     groom = operators.resolve_active_groom(context)
     guides, scalp = setup.find_groom_guides(groom), groom.parent
     assert sum(map(setup.is_guide_groom, context.scene.objects)) == 1 and guides.name == "Groom | Guides"
@@ -1162,9 +1162,9 @@ def _test_v200_wiring(obj):
 
     with tempfile.TemporaryDirectory(dir=TEST_SCRATCH) as tmp:
         full_path, only_path = Path(tmp) / "full.abc", Path(tmp) / "guides.abc"
-        assert bpy.ops.mesh_to_groom.export_alembic(filepath=str(full_path)) == {"FINISHED"}
+        assert bpy.ops.any_hair.export_alembic(filepath=str(full_path)) == {"FINISHED"}
         s.ue_export_profile, s.export_xpbd_pins = ue.UE_GUIDES_ONLY, True
-        assert bpy.ops.mesh_to_groom.export_alembic(filepath=str(only_path)) == {"FINISHED"}
+        assert bpy.ops.any_hair.export_alembic(filepath=str(only_path)) == {"FINISHED"}
         assert context.view_layer.objects.active == groom
         g_ids = g_groups = None
         for path, render in ((full_path, True), (only_path, False)):
@@ -1211,7 +1211,7 @@ def _test_v200_wiring(obj):
         assert only_path.read_bytes() == original
 
     s.generate_guides = False
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     assert setup.find_groom_guides(operators.resolve_active_groom(context)) is None
     assert not any(map(setup.is_guide_groom, context.scene.objects))
     _test_nested_convex_color(source)

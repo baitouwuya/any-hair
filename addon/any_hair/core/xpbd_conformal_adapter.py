@@ -276,7 +276,7 @@ def _core_counts(data, offsets):
 def bind_blender(render_obj, guides_obj=None):
     """Use unevaluated data in the groom's local space. Pass posed guides in that same space."""
     if guides_obj is None:
-        guides_obj = render_obj['mesh_to_groom_guide_object']
+        guides_obj = render_obj['any_hair_guide_object']
     transform = np.asarray(render_obj.matrix_world.inverted() @ guides_obj.matrix_world)
     guides = {k: p @ transform[:3,:3].T + transform[:3,3] for k,p in macro_guides(guides_obj.data).items()}
     data = render_obj.data
@@ -357,7 +357,7 @@ def author_gathered_throats(groom, guide):
         return
     if any(group or index for group, index in existing):
         raise ValueError('Incomplete gathered-throat fields on the render and guide grooms')
-    center = np.asarray(groom['mesh_to_groom_cranial_center'], dtype=np.float32)
+    center = np.asarray(groom['any_hair_cranial_center'], dtype=np.float32)
     radius = float(groom['groom_head_radius'])
     if not np.isfinite(radius) or radius <= 0:
         raise ValueError('Invalid skull radius for gathered-throat detection')
@@ -376,7 +376,7 @@ def author_gathered_throats(groom, guide):
         return Paths(cranial(points), offsets), _column(data, 'updo_region', 'CURVE', np.int32)
 
     master, regions = geometry(objects[-1])
-    mount = groom.get('mesh_to_groom_updo_mount')
+    mount = groom.get('any_hair_updo_mount')
     collars = find_collars(master, regions, None if mount is None else cranial(mount))
     guide_labels, guide_indices = label_collars(master, regions, collars)
     # Only sections represented by donors are bindable. Qualify the same
@@ -426,7 +426,7 @@ def _configure_motion_fields(groom, guide, side_braids):
     if any(not required.issubset(obj.data.attributes.keys()) or 'groom_core' in obj.data.attributes
            for obj in objects):
         return
-    center = groom.get('mesh_to_groom_cranial_center')
+    center = groom.get('any_hair_cranial_center')
     if center is None:
         scalp = groom.data.surface
         if scalp is None or scalp.type != 'MESH' or not scalp.data.vertices:
@@ -441,7 +441,7 @@ def _configure_motion_fields(groom, guide, side_braids):
         regions = _column(obj.data, 'updo_region', 'CURVE', np.int32)
         arc = _column(obj.data, 'ombre_factor', 'POINT', np.float32)
         records.append((obj.data, points, offsets, regions, arc))
-    updo = groom.get('mesh_to_groom_updo_mount') is not None or np.any(records[-1][3] == 1)
+    updo = groom.get('any_hair_updo_mount') is not None or np.any(records[-1][3] == 1)
     groups = [_braid_partition(p, off, regions, center, radius, front, updo, side_braids)
               for data, p, off, regions, _ in records]
     # Make the partition on whole native locks. Splitting a lock on fiber
@@ -696,7 +696,7 @@ def _author_sculpted_structures(groom, guide):
     from .native_bridge import _attribute
 
     objects = (groom,) if guide is None else (groom, guide)
-    if 'groom_head_radius' not in groom or 'mesh_to_groom_cranial_center' not in groom:
+    if 'groom_head_radius' not in groom or 'any_hair_cranial_center' not in groom:
         return
     records = []
     for obj in objects:
@@ -717,7 +717,7 @@ def _author_sculpted_structures(groom, guide):
     _, paths, ties, collars, donor_locks, _ = records[-1]
     radius = float(groom['groom_head_radius'])
     forward_axis = 0 if groom['detected_front_axis'].endswith('X') else 1
-    head_center = np.asarray(groom['mesh_to_groom_cranial_center'], dtype=np.float32)
+    head_center = np.asarray(groom['any_hair_cranial_center'], dtype=np.float32)
     coordinates = (radius, forward_axis, 1 - forward_axis, head_center)
     support = _tail_support(paths, ties, collars, *coordinates) if np.any(ties > 0) else {}
     domains = [_tail_followers(path, labels, support, *coordinates) if support else labels.copy()
@@ -769,7 +769,7 @@ def _author_sculpted_structures(groom, guide):
         if np.any(gather < 0) or np.any(gather >= p_obj.tips - p_obj.roots):
             raise ValueError('Invalid scalp gather boundaries')
         regions = _column(data, 'updo_region', 'CURVE', np.int32)
-        mounted = ('mesh_to_groom_updo_mount' in groom) & np.isin(regions, (0, 1))
+        mounted = ('any_hair_updo_mount' in groom) & np.isin(regions, (0, 1))
         _apply_emergence_hold(p_obj, gather, domain, mounted, hold, radius)
         _attribute(data, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
         final_stations.append(stations)
@@ -846,7 +846,7 @@ def attach_xpbd_hair_dynamics(
     if not 0 <= linear_damping <= 20:
         raise ValueError('Linear damping must be in [0, 20]')
 
-    guides_obj = groom_obj.get('mesh_to_groom_guide_object') if use_external_guides else None
+    guides_obj = groom_obj.get('any_hair_guide_object') if use_external_guides else None
     if use_external_guides and guides_obj is None:
         raise ValueError('This groom has no authored guide object')
     if side_braids:
@@ -857,7 +857,7 @@ def attach_xpbd_hair_dynamics(
                 if aname in ob.data.attributes:
                     ob.data.attributes.remove(ob.data.attributes[aname])
     else:
-        author_gathered_throats(groom_obj, groom_obj.get('mesh_to_groom_guide_object'))
+        author_gathered_throats(groom_obj, groom_obj.get('any_hair_guide_object'))
     tie_attr = groom_obj.data.attributes.get('xpbd_tie_group')
     if tie_attr is not None and bake_abi < 3:
         if np.any(_column(groom_obj.data, tie_attr.name, 'CURVE', np.int32) > 0):
@@ -875,7 +875,7 @@ def attach_xpbd_hair_dynamics(
     xpbd_gn.ensure_gpu_hair_dynamics_group(stage.cloth_group)
     if stage.has_baked_pc2_modifier():
         xpbd_gn.retire_hair_cache(stage, delete_file=False)
-    motion_guide = groom_obj.get('mesh_to_groom_guide_object')
+    motion_guide = groom_obj.get('any_hair_guide_object')
     _configure_motion_fields(groom_obj, motion_guide, side_braids)
     _author_sculpted_structures(groom_obj, motion_guide)
     from .groom_setup import ensure_matte_scalp

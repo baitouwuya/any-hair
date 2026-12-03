@@ -52,11 +52,46 @@ def setup_xpbd_hair_dynamics(groom_obj: bpy.types.Object, **kwargs):
     return attach_xpbd_hair_dynamics(groom_obj, **kwargs)
 
 
+def generate_hair_cards(
+    context: bpy.types.Context,
+    source_obj: bpy.types.Object,
+    head_obj: bpy.types.Object | None,
+    groom_config: GroomConfig,
+    card_config,
+    progress_cb: Callable[[float], None] | None = None,
+):
+    from .card_setup import run_cards_pipeline
+
+    return run_cards_pipeline(
+        context=context,
+        source_obj=source_obj,
+        head_obj=head_obj,
+        groom_config=groom_config,
+        card_config=card_config,
+        progress_cb=progress_cb,
+    )
+
+
+def apply_card_shader(cards_obj: bpy.types.Object, card_config):
+    from .card_setup import build_or_update_card_material
+
+    return build_or_update_card_material(cards_obj, card_config)
+
+
+def export_cards_gltf(filepath, cards_obj: bpy.types.Object, context: bpy.types.Context | None = None):
+    from .card_setup import export_hair_cards_gltf
+
+    return export_hair_cards_gltf(filepath, cards_obj, context=context)
+
+
 __all__ = [
     "GroomConfig",
     "GroomResult",
     "generate_volumetric_groom",
+    "generate_hair_cards",
     "apply_hair_shader",
+    "apply_card_shader",
+    "export_cards_gltf",
     "bind_scalp_to_head",
     "create_preview_studio",
     "setup_xpbd_hair_dynamics",

@@ -1,4 +1,4 @@
-"""ctypes mirror of mesh_to_groom_c_api.h. Importable without Blender or a loaded DLL."""
+"""ctypes contracts for the native groom and cards solvers. Importable without Blender."""
 import ctypes as C
 import sys
 from contextlib import contextmanager
@@ -386,8 +386,8 @@ verify_layout()
 
 
 def library_filename():
-    return {'win32': 'mesh_to_groom_core.dll', 'linux': 'libmesh_to_groom_core.so',
-            'darwin': 'libmesh_to_groom_core.dylib'}[sys.platform]
+    return {'win32': 'any_hair_core.dll', 'linux': 'libany_hair_core.so',
+            'darwin': 'libany_hair_core.dylib'}[sys.platform]
 
 
 @lru_cache(maxsize=None)
@@ -405,6 +405,183 @@ def load_library(path=None):
     if version != MTG_ABI_VERSION:
         raise RuntimeError(f'{filename} exports ABI {version}, expected {MTG_ABI_VERSION}')
     return lib
+
+
+AH_CARDS_ABI_VERSION = 1
+AH_CARD_TILE_COUNT_V1 = 6
+AH_CARD_DEFAULT_TRIANGLE_BUDGET = 15000
+AH_CARD_DEFAULT_ATLAS_SIZE = 1024
+AH_CARD_ARCH = 1 << 0
+AH_CARD_VFOLD = 1 << 1
+AH_CARD_FLAT = 1 << 2
+AH_CARD_SKIP_BUILTIN_ATLAS = 1 << 3
+AH_CARD_INCLUDE_UNDERCOAT_CAP = 1 << 4
+AH_CARD_LAYER_BASE, AH_CARD_LAYER_BODY, AH_CARD_LAYER_BREAKUP, AH_CARD_LAYER_LINING = range(4)
+AH_CARD_RANGE_UNDERCOAT = 1 << 0
+AH_CARD_RANGE_FRINGE = 1 << 1
+AH_CARD_RANGE_CHEEK = 1 << 2
+AH_CARD_RANGE_STRUCTURAL = 1 << 3
+AH_CARD_RANGE_PLUME_SECTION = 1 << 4
+AH_CARD_RANGE_DEPTH_UNOBSERVED = 1 << 5
+AH_CARD_RANGE_SUPPORT_TRIMMED = 1 << 6
+AH_CARDS_OUTPUT_PARTIAL_LAYERS = 1 << 0
+AH_CARDS_OUTPUT_REDUCED_DENSITY = 1 << 1
+AH_CARD_FORMAT_RGBA8 = 1
+AH_CARD_RGBA8_BASE_ALPHA_SRGB = 1
+AH_CARD_RGBA8_TANGENT_NORMAL_LINEAR = 2
+AH_CARD_RGBA8_DATA_ID_ROOT_DEPTH_AO_LINEAR = 3
+
+
+class AhCardConfigV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('abi_version', U32), ('seed', U32), ('triangle_budget', U32),
+        ('atlas_width', U32), ('atlas_height', U32), ('flags', U32), ('reserved', U32),
+    ]
+
+
+class AhCardVertexV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('position', F32 * 3), ('normal', F32 * 3), ('tangent', F32 * 4),
+        ('uv', F32 * 2), ('linear_rgba', F32 * 4),
+    ]
+
+
+class AhCardRangeV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('first_vertex', U32), ('vertex_count', U32), ('first_index', U32), ('index_count', U32),
+        ('guide_curve_index', U32), ('tile_id', U32), ('layer', U32), ('flags', U32),
+    ]
+
+
+class AhCardAtlasPlaneV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('semantic', U32), ('format', U32), ('width', U32), ('height', U32),
+        ('byte_stride', U32), ('row_order', U32), ('byte_count', U64), ('pixels', C.POINTER(C.c_uint8)),
+    ]
+
+
+class AhOutputCardsV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('abi_version', U32), ('vertex_count', U32), ('index_count', U32),
+        ('card_count', U32), ('atlas_plane_count', U32), ('tile_count', U32), ('flags', U32),
+        ('owner', C.c_void_p), ('vertices', C.POINTER(AhCardVertexV1)), ('indices', C.POINTER(U32)),
+        ('cards', C.POINTER(AhCardRangeV1)), ('atlas_planes', C.POINTER(AhCardAtlasPlaneV1)),
+        ('frame', MtgCanonicalFrame), ('meters_per_world_unit', F64), ('groom_mm_world', F64),
+    ]
+
+
+CARD_ABI_LAYOUT = {
+    AhCardConfigV1: (32, 4, dict(struct_size=0, abi_version=4, seed=8, triangle_budget=12,
+                                atlas_width=16, atlas_height=20, flags=24, reserved=28)),
+    AhCardVertexV1: (64, 4, dict(position=0, normal=12, tangent=24, uv=40, linear_rgba=48)),
+    AhCardRangeV1: (32, 4, dict(first_vertex=0, vertex_count=4, first_index=8, index_count=12,
+                               guide_curve_index=16, tile_id=20, layer=24, flags=28)),
+    AhCardAtlasPlaneV1: (40, 8, dict(semantic=0, format=4, width=8, height=12, byte_stride=16,
+                                    row_order=20, byte_count=24, pixels=32)),
+    AhOutputCardsV1: (128, 8, dict(struct_size=0, abi_version=4, vertex_count=8, index_count=12,
+                                  card_count=16, atlas_plane_count=20, tile_count=24, flags=28,
+                                  owner=32, vertices=40, indices=48, cards=56, atlas_planes=64,
+                                  frame=72, meters_per_world_unit=112, groom_mm_world=120)),
+}
+
+
+def verify_card_layout():
+    for cls, (size, alignment, offsets) in CARD_ABI_LAYOUT.items():
+        actual = {key: getattr(cls, key).offset for key, _ in cls._fields_}
+        if (C.sizeof(cls), C.alignment(cls), actual) != (size, alignment, offsets):
+            raise RuntimeError(f'Cards ABI v1 layout mismatch: {cls.__name__}')
+    return AH_CARDS_ABI_VERSION
+
+
+verify_card_layout()
+
+
+@lru_cache(maxsize=None)
+def load_cards_library(path=None):
+    lib = load_library(path)
+    for name, result, args in (
+        ('ah_cards_abi_version', U32, []), ('ah_cards_last_error', C.c_char_p, []),
+        ('ah_free_cards_v1', None, [C.POINTER(AhOutputCardsV1)]),
+        ('ah_solve_cards_v1', I32, [C.POINTER(MtgInputMesh), C.POINTER(MtgSolveConfig),
+                                   C.POINTER(AhCardConfigV1), C.POINTER(AhOutputCardsV1)]),
+    ):
+        try:
+            func = getattr(lib, name)
+        except AttributeError as exc:
+            raise RuntimeError(f'{lib._name} is missing the cards ABI v1 export {name}') from exc
+        func.argtypes, func.restype = args, result
+    version = lib.ah_cards_abi_version()
+    if version != AH_CARDS_ABI_VERSION:
+        raise RuntimeError(f'{lib._name} exports cards ABI {version}, expected {AH_CARDS_ABI_VERSION}')
+    return lib
+
+
+def make_card_config(*, seed=519201, triangle_budget=AH_CARD_DEFAULT_TRIANGLE_BUDGET,
+                     atlas_width=AH_CARD_DEFAULT_ATLAS_SIZE, atlas_height=AH_CARD_DEFAULT_ATLAS_SIZE,
+                     flags=AH_CARD_ARCH):
+    values = (seed, triangle_budget, atlas_width, atlas_height, flags)
+    if any(not 0 <= value <= 0xffffffff for value in values):
+        raise ValueError('Cards config values must fit uint32')
+    return AhCardConfigV1(C.sizeof(AhCardConfigV1), AH_CARDS_ABI_VERSION, *values, 0)
+
+
+def solve_cards(source, solve_config=None, card_config=None, *, library_path=None):
+    """Solve from a MeshSnapshot or MtgInputMesh and return independent NumPy arrays.
+
+    UV V increases from root to tip. RGBA8 planes use row 0 at V=0.
+    The indexed triangles and the range table refer to the returned vertex arrays.
+    Callers using a raw MtgInputMesh must keep input buffers alive until return.
+    """
+    import numpy as np
+
+    lib = load_cards_library(library_path)
+    mesh = source.data if isinstance(source, MeshSnapshot) else source
+    out = AhOutputCardsV1(C.sizeof(AhOutputCardsV1), AH_CARDS_ABI_VERSION)
+    try:
+        status = lib.ah_solve_cards_v1(C.byref(mesh), C.byref(solve_config) if solve_config is not None else None,
+                                      C.byref(card_config) if card_config is not None else None, C.byref(out))
+        if status:
+            error = (lib.ah_cards_last_error() or b'').decode('utf-8', 'replace')
+            raise RuntimeError(f'ah_solve_cards_v1 returned {status}: {error}')
+        if not (out.owner and out.vertices and out.indices and out.cards and out.card_count and out.vertex_count and
+                out.index_count and out.index_count % 3 == 0 and out.tile_count == AH_CARD_TILE_COUNT_V1 and
+                out.atlas_plane_count in (0, 3) and bool(out.atlas_planes) == bool(out.atlas_plane_count)):
+            raise RuntimeError('Cards ABI success returned incomplete buffers')
+        packed = _view(C.cast(out.vertices, PF), out.vertex_count, 16)
+        names = [name for name, _ in AhCardRangeV1._fields_]
+        ranges = np.frombuffer(C.string_at(out.cards, out.card_count * C.sizeof(AhCardRangeV1)),
+                               dtype=np.dtype([(name, np.uint32) for name in names])).copy()
+        planes = {}
+        for i in range(out.atlas_plane_count):
+            plane = out.atlas_planes[i]
+            if (plane.semantic not in (1, 2, 3) or plane.semantic in planes or plane.format != 1 or plane.row_order != 0 or
+                    not plane.pixels or not plane.width or not plane.height or plane.byte_stride < plane.width * 4 or
+                    plane.byte_count != plane.byte_stride * plane.height):
+                raise RuntimeError('Cards ABI returned an invalid RGBA8 plane')
+            rows = _view(plane.pixels, plane.height, plane.byte_stride)
+            planes[plane.semantic] = dict(width=plane.width, height=plane.height, byte_stride=plane.byte_stride,
+                                          row_order=plane.row_order, format=plane.format,
+                                          pixels=rows[:, :plane.width * 4].reshape(plane.height, plane.width, 4).copy())
+        requested_width = card_config.atlas_width if card_config is not None else 0
+        requested_height = card_config.atlas_height if card_config is not None else 0
+        meta = dict(abi_version=out.abi_version, flags=out.flags, tile_count=out.tile_count,
+                    atlas_width=requested_width or AH_CARD_DEFAULT_ATLAS_SIZE,
+                    atlas_height=requested_height or AH_CARD_DEFAULT_ATLAS_SIZE,
+                    frame=dict(origin_world=tuple(out.frame.origin_world), front_axis=out.frame.front_axis,
+                               front_confidence=out.frame.front_confidence,
+                               world_units_per_canonical_unit=out.frame.world_units_per_canonical_unit),
+                    meters_per_world_unit=out.meters_per_world_unit, groom_mm_world=out.groom_mm_world)
+        return dict(vertices=packed[:, :3].copy(), normals=packed[:, 3:6].copy(), tangents=packed[:, 6:10].copy(),
+                    uvs=packed[:, 10:12].copy(), colors=packed[:, 12:16].copy(),
+                    indices=_view(out.indices, out.index_count // 3, 3).copy(), card_ranges=ranges,
+                    atlas_planes=planes, metadata=meta)
+    finally:
+        lib.ah_free_cards_v1(C.byref(out))
 
 
 def _read(collection, field, width, dtype):

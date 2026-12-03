@@ -8,12 +8,16 @@ from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from .core import (
+    apply_card_shader,
     apply_hair_shader,
     bind_scalp_to_head,
     create_preview_studio,
+    export_cards_gltf,
+    generate_hair_cards,
     generate_volumetric_groom,
     setup_xpbd_hair_dynamics,
 )
+from .core.card_setup import is_hair_cards
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
 from .core.types import GroomConfig
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
@@ -21,13 +25,25 @@ from .properties import UE_EXPORT_PROFILES
 
 
 def resolve_source_mesh(context: bpy.types.Context) -> bpy.types.Object | None:
-    settings = context.scene.mesh_to_groom
+    settings = context.scene.any_hair
     if settings.source_mesh is not None and settings.source_mesh.type == "MESH":
         return settings.source_mesh
     active = context.view_layer.objects.active
-    if active is not None and active.type == "MESH" and not active.get("is_groom_scalp"):
+    if (
+        active is not None
+        and active.type == "MESH"
+        and not active.get("is_groom_scalp")
+        and not is_hair_cards(active)
+    ):
         return active
     return None
+
+
+def resolve_active_cards(context: bpy.types.Context) -> bpy.types.Object | None:
+    active = context.view_layer.objects.active
+    if is_hair_cards(active):
+        return active
+    return next((obj for obj in context.view_layer.objects if is_hair_cards(obj)), None)
 
 
 def resolve_active_groom(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -42,7 +58,7 @@ def resolve_active_groom(context: bpy.types.Context) -> bpy.types.Object | None:
 
 
 class MESH_TO_GROOM_OT_import_mesh(bpy.types.Operator, ImportHelper):
-    bl_idname = "mesh_to_groom.import_mesh"
+    bl_idname = "any_hair.import_mesh"
     bl_label = "导入发块模型 (.glb/.fbx/.obj)"
     bl_description = "导入外部雕刻或 AI 生成的发片网格并自动设为源发片网格"
     bl_options = {"REGISTER", "UNDO"}
@@ -75,7 +91,7 @@ class MESH_TO_GROOM_OT_import_mesh(bpy.types.Operator, ImportHelper):
 
         imported_meshes.sort(key=lambda o: len(o.data.vertices), reverse=True)
         chosen = imported_meshes[0]
-        settings = context.scene.mesh_to_groom
+        settings = context.scene.any_hair
         settings.source_mesh = chosen
         for obj in bpy.data.objects:
             obj.select_set(False)
@@ -86,7 +102,7 @@ class MESH_TO_GROOM_OT_import_mesh(bpy.types.Operator, ImportHelper):
 
 
 class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.apply_preset"
+    bl_idname = "any_hair.apply_preset"
     bl_label = "应用密度预设"
     bl_description = "快速切换实时视口轻量预览、标准制作或影视高密预设"
     bl_options = {"REGISTER", "UNDO"}
@@ -101,7 +117,7 @@ class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
     )
 
     def execute(self, context: bpy.types.Context):
-        s = context.scene.mesh_to_groom
+        s = context.scene.any_hair
         s.auto_budget = False
         s.root_radius_mm = GroomConfig.root_radius_mm
         s.tip_radius_mm = GroomConfig.tip_radius_mm
@@ -121,7 +137,7 @@ class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
 
 
 class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.generate"
+    bl_idname = "any_hair.generate"
     bl_label = "一键生成体积 Groom 毛发"
     bl_description = "将源发片网格转换为原生 Hair Curves；长发自动连续铺覆颅区，保留原始卷束和可编辑 UV 发根"
     bl_options = {"REGISTER", "UNDO"}
@@ -136,7 +152,7 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
             self.report({"ERROR"}, "请先指定或选中一个源发片网格物体")
             return {"CANCELLED"}
 
-        settings = context.scene.mesh_to_groom
+        settings = context.scene.any_hair
         head = settings.head_mesh if (settings.head_mesh and settings.head_mesh != src) else None
         config = settings.to_config()
 
@@ -172,7 +188,7 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
 
 
 class MESH_TO_GROOM_OT_update_shader(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.update_shader"
+    bl_idname = "any_hair.update_shader"
     bl_label = "刷新毛发材质参数"
     bl_description = "将当前面板的颜色渐变与光泽参数即时应用到选中的 Groom 毛发曲线上"
     bl_options = {"REGISTER", "UNDO"}
@@ -185,14 +201,14 @@ class MESH_TO_GROOM_OT_update_shader(bpy.types.Operator):
         groom = resolve_active_groom(context)
         if groom is None:
             return {"CANCELLED"}
-        cfg = context.scene.mesh_to_groom.to_config()
+        cfg = context.scene.any_hair.to_config()
         apply_hair_shader(groom, cfg)
         self.report({"INFO"}, f"已更新毛发材质: {groom.name}")
         return {"FINISHED"}
 
 
 class MESH_TO_GROOM_OT_toggle_sculpt(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.toggle_sculpt"
+    bl_idname = "any_hair.toggle_sculpt"
     bl_label = "进入 / 退出曲线雕刻梳发"
     bl_description = "选中 Groom 毛发对象并一键切换 Blender 原生曲线雕刻模式 (SCULPT_CURVES)"
     bl_options = {"REGISTER", "UNDO"}
@@ -216,42 +232,46 @@ class MESH_TO_GROOM_OT_toggle_sculpt(bpy.types.Operator):
 
 
 class MESH_TO_GROOM_OT_bind_to_head(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.bind_to_head"
+    bl_idname = "any_hair.bind_to_head"
     bl_label = "贴合代理头皮到角色头模"
     bl_description = "为代理 UV 头皮添加非破坏 Shrinkwrap 缩裹修改器贴合到指定角色头模，整套毛发通过 UV 自动跟随"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        head = context.scene.mesh_to_groom.head_mesh
+        head = context.scene.any_hair.head_mesh
         return head is not None and resolve_active_groom(context) is not None
 
     def execute(self, context: bpy.types.Context):
         groom = resolve_active_groom(context)
-        head = context.scene.mesh_to_groom.head_mesh
+        head = context.scene.any_hair.head_mesh
         if groom is None or head is None:
             return {"CANCELLED"}
         scalp = groom.data.surface or groom.parent
         if scalp is None or scalp.type != "MESH":
             self.report({"ERROR"}, "未找到当前 Groom 关联的代理 UV 头皮网格")
             return {"CANCELLED"}
-        bind_scalp_to_head(scalp, head, offset_mm=context.scene.mesh_to_groom.head_clearance_mm * 0.35)
+        bind_scalp_to_head(scalp, head, offset_mm=context.scene.any_hair.head_clearance_mm * 0.35)
         self.report({"INFO"}, f"已将 {scalp.name} 缩裹绑定至 {head.name}")
         return {"FINISHED"}
 
 
 class MESH_TO_GROOM_OT_create_studio(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.create_studio"
+    bl_idname = "any_hair.create_studio"
     bl_label = "一键布置四点柔光摄影棚"
     bl_description = "围绕当前 Groom 创建主柔光、补光、琥珀轮廓背光、顶光与正/侧/45°预览相机（开启 Cycles AgX）"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        return resolve_active_groom(context) is not None or resolve_source_mesh(context) is not None
+        return (
+            resolve_active_groom(context) is not None
+            or resolve_active_cards(context) is not None
+            or resolve_source_mesh(context) is not None
+        )
 
     def execute(self, context: bpy.types.Context):
-        target = resolve_active_groom(context) or resolve_source_mesh(context)
+        target = resolve_active_groom(context) or resolve_active_cards(context) or resolve_source_mesh(context)
         if target is None:
             return {"CANCELLED"}
         col_name = create_preview_studio(context, target)
@@ -260,7 +280,7 @@ class MESH_TO_GROOM_OT_create_studio(bpy.types.Operator):
 
 
 class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
-    bl_idname = "mesh_to_groom.export_alembic"
+    bl_idname = "any_hair.export_alembic"
     bl_label = "导出 UE Groom (.abc)"
     bl_description = "导出静态 UE Groom 曲线（UE 世界坐标，厘米），可单独导出 XPBD 导向曲线"
     bl_options = {"REGISTER"}
@@ -275,7 +295,7 @@ class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
         return resolve_active_groom(context) is not None
 
     def invoke(self, context, event):
-        settings = context.scene.mesh_to_groom
+        settings = context.scene.any_hair
         if not self.properties.is_property_set("profile"):
             self.profile = settings.ue_export_profile
         if not self.properties.is_property_set("export_xpbd_pins"):
@@ -291,7 +311,7 @@ class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
         groom = resolve_active_groom(context)
         if groom is None:
             return {"CANCELLED"}
-        settings = context.scene.mesh_to_groom
+        settings = context.scene.any_hair
         profile = self.profile if self.properties.is_property_set("profile") else settings.ue_export_profile
         pins = self.export_xpbd_pins if self.properties.is_property_set("export_xpbd_pins") else settings.export_xpbd_pins
         try:
@@ -305,7 +325,7 @@ class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
 
 
 class MESH_TO_GROOM_OT_attach_xpbd(bpy.types.Operator):
-    bl_idname = "mesh_to_groom.attach_xpbd"
+    bl_idname = "any_hair.attach_xpbd"
     bl_label = "一键绑定 GPU XPBD 毛发解算"
     bl_description = "基于通用 xpbd_bind_u 弧长参数、外部导向曲线与脊线平滑，为当前 Groom 挂载 GPU Hair Dynamics"
     bl_options = {"REGISTER", "UNDO"}
@@ -332,6 +352,137 @@ class MESH_TO_GROOM_OT_attach_xpbd(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ANY_HAIR_OT_apply_card_preset(bpy.types.Operator):
+    bl_idname = "any_hair.apply_card_preset"
+    bl_label = "应用发片面数预设"
+    bl_description = "快速切换 5k 轻量 / 15k 标准 / 35k 高精发片三角面预算与推荐截面"
+    bl_options = {"REGISTER", "UNDO"}
+
+    preset: EnumProperty(
+        items=[
+            ("LOW", "轻量 5k", "5,000 三角面移动端轻量发片"),
+            ("MEDIUM", "标准 15k", "15,000 三角面标准拱形立体发片（推荐）"),
+            ("HIGH", "高精 35k", "35,000 三角面高精度多层发片"),
+        ],
+        default="MEDIUM",
+    )
+
+    def execute(self, context: bpy.types.Context):
+        s = context.scene.any_hair
+        if self.preset == "LOW":
+            s.card_triangle_budget = 5000
+            s.card_profile = "VFOLD"
+        elif self.preset == "HIGH":
+            s.card_triangle_budget = 35000
+            s.card_profile = "ARCH"
+        else:
+            s.card_triangle_budget = 15000
+            s.card_profile = "ARCH"
+        return {"FINISHED"}
+
+
+class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
+    bl_idname = "any_hair.generate_cards"
+    bl_label = "一键生成发片头发 (Hair Cards)"
+    bl_description = "将源发块网格转换为多层立体拱形/V折发片网格、UV 与内置/外部发片贴图集"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return resolve_source_mesh(context) is not None
+
+    def execute(self, context: bpy.types.Context):
+        src = resolve_source_mesh(context)
+        if src is None:
+            self.report({"ERROR"}, "请先指定或选中一个源发块网格物体")
+            return {"CANCELLED"}
+
+        settings = context.scene.any_hair
+        head = settings.head_mesh if (settings.head_mesh and settings.head_mesh != src) else None
+        groom_cfg = settings.to_config()
+        card_cfg = settings.to_card_config()
+
+        if context.mode != "OBJECT":
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception:
+                pass
+
+        wm = context.window_manager
+        wm.progress_begin(0, 100)
+        t0 = time.perf_counter()
+        try:
+            result = generate_hair_cards(
+                context=context,
+                source_obj=src,
+                head_obj=head,
+                groom_config=groom_cfg,
+                card_config=card_cfg,
+                progress_cb=lambda p: wm.progress_update(int(max(0, min(100, p)))),
+            )
+        except Exception as exc:
+            wm.progress_end()
+            self.report({"ERROR"}, f"发片生成失败: {exc}")
+            return {"CANCELLED"}
+        wm.progress_end()
+
+        dt = time.perf_counter() - t0
+        l0, l1, l2, _ = result.layer_counts
+        summary = (
+            f"{result.card_count:,} cards ({l0}/{l1}/{l2}) | "
+            f"{result.triangle_count:,} tris | {result.atlas_size[0]}px | {dt:.2f} s"
+        )
+        settings.last_summary = summary
+        self.report({"INFO"}, f"发片头发生成完成：{summary}")
+        return {"FINISHED"}
+
+
+class ANY_HAIR_OT_update_card_shader(bpy.types.Operator):
+    bl_idname = "any_hair.update_card_shader"
+    bl_label = "刷新发片材质参数"
+    bl_description = "将当前发片透明模式、裁剪阈值、发色与法向强度即时应用到发片网格材质"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return resolve_active_cards(context) is not None
+
+    def execute(self, context: bpy.types.Context):
+        cards = resolve_active_cards(context)
+        if cards is None:
+            return {"CANCELLED"}
+        cfg = context.scene.any_hair.to_card_config()
+        apply_card_shader(cards, cfg)
+        self.report({"INFO"}, f"已更新发片材质: {cards.name}")
+        return {"FINISHED"}
+
+
+class ANY_HAIR_OT_export_cards_gltf(bpy.types.Operator, ExportHelper):
+    bl_idname = "any_hair.export_cards_gltf"
+    bl_label = "导出发片 glTF (.glb/.gltf)"
+    bl_description = "将当前发片网格连同 UV、拆分法向、切线、顶点色与 MASK 贴图材质导出为 glTF 2.0"
+    bl_options = {"REGISTER"}
+
+    filename_ext = ".glb"
+    filter_glob: StringProperty(default="*.glb;*.gltf", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return resolve_active_cards(context) is not None
+
+    def execute(self, context: bpy.types.Context):
+        cards = resolve_active_cards(context)
+        if cards is None:
+            return {"CANCELLED"}
+        try:
+            out_path = export_cards_gltf(self.filepath, cards, context=context)
+        except Exception as exc:
+            self.report({"ERROR"}, f"发片 glTF 导出失败: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"已导出发片 glTF: {out_path}")
+        return {"FINISHED"}
+
+
 CLASSES = (
     MESH_TO_GROOM_OT_import_mesh,
     MESH_TO_GROOM_OT_apply_preset,
@@ -342,6 +493,10 @@ CLASSES = (
     MESH_TO_GROOM_OT_create_studio,
     MESH_TO_GROOM_OT_export_alembic,
     MESH_TO_GROOM_OT_attach_xpbd,
+    ANY_HAIR_OT_apply_card_preset,
+    ANY_HAIR_OT_generate_cards,
+    ANY_HAIR_OT_update_card_shader,
+    ANY_HAIR_OT_export_cards_gltf,
 )
 
 

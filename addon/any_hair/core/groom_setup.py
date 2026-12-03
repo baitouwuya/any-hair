@@ -14,12 +14,12 @@ UV_NAME = 'UVMap'
 from .types import GroomConfig, GroomResult
 
 
-_OWNED = "mesh_to_groom_owned"
-_GROOM = "mesh_to_groom_generated"
-_GUIDES = "mesh_to_groom_guides"
-_GUIDES_LINK = "mesh_to_groom_guide_object"
+_OWNED = "any_hair_owned"
+_GROOM = "any_hair_generated"
+_GUIDES = "any_hair_guides"
+_GUIDES_LINK = "any_hair_guide_object"
 _SCALP = "is_groom_scalp"
-_CASCADE_RIM = "mesh_to_groom_cascade_rim"
+_CASCADE_RIM = "any_hair_cascade_rim"
 _BIND = "Head Fit | Shrinkwrap"
 _HEAD_FOLLOW = "Head Fit | Rigid Follow"
 _GROOM_NAME = "Groom | Volumetric Hair"
@@ -27,7 +27,7 @@ _GUIDES_NAME = "Groom | Guides"
 _SCALP_NAME = "Groom | Scalp"
 _SCALP_MATERIAL = "Scalp | Matte Root Cap"
 _MATTE_MASK = "groom_matte_opacity"
-_ACCESSORY = "mesh_to_groom_accessories"
+_ACCESSORY = "any_hair_accessories"
 _ACCESSORY_NAME = "Accessories | Headwear & Ears"
 FINISH_DENSITY_EXPONENT = -.305
 
@@ -144,7 +144,7 @@ def _capture_turn_allowance(g, geometry):
 
 
 def _modifiers(groom, config, scale, created):
-    group = _geometry_group("Mesh to Groom | Finish", created)
+    group = _geometry_group("AnyHair | Finish", created)
     children = group.interface.new_socket(name="Children", in_out="INPUT", socket_type="NodeSocketInt")
     children.min_value, children.max_value, children.default_value = 1, 5, config.gn_children
     children.description = "Total fibers per parent, including the original centerline."
@@ -275,7 +275,7 @@ def _modifiers(groom, config, scale, created):
 def _add_surface_deform(obj, created):
     group = bpy.data.node_groups.new("Deform Curves on Surface | UVMap", "GeometryNodeTree")
     group[_OWNED] = True
-    group["mesh_to_groom_surface_deform"] = True
+    group["any_hair_surface_deform"] = True
     created.append((bpy.data.node_groups, group))
     group.is_modifier = True
     for direction in ("INPUT", "OUTPUT"):
@@ -371,7 +371,7 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     if mode == "KEEP":
         return previous
     reuse = previous is not None and previous.get(_OWNED) and previous.users == 1
-    material = previous if reuse else bpy.data.materials.new("Mesh to Groom | Chiang Hair")
+    material = previous if reuse else bpy.data.materials.new("AnyHair | Chiang Hair")
     if not reuse:
         material[_OWNED] = True
         if len(slots):
@@ -590,10 +590,10 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
 
 def _collection(scene, name, created=None):
     for collection in scene.collection.children_recursive:
-        if collection.name == name or collection.get("mesh_to_groom_collection") == name:
+        if collection.name == name or collection.get("any_hair_collection") == name:
             return collection
     collection = bpy.data.collections.new(name)
-    collection["mesh_to_groom_collection"] = name
+    collection["any_hair_collection"] = name
     if created is not None:
         collection[_OWNED] = True
         created.append((bpy.data.collections, collection))
@@ -662,7 +662,7 @@ def attach_scalp_shrinkwrap(scalp_obj, head_obj, offset_mm=.5) -> None:
     mod.target = head_obj
     mod.wrap_method = "NEAREST_SURFACEPOINT"
     # Do not pull an already collision-fitted cap inward and invalidate its rest clearance.
-    mod.wrap_mode = "OUTSIDE" if scalp_obj.get("mesh_to_groom_fitted_head") == head_obj else "OUTSIDE_SURFACE"
+    mod.wrap_mode = "OUTSIDE" if scalp_obj.get("any_hair_fitted_head") == head_obj else "OUTSIDE_SURFACE"
     mod.offset = offset_mm * .001 / scale
 
 
@@ -699,7 +699,7 @@ _STUDIO_BACKGROUND = _srgb("787B7F")
 
 def setup_studio_lighting(context, target_obj) -> str:
     scene = context.scene
-    collection = _collection(scene, "Mesh to Groom | Preview Studio")
+    collection = _collection(scene, "AnyHair | Preview Studio")
     for obj in list(collection.objects):
         if obj.get(_OWNED):
             data = obj.data
@@ -834,10 +834,10 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
         created.append((registry, data))
         obj = bpy.data.objects.new(name, data)
         objects.append(obj)
-        obj['mesh_to_groom_source'] = source_obj
+        obj['any_hair_source'] = source_obj
         return obj
 
-    previous = [o for o in context.scene.objects if o.get('mesh_to_groom_source') == source_obj
+    previous = [o for o in context.scene.objects if o.get('any_hair_source') == source_obj
                 and (is_render_groom(o) or is_guide_groom(o) or o.get(_SCALP))]
     try:
         with native_bridge.solve(context, source_obj, head_obj, config) as out:
@@ -854,7 +854,7 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
             scalp.add_rest_position_attribute = True
             scalp.hide_viewport = True
             if head_obj:
-                scalp['mesh_to_groom_fitted_head'] = head_obj
+                scalp['any_hair_fitted_head'] = head_obj
             if progress_cb:
                 progress_cb(78)
             for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
@@ -873,9 +873,9 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
                     groom['detected_front_axis'], groom['scale_to_canon'] = axis, scale
                     groom['groom_head_center'] = tuple(out.frame.origin_world)
                     groom['groom_head_radius'] = stats.get('skull_radius_world', .095)
-                    groom['mesh_to_groom_cranial_center'] = stats['cranial_center_world']
+                    groom['any_hair_cranial_center'] = stats['cranial_center_world']
                     if 'updo_mount_world' in stats:
-                        groom['mesh_to_groom_updo_mount'] = stats['updo_mount_world']
+                        groom['any_hair_updo_mount'] = stats['updo_mount_world']
         if progress_cb:
             progress_cb(88)
         # The dynamics attachment authors collars on demand. Generating a

@@ -16,7 +16,7 @@ from mathutils.kdtree import KDTree
 
 from .types import CANOPY_COMPONENT, GroomConfig
 
-CAVITY_LINING_TAG = "mesh_to_groom_posterior_lining"
+CAVITY_LINING_TAG = "any_hair_posterior_lining"
 
 if TYPE_CHECKING:
     from .source_analysis import SourceAnalysis
@@ -769,16 +769,16 @@ def create_cavity_lining(groom, recipe: CavityLining):
     """Optional Blender adapter. Parent and track the lining with the groom."""
     import bpy
 
-    name = "Mesh to Groom | Posterior Lining"
+    name = "AnyHair | Posterior Lining"
     mesh = bpy.data.meshes.new(name)
-    mesh["mesh_to_groom_owned"] = True
+    mesh["any_hair_owned"] = True
     mesh.from_pydata(recipe.vertices.tolist(), [], recipe.faces.tolist(), shade_flat=False)
     mesh.update()
     colors = np.column_stack((recipe.colors, np.ones(len(recipe.colors), np.float32)))
     mesh.color_attributes.new(name="lining_color", type="FLOAT_COLOR", domain="POINT").data.foreach_set(
         "color", np.ascontiguousarray(colors, dtype=np.float32).ravel())
     material = bpy.data.materials.new(name)
-    material["mesh_to_groom_owned"] = True
+    material["any_hair_owned"] = True
     material.use_nodes = True
     nodes = material.node_tree.nodes
     nodes.clear()
@@ -808,10 +808,10 @@ def create_cavity_lining(groom, recipe: CavityLining):
         data = previous.data
         materials = list(data.materials)
         bpy.data.objects.remove(previous, do_unlink=True)
-        if data.users == 0 and data.get("mesh_to_groom_owned"):
+        if data.users == 0 and data.get("any_hair_owned"):
             bpy.data.meshes.remove(data)
         for old in materials:
-            if old is not None and old.users == 0 and old.get("mesh_to_groom_owned"):
+            if old is not None and old.users == 0 and old.get("any_hair_owned"):
                 bpy.data.materials.remove(old)
     return obj
 

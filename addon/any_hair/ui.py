@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bpy
 
-from .operators import resolve_active_groom, resolve_source_mesh
+from .operators import resolve_active_cards, resolve_active_groom, resolve_source_mesh
 from .core.groom_setup import find_groom_guides
 from .core.ue_groom_export import UE_GUIDES_ONLY
 
@@ -17,22 +17,22 @@ def _iter_gn_input_sockets(mod: bpy.types.NodesModifier):
                 yield item
 
 
-class VIEW3D_PT_mesh_to_groom_main(bpy.types.Panel):
+class VIEW3D_PT_any_hair_main(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "毛发 Groom"
-    bl_label = "网格转体积 Groom 毛发"
-    bl_idname = "VIEW3D_PT_mesh_to_groom_main"
+    bl_category = "AnyHair"
+    bl_label = "AnyHair 网格转毛发"
+    bl_idname = "VIEW3D_PT_any_hair_main"
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        s = context.scene.mesh_to_groom
+        s = context.scene.any_hair
         src = resolve_source_mesh(context)
 
         box = layout.box()
         row = box.row(align=True)
         row.label(text="输入模型与朝向", icon="OUTLINER_OB_MESH")
-        row.operator("mesh_to_groom.import_mesh", text="导入模型", icon="IMPORT")
+        row.operator("any_hair.import_mesh", text="导入模型", icon="IMPORT")
 
         box.prop(s, "source_mesh", text="源发块")
         if s.source_mesh is None and src is not None:
@@ -48,33 +48,97 @@ class VIEW3D_PT_mesh_to_groom_main(bpy.types.Panel):
         box.prop(s, "front_axis")
         box.prop(s, "parting_mode")
         box.prop(s, "flow_precision")
+
+        mode_box = layout.box()
+        mode_box.label(text="输出模式", icon="MOD_BUILD")
+        row = mode_box.row(align=True)
+        row.prop(s, "output_mode", expand=True)
+
         col = layout.column(align=True)
         col.scale_y = 1.45
-        col.operator("mesh_to_groom.generate", icon="CURVES")
+        if s.output_mode == "CARDS":
+            col.operator("any_hair.generate_cards", icon="MESH_GRID")
+        else:
+            col.operator("any_hair.generate", icon="CURVES")
 
         if s.last_summary:
             info = layout.box()
             info.label(text=s.last_summary, icon="SOLO_ON")
 
 
-class VIEW3D_PT_mesh_to_groom_volume(bpy.types.Panel):
+class VIEW3D_PT_any_hair_cards(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "毛发 Groom"
+    bl_category = "AnyHair"
+    bl_label = "发片参数、图集与 glTF 导出"
+    bl_parent_id = "VIEW3D_PT_any_hair_main"
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        s = context.scene.any_hair
+        cards = resolve_active_cards(context)
+
+        row = layout.row(align=True)
+        row.label(text="面数预设:")
+        for code, title in (("LOW", "5k"), ("MEDIUM", "15k"), ("HIGH", "35k")):
+            op = row.operator("any_hair.apply_card_preset", text=title)
+            op.preset = code
+
+        col = layout.column(align=True)
+        col.prop(s, "card_triangle_budget")
+        col.prop(s, "card_profile")
+        col.prop(s, "card_include_undercoat_cap")
+        col.prop(s, "seed")
+
+        layout.separator()
+        col = layout.column(align=True)
+        col.prop(s, "card_external_atlas")
+        sub = col.column(align=True)
+        sub.enabled = not bool(s.card_external_atlas.strip())
+        sub.prop(s, "card_atlas_resolution")
+
+        layout.separator()
+        col = layout.column(align=True)
+        col.prop(s, "card_alpha_mode")
+        if s.card_alpha_mode == "MASK":
+            col.prop(s, "card_alpha_cutoff")
+        col.prop(s, "card_color_mode")
+        if s.card_color_mode == "CUSTOM_COLOR":
+            col.prop(s, "card_custom_color", text="颜色")
+        col.prop(s, "card_roughness")
+        col.prop(s, "card_normal_strength")
+        col.operator("any_hair.update_card_shader", icon="MATERIAL")
+
+        layout.separator()
+        if cards is not None:
+            info = layout.box()
+            info.label(
+                text=f"当前发片: {cards.name} ({int(cards.get('any_hair_card_count', 0))} 片 / {len(cards.data.polygons):,} 面)",
+                icon="MESH_DATA",
+            )
+        row = layout.row(align=True)
+        row.enabled = cards is not None
+        row.operator("any_hair.export_cards_gltf", text="导出发片 glTF (.glb)", icon="EXPORT")
+
+
+class VIEW3D_PT_any_hair_volume(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "AnyHair"
     bl_label = "四层三维体积与发丝参数"
-    bl_parent_id = "VIEW3D_PT_mesh_to_groom_main"
+    bl_parent_id = "VIEW3D_PT_any_hair_main"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        s = context.scene.mesh_to_groom
+        s = context.scene.any_hair
 
         layout.prop(s, "auto_budget", toggle=True)
         row = layout.row(align=True)
         row.enabled = not s.auto_budget
         row.label(text="密度预设:")
         for code, title in (("LIGHT", "轻量 20k"), ("STANDARD", "标准 42k"), ("HERO", "影视 62k")):
-            op = row.operator("mesh_to_groom.apply_preset", text=title)
+            op = row.operator("any_hair.apply_preset", text=title)
             op.preset = code
 
         col = layout.column(align=True)
@@ -101,17 +165,17 @@ class VIEW3D_PT_mesh_to_groom_volume(bpy.types.Panel):
         row.prop(s, "tip_radius_mm")
 
 
-class VIEW3D_PT_mesh_to_groom_shader(bpy.types.Panel):
+class VIEW3D_PT_any_hair_shader(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "毛发 Groom"
+    bl_category = "AnyHair"
     bl_label = "物理毛发着色与挑染渐变"
-    bl_parent_id = "VIEW3D_PT_mesh_to_groom_main"
+    bl_parent_id = "VIEW3D_PT_any_hair_main"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        s = context.scene.mesh_to_groom
+        s = context.scene.any_hair
 
         layout.prop(s, "shader_mode", text="模式")
         if s.shader_mode in {"OMBRE", "SAPPHIRE_BLUE", "GOLDEN_CHAMPAGNE", "CUSTOM_GRADIENT"}:
@@ -135,7 +199,7 @@ class VIEW3D_PT_mesh_to_groom_shader(bpy.types.Panel):
             col.prop(s, "roughness")
             col.prop(s, "radial_roughness")
             col.prop(s, "coat")
-            layout.operator("mesh_to_groom.update_shader", icon="MATERIAL")
+            layout.operator("any_hair.update_shader", icon="MATERIAL")
 
 
 _GN_LABELS = {
@@ -147,12 +211,12 @@ _GN_LABELS = {
 }
 
 
-class VIEW3D_PT_mesh_to_groom_live(bpy.types.Panel):
+class VIEW3D_PT_any_hair_live(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "毛发 Groom"
+    bl_category = "AnyHair"
     bl_label = "实时造型控制、雕刻与导出"
-    bl_parent_id = "VIEW3D_PT_mesh_to_groom_main"
+    bl_parent_id = "VIEW3D_PT_any_hair_main"
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
@@ -177,27 +241,27 @@ class VIEW3D_PT_mesh_to_groom_live(bpy.types.Panel):
 
             row = layout.row(align=True)
             sculpt_label = "退出曲线雕刻" if context.mode == "SCULPT_CURVES" else "进入曲线雕刻梳发"
-            row.operator("mesh_to_groom.toggle_sculpt", text=sculpt_label, icon="SCULPTMODE_HLT")
-            row.operator("mesh_to_groom.bind_to_head", text="贴合头模", icon="MOD_SHRINKWRAP")
+            row.operator("any_hair.toggle_sculpt", text=sculpt_label, icon="SCULPTMODE_HLT")
+            row.operator("any_hair.bind_to_head", text="贴合头模", icon="MOD_SHRINKWRAP")
         else:
             sub = layout.row()
             sub.enabled = False
             sub.label(text="生成或选中 Groom 曲线后可在此实时调节与雕刻", icon="INFO")
 
         row = layout.row(align=True)
-        row.operator("mesh_to_groom.create_studio", text="布置摄影棚灯光", icon="LIGHT_AREA")
+        row.operator("any_hair.create_studio", text="布置摄影棚灯光", icon="LIGHT_AREA")
 
 
-class VIEW3D_PT_mesh_to_groom_guides(bpy.types.Panel):
+class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "毛发 Groom"
+    bl_category = "AnyHair"
     bl_label = "模拟导向与 UE 导出"
-    bl_parent_id = "VIEW3D_PT_mesh_to_groom_main"
+    bl_parent_id = "VIEW3D_PT_any_hair_main"
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        settings = context.scene.mesh_to_groom
+        settings = context.scene.any_hair
         guide = find_groom_guides(resolve_active_groom(context))
         row = layout.row()
         if guide is not None and len(guide.data.curves):
@@ -205,7 +269,7 @@ class VIEW3D_PT_mesh_to_groom_guides(bpy.types.Panel):
 
         xpbd_row = layout.row(align=True)
         xpbd_row.enabled = hasattr(bpy.types.Object, "gpuxpbd") and resolve_active_groom(context) is not None
-        xpbd_row.operator("mesh_to_groom.attach_xpbd", text="一键挂载 GPU XPBD 毛发物理", icon="PHYSICS")
+        xpbd_row.operator("any_hair.attach_xpbd", text="一键挂载 GPU XPBD 毛发物理", icon="PHYSICS")
 
         layout.separator()
         layout.prop(settings, "ue_export_profile", expand=True)
@@ -213,17 +277,18 @@ class VIEW3D_PT_mesh_to_groom_guides(bpy.types.Panel):
             layout.prop(settings, "export_xpbd_pins")
         row = layout.row()
         row.enabled = guide is not None
-        op = row.operator("mesh_to_groom.export_alembic", text="导出 UE Groom .abc", icon="EXPORT")
+        op = row.operator("any_hair.export_alembic", text="导出 UE Groom .abc", icon="EXPORT")
         op.profile = settings.ue_export_profile
         op.export_xpbd_pins = settings.export_xpbd_pins
 
 
 CLASSES = (
-    VIEW3D_PT_mesh_to_groom_main,
-    VIEW3D_PT_mesh_to_groom_volume,
-    VIEW3D_PT_mesh_to_groom_shader,
-    VIEW3D_PT_mesh_to_groom_live,
-    VIEW3D_PT_mesh_to_groom_guides,
+    VIEW3D_PT_any_hair_main,
+    VIEW3D_PT_any_hair_cards,
+    VIEW3D_PT_any_hair_volume,
+    VIEW3D_PT_any_hair_shader,
+    VIEW3D_PT_any_hair_live,
+    VIEW3D_PT_any_hair_guides,
 )
 
 

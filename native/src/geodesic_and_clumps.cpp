@@ -1522,7 +1522,7 @@ SectionEdges cut_plume_section(const SourceAnalysis &a, const GeodesicField &g, 
 }
 
 struct PlumeSection {
-    static constexpr std::size_t slices = 17;
+    static constexpr std::size_t slices = plume_depth_slices;
     std::array<Vec2f, slices> depth;
     float left{}, right{};
     Vec3f axis, tangent;
@@ -2564,7 +2564,7 @@ void extend_rails(const SourceAnalysis &a, const FlowAndFeatures &f, const Geode
 } // namespace
 
 GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
-                             const TraceSet &traces, const SolveOptions &o, MtgSolveStats &stats) {
+                             const TraceSet &traces, const SolveOptions &o, MtgSolveStats &stats, CardWitnesses *card_witnesses) {
     const auto budget = o.render_budget();
     std::vector<Lane> lanes(traces.paths.size());
     parallel_ranges(lanes.size(), o.thread_count, 20, [&](auto first, auto last) {
@@ -2702,12 +2702,26 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
     }
     std::vector<std::vector<StreamSection>> sections(lanes.size());
     std::vector<PlumeEnvelope> plumes(lanes.size());
+    if (card_witnesses)
+        card_witnesses->resize(lanes.size());
     parallel_ranges(lanes.size(), o.thread_count, 16, [&](auto first, auto last) {
         for (auto i = first; i < last; ++i) {
             sections[i] = stream_sections(lanes[i]);
             const auto region = lanes[i].raised_region;
-            if (region >= 0)
+            if (region >= 0) {
                 plumes[i] = measure_plume(a, g, lanes[i], sections[i], plume_faces[region]);
+                if (card_witnesses) {
+                    auto &witnesses = (*card_witnesses)[i];
+                    const auto &stations = plumes[i].stations;
+                    witnesses.reserve(stations.size());
+                    for (std::size_t j = 0; j < stations.size(); ++j) {
+                        const auto &section = stations[j];
+                        const auto middle = section.depth[PlumeSection::slices / 2];
+                        witnesses.push_back({lanes[i].points[j], section.axis, section.tangent,
+                                             section.left, section.right, middle.y - middle.x, section.depth, region});
+                    }
+                }
+            }
         }
     });
     std::vector<double> cumulative;
@@ -6735,6 +6749,10 @@ std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const Sol
     return matches;
 }
 } // namespace
+
+std::optional<SurfaceHit> card_follicle_footprint(const SourceAnalysis &a, Vec3f scalp_point) {
+    return follicle_footprint(a, scalp_point);
+}
 
 void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                 const SolveOptions &o, GroomDraft &d) {

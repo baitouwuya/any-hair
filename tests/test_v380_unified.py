@@ -1,10 +1,10 @@
-"""Headless Blender 5.3 end-to-end test suite for mesh_to_groom v3.8.0 Unified features.
+"""Headless Blender 5.3 end-to-end test suite for any_hair v3.8.0 Unified features.
 
 Covers:
   1. Version 3.8.0 manifest/bl_info + new Scene properties (flow_precision,
      braid_style_override, source_profile) & preview_flow operator registration.
   2. Certified Morse-branch flow tier scaling (COARSE / STANDARD / ULTRA_FINE)
-     via sample_certified_flow_guides(max_guides=None) & mesh_to_groom.preview_flow.
+     via sample_certified_flow_guides(max_guides=None) & any_hair.preview_flow.
   3. ex08 symmetric 3/3 C-hook tassels + 3D sagittal centerline + all 5
      braid_style_override modes (PANCAKED_3, CLASSIC_3, ROPE_2, FISHTAIL_4, SCALP_UPDO).
   4. TRIPO_H35_HIGHPOLY operator dispatch (generate -> POINT-domain surface_color &
@@ -21,8 +21,8 @@ import addon_utils
 import bpy
 import numpy as np
 
-PACKAGE = os.environ.get("M2G_TEST_PACKAGE", "mesh_to_groom")
-if PACKAGE == "mesh_to_groom":
+PACKAGE = os.environ.get("M2G_TEST_PACKAGE", "any_hair")
+if PACKAGE == "any_hair":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 
 EX08_GLB = Path(r"D:\Staging\mesh-to-groom\tripo-smart-uv-eval\ex08\tripo-out\uv-3-aaa0da32\model.glb")
@@ -35,10 +35,10 @@ def _enable_v380():
     manifest = Path(addon.__file__).with_name("blender_manifest.toml")
     assert tomllib.loads(manifest.read_text(encoding="utf-8"))["version"] == "4.2.0", manifest
     assert addon_utils.module_bl_info(addon)["version"] == (4, 2, 0), manifest
-    s = bpy.context.scene.mesh_to_groom
+    s = bpy.context.scene.any_hair
     for prop in ("flow_precision", "braid_style_override", "source_profile"):
         assert hasattr(s, prop), f"Missing v3.8.0 property: {prop}"
-    assert hasattr(bpy.ops.mesh_to_groom, "preview_flow"), "Missing mesh_to_groom.preview_flow operator"
+    assert hasattr(bpy.ops.any_hair, "preview_flow"), "Missing any_hair.preview_flow operator"
     return addon
 
 
@@ -60,12 +60,12 @@ def test_preview_flow_tiers():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_v380()
     src = _import_merged(EX04_GLB)
-    s = bpy.context.scene.mesh_to_groom
+    s = bpy.context.scene.any_hair
     s.source_mesh = src
     counts = {}
     for tier in ("COARSE", "STANDARD", "ULTRA_FINE"):
         s.flow_precision = tier
-        assert bpy.ops.mesh_to_groom.preview_flow() == {"FINISHED"}
+        assert bpy.ops.any_hair.preview_flow() == {"FINISHED"}
         prev = bpy.data.objects.get(f"{src.name}_FlowPreview")
         assert prev is not None and prev.type == "CURVES", f"Missing FlowPreview for {tier}"
         assert prev.get("flow_precision") == tier
@@ -85,9 +85,9 @@ def test_preview_flow_tiers():
 
 
 def test_ex08_tassels_and_braid_overrides():
-    from mesh_to_groom.core import source_analysis as sa
-    from mesh_to_groom.core.braid_solver import synthesize_woven_strips
-    from mesh_to_groom.core.types import GroomConfig
+    from any_hair.core import source_analysis as sa
+    from any_hair.core.braid_solver import synthesize_woven_strips
+    from any_hair.core.types import GroomConfig
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_v380()
@@ -136,7 +136,7 @@ def test_h35_highpoly_operator():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_v380()
     src = _import_merged(EX04_GLB)
-    s = bpy.context.scene.mesh_to_groom
+    s = bpy.context.scene.any_hair
     s.source_mesh = src
     s.source_profile = "TRIPO_H35_HIGHPOLY"
     s.flow_precision = "COARSE"
@@ -145,7 +145,7 @@ def test_h35_highpoly_operator():
     s.strand_count = 12000
     s.points_per_strand = 32
     s.gn_children = 2
-    assert bpy.ops.mesh_to_groom.generate() == {"FINISHED"}
+    assert bpy.ops.any_hair.generate() == {"FINISHED"}
     groom = bpy.context.view_layer.objects.active
     assert groom is not None and groom.type == "CURVES"
     assert groom.get("solver_profile") == "TRIPO_H35_HIGHPOLY"
@@ -168,8 +168,8 @@ def test_h35_highpoly_operator():
     groom.data.attributes["surface_uv_coordinate"].data.foreach_get("vector", uv_arr)
     uv_arr = uv_arr.reshape(12000, 2)
     assert np.isfinite(uv_arr).all() and float(np.std(uv_arr)) > 0.02, f"Degenerate root_uv std={np.std(uv_arr)}"
-    from mesh_to_groom.core.groom_setup import find_groom_guides
-    from mesh_to_groom.core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
+    from any_hair.core.groom_setup import find_groom_guides
+    from any_hair.core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
     import tempfile
     guides_obj = find_groom_guides(groom)
     assert guides_obj is not None and 150 <= len(guides_obj.data.curves) <= 450, guides_obj
@@ -183,7 +183,7 @@ def test_h35_highpoly_operator():
         assert res_g.pins_path is not None and Path(res_g.pins_path).is_file(), res_g
     print(f"H35_UE5_ABC_OK guides={len(guides_obj.data.curves)} uv_std={float(np.std(uv_arr)):.4f}", flush=True)
     # Verify GPT v3.8.1 conformal child projection keeps lateral detachment <= 1.5mm on a curved cylinder
-    from mesh_to_groom.core.highpoly_h35_solver import conformal_child_projection
+    from any_hair.core.highpoly_h35_solver import conformal_child_projection
     z_g = np.linspace(0.0, 0.12, 16)
     r_cyl = 0.05
     g_pts = np.column_stack((np.full_like(z_g, r_cyl), np.zeros_like(z_g), z_g))
@@ -198,11 +198,11 @@ def test_h35_highpoly_operator():
 
 def test_v400_bang_clump_solver_and_cavity_shader():
     """Verify v4.0.0 mesh-faithful anterior bang clump solver & Blender 5.3 VectorTransform wiring."""
-    from mesh_to_groom.core import bang_clump_solver as bcs
-    from mesh_to_groom.core import groom_setup as gs
-    from mesh_to_groom.core import source_analysis as sa
-    from mesh_to_groom.core import strand_synthesis as ss
-    from mesh_to_groom.core.types import GroomConfig
+    from any_hair.core import bang_clump_solver as bcs
+    from any_hair.core import groom_setup as gs
+    from any_hair.core import source_analysis as sa
+    from any_hair.core import strand_synthesis as ss
+    from any_hair.core.types import GroomConfig
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _enable_v380()

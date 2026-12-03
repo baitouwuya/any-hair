@@ -2,163 +2,163 @@
   {
     "id": "p2_blue_hair",
     "tag": "P2.0",
-    "model": "/samples/Blue_Hair_No_Headband_P2.glb",
-    "thumb": "/samples/thumbs/p2_blue_hair.png"
+    "model": "./samples/Blue_Hair_No_Headband_P2.glb",
+    "thumb": "./samples/thumbs/p2_blue_hair.png"
   },
   {
     "id": "p2_blonde_twintails",
     "tag": "P2.0",
-    "model": "/samples/Blonde_Twintails_P2.glb",
-    "thumb": "/samples/thumbs/p2_blonde_twintails.png"
+    "model": "./samples/Blonde_Twintails_P2.glb",
+    "thumb": "./samples/thumbs/p2_blonde_twintails.png"
   },
   {
     "id": "p2_bun_braid",
     "tag": "P2.0",
-    "model": "/samples/Bun_Braid_P2.glb",
-    "thumb": "/samples/thumbs/p2_bun_braid.png"
+    "model": "./samples/Bun_Braid_P2.glb",
+    "thumb": "./samples/thumbs/p2_bun_braid.png"
   },
   {
     "id": "p2_ex01",
     "tag": "P2.0",
-    "model": "/samples/p2_ex01.glb",
-    "thumb": "/samples/thumbs/p2_ex01.png"
+    "model": "./samples/p2_ex01.glb",
+    "thumb": "./samples/thumbs/p2_ex01.png"
   },
   {
     "id": "p2_ex02",
     "tag": "P2.0",
-    "model": "/samples/p2_ex02.glb",
-    "thumb": "/samples/thumbs/p2_ex02.png"
+    "model": "./samples/p2_ex02.glb",
+    "thumb": "./samples/thumbs/p2_ex02.png"
   },
   {
     "id": "p2_ex03",
     "tag": "P2.0",
-    "model": "/samples/p2_ex03.glb",
-    "thumb": "/samples/thumbs/p2_ex03.png"
+    "model": "./samples/p2_ex03.glb",
+    "thumb": "./samples/thumbs/p2_ex03.png"
   },
   {
     "id": "p2_ex04",
     "tag": "P2.0",
-    "model": "/samples/p2_ex04.glb",
-    "thumb": "/samples/thumbs/p2_ex04.png"
+    "model": "./samples/p2_ex04.glb",
+    "thumb": "./samples/thumbs/p2_ex04.png"
   },
   {
     "id": "p2_ex05",
     "tag": "P2.0",
-    "model": "/samples/p2_ex05.glb",
-    "thumb": "/samples/thumbs/p2_ex05.png"
+    "model": "./samples/p2_ex05.glb",
+    "thumb": "./samples/thumbs/p2_ex05.png"
   },
   {
     "id": "p2_ex06",
     "tag": "P2.0",
-    "model": "/samples/p2_ex06.glb",
-    "thumb": "/samples/thumbs/p2_ex06.png"
+    "model": "./samples/p2_ex06.glb",
+    "thumb": "./samples/thumbs/p2_ex06.png"
   },
   {
     "id": "p2_ex07",
     "tag": "P2.0",
-    "model": "/samples/p2_ex07.glb",
-    "thumb": "/samples/thumbs/p2_ex07.png"
+    "model": "./samples/p2_ex07.glb",
+    "thumb": "./samples/thumbs/p2_ex07.png"
   },
   {
     "id": "p2_ex08",
     "tag": "P2.0",
-    "model": "/samples/p2_ex08.glb",
-    "thumb": "/samples/thumbs/p2_ex08.png"
+    "model": "./samples/p2_ex08.glb",
+    "thumb": "./samples/thumbs/p2_ex08.png"
   },
   {
     "id": "p2_ex09",
     "tag": "P2.0",
-    "model": "/samples/p2_ex09.glb",
-    "thumb": "/samples/thumbs/p2_ex09.png"
+    "model": "./samples/p2_ex09.glb",
+    "thumb": "./samples/thumbs/p2_ex09.png"
   },
   {
     "id": "p2_ex10",
     "tag": "P2.0",
-    "model": "/samples/p2_ex10.glb",
-    "thumb": "/samples/thumbs/p2_ex10.png"
+    "model": "./samples/p2_ex10.glb",
+    "thumb": "./samples/thumbs/p2_ex10.png"
   },
   {
     "id": "p2_ex11",
     "tag": "P2.0",
-    "model": "/samples/p2_ex11.glb",
-    "thumb": "/samples/thumbs/p2_ex11.png"
+    "model": "./samples/p2_ex11.glb",
+    "thumb": "./samples/thumbs/p2_ex11.png"
   },
   {
     "id": "p2_ex12",
     "tag": "P2.0",
-    "model": "/samples/p2_ex12.glb",
-    "thumb": "/samples/thumbs/p2_ex12.png"
+    "model": "./samples/p2_ex12.glb",
+    "thumb": "./samples/thumbs/p2_ex12.png"
   },
   {
     "id": "h35_ex01",
     "tag": "H3.5",
-    "model": "/samples/h35_ex01.glb",
-    "thumb": "/samples/thumbs/h35_ex01.png"
+    "model": "./samples/h35_ex01.glb",
+    "thumb": "./samples/thumbs/h35_ex01.png"
   },
   {
     "id": "h35_ex02",
     "tag": "H3.5",
-    "model": "/samples/h35_ex02.glb",
-    "thumb": "/samples/thumbs/h35_ex02.png"
+    "model": "./samples/h35_ex02.glb",
+    "thumb": "./samples/thumbs/h35_ex02.png"
   },
   {
     "id": "h35_ex03",
     "tag": "H3.5",
-    "model": "/samples/h35_ex03.glb",
-    "thumb": "/samples/thumbs/h35_ex03.png"
+    "model": "./samples/h35_ex03.glb",
+    "thumb": "./samples/thumbs/h35_ex03.png"
   },
   {
     "id": "h35_ex04",
     "tag": "H3.5",
-    "model": "/samples/h35_ex04.glb",
-    "thumb": "/samples/thumbs/h35_ex04.png"
+    "model": "./samples/h35_ex04.glb",
+    "thumb": "./samples/thumbs/h35_ex04.png"
   },
   {
     "id": "h35_ex05",
     "tag": "H3.5",
-    "model": "/samples/h35_ex05.glb",
-    "thumb": "/samples/thumbs/h35_ex05.png"
+    "model": "./samples/h35_ex05.glb",
+    "thumb": "./samples/thumbs/h35_ex05.png"
   },
   {
     "id": "h35_ex06",
     "tag": "H3.5",
-    "model": "/samples/h35_ex06.glb",
-    "thumb": "/samples/thumbs/h35_ex06.png"
+    "model": "./samples/h35_ex06.glb",
+    "thumb": "./samples/thumbs/h35_ex06.png"
   },
   {
     "id": "h35_ex07",
     "tag": "H3.5",
-    "model": "/samples/h35_ex07.glb",
-    "thumb": "/samples/thumbs/h35_ex07.png"
+    "model": "./samples/h35_ex07.glb",
+    "thumb": "./samples/thumbs/h35_ex07.png"
   },
   {
     "id": "h35_ex08",
     "tag": "H3.5",
-    "model": "/samples/h35_ex08.glb",
-    "thumb": "/samples/thumbs/h35_ex08.png"
+    "model": "./samples/h35_ex08.glb",
+    "thumb": "./samples/thumbs/h35_ex08.png"
   },
   {
     "id": "h35_ex09",
     "tag": "H3.5",
-    "model": "/samples/h35_ex09.glb",
-    "thumb": "/samples/thumbs/h35_ex09.png"
+    "model": "./samples/h35_ex09.glb",
+    "thumb": "./samples/thumbs/h35_ex09.png"
   },
   {
     "id": "h35_ex10",
     "tag": "H3.5",
-    "model": "/samples/h35_ex10.glb",
-    "thumb": "/samples/thumbs/h35_ex10.png"
+    "model": "./samples/h35_ex10.glb",
+    "thumb": "./samples/thumbs/h35_ex10.png"
   },
   {
     "id": "h35_ex11",
     "tag": "H3.5",
-    "model": "/samples/h35_ex11.glb",
-    "thumb": "/samples/thumbs/h35_ex11.png"
+    "model": "./samples/h35_ex11.glb",
+    "thumb": "./samples/thumbs/h35_ex11.png"
   },
   {
     "id": "h35_ex12",
     "tag": "H3.5",
-    "model": "/samples/h35_ex12.glb",
-    "thumb": "/samples/thumbs/h35_ex12.png"
+    "model": "./samples/h35_ex12.glb",
+    "thumb": "./samples/thumbs/h35_ex12.png"
   }
 ]

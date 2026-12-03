@@ -2,11 +2,17 @@
 #define MESH_TO_GROOM_INTERNAL_HPP
 
 #include "mesh_to_groom_c_api.h"
+#ifndef __EMSCRIPTEN__
+#include "any_hair_cards_c_api.h"
+#endif
 
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#ifndef __EMSCRIPTEN__
+#include <functional>
+#endif
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -504,6 +510,21 @@ struct ScalpRoute {
     std::vector<Vec3f> core; // Proximal to distal. Exact scalp point first.
 };
 
+// Cards-only sidecar keyed by the original scalp route (stable through rooting).
+// Ordinary lanes retain their oriented SurfaceRef in DraftPoint and are probed
+// against the live BVH. Raised lanes have a measured volumetric section here.
+// Shared cross-section resolution with PlumeSection. The bounds are in the
+// measured (axis, cross(tangent, axis)) basis at sample.position.
+inline constexpr std::size_t plume_depth_slices = 17;
+struct CardSectionWitness {
+    PathSample sample;
+    Vec3f axis, tangent;
+    float left{}, right{}, thickness{};
+    std::array<Vec2f, plume_depth_slices> depth;
+    std::int32_t region{invalid_id};
+};
+using CardWitnesses = std::vector<std::vector<CardSectionWitness>>;
+
 struct GroomDraft {
     // Guide rows form the prefix. Render spans form a compact
     // suffix, including any additions from the postpasses. Every emitted point
@@ -549,9 +570,33 @@ void rectify_directed_flow(const SourceAnalysis&, FlowAndFeatures&, const Geodes
 // per lock plus stratified render curves. Budget lateral/cheek and posterior
 // fill here, including a reserve for crown-bridge curves added in postpass.
 [[nodiscard]] GroomDraft synthesize_clumps(const SourceAnalysis&, const FlowAndFeatures&,
-    const GeodesicField&, const TraceSet&, const SolveOptions&, MtgSolveStats&);
+    const GeodesicField&, const TraceSet&, const SolveOptions&, MtgSolveStats&, CardWitnesses* = nullptr);
 // After exterior edits, repair unsafe spans and add a scalp-bound control prefix.
 void root_groom(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicField&, const SolveOptions&, GroomDraft&);
+
+// The same radial footprint test used to mask the rooted V048 follicles.
+[[nodiscard]] std::optional<SurfaceHit> card_follicle_footprint(const SourceAnalysis&, Vec3f);
+
+#ifndef __EMSCRIPTEN__
+void parallel_ranges(std::size_t count, std::uint32_t threads, std::size_t grain,
+    const std::function<void(std::size_t, std::size_t)> &work);
+
+struct CardSolveOptions {
+    std::uint32_t seed, triangle_budget, atlas_width, atlas_height, flags;
+};
+
+struct CardStorage {
+    std::vector<AhCardVertexV1> vertices;
+    std::vector<std::uint32_t> indices;
+    std::vector<AhCardRangeV1> cards;
+    std::array<std::vector<std::uint8_t>, 3> pixels;
+    std::array<AhCardAtlasPlaneV1, 3> atlas_planes{};
+    std::uint32_t flags{};
+};
+
+void fit_cards(const MeshView&, const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&,
+    const GroomDraft&, const CardWitnesses&, const CardSolveOptions&, CardStorage&);
+#endif
 
 // Group 2, precision_postpass.cpp. All inputs/lengths are canonical; convert
 // physical thresholds through the frame. Preserve scalp pins. Keep geometry

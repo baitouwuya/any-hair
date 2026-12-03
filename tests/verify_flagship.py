@@ -290,7 +290,7 @@ def snapshot(groom, image_dir=None, *, region_cameras=True):
     rim = rim[(rim_c[:, 0] < -.10) & (abs(rim_c[:, 1]) < .1)]
     cap = BVHTree.FromPolygons(v.tolist(), f.tolist(), all_triangles=True)
     surface_gap = max(cap.find_nearest(pos)[3] for pos in p[:, 0].tolist())
-    source = scene.mesh_to_groom.source_mesh if hasattr(scene, "mesh_to_groom") else None
+    source = scene.any_hair.source_mesh if hasattr(scene, "any_hair") else None
     if source is None:
         source = next(obj for obj in scene.objects if obj.type == "MESH" and obj.hide_render and obj != scalp)
     v, f = mesh_snapshot(source)

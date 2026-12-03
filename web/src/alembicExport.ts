@@ -197,7 +197,7 @@ class OgawaWriter {
       this.data(i32LE(0)),
       this.data(i32LE(10809)),
       top,
-      this.data(enc.encode('_ai_Application=Mesh to Groom WebGPU;_ai_Description=Static UE Groom (cm)')),
+      this.data(enc.encode('_ai_Application=AnyHair WebGPU;_ai_Description=Static UE Groom (cm)')),
       this.data(tsBuf),
       DATA_BIT,
     ]);
@@ -348,7 +348,7 @@ export function exportGroomAlembic(groom: GroomBuffers, guidesOnly = false): Blo
 }
 
 export function exportScalpObj(groom: GroomBuffers): Blob {
-  const lines: string[] = ['# Mesh to Groom WebGPU - Binding Scalp (Blender +Z up)'];
+  const lines: string[] = ['# AnyHair WebGPU - Binding Scalp (Blender +Z up)'];
   for (let i = 0; i < groom.scalpVertexCount; i++) {
     lines.push(
       `v ${groom.scalpPositions[3 * i].toFixed(6)} ${groom.scalpPositions[3 * i + 1].toFixed(6)} ${groom.scalpPositions[3 * i + 2].toFixed(6)}`,

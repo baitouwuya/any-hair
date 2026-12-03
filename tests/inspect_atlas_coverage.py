@@ -11,9 +11,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 from render_v310_smartuv import _import_merged_source
-from mesh_to_groom.core import flow_atlas, strand_synthesis
-from mesh_to_groom.core.source_analysis import analyze_source
-from mesh_to_groom.core.types import CANOPY_COMPONENT, GroomConfig
+from any_hair.core import flow_atlas, strand_synthesis
+from any_hair.core.source_analysis import analyze_source
+from any_hair.core.types import CANOPY_COMPONENT, GroomConfig
 
 
 def main():

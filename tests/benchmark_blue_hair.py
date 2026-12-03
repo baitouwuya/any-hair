@@ -223,11 +223,11 @@ def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if args.installed:
         import addon_utils
-        package = "bl_ext.user_default.mesh_to_groom"
+        package = "bl_ext.user_default.any_hair"
         assert addon_utils.enable(package, default_set=False) is not None
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
-        package = "mesh_to_groom"
+        package = "any_hair"
     setup = importlib.import_module(package + ".core.groom_setup")
     config = setup.GroomConfig(strand_count=args.strands, gn_children=3, shader_mode="SAPPHIRE_BLUE",
                              front_axis=args.front_axis)

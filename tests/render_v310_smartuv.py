@@ -67,7 +67,7 @@ def main():
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
-    setup = importlib.import_module("mesh_to_groom.core.groom_setup")
+    setup = importlib.import_module("any_hair.core.groom_setup")
     source = _import_merged_source(args.source)
     config = setup.GroomConfig(
         strand_count=args.strands,

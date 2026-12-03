@@ -129,7 +129,7 @@ class _Ogawa:
 
     def finish(self, top):
         archive = self.group((self.data(pack("<i", 0)), self.data(pack("<i", 10809)), top,
-                              self.data(b"_ai_Application=Mesh to Groom;_ai_Description=Static UE Groom (cm)"),
+                              self.data(b"_ai_Application=AnyHair;_ai_Description=Static UE Groom (cm)"),
                               self.data(pack("<IdId", 1, 1., 1, 0.)), _DATA))
         self.file.seek(5)
         self.file.write(b"\xff\0\1" + pack("<Q", archive))
@@ -372,7 +372,7 @@ def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True)
     if not sidecar:
         return None
     return {
-        "schema": "mesh_to_groom.xpbd_pins.v1", "units": "cm", "space": "UE world (X forward, Z up)",
+        "schema": "any_hair.xpbd_pins.v1", "units": "cm", "space": "UE world (X forward, Z up)",
         "guide_count": n, "cv_count": cv, "guide_ids": abc.ids.tolist(), "group_ids": abc.groups.tolist(),
         "group_names": list(guides.get("groom_group_names", ())),
         "root_triangle_indices": index.tolist(), "root_barycentrics": bary.tolist(),
@@ -401,7 +401,7 @@ def export_ue_groom_alembic(filepath, groom_obj, *, profile=UE_GROOM_FULL, expor
     if guide is None:
         raise ValueError("Generate or regenerate the groom with physics guides enabled before exporting")
     if guide.constraints or any(
-        mod.type != 'NODES' or mod.node_group is None or not mod.node_group.get('mesh_to_groom_surface_deform')
+        mod.type != 'NODES' or mod.node_group is None or not mod.node_group.get('any_hair_surface_deform')
         for mod in guide.modifiers
     ):
         raise ValueError("Only the authored UV surface deformation is supported on exported guides")

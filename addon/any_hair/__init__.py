@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 bl_info = {
-    "name": "Volumetric Mesh Groom",
+    "name": "AnyHair",
     "author": "DSH Studio",
-    "version": (0, 4, 0),
+    "version": (1, 0, 0),
     "blender": (5, 0, 0),
-    "location": "View3D > Sidebar (N) > 毛发 Groom",
-    "description": "Convert sculpted or AI-generated hair meshes into volumetric native Blender Hair Curves",
+    "location": "View3D > Sidebar (N) > AnyHair",
+    "description": "Convert sculpted or AI-generated hair meshes into volumetric native Blender Hair Curves or Hair Cards",
     "category": "Mesh",
 }
 

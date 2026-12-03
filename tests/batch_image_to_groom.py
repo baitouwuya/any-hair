@@ -1,4 +1,4 @@
-r"""Batch benchmark runner: 2D hairstyle images -> Tripo isolated 3-view + P2 GLB -> Blender mesh_to_groom -> summary grids.
+r"""Batch benchmark runner: 2D hairstyle images -> Tripo isolated 3-view + P2 GLB -> Blender any_hair -> summary grids.
 
 Usage:
     python tests/batch_image_to_groom.py \
@@ -9,7 +9,7 @@ Usage:
 
 Resumable by default: existing front/left/back PNGs, model.glb, and Preview_*.png are skipped unless
 --force-tripo or --force-groom is passed. Use --skip-tripo --force-groom to re-benchmark an existing
-set of GLBs against a newer mesh_to_groom version at zero Tripo credit cost.
+set of GLBs against a newer any_hair version at zero Tripo credit cost.
 """
 
 from __future__ import annotations
@@ -317,7 +317,7 @@ def run_groom_for_item(
     if auto_budget:
         cmd.append("--auto-budget")
 
-    print(f"[{item_name}] Blender mesh_to_groom solve & render...", flush=True)
+    print(f"[{item_name}] Blender any_hair solve & render...", flush=True)
     t0 = time.perf_counter()
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     (groom_dir / "blender.log").write_text(
@@ -407,7 +407,7 @@ def main() -> None:
     ap.add_argument("--only", nargs="*", default=None, help="Optional subset of item stems (e.g. ex01 ex02)")
     ap.add_argument("--views", type=int, default=3, choices=(1, 3), help="1 (front only) or 3 (front+left+back, default)")
     ap.add_argument("--workers", type=int, default=2, help="Concurrent Tripo workers (keep <=2 to avoid 429 limits)")
-    ap.add_argument("--installed", action="store_true", help="Use installed Blender 5.3 Extension bl_ext.user_default.mesh_to_groom")
+    ap.add_argument("--installed", action="store_true", help="Use installed Blender 5.3 Extension bl_ext.user_default.any_hair")
     ap.add_argument("--shader", default="CUSTOM_GRADIENT")
     ap.add_argument("--size", type=int, default=768)
     ap.add_argument("--samples", type=int, default=36)
@@ -457,7 +457,7 @@ def main() -> None:
                 _save_report()
 
     if not args.skip_groom:
-        print(f"=== Stage 3: Blender mesh_to_groom batch solve & render ({len(imgs)} items) ===", flush=True)
+        print(f"=== Stage 3: Blender any_hair batch solve & render ({len(imgs)} items) ===", flush=True)
         for p in imgs:
             name = p.stem
             item_dir = args.work / name

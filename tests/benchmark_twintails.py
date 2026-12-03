@@ -49,11 +49,11 @@ def _configure_cycles(scene, draft):
 
 def _solve(args, scene):
     if args.installed:
-        package = "bl_ext.user_default.mesh_to_groom"
+        package = "bl_ext.user_default.any_hair"
         assert addon_utils.enable(package, default_set=False) is not None
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
-        package = "mesh_to_groom"
+        package = "any_hair"
     setup = importlib.import_module(package + ".core.groom_setup")
     assert bpy.ops.import_scene.gltf(filepath=str(args.source)) == {"FINISHED"}
     source, = (obj for obj in scene.objects if obj.type == "MESH")
@@ -61,7 +61,7 @@ def _solve(args, scene):
                             shader_mode="GOLDEN_CHAMPAGNE", roughness=.30, radial_roughness=.32,
                             color_variation=.37)
     if args.installed:
-        settings = scene.mesh_to_groom
+        settings = scene.any_hair
         settings.source_mesh = source
         for field in ("strand_count", "points_per_strand", "gn_children", "shader_mode", "roughness",
                       "radial_roughness", "color_variation"):

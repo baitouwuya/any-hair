@@ -740,12 +740,8 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
     json << '}';
     return json.str();
 }
-void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGroom *out) {
-    const auto start = Clock::now();
-    header(out);
-    const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(MtgOutputGroom, curve_count));
-    if (std::any_of(payload.begin(), payload.end(), [](std::byte x) { return x != std::byte{}; }))
-        invalid("Destination must be an empty native result");
+template <bool Cards, class Finish>
+void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish) {
     auto o = validate_options(config);
     auto mesh = validate_mesh(source);
     const std::uint64_t renders =
@@ -789,6 +785,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     auto field = solve_geodesic(a, f, o);
     dijkstra_ms = elapsed(stage);
     rectify_directed_flow(a, f, field, o);
+    CardWitnesses card_witnesses;
     auto draft = [&] {
         auto trace = [&] {
             auto t = Clock::now();
@@ -798,7 +795,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
             refill_count = result.refill_paths;
             return result;
         }();
-        return synthesize_clumps(a, f, field, trace, o, stats);
+        return synthesize_clumps(a, f, field, trace, o, stats, Cards ? &card_witnesses : nullptr);
     }();
     stats.trace_emit_ms = elapsed(stage);
     stage = Clock::now();
@@ -809,36 +806,118 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
     const auto crown_flow_ms = refine_rooted_curves(a, f, field, o, draft);
     field = {};
     stats.postpass_ms = elapsed(stage);
-    stage = Clock::now();
-    auto storage = std::make_unique<GroomStorage>(bake_and_pack(mesh, a, f, o, draft, stats));
-    FeatureCounts features;
-    std::vector<std::uint8_t> emitted(f.features.size());
-    for (const auto &curve : draft.curves)
-        if (curve.kind != CurveKind::macro_guide)
-            emitted[curve.feature] = 1;
-    for (std::size_t i = 0; i < f.features.size(); ++i)
-        if (f.features[i].kind == FeatureKind::thin_wisp) {
-            ++features.wisp_regions;
-            features.emitted_wisp_regions += emitted[i];
-        }
-    stats.bake_pack_ms = elapsed(stage);
-    stats.elapsed_ms = elapsed(start);
-    storage->stats_json = make_stats_json(stats, draft, features, f, dijkstra_ms, tracing_ms, crown_flow_ms, a, path_count, refill_count);
-    *out = views(*storage, a.frame, stats);
-    storage.release();
+    finish(mesh, a, f, o, draft, card_witnesses, stats, dijkstra_ms, tracing_ms, crown_flow_ms,
+           path_count, refill_count);
 }
+void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGroom *out) {
+    const auto start = Clock::now();
+    header(out);
+    const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(MtgOutputGroom, curve_count));
+    if (std::any_of(payload.begin(), payload.end(), [](std::byte x) { return x != std::byte{}; }))
+        invalid("Destination must be an empty native result");
+    solve_draft<false>(source, config, [&](const MeshView &mesh, const SourceAnalysis &a,
+        const FlowAndFeatures &f, const SolveOptions &o, const GroomDraft &draft, const CardWitnesses &,
+        MtgSolveStats &stats, double dijkstra_ms, double tracing_ms, double crown_flow_ms,
+        std::size_t path_count, std::uint32_t refill_count) {
+        const auto stage = Clock::now();
+        auto storage = std::make_unique<GroomStorage>(bake_and_pack(mesh, a, f, o, draft, stats));
+        FeatureCounts features;
+        std::vector<std::uint8_t> emitted(f.features.size());
+        for (const auto &curve : draft.curves)
+            if (curve.kind != CurveKind::macro_guide)
+                emitted[curve.feature] = 1;
+        for (std::size_t i = 0; i < f.features.size(); ++i)
+            if (f.features[i].kind == FeatureKind::thin_wisp) {
+                ++features.wisp_regions;
+                features.emitted_wisp_regions += emitted[i];
+            }
+        stats.bake_pack_ms = elapsed(stage);
+        stats.elapsed_ms = elapsed(start);
+        storage->stats_json = make_stats_json(stats, draft, features, f, dijkstra_ms, tracing_ms, crown_flow_ms, a, path_count, refill_count);
+        *out = views(*storage, a.frame, stats);
+        storage.release();
+    });
+}
+
+#ifndef __EMSCRIPTEN__
+constexpr auto card_profiles = AH_CARD_ARCH | AH_CARD_VFOLD | AH_CARD_FLAT;
+constexpr auto known_card_flags = card_profiles | AH_CARD_SKIP_BUILTIN_ATLAS | AH_CARD_INCLUDE_UNDERCOAT_CAP;
+
+CardSolveOptions validate_card_options(const AhCardConfigV1 *config) {
+    CardSolveOptions result{519201, AH_CARD_DEFAULT_TRIANGLE_BUDGET, AH_CARD_DEFAULT_ATLAS_SIZE,
+                            AH_CARD_DEFAULT_ATLAS_SIZE, AH_CARD_ARCH};
+    if (!config)
+        return result;
+    if (!aligned(config))
+        invalid("Unaligned cards config");
+    if (config->struct_size != sizeof(*config) || config->abi_version != AH_CARDS_ABI_VERSION)
+        throw SolveError(MTG_ABI_MISMATCH, "Cards config size/version mismatch");
+    if (config->reserved || (config->flags & ~known_card_flags) ||
+        std::popcount(config->flags & card_profiles) > 1)
+        invalid("Invalid cards flags or reserved field");
+    result.seed = config->seed;
+    result.flags = config->flags | ((config->flags & card_profiles) ? 0u : std::uint32_t(AH_CARD_ARCH));
+    if (config->triangle_budget)
+        result.triangle_budget = config->triangle_budget;
+    if (result.triangle_budget < 5000 || result.triangle_budget > 35000)
+        invalid("Cards triangle budget must be in [5000, 35000]");
+    if (config->atlas_width)
+        result.atlas_width = config->atlas_width;
+    if (config->atlas_height)
+        result.atlas_height = config->atlas_height;
+    for (auto extent : {result.atlas_width, result.atlas_height})
+        if (extent < 256 || extent > 4096 || !std::has_single_bit(extent))
+            invalid("Each cards atlas dimension must be a power of two in [256, 4096]");
+    return result;
+}
+
+void solve_cards(const MtgInputMesh *source, const MtgSolveConfig *config,
+                 const AhCardConfigV1 *card_config, AhOutputCardsV1 *out) {
+    if (!out || !aligned(out))
+        invalid("Missing or unaligned cards output");
+    if (out->struct_size != sizeof(*out) || out->abi_version != AH_CARDS_ABI_VERSION)
+        throw SolveError(MTG_ABI_MISMATCH, "Cards output size/version mismatch");
+    const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(AhOutputCardsV1, vertex_count));
+    if (std::any_of(payload.begin(), payload.end(), [](std::byte x) { return x != std::byte{}; }))
+        invalid("Destination must be an empty cards result");
+    const auto cards = validate_card_options(card_config);
+    solve_draft<true>(source, config, [&](const MeshView &mesh, const SourceAnalysis &a,
+        const FlowAndFeatures &f, const SolveOptions &o, const GroomDraft &draft, const CardWitnesses &witnesses,
+        MtgSolveStats &, double, double, double, std::size_t, std::uint32_t) {
+        auto storage = std::make_unique<CardStorage>();
+        fit_cards(mesh, a, f, o, draft, witnesses, cards, *storage);
+        const auto &frame = a.frame;
+        const bool atlas = !(cards.flags & AH_CARD_SKIP_BUILTIN_ATLAS);
+        *out = {sizeof(*out), AH_CARDS_ABI_VERSION, std::uint32_t(storage->vertices.size()),
+                std::uint32_t(storage->indices.size()), std::uint32_t(storage->cards.size()), atlas ? 3u : 0u,
+                AH_CARD_TILE_COUNT_V1, storage->flags, storage.get(), storage->vertices.data(),
+                storage->indices.data(), storage->cards.data(), atlas ? storage->atlas_planes.data() : nullptr,
+                {{frame.origin_world.x, frame.origin_world.y, frame.origin_world.z},
+                 frame.world_units_per_canonical_unit, frame.front_axis, frame.front_confidence},
+                frame.meters_per_world_unit, frame.world_length(frame.canonical_mm(1))};
+        storage.release();
+    });
+}
+#endif
+
 thread_local std::array<char, 512> last_error{};
-MtgStatus fail(MtgStatus status, const char *message) noexcept {
+MtgStatus record_error(std::array<char, 512> &error, MtgStatus status, const char *message) noexcept {
     // Allocation-free even while handling bad_alloc. Keep diagnostics valid UTF-8
     // if a worker's std::exception::what() comes from the local Windows code page.
     std::size_t n = 0;
-    for (; message[n] && n + 1 < last_error.size(); ++n) {
+    for (; message[n] && n + 1 < error.size(); ++n) {
         auto c = static_cast<unsigned char>(message[n]);
-        last_error[n] = c >= 32 && c < 127 ? char(c) : '?';
+        error[n] = c >= 32 && c < 127 ? char(c) : '?';
     }
-    last_error[n] = '\0';
+    error[n] = '\0';
     return status;
 }
+MtgStatus fail(MtgStatus status, const char *message) noexcept {
+    return record_error(last_error, status, message);
+}
+#ifndef __EMSCRIPTEN__
+thread_local std::array<char, 512> cards_error{};
+#endif
 } // namespace
 } // namespace mtg
 
@@ -875,3 +954,39 @@ extern "C" MTG_API std::uint32_t MTG_CALL mtg_abi_version(void) noexcept {
 extern "C" MTG_API const char *MTG_CALL mtg_last_error(void) noexcept {
     return mtg::last_error.data();
 }
+
+#ifndef __EMSCRIPTEN__
+extern "C" MTG_API std::uint32_t MTG_CALL ah_cards_abi_version(void) noexcept {
+    return AH_CARDS_ABI_VERSION;
+}
+extern "C" MTG_API const char *MTG_CALL ah_cards_last_error(void) noexcept {
+    return mtg::cards_error.data();
+}
+extern "C" MTG_API std::int32_t MTG_CALL ah_solve_cards_v1(const MtgInputMesh *source,
+        const MtgSolveConfig *config, const AhCardConfigV1 *cards, AhOutputCardsV1 *out) noexcept {
+    auto &error = mtg::cards_error;
+    try {
+        mtg::solve_cards(source, config, cards, out);
+        error[0] = '\0';
+        return MTG_OK;
+    } catch (const mtg::SolveError &e) {
+        return mtg::record_error(error, e.status(), e.what());
+    } catch (const std::bad_alloc &) {
+        return mtg::record_error(error, MTG_OUT_OF_MEMORY, "Insufficient memory for cards solve");
+    } catch (const std::length_error &e) {
+        return mtg::record_error(error, MTG_LIMIT_EXCEEDED, e.what());
+    } catch (const std::exception &e) {
+        return mtg::record_error(error, MTG_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return mtg::record_error(error, MTG_INTERNAL_ERROR, "Unknown native cards exception");
+    }
+}
+extern "C" MTG_API void MTG_CALL ah_free_cards_v1(AhOutputCardsV1 *out) noexcept {
+    if (!out || !mtg::aligned(out) || out->struct_size != sizeof(*out) || out->abi_version != AH_CARDS_ABI_VERSION)
+        return;
+    delete static_cast<mtg::CardStorage *>(out->owner);
+    *out = {};
+    out->struct_size = sizeof(*out);
+    out->abi_version = AH_CARDS_ABI_VERSION;
+}
+#endif

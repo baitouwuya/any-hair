@@ -63,7 +63,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    package = "bl_ext.user_default.mesh_to_groom" if args.installed else "mesh_to_groom"
+    package = "bl_ext.user_default.any_hair" if args.installed else "any_hair"
     if args.installed:
         assert addon_utils.enable(package, default_set=False) is not None, package
     else:

@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
-id = "mesh_to_groom"
-version = "0.4.0"
-name = "Volumetric Mesh Groom"
-tagline = "Convert hair meshes into volumetric native Blender Hair Curves"
+id = "any_hair"
+version = "1.0.0"
+name = "AnyHair"
+tagline = "Convert hair meshes to Blender Hair Curves or Hair Cards"
 maintainer = "DSH Studio"
 type = "add-on"
 
@@ -13,7 +13,7 @@ license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Mesh", "Object"]
 
 [permissions]
-files = "Import source hair meshes and export Alembic (.abc) hair curves"
+files = "Import hair meshes and export Hair Curves or Hair Cards"
 
 [build]
 paths_exclude_pattern = [

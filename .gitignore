@@ -8,7 +8,7 @@ venv/
 # Build artifacts & release zips
 build/
 dist/
-addon/mesh_to_groom/bin/
+addon/any_hair/bin/
 *.zip
 *.obj
 *.lib

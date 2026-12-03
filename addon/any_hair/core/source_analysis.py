@@ -21,7 +21,7 @@ UV_NAME = "UVMap"
 _FRONTS = {"POS_X": 0., "POS_Y": tau / 4, "NEG_X": tau / 2, "NEG_Y": -tau / 4}
 _FOLD_COSINE = cos(radians(32))
 _POWERS = [(i, j, k) for k in range(2) for i in range(5) for j in range(5 - i - k)]
-_SOURCE_POLYGON = "mesh_to_groom:source_polygon"
+_SOURCE_POLYGON = "any_hair:source_polygon"
 
 
 def unit(x):

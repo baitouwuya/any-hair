@@ -5,8 +5,15 @@ export interface SampleItem {
   thumb: string;
 }
 
+const GITHUB_REPO_URL = 'https://github.com/baitouwuya/mesh-to-groom';
+const GITHUB_OCTOCAT_SVG =
+  '<svg class="landing-gh-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
+  '<path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />' +
+  '</svg>';
+
 interface FloatingBody {
-  sample: SampleItem;
+  sample: SampleItem | null;
+  href?: string;
   el: HTMLDivElement;
   x: number;
   y: number;
@@ -118,28 +125,42 @@ export class LiquidLandingStage {
     this.refreshHubRadius();
     const cx = W * 0.5;
     const cy = H * 0.5;
-    const size = this.tileSize(samples.length);
+    // Mix 1 floating colliding GitHub logo tile right into the sample pool!
+    const poolEntries: Array<{ sample: SampleItem | null; href?: string }> = samples.map((sample) => ({ sample }));
+    const ghInsertIdx = Math.min(4, poolEntries.length);
+    poolEntries.splice(ghInsertIdx, 0, { sample: null, href: GITHUB_REPO_URL });
+
+    const count = poolEntries.length;
+    const size = this.tileSize(count);
     const rad = size * 0.59;
     const hubClear = this.hubRadius() + rad + 26;
     const pad = rad + 16;
 
     // Place blocks along golden-angle spiral rings around the centered "+" hub without initial overlap
-    const count = samples.length;
     const golden = Math.PI * (3 - Math.sqrt(5));
     const maxRx = Math.max(hubClear + 40, W * 0.45 - pad);
     const maxRy = Math.max(hubClear + 30, H * 0.44 - pad);
 
     const frag = document.createDocumentFragment();
-    samples.forEach((sample, i) => {
+    poolEntries.forEach((entry, i) => {
       const el = document.createElement('div');
-      el.className = 'landing-block';
-      el.dataset.id = sample.id;
-      el.dataset.tag = sample.tag;
       el.style.width = `${size}px`;
       el.style.height = `${size}px`;
-      el.innerHTML =
-        `<span class="sample-badge ${sample.tag === 'H3.5' ? 'badge-h35' : 'badge-p2'}">${sample.tag}</span>` +
-        `<img src="${sample.thumb}" alt="" draggable="false" decoding="async" loading="eager" />`;
+      if (entry.sample) {
+        el.className = 'landing-block';
+        el.dataset.id = entry.sample.id;
+        el.dataset.tag = entry.sample.tag;
+        el.innerHTML =
+          `<span class="sample-badge ${entry.sample.tag === 'H3.5' ? 'badge-h35' : 'badge-p2'}">${entry.sample.tag}</span>` +
+          `<img src="${entry.sample.thumb}" alt="" draggable="false" decoding="async" loading="eager" />`;
+      } else {
+        el.className = 'landing-block landing-block-github';
+        el.dataset.id = 'github-repo';
+        el.dataset.tag = 'GH';
+        el.title = '访问 GitHub 仓库';
+        el.setAttribute('aria-label', '访问 GitHub 仓库');
+        el.innerHTML = `<span class="sample-badge badge-gh">GH ↗</span>${GITHUB_OCTOCAT_SVG}`;
+      }
 
       const frac = (i + 0.5) / Math.max(1, count);
       const ang = i * golden + 0.35;
@@ -153,7 +174,8 @@ export class LiquidLandingStage {
       const rotFreq = 0.45 + (i % 6) * 0.11;
       const phase = i * 0.9;
       const body: FloatingBody = {
-        sample,
+        sample: entry.sample,
+        href: entry.href,
         el,
         x,
         y,
@@ -342,11 +364,26 @@ export class LiquidLandingStage {
     const isClick = moved < 12 && heldMs < 420;
 
     if (isClick || droppedOnHub) {
-      void this.triggerLiquidTransition(
-        () => this.callbacks.onSelectSample(body.sample),
-        body,
-        () => this.callbacks.onPrefetchSample?.(body.sample),
-      );
+      if (body.href) {
+        window.open(body.href, '_blank', 'noopener,noreferrer');
+        // Gently bounce off center hub if it was dropped onto "+"
+        if (droppedOnHub) {
+          const dx = body.x - cx;
+          const dy = body.y - cy;
+          const d = Math.max(1, Math.hypot(dx, dy));
+          body.vx = (dx / d) * 260;
+          body.vy = (dy / d) * 260;
+        }
+        return;
+      }
+      if (body.sample) {
+        const pickedSample = body.sample;
+        void this.triggerLiquidTransition(
+          () => this.callbacks.onSelectSample(pickedSample),
+          body,
+          () => this.callbacks.onPrefetchSample?.(pickedSample),
+        );
+      }
     } else {
       // Release with smooth momentum so it collides naturally with neighboring glass blocks
       body.vx = Math.max(-920, Math.min(920, this.dragVelX * 0.65));
@@ -498,7 +535,7 @@ export class LiquidLandingStage {
       b.el.style.opacity = '0';
     }
     this.hub.classList.remove('hub-absorbing');
-    if (this.hubPreview && picked?.sample.thumb) {
+    if (this.hubPreview && picked?.sample?.thumb) {
       this.hubPreview.src = picked.sample.thumb;
       this.hub.classList.add('has-preview');
     } else {

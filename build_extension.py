@@ -11,7 +11,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parent
-ADDON_DIR = ROOT / "addon" / "mesh_to_groom"
+ADDON_DIR = ROOT / "addon" / "any_hair"
 DIST_DIR = ROOT / "dist"
 BLENDER_EXE = Path(r"C:\Programs\Blender\blender-5.3.0-windows-x64\blender.exe")
 DELIVERABLES_DIR = Path(r"D:\Output\Deliverables")

@@ -8,7 +8,7 @@ import numpy as np
 from mathutils.bvhtree import BVHTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
-from mesh_to_groom.core import flow_atlas
+from any_hair.core import flow_atlas
 
 
 def rear_grid(depth, owner):

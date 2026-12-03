@@ -16,9 +16,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'addon'))
-import mesh_to_groom as addon
-from mesh_to_groom.core import native_bridge as abi
-from mesh_to_groom.core.xpbd_conformal_adapter import (
+import any_hair as addon
+from any_hair.core import native_bridge as abi
+from any_hair.core.xpbd_conformal_adapter import (
     ConformalBinding, bind_blender, macro_guides, _column, _geometry,
 )
 
@@ -44,9 +44,9 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(checked, abi.ABI_LAYOUT)
 
     def test_manifest(self):
-        manifest = tomllib.loads((ROOT / 'addon/mesh_to_groom/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (0, 4, 0))
-        self.assertEqual(manifest['version'], '0.4.0')
+        manifest = tomllib.loads((ROOT / 'addon/any_hair/blender_manifest.toml').read_text(encoding='utf-8'))
+        self.assertEqual(addon.bl_info['version'], (1, 0, 0))
+        self.assertEqual(manifest['version'], '1.0.0')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 
@@ -86,8 +86,8 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(legacy[6], 0.0)
 
     def test_hollow_crown_hold_is_measured_from_emergence(self):
-        from mesh_to_groom.core.gathered_throats import Paths
-        from mesh_to_groom.core.xpbd_conformal_adapter import _apply_emergence_hold
+        from any_hair.core.gathered_throats import Paths
+        from any_hair.core.xpbd_conformal_adapter import _apply_emergence_hold
 
         exterior = np.linspace(0., .16, 33)
         stems = (.005, .13, .13, .13)
@@ -107,7 +107,7 @@ class ContractTests(unittest.TestCase):
         np.testing.assert_array_equal(hold[2:, 3:], original[2:, 3:])
 
     def test_gathered_throat_uses_its_own_crossing_and_nozzle(self):
-        from mesh_to_groom.core.gathered_throats import Collar, Paths, apply_cinch, label_collars
+        from any_hair.core.gathered_throats import Collar, Paths, apply_cinch, label_collars
 
         normal = np.array([0., 0., -1.])
         collar = Collar(np.array([0., 1., .2]), normal, .26, 1, -.6)
@@ -137,8 +137,8 @@ class ContractTests(unittest.TestCase):
         np.testing.assert_array_equal(hold[offsets[2]:], loose_hold)
 
     def test_tail_sections_use_physical_depth_for_short_wraps(self):
-        from mesh_to_groom.core.gathered_throats import Paths
-        from mesh_to_groom.core.xpbd_conformal_adapter import _tail_section_stations
+        from any_hair.core.gathered_throats import Paths
+        from any_hair.core.xpbd_conformal_adapter import _tail_section_stations
 
         points = np.asarray([
             (0, 0, 1), (0, 0, 0), (0, 0, -.4), (1, 0, -.8), (1, 0, -.6),
@@ -150,7 +150,7 @@ class ContractTests(unittest.TestCase):
         np.testing.assert_allclose(station, [0, 0, .5, 1, 1, 0, 0, .5, .625], atol=1e-6)
 
     def test_tail_follower_bounds_preserve_median_and_tie_order(self):
-        from mesh_to_groom.core.xpbd_conformal_adapter import _tail_followers
+        from any_hair.core.xpbd_conformal_adapter import _tail_followers
 
         class Tree:
             def __init__(self, point):
@@ -198,7 +198,7 @@ class ContractTests(unittest.TestCase):
         np.testing.assert_allclose(binding.deform({5:posed}, root_positions=roots)[0], roots[0], atol=1e-6)
 
     def test_xpbd_solver_grid_keeps_endpoints(self):
-        from mesh_to_groom.core.ue_groom_export import _Strands, _solver_grid
+        from any_hair.core.ue_groom_export import _Strands, _solver_grid
         xyz = np.array([[0,0,0],[1,0,0],[.12,.5,0], [0,1,0],[1,1,0],[2,1,0],[3,1,0]], np.float32)
         data = _Strands(np.array([3,4]), xyz, np.arange(2), np.arange(2), np.ones(2),
                         np.zeros((2,2)), np.ones(7), np.ones((7,3)))
@@ -220,8 +220,8 @@ class BlenderTests(unittest.TestCase):
         self.addCleanup(addon.unregister)
 
     def test_registration(self):
-        self.assertEqual(bpy.context.scene.mesh_to_groom.to_config().shader_mode, 'SOURCE_TEXTURE')
-        self.assertEqual(bpy.context.scene.mesh_to_groom.gn_children, 3)
+        self.assertEqual(bpy.context.scene.any_hair.to_config().shader_mode, 'SOURCE_TEXTURE')
+        self.assertEqual(bpy.context.scene.any_hair.gn_children, 3)
         self.assertTrue(hasattr(bpy.types, 'MESH_TO_GROOM_OT_generate'))
 
     def test_reflected_mesh_corner_order(self):
@@ -270,7 +270,7 @@ class BlenderTests(unittest.TestCase):
         # Exercise the Blender half of the ABI before a platform library exists.
         from contextlib import nullcontext
         from unittest.mock import patch
-        from mesh_to_groom.core import GroomConfig, generate_volumetric_groom
+        from any_hair.core import GroomConfig, generate_volumetric_groom
         out = abi.MtgOutputGroom(curve_count=2, point_count=8)
         keep = []
         def buffer(owner, field, ptr_type, values):
@@ -392,7 +392,7 @@ class BlenderTests(unittest.TestCase):
                         'Curvature spikes at the handoff or on the shaft')
 
     def _fixture(self, env, default, interval):
-        from mesh_to_groom.core import GroomConfig, generate_volumetric_groom
+        from any_hair.core import GroomConfig, generate_volumetric_groom
         path = Path(os.environ.get(env, default))
         self.assertTrue(path.is_file(), f'Set {env} to a real GLB fixture; missing {path}')
         bpy.ops.import_scene.gltf(filepath=str(path))
@@ -481,7 +481,7 @@ class BlenderTests(unittest.TestCase):
 
     def test_hollow_crown_has_two_scalp_banks(self):
         from mathutils.bvhtree import BVHTree
-        from mesh_to_groom.core import GroomConfig
+        from any_hair.core import GroomConfig
 
         # Wound, connected shell with an inner ceiling 49 mm below an
         # oblique groove. The crown is the same on both sides of the lining.
@@ -545,7 +545,7 @@ class BlenderTests(unittest.TestCase):
             self.assertGreater(np.ptp(roots[floor, 0]), .010, "Valley roots should span the part, not one patch")
 
     def test_p2_50k(self):
-        from mesh_to_groom.core import GroomConfig
+        from any_hair.core import GroomConfig
 
         source, front_axis, fitted_radius = self._fixture(
             'MTG_P2_GLB', 'D:/Staging/mesh-to-groom/TestSet-12/work/ex07/model.glb', (40000, 70000))
@@ -572,7 +572,7 @@ class BlenderTests(unittest.TestCase):
         self.assertAlmostEqual(normalized_radius / metric_radius, 4.5, delta=.22)
 
     def test_p2_both_braids_survive_rooting(self):
-        from mesh_to_groom.core import GroomConfig
+        from any_hair.core import GroomConfig
 
         path = Path(os.environ.get('MTG_P2_BRAID_GLB',
             'D:/Staging/mesh-to-groom/tripo-smart-uv-eval/ex08/tripo-out/uv-3-aaa0da32/model.glb'))
@@ -595,7 +595,7 @@ class BlenderTests(unittest.TestCase):
             self.assertTrue(np.all(roots >= 0))
 
     def test_raised_ribbon_keeps_its_cross_section_and_axis(self):
-        from mesh_to_groom.core import GroomConfig
+        from any_hair.core import GroomConfig
 
         path = Path(os.environ.get('MTG_BLUE_GLB',
             'D:/Output/3D/Blue-Hair-Groom/Blue_Hair_No_Headband_P2.glb'))

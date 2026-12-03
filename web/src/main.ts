@@ -364,7 +364,7 @@ async function bootstrap() {
   const createSolverWorker = (): Worker => {
     workerBooted = false;
     workerBootError = null;
-    const workerUrl = new URL('/wasm/solver-worker.js?v=v471_20261203_1258', window.location.origin).href;
+    const workerUrl = new URL('./wasm/solver-worker.js?v=v471_20261203_1258', window.location.href).href;
     const w = new Worker(workerUrl, { type: 'module' });
     w.onmessage = handleWorkerMessage;
     w.onerror = (ev: ErrorEvent) => {
@@ -866,9 +866,15 @@ async function bootstrap() {
 
   // Load the full P2.0 & H3.5 test-set catalog and launch the interactive Liquid-Glass Start Screen!
   try {
-    const res = await fetch('/samples/manifest.json', { cache: 'no-store' });
+    const manifestUrl = new URL('./samples/manifest.json', window.location.href).href;
+    const res = await fetch(manifestUrl, { cache: 'no-store' });
     if (res.ok) {
-      allSamples = (await res.json()) as SampleItem[];
+      const raw = (await res.json()) as SampleItem[];
+      allSamples = raw.map((item) => ({
+        ...item,
+        model: item.model.startsWith('/samples/') ? `.${item.model}` : item.model,
+        thumb: item.thumb.startsWith('/samples/') ? `.${item.thumb}` : item.thumb,
+      }));
     }
   } catch {
     allSamples = [];

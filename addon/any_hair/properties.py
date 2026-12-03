@@ -33,7 +33,16 @@ def _poll_mesh_object(_self, obj: bpy.types.Object) -> bool:
     return obj is not None and obj.type == "MESH"
 
 
-class MeshToGroomSettings(bpy.types.PropertyGroup):
+class AnyHairSettings(bpy.types.PropertyGroup):
+    output_mode: EnumProperty(
+        name="输出类型",
+        description="选择将源发块转换为原生 Hair Curves 发丝曲线，或游戏/实时可用的 Hair Cards 发片网格",
+        items=[
+            ("CURVES", "发丝曲线 (Curves)", "生成原生可雕刻 Blender Hair Curves 与 UE Groom 导向曲线"),
+            ("CARDS", "发片头发 (Cards)", "生成多层立体拱形/V折发片网格、UV、程序化/外部贴图集与 glTF 导出"),
+        ],
+        default="CURVES",
+    )
     source_mesh: PointerProperty(
         name="源发片网格",
         description="待转换为原生 Hair Curves 的雕刻/AI 发块网格（留空则使用当前选中的网格物体）",
@@ -284,7 +293,100 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
 
     collection_name: StringProperty(
         name="输出集合名称",
-        default="Groom · 体积毛发",
+        default="AnyHair · 体积毛发",
+    )
+    card_collection_name: StringProperty(
+        name="发片输出集合名称",
+        default="AnyHair · 发片头发",
+    )
+    card_triangle_budget: IntProperty(
+        name="发片三角面预算",
+        description="目标发片网格三角面总数（典型档位：轻量 5k / 标准 15k / 高精 35k）",
+        default=15000,
+        min=1500,
+        max=120000,
+        soft_min=5000,
+        soft_max=35000,
+        step=1000,
+    )
+    card_profile: EnumProperty(
+        name="发片截面形态",
+        description="控制每张发片的横截面立体弯曲形态，避免掠射角发片变薄消失",
+        items=[
+            ("ARCH", "立体拱形 (Arch)", "四顶点弧形截面，兼顾多角度立体覆盖与柔和平滑光照"),
+            ("VFOLD", "V 形折面 (V-Fold)", "三顶点 V 形折脊截面，低面数下保留斜视角立体感"),
+            ("FLAT", "平面发片 (Flat)", "双顶点平面条带，适合超低面数移动端预算"),
+        ],
+        default="ARCH",
+    )
+    card_include_undercoat_cap: BoolProperty(
+        name="包含贴皮底衬层",
+        description="在头皮足迹内自动生成防露头皮的内层底衬发片",
+        default=True,
+    )
+    card_atlas_resolution: EnumProperty(
+        name="内置图集分辨率",
+        description="内置程序化多族发片贴图集（BaseColor+Alpha / Normal / Data）的边长像素",
+        items=[
+            ("512", "512 × 512", "快速预览与轻量导出"),
+            ("1024", "1024 × 1024", "标准清晰度（推荐）"),
+            ("2048", "2048 × 2048", "高精近景贴图"),
+        ],
+        default="1024",
+    )
+    card_external_atlas: StringProperty(
+        name="外部发片图集（可选）",
+        description="留空则由 C++ 核心自动生成内置 6 族发片贴图集；指定 RGBA 图片路径则改用外部图集",
+        subtype="FILE_PATH",
+        default="",
+    )
+    card_alpha_mode: EnumProperty(
+        name="透明裁剪模式",
+        description="发片透明通道渲染与导出方式",
+        items=[
+            ("MASK", "镂空裁剪 (MASK)", "写深度的确定性 Alpha Cutoff，EEVEE / Cycles / glTF 2.0 行为一致"),
+            ("DITHERED", "柔边抖动 (Dithered)", "直接使用软 Alpha（EEVEE Dithered / Cycles 柔和边缘）"),
+        ],
+        default="MASK",
+    )
+    card_alpha_cutoff: FloatProperty(
+        name="Alpha 裁剪阈值",
+        description="MASK 模式下判定不透明像素的 Alpha 阈值",
+        default=0.42,
+        min=0.05,
+        max=0.95,
+        subtype="FACTOR",
+    )
+    card_color_mode: EnumProperty(
+        name="发片着色模式",
+        description="控制发片颜色来源（与 glTF COLOR_0 兼容）",
+        items=[
+            ("SOURCE_TINT", "源模型发色染色", "将发片图集明暗纹理与源网格采样的顶点色相乘"),
+            ("ATLAS_ONLY", "仅图集原色", "直接使用图集 RGB（适合自带完整发色的外部贴图）"),
+            ("CUSTOM_COLOR", "自定义发色染色", "使用下方自定义颜色与图集明暗纹理相乘"),
+        ],
+        default="SOURCE_TINT",
+    )
+    card_custom_color: FloatVectorProperty(
+        name="自定义发片颜色",
+        subtype="COLOR",
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=(0.18, 0.12, 0.09),
+    )
+    card_roughness: FloatProperty(
+        name="发片粗糙度",
+        default=0.38,
+        min=0.05,
+        max=0.95,
+        subtype="FACTOR",
+    )
+    card_normal_strength: FloatProperty(
+        name="法向贴图强度",
+        default=0.65,
+        min=0.0,
+        max=2.0,
     )
     last_summary: StringProperty(
         name="最近生成摘要",
@@ -294,6 +396,25 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
     max_macro_locks: IntProperty(name="Macro-lock limit (0 = adaptive)", default=0, min=0, max=32768)
     thread_count: IntProperty(name="Solver threads (0 = automatic)", default=0, min=0, max=1024)
     depth_step_mm: FloatProperty(name="Curl depth step (mm)", default=2.5, min=0.01)
+
+    def to_card_config(self):
+        from .core.card_setup import CardConfig
+
+        return CardConfig(
+            triangle_budget=int(self.card_triangle_budget),
+            profile=self.card_profile,
+            include_undercoat_cap=bool(self.card_include_undercoat_cap),
+            atlas_resolution=int(self.card_atlas_resolution),
+            external_atlas_path=self.card_external_atlas.strip(),
+            alpha_mode=self.card_alpha_mode,
+            alpha_cutoff=float(self.card_alpha_cutoff),
+            color_mode=self.card_color_mode,
+            custom_color=tuple(float(c) for c in self.card_custom_color),
+            roughness=float(self.card_roughness),
+            normal_strength=float(self.card_normal_strength),
+            seed=int(self.seed),
+            collection_name=self.card_collection_name.strip() or "AnyHair · 发片头发",
+        )
 
     def to_config(self) -> GroomConfig:
         return GroomConfig(
@@ -333,17 +454,17 @@ class MeshToGroomSettings(bpy.types.PropertyGroup):
         )
 
 
-CLASSES = (MeshToGroomSettings,)
+CLASSES = (AnyHairSettings,)
 
 
 def register() -> None:
     for cls in CLASSES:
         bpy.utils.register_class(cls)
-    bpy.types.Scene.mesh_to_groom = PointerProperty(type=MeshToGroomSettings)
+    bpy.types.Scene.any_hair = PointerProperty(type=AnyHairSettings)
 
 
 def unregister() -> None:
-    if hasattr(bpy.types.Scene, "mesh_to_groom"):
-        del bpy.types.Scene.mesh_to_groom
+    if hasattr(bpy.types.Scene, "any_hair"):
+        del bpy.types.Scene.any_hair
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

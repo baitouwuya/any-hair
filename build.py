@@ -11,12 +11,12 @@ import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-VERSION = '0.4.0'
+VERSION = '1.0.0'
 ROOT = Path(__file__).resolve().parent
-ADDON = ROOT / 'addon' / 'mesh_to_groom'
-SOURCES = ('spatial_and_manifold', 'flow_and_features', 'geodesic_and_clumps', 'precision_postpass', 'c_api')
+ADDON = ROOT / 'addon' / 'any_hair'
+SOURCES = ('spatial_and_manifold', 'flow_and_features', 'geodesic_and_clumps', 'precision_postpass', 'card_geometry', 'c_api')
 sys.path.insert(0, str(ADDON.parent))
-from mesh_to_groom.core.native_bridge import library_filename, load_library
+from any_hair.core.native_bridge import library_filename, load_cards_library, load_library
 
 
 def host_platform():
@@ -103,10 +103,16 @@ def package(binary, tag, dest, tbb=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--verify', metavar='LIBRARY', type=Path, help='only verify ABI and exports')
+    verify = parser.add_mutually_exclusive_group()
+    verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the ABI 101 exports')
+    verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify both native ABIs')
+    parser.add_argument('--native-only', action='store_true', help='build and install the DLL without packaging')
     args = parser.parse_args()
     if args.verify:
         load_library(args.verify.resolve())
+        return
+    if args.verify_cards:
+        load_cards_library(args.verify_cards.resolve())
         return
     tag = host_platform()
     dist = ROOT / 'dist'
@@ -119,14 +125,15 @@ def main():
         if tbb:
             shutil.copy2(tbb[2], work / tbb[2].name)
         # The verifier releases its DLL mapping on process exit (required on Windows).
-        subprocess.run([sys.executable, __file__, '--verify', binary], check=True)
-        archive = work / f'mesh_to_groom-{VERSION}-{tag}.zip'
-        package(binary, tag, archive, tbb)
+        subprocess.run([sys.executable, __file__, '--verify-cards', binary], check=True)
+        archive = work / f'any_hair-{VERSION}-{tag}.zip'
+        if not args.native_only:
+            package(binary, tag, archive, tbb)
         (ADDON / 'bin').mkdir(exist_ok=True)
         if tbb:
             (work / tbb[2].name).replace(ADDON / 'bin' / tbb[2].name)
-        binary.replace(ADDON / 'bin' / binary.name)
-        print(archive.replace(dist / archive.name))
+        installed = binary.replace(ADDON / 'bin' / binary.name)
+        print(installed if args.native_only else archive.replace(dist / archive.name))
 
 
 if __name__ == '__main__':
