@@ -1,8 +1,10 @@
 # AnyHair (`any-hair` / `any_hair`)
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** | **[在线体验 WebGPU 版 →](https://baitouwuya.github.io/any-hair/)**
 
 面向 Blender 5.3+ 与 WebGPU 的**零门槛活动头发工具套件**：将 AI 生成或雕刻的多边形发块网格（Tripo / Meshy / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`）一键转换为可直接梳发、贴合角色并接入物理动效的原生 **Blender Hair Curves（`CURVES`）** 与 **发片头发（Hair Cards，持续迭代中）**。
+
+> **浏览器直接体验（AnyHair WebGPU Studio）：** https://baitouwuya.github.io/any-hair/
 
 ## 核心能力
 
@@ -12,7 +14,7 @@
 - **内腔闭合衬壁自动剔除与连续铺发**：自动排除闭合发壳内部朝内/被遮挡的内衬壁面，采用局部球面经线圆弧发根起拱与连续颅区铺发，杜绝横跨颅腔的斜拉乱丝；支持自然中分/偏分/旋涡、刘海与脸侧独立分层、双侧高扎发收束。
 - **角色头模避让与缩裹绑定**：支持指定角色头模（`Character Head`），实现零裁剪平滑排斥与一键 Shrinkwrap 缩裹跟随绑定。
 - **侧边栏实时造型、着色与导出**：在 `3D 视图 > N 面板 > AnyHair` 内直接调节 `Children`、`Density`、`Radius Scale`、`Clump`、`Flyaways`，支持源纹理发色、意式深棕琥珀挑染、冰晶蓝、香槟金、自定义三段渐变与 Chiang 物理黑色素模式，一键进出 `SCULPT_CURVES` 梳发及导出 UE Groom `.abc`。
-- **AnyHair WebGPU Studio (`web/`)**：内置浏览器端 WebGPU + WASM 实时解算预览工作台，支持拖拽模型预览与导出 Alembic / 头皮网格。
+- **AnyHair WebGPU Studio (`web/`)**：内置浏览器端 WebGPU + WASM 实时解算预览工作台，支持拖拽模型预览与导出 Alembic / 头皮网格 —— **[在线打开体验](https://baitouwuya.github.io/any-hair/)**。
 
 ## 打包与安装（v1.0.0）
 

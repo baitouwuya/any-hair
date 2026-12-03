@@ -1,8 +1,10 @@
 # AnyHair (`any-hair` / `any_hair`)
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md) | **[Live WebGPU Demo →](https://baitouwuya.github.io/any-hair/)**
 
 A **zero-barrier live hair toolkit** for **Blender 5.3+** and **WebGPU**: convert AI-generated or sculpted polygon hair meshes (Tripo / Meshy / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`) in one click into native, sculptable, physics-ready **Blender Hair Curves (`CURVES`)** and **Hair Cards** *(in active iteration)*.
+
+> **Try it in your browser (WebGPU Studio):** https://baitouwuya.github.io/any-hair/
 
 ## Key Features
 
@@ -12,7 +14,7 @@ A **zero-barrier live hair toolkit** for **Blender 5.3+** and **WebGPU**: conver
 - **Inner Cavity Culling & Continuous Cranial Coverage**: Excludes occluded interior shell walls, arches roots smoothly from the proxy scalp to eliminate cross-cranium stray strands, and supports natural center/side parting, whorls, layered bangs & cheek locks, and gathered twin-tail / ponytail throats.
 - **Character Head Clearance & Shrinkwrap Binding**: Optionally specify a `Character Head` mesh for smooth zero-trimming collision avoidance and one-click non-destructive Shrinkwrap scalp binding.
 - **Real-Time Sidebar Controls, Shading & Export**: Adjust `Children`, `Density`, `Radius Scale`, `Clump`, and `Flyaways` live in `3D Viewport > N-Panel > AnyHair`. Includes Source Texture sampling, Espresso Honey Ombre, Sapphire Blue, Golden Champagne, Custom 3-Stop Gradient, and physical Chiang Melanin shaders, one-click `SCULPT_CURVES` grooming, and UE Groom `.abc` export.
-- **AnyHair WebGPU Studio (`web/`)**: Built-in browser-based WebGPU + WebAssembly studio for instant interactive mesh-to-hair previewing and Alembic / binding-scalp export.
+- **AnyHair WebGPU Studio (`web/`)**: Built-in browser-based WebGPU + WebAssembly studio for instant interactive mesh-to-hair previewing and Alembic / binding-scalp export — **[Launch Online Demo](https://baitouwuya.github.io/any-hair/)**.
 
 ## Build & Installation (`v1.0.0`)
 
