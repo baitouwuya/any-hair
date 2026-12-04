@@ -57,10 +57,12 @@ BRAID_STYLE_OVERRIDE_ITEMS = (
 BRAID_STYLE_OVERRIDE_VALUES = tuple(item[0] for item in BRAID_STYLE_OVERRIDE_ITEMS)
 BRAID_STYLE_OVERRIDE_DEFAULT = "AUTO"
 
+# Legacy compatibility enum: ABI 101 runs the unified native C++ solver for all meshes
+# regardless of triangle count; `GroomConfig.source_profile` is retained as a no-op field.
 SOURCE_PROFILE_ITEMS = (
-    ("AUTO", "Auto (P2 / H3.5 >=500k)", "Dispatch >=500,000-triangle meshes to Tripo H3.5 High-Poly solver, <500k to P2"),
-    ("TRIPO_P2", "Tripo P2 / Sculpted Cards", "Classic multi-patch volumetric P2 hair solver"),
-    ("TRIPO_H35_HIGHPOLY", "Tripo H3.5 High-Poly", "Topology-constrained H3.5 high-poly tube solver with POINT-domain BaseColor"),
+    ("AUTO", "Unified Native Solver (Default)", "Legacy compatibility field; ABI 101 runs the unified native C++ solver"),
+    ("TRIPO_P2", "Legacy: Tripo P2", "Legacy no-op alias for the unified native C++ solver"),
+    ("TRIPO_H35_HIGHPOLY", "Legacy: Tripo H3.5 High-Poly", "Legacy no-op alias for the unified native C++ solver"),
 )
 SOURCE_PROFILE_VALUES = tuple(item[0] for item in SOURCE_PROFILE_ITEMS)
 SOURCE_PROFILE_DEFAULT = "AUTO"

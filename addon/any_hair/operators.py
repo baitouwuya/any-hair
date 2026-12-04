@@ -21,7 +21,8 @@ from .core.card_setup import is_hair_cards
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
 from .core.types import GroomConfig
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
-from .properties import UE_EXPORT_PROFILES
+from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE, export_xgen_groom
+from .properties import UE_EXPORT_PROFILES, XGEN_EXPORT_PROFILES
 
 
 def resolve_source_mesh(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -180,10 +181,16 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
         wm.progress_end()
 
         dt = time.perf_counter() - t0
-        summary = (f"{result.curve_count:,} fibers | {result.stats['macro_lock_count']:,} locks | "
+        requested = result.stats.get("requested_strand_count", result.curve_count)
+        summary = (f"{result.curve_count:,}/{requested:,} fibers | {result.stats['macro_lock_count']:,} locks | "
                    f"{result.stats['elapsed_ms']:.0f} ms native | {dt:.2f} s total")
-        settings.last_summary = summary
-        self.report({"INFO"}, f"体积 Groom 生成完成：{summary}")
+        warning = result.stats.get("shortfall_warning", "")
+        if warning:
+            settings.last_summary = f"警告: {summary}"
+            self.report({"WARNING"}, f"体积 Groom 产出偏低：{warning}（{summary}）")
+        else:
+            settings.last_summary = summary
+            self.report({"INFO"}, f"体积 Groom 生成完成：{summary}")
         return {"FINISHED"}
 
 
@@ -321,6 +328,85 @@ class MESH_TO_GROOM_OT_export_alembic(bpy.types.Operator, ExportHelper):
             self.report({"ERROR"}, f"UE Groom 导出失败: {exc}")
             return {"CANCELLED"}
         self.report({"INFO"}, f"导出 {result.guide_count} 根导向曲线、{result.render_curve_count:,} 根渲染曲线: {result.abc_path}")
+        return {"FINISHED"}
+
+
+class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
+    bl_idname = "any_hair.export_xgen"
+    bl_label = "导出 Maya XGen (.abc)"
+    bl_description = "导出 Maya Y-up 厘米 Alembic（支持 Classic XGen 导向曲线与 XGen Interactive Groom），可选附带绑定头皮与 Maya 一键导入脚本"
+    bl_options = {"REGISTER"}
+
+    filename_ext = ".abc"
+    filter_glob: StringProperty(default="*.abc", options={"HIDDEN"})
+    profile: EnumProperty(name="Maya XGen 模式", items=XGEN_EXPORT_PROFILES, default=XGEN_GUIDES)
+    export_scalp: BoolProperty(name="导出绑定头皮 (_scalp.abc)", default=True)
+    export_maya_script: BoolProperty(name="生成 Maya 导入脚本 (.py)", default=True)
+    evaluate_modifiers: BoolProperty(name="包含 Finish 修改器展开", default=True)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return resolve_active_groom(context) is not None
+
+    def invoke(self, context, event):
+        settings = context.scene.any_hair
+        if not self.properties.is_property_set("profile"):
+            self.profile = settings.xgen_export_profile
+        if not self.properties.is_property_set("export_scalp"):
+            self.export_scalp = settings.xgen_export_scalp
+        if not self.properties.is_property_set("export_maya_script"):
+            self.export_maya_script = settings.xgen_export_maya_script
+        if not self.properties.is_property_set("evaluate_modifiers"):
+            self.evaluate_modifiers = settings.xgen_evaluate_modifiers
+        return ExportHelper.invoke(self, context, event)
+
+    def draw(self, _context):
+        self.layout.prop(self, "profile", expand=True)
+        self.layout.prop(self, "export_scalp")
+        self.layout.prop(self, "export_maya_script")
+        if self.profile == XGEN_INTERACTIVE:
+            self.layout.prop(self, "evaluate_modifiers")
+
+    def execute(self, context: bpy.types.Context):
+        groom = resolve_active_groom(context)
+        if groom is None:
+            return {"CANCELLED"}
+        settings = context.scene.any_hair
+        profile = self.profile if self.properties.is_property_set("profile") else settings.xgen_export_profile
+        export_scalp = self.export_scalp if self.properties.is_property_set("export_scalp") else settings.xgen_export_scalp
+        export_script = (
+            self.export_maya_script
+            if self.properties.is_property_set("export_maya_script")
+            else settings.xgen_export_maya_script
+        )
+        eval_mods = (
+            self.evaluate_modifiers
+            if self.properties.is_property_set("evaluate_modifiers")
+            else settings.xgen_evaluate_modifiers
+        )
+        try:
+            result = export_xgen_groom(
+                context,
+                groom,
+                self.filepath,
+                profile=profile,
+                export_scalp=export_scalp,
+                export_maya_script=export_script,
+                evaluate_modifiers=eval_mods,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.report({"ERROR"}, f"Maya XGen 导出失败: {exc}")
+            return {"CANCELLED"}
+        extras = []
+        if result.scalp_path is not None:
+            extras.append(f"头皮 {result.scalp_face_count:,} 面")
+        if result.script_path is not None:
+            extras.append("Maya 脚本")
+        extra_str = f"（含 {' / '.join(extras)}）" if extras else ""
+        self.report(
+            {"INFO"},
+            f"导出 Maya XGen ({result.profile}) {result.curve_count:,} 根曲线{extra_str}: {result.abc_path}",
+        )
         return {"FINISHED"}
 
 
@@ -492,6 +578,7 @@ CLASSES = (
     MESH_TO_GROOM_OT_bind_to_head,
     MESH_TO_GROOM_OT_create_studio,
     MESH_TO_GROOM_OT_export_alembic,
+    ANY_HAIR_OT_export_xgen,
     MESH_TO_GROOM_OT_attach_xpbd,
     ANY_HAIR_OT_apply_card_preset,
     ANY_HAIR_OT_generate_cards,

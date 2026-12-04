@@ -21,11 +21,17 @@ from .core.types import (
     PARTING_MODE_DEFAULT,
 )
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
+from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
 
 
 UE_EXPORT_PROFILES = (
     (UE_GROOM_FULL, "全套 Groom", "导出完成修改器后的渲染发丝与模拟导向曲线"),
     (UE_GUIDES_ONLY, "仅导向曲线", "仅导出原生模拟导向曲线，可附带 XPBD 根部绑定数据"),
+)
+
+XGEN_EXPORT_PROFILES = (
+    (XGEN_GUIDES, "Classic XGen 导向", "导出 Maya Y-up 厘米导向曲线 .abc、绑定头皮与可选 Maya 导入脚本"),
+    (XGEN_INTERACTIVE, "Interactive Groom", "导出完整发丝 .abc（Maya XGen Interactive Groom Splines 缓存）与头皮网格"),
 )
 
 
@@ -111,6 +117,26 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="附带 XPBD 根部绑定",
         description="仅导向曲线：写入 .xpbd_pins.json，记录原始头皮三角面、重心权重与静止段长",
         default=False,
+    )
+    xgen_export_profile: EnumProperty(
+        name="Maya XGen 模式",
+        items=XGEN_EXPORT_PROFILES,
+        default=XGEN_GUIDES,
+    )
+    xgen_export_scalp: BoolProperty(
+        name="导出绑定头皮 (_scalp.abc)",
+        description="在同目录导出匹配 UV 与 Maya 坐标系的绑定头皮 PolyMesh Alembic",
+        default=True,
+    )
+    xgen_export_maya_script: BoolProperty(
+        name="生成 Maya 一键导入脚本 (.py)",
+        description="在同目录生成相对路径 Maya Python 脚本，自动加载 AbcImport 与 XGen",
+        default=True,
+    )
+    xgen_evaluate_modifiers: BoolProperty(
+        name="包含 Finish 修改器展开",
+        description="Interactive Groom 模式下导出 Finish 修改器求值后的完整子发",
+        default=True,
     )
     seed: IntProperty(
         name="随机种子",

@@ -52,6 +52,30 @@ def setup_xpbd_hair_dynamics(groom_obj: bpy.types.Object, **kwargs):
     return attach_xpbd_hair_dynamics(groom_obj, **kwargs)
 
 
+def find_finish_modifier(groom_obj: bpy.types.Object | None):
+    from .groom_setup import find_finish_modifier as _find
+
+    return _find(groom_obj)
+
+
+def get_finish_modifier_input(groom_or_mod, name: str):
+    from .groom_setup import get_finish_modifier_input as _get
+
+    return _get(groom_or_mod, name)
+
+
+def set_finish_modifier_input(groom_or_mod, name: str, value, *, context=None):
+    from .groom_setup import set_finish_modifier_input as _set
+
+    return _set(groom_or_mod, name, value, context=context)
+
+
+def export_xgen_groom(context, groom_obj, filepath, **kwargs):
+    from .xgen_export import export_xgen_groom as _export
+
+    return _export(context, groom_obj, filepath, **kwargs)
+
+
 def generate_hair_cards(
     context: bpy.types.Context,
     source_obj: bpy.types.Object,
@@ -92,7 +116,11 @@ __all__ = [
     "apply_hair_shader",
     "apply_card_shader",
     "export_cards_gltf",
+    "export_xgen_groom",
     "bind_scalp_to_head",
     "create_preview_studio",
     "setup_xpbd_hair_dynamics",
+    "find_finish_modifier",
+    "get_finish_modifier_input",
+    "set_finish_modifier_input",
 ]

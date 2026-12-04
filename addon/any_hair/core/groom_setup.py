@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
+from pathlib import Path
 
 import bpy
 import numpy as np
@@ -270,6 +272,95 @@ def _modifiers(groom, config, scale, created):
     finish.node_group = group
     finish.show_in_editmode = True
     return finish
+
+
+def find_finish_modifier(groom_obj: bpy.types.Object | None):
+    """Return the AnyHair Finish Geometry Nodes modifier on a groom object, or None."""
+    if groom_obj is None or not hasattr(groom_obj, "modifiers"):
+        return None
+    for mod in groom_obj.modifiers:
+        if mod.type != "NODES":
+            continue
+        ng = getattr(mod, "node_group", None)
+        if ng is not None and ng.get("any_hair_surface_deform"):
+            continue
+        if "Deform" in mod.name:
+            continue
+        return mod
+    return None
+
+
+def _resolve_finish_socket(mod, name: str):
+    ng = getattr(mod, "node_group", None)
+    if ng is None or not hasattr(ng, "interface"):
+        raise ValueError(f"Modifier '{getattr(mod, 'name', mod)}' has no Geometry Nodes interface")
+    for item in ng.interface.items_tree:
+        if getattr(item, "item_type", None) != "SOCKET" or getattr(item, "in_out", None) != "INPUT":
+            continue
+        if item.name == name or item.identifier == name:
+            if getattr(item, "socket_type", "") == "NodeSocketGeometry":
+                raise TypeError(f"Socket '{name}' is a geometry socket and does not accept scalar values")
+            return item
+    raise KeyError(f"Finish modifier '{mod.name}' has no input socket named '{name}'")
+
+
+def _resolve_mod_and_owner(groom_or_mod):
+    if isinstance(groom_or_mod, bpy.types.Modifier):
+        return groom_or_mod, getattr(groom_or_mod, "id_data", None)
+    mod = find_finish_modifier(groom_or_mod)
+    if mod is None:
+        raise ValueError("No AnyHair Finish modifier found on groom object")
+    return mod, groom_or_mod
+
+
+def get_finish_modifier_input(groom_or_mod, name: str):
+    """Read a live scalar input on the AnyHair Finish modifier (Blender 5.2/5.3 compatible)."""
+    mod, _ = _resolve_mod_and_owner(groom_or_mod)
+    socket = _resolve_finish_socket(mod, name)
+    inputs_rna = getattr(getattr(mod, "properties", None), "inputs", None)
+    if inputs_rna is not None:
+        prop = getattr(inputs_rna, socket.identifier, None)
+        if prop is not None and hasattr(prop, "value"):
+            return prop.value
+    try:
+        return mod[socket.identifier]
+    except (KeyError, TypeError):
+        return getattr(socket, "default_value", None)
+
+
+def set_finish_modifier_input(groom_or_mod, name: str, value, *, context=None):
+    """Set a live scalar input on the AnyHair Finish modifier and tag depsgraph update."""
+    mod, owner = _resolve_mod_and_owner(groom_or_mod)
+    socket = _resolve_finish_socket(mod, name)
+    st = getattr(socket, "socket_type", "")
+    if st == "NodeSocketInt":
+        coerced = int(round(value))
+    elif st == "NodeSocketBool":
+        coerced = bool(value)
+    elif st == "NodeSocketFloat":
+        coerced = float(value)
+    else:
+        coerced = value
+    lo = getattr(socket, "min_value", None)
+    hi = getattr(socket, "max_value", None)
+    if isinstance(coerced, (int, float)) and not isinstance(coerced, bool):
+        if lo is not None and coerced < lo:
+            coerced = type(coerced)(lo)
+        if hi is not None and coerced > hi:
+            coerced = type(coerced)(hi)
+    inputs_rna = getattr(getattr(mod, "properties", None), "inputs", None)
+    if inputs_rna is not None:
+        prop = getattr(inputs_rna, socket.identifier, None)
+        if prop is None or not hasattr(prop, "value"):
+            raise AttributeError(f"Finish modifier input '{socket.identifier}' is unavailable on properties.inputs")
+        prop.value = coerced
+    else:
+        mod[socket.identifier] = coerced
+    if owner is not None and hasattr(owner, "update_tag"):
+        owner.update_tag()
+    if context is not None and getattr(context, "view_layer", None) is not None:
+        context.view_layer.update()
+    return coerced
 
 
 def _add_surface_deform(obj, created):
@@ -666,7 +757,7 @@ def attach_scalp_shrinkwrap(scalp_obj, head_obj, offset_mm=.5) -> None:
     mod.offset = offset_mm * .001 / scale
 
 
-def ensure_matte_scalp(groom, created=None):
+def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = None):
     """Render the same surface mesh that owns the UV attachment."""
     scalp = groom.data.surface
     if scalp is None or scalp.type != 'MESH' or not scalp.get(_SCALP):
@@ -691,7 +782,9 @@ def ensure_matte_scalp(groom, created=None):
         shader.inputs['Specular IOR Level'].default_value = .08
         scalp.data.materials.append(material)
         scalp.data.polygons.foreach_set('use_smooth', [True] * len(scalp.data.polygons))
-    scalp.hide_render = False
+    if render_visible is None:
+        render_visible = scalp.get("any_hair_fitted_head") is None
+    scalp.hide_render = not bool(render_visible)
 
 
 _STUDIO_BACKGROUND = _srgb("787B7F")
@@ -878,12 +971,14 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
                         groom['any_hair_updo_mount'] = stats['updo_mount_world']
         if progress_cb:
             progress_cb(88)
+        if stats.get("render_curve_count", 0) <= 0:
+            raise RuntimeError("Native groom solver emitted 0 render curves; keeping previous groom intact")
         # The dynamics attachment authors collars on demand. Generating a
         # static groom only needs the exported bind stations and root pins.
         material = build_or_update_hair_material(groom, config)
         if material is not None and material.get(_OWNED):
             created.append((bpy.data.materials, material))
-        ensure_matte_scalp(groom, created)
+        ensure_matte_scalp(groom, created, render_visible=(head_obj is None))
         _modifiers(groom, config, scale, created)
         deform = _add_surface_deform(groom, created)
         guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform
@@ -905,13 +1000,31 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
         progress_cb(95)
     _remove_generated(previous)
     scalp.name, guide.name, groom.name = _SCALP_NAME, _GUIDES_NAME, _GROOM_NAME
-    if head_obj is not None:
-        head_obj.hide_render = True  # The optional input head is a solve barrier.
-    source_obj.hide_render = True
-    source_obj.hide_set(True)
+    if config.hide_source_mesh:
+        source_obj.hide_render = True
+        source_obj.hide_set(True)
     context.view_layer.objects.active = groom
     groom.select_set(True)
-    stats.update(guide_object_name=guide.name, guide_count=stats['guide_curve_count'])
+    requested = int(GroomConfig.strand_count if config.auto_budget else config.strand_count)
+    emitted = int(stats["render_curve_count"])
+    shortfall_warning = ""
+    if requested >= 1000 and emitted < max(100, int(requested * 0.25)):
+        shortfall_warning = (
+            f"Requested {requested:,} render fibers but solver emitted only {emitted:,} "
+            f"({100.0 * emitted / max(requested, 1):.1f}%)"
+        )
+    dll_path = Path(native_bridge.__file__).resolve().parent.parent / "bin" / "any_hair_core.dll"
+    dll_sha = ""
+    if dll_path.is_file():
+        dll_sha = hashlib.sha256(dll_path.read_bytes()).hexdigest()[:16]
+    stats.update(
+        guide_object_name=guide.name,
+        guide_count=stats['guide_curve_count'],
+        requested_strand_count=requested,
+        shortfall_warning=shortfall_warning,
+        addon_file=str(Path(__file__).resolve()),
+        native_dll_sha256=dll_sha,
+    )
     if progress_cb:
         progress_cb(100)
     return GroomResult(groom.name, scalp.name, collection.name, axis, stats['render_curve_count'],

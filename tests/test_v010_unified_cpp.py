@@ -328,6 +328,120 @@ class BlenderTests(unittest.TestCase):
         evaluated = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
         self.assertEqual(len(evaluated.data.curves), 3)
 
+    def test_visibility_finish_helper_and_xgen_operator(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        import any_hair
+        from any_hair.core import (
+            GroomConfig,
+            generate_volumetric_groom,
+            get_finish_modifier_input,
+            set_finish_modifier_input,
+        )
+        from any_hair.core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
+        import tempfile
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        if not hasattr(bpy.types.Scene, 'any_hair'):
+            any_hair.register()
+        out, keep = abi.MtgOutputGroom(curve_count=2, point_count=8), []
+
+        def buffer(owner, field, ptr_type, values):
+            array = (ptr_type._type_ * len(values))(*values)
+            keep.append(array)
+            setattr(owner, field, C.cast(array, ptr_type))
+
+        for field, ty in abi.MtgCurveBuffers._fields_:
+            values = dict(offsets=[0, 4, 8], root_uv=[0, 0, -1, -1], root_triangle=[0, -1],
+                          root_barycentric=[1, 0, 0, 0, 0, 0], groom_guide=[1, 0],
+                          parent_lock_id=[-1, 0], parent_u=[-1, .5], scalp_gather_end=[2, 2]).get(field, [0, 0])
+            buffer(out.curves, field, ty, values)
+        for field, ty in abi.MtgPointBuffers._fields_:
+            width = 4 if field.endswith('rgba') else (3 if field.endswith('xyz') else 1)
+            values = dict(positions_xyz=[0, 0, 0, .5, 0, 0, 1, 0, 0, 2, 0, 0, 1, .1, 0, 1.25, .1, 0, 1.5, .1, 0, 2, .1, 0],
+                          radius=[.01] * 8, surf_normal_xyz=[0, 0, 1] * 8,
+                          source_color_rgba=[.8, .6, .4, 1] * 8, xpbd_bind_u=[0, .25, .5, 1] * 2,
+                          parent_point_u=[-1, -1, -1, -1, .5, .625, .75, 1]).get(field, [0.] * (8 * width))
+            buffer(out.points, field, ty, values)
+        out.scalp.vertex_count, out.scalp.triangle_count = 3, 1
+        buffer(out.scalp, 'positions_xyz', abi.PF, [0, 0, 0, 1, 0, 0, 0, 1, 0])
+        buffer(out.scalp, 'triangle_indices', abi.PI, [0, 1, 2])
+        buffer(out.scalp, 'vertex_uv', abi.PF, [0, 0, 1, 0, 0, 1])
+        stats_json = b'{"cranial_center_world":[0.0,0.0,0.0],"skull_radius_world":1.0}'
+        buffer(out, 'stats_json', C.POINTER(C.c_char), stats_json + b'\x00')
+        out.stats_json_byte_count = len(stats_json)
+        out.stats.guide_curve_count = out.stats.render_curve_count = out.stats.macro_lock_count = 1
+        out.frame.front_axis, out.frame.world_units_per_canonical_unit = 1, 1.
+
+        bpy.ops.mesh.primitive_cube_add(location=(0, 0, 0))
+        source = bpy.context.object
+        bpy.ops.mesh.primitive_ico_sphere_add(location=(0, 0, 0))
+        head = bpy.context.object
+        head.hide_render = False
+        source.hide_render = False
+
+        with patch.object(abi, 'solve', return_value=nullcontext(out)):
+            result = generate_volumetric_groom(
+                bpy.context,
+                source,
+                head,
+                GroomConfig(gn_children=2, hide_source_mesh=False),
+            )
+        groom = bpy.data.objects[result.groom_object_name]
+        scalp = bpy.data.objects[result.scalp_object_name]
+        # Caller-owned head stays visible; source respects hide_source_mesh=False; matte cap hides behind real head.
+        self.assertFalse(head.hide_render)
+        self.assertFalse(source.hide_render)
+        self.assertTrue(scalp.hide_render)
+        self.assertEqual(get_finish_modifier_input(groom, 'Children'), 2)
+
+        # Setting Children=5 through helper updates live evaluation AND persists across save/reopen.
+        applied = set_finish_modifier_input(groom, 'Children', 5, context=bpy.context)
+        self.assertEqual(applied, 5)
+        self.assertEqual(get_finish_modifier_input(groom, 'Children'), 5)
+        evaluated = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        self.assertEqual(len(evaluated.data.curves), 5)
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            blend_path = Path(tmpd) / 'finish_persist.blend'
+            bpy.ops.wm.save_as_mainfile(filepath=str(blend_path))
+            bpy.ops.wm.open_mainfile(filepath=str(blend_path))
+            reopened = bpy.data.objects[result.groom_object_name]
+            self.assertEqual(get_finish_modifier_input(reopened, 'Children'), 5)
+            reopened_eval = reopened.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            self.assertEqual(len(reopened_eval.data.curves), 5)
+
+            # Exercise Maya XGen export operator for both profiles.
+            bpy.context.view_layer.objects.active = reopened
+            guides_abc = Path(tmpd) / 'test_guides.abc'
+            self.assertEqual(
+                bpy.ops.any_hair.export_xgen(
+                    filepath=str(guides_abc),
+                    profile=XGEN_GUIDES,
+                    export_scalp=True,
+                    export_maya_script=True,
+                ),
+                {'FINISHED'},
+            )
+            self.assertTrue(guides_abc.is_file())
+            self.assertTrue((Path(tmpd) / 'test_guides_scalp.abc').is_file())
+            self.assertTrue((Path(tmpd) / 'test_guides_maya_xgen.py').is_file())
+
+            igs_abc = Path(tmpd) / 'test_igs.abc'
+            self.assertEqual(
+                bpy.ops.any_hair.export_xgen(
+                    filepath=str(igs_abc),
+                    profile=XGEN_INTERACTIVE,
+                    export_scalp=True,
+                    export_maya_script=True,
+                    evaluate_modifiers=True,
+                ),
+                {'FINISHED'},
+            )
+            self.assertTrue(igs_abc.is_file())
+            self.assertTrue((Path(tmpd) / 'test_igs_scalp.abc').is_file())
+            self.assertTrue((Path(tmpd) / 'test_igs_maya_xgen.py').is_file())
+
     def _assert_rooted(self, obj, scalp):
         data = obj.data
         self.assertIs(data.surface, scalp)

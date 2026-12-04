@@ -5,6 +5,7 @@ import bpy
 from .operators import resolve_active_cards, resolve_active_groom, resolve_source_mesh
 from .core.groom_setup import find_groom_guides
 from .core.ue_groom_export import UE_GUIDES_ONLY
+from .core.xgen_export import XGEN_INTERACTIVE
 
 
 def _iter_gn_input_sockets(mod: bpy.types.NodesModifier):
@@ -256,30 +257,47 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "AnyHair"
-    bl_label = "模拟导向与 UE 导出"
+    bl_label = "模拟导向、UE 与 Maya XGen 导出"
     bl_parent_id = "VIEW3D_PT_any_hair_main"
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         settings = context.scene.any_hair
-        guide = find_groom_guides(resolve_active_groom(context))
+        groom = resolve_active_groom(context)
+        guide = find_groom_guides(groom)
         row = layout.row()
         if guide is not None and len(guide.data.curves):
             row.label(text=f"{len(guide.data.curves)} × {guide.data.curves[0].points_length}", icon="CURVES_DATA")
 
         xpbd_row = layout.row(align=True)
-        xpbd_row.enabled = hasattr(bpy.types.Object, "gpuxpbd") and resolve_active_groom(context) is not None
+        xpbd_row.enabled = hasattr(bpy.types.Object, "gpuxpbd") and groom is not None
         xpbd_row.operator("any_hair.attach_xpbd", text="一键挂载 GPU XPBD 毛发物理", icon="PHYSICS")
 
-        layout.separator()
-        layout.prop(settings, "ue_export_profile", expand=True)
+        ue_box = layout.box()
+        ue_box.label(text="Unreal Engine Groom (.abc)", icon="EXPORT")
+        ue_box.prop(settings, "ue_export_profile", expand=True)
         if settings.ue_export_profile == UE_GUIDES_ONLY:
-            layout.prop(settings, "export_xpbd_pins")
-        row = layout.row()
+            ue_box.prop(settings, "export_xpbd_pins")
+        row = ue_box.row()
         row.enabled = guide is not None
         op = row.operator("any_hair.export_alembic", text="导出 UE Groom .abc", icon="EXPORT")
         op.profile = settings.ue_export_profile
         op.export_xpbd_pins = settings.export_xpbd_pins
+
+        xgen_box = layout.box()
+        xgen_box.label(text="Maya XGen (.abc + Scalp + Script)", icon="CURVES")
+        xgen_box.prop(settings, "xgen_export_profile", expand=True)
+        xgen_box.prop(settings, "xgen_export_scalp")
+        xgen_box.prop(settings, "xgen_export_maya_script")
+        if settings.xgen_export_profile == XGEN_INTERACTIVE:
+            xgen_box.prop(settings, "xgen_evaluate_modifiers")
+        xrow = xgen_box.row()
+        xrow.enabled = groom is not None
+        xop = xrow.operator("any_hair.export_xgen", text="导出 Maya XGen .abc", icon="EXPORT")
+        xop.profile = settings.xgen_export_profile
+        xop.export_scalp = settings.xgen_export_scalp
+        xop.export_maya_script = settings.xgen_export_maya_script
+        xop.evaluate_modifiers = settings.xgen_evaluate_modifiers
 
 
 CLASSES = (
