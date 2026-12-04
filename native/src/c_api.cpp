@@ -328,7 +328,7 @@ std::optional<SurfaceHit> refresh(const SourceAnalysis &a, const FlowAndFeatures
                 return SurfaceHit{{id, {x, y, z}}, p.position - n * height, n, std::abs(height)};
         }
     }
-    auto hit = nearest_exterior(a, p.position, reach, filter);
+    auto hit = nearest_exterior_seeded(a, p.position, reach, filter, id);
     if (!hit && id >= 0) {
         // Root launches and recessed undercoat may be far from the scan. Use
         // the known source triangle for albedo without labeling it as a close hit.
@@ -365,8 +365,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
     std::vector<float> support_mm(np, -1.f);
     parallel_ranges(n, o.thread_count, 32, [&](std::size_t first, std::size_t last) {
         std::vector<std::optional<SurfaceHit>> hits;
-        std::vector<Vec3f> normals;
-        std::vector<float> spread, relief, stations;
+        std::vector<Vec3f> normals, ribbon_axes;
+        std::vector<float> spread, relief, stations, plume_room;
         for (auto i = first; i < last; ++i) {
             auto &c = d.curves[i];
             auto path = std::span(d.points).subspan(c.points.first, c.points.count);
@@ -411,8 +411,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             const bool free_curl = !undercoat && !plume && !c.stem_routed && c.braid_bundle < 0 && c.updo_region < 0 &&
                 f.features[c.feature].kind != FeatureKind::ahoge && end.z < -2.05f * a.cranial.skull_radius &&
                 std::abs(end.y) > .48f * a.cranial.skull_radius;
-            std::vector<Vec3f> ribbon_axes;
-            std::vector<float> plume_room;
+            ribbon_axes.clear();
+            plume_room.clear();
             if (plume) {
                 ribbon_axes.resize(path.size());
                 const auto join = c.scalp_gather_end;
@@ -536,13 +536,16 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 const float max_spread = mm * (plume ? .28f : c.kind == CurveKind::lateral_fill ? 1.55f : 1.28f);
                 float spread_finish = 0, normal_finish = 0;
                 if (fade > 0.f && c.kind != CurveKind::macro_guide) {
-                    const float room = std::max(0.f, solid_gap(a, x) - mm * o.head_clearance_mm);
                     // Reserve room for the full offset vector, including on the
                     // raised cap. Reduce the spread inside the face opening.
                     const float width = max_spread * (aperture ? .35f : 1.f);
+                    const bool want_normal = !undercoat && !plume && !aperture && hit;
+                    const float limit = std::max(plume ? std::min(width, plume_room[j]) : width,
+                                                 want_normal ? .80f * mm : 0.f);
+                    const float room = available_solid_room(a, x, mm * o.head_clearance_mm, limit);
                     const float clearance = plume ? std::min(room, plume_room[j]) : room;
                     spread_finish = std::min(width, clearance) * fade;
-                    normal_finish = !undercoat && !plume && !aperture && hit ? std::min(room, .80f * mm) * exit * fade : 0.f;
+                    normal_finish = want_normal ? std::min(room, .80f * mm) * exit * fade : 0.f;
                 }
                 // Test world-space offset reach only at a genuinely open rim.
                 // Small triangles and internal flow cuts do not bound a fiber.
@@ -558,7 +561,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                         for (float sign : {-1.f, 1.f}) {
                             const auto offset = x + side * (sign * spread_finish);
                             if (crosses_cavity(a, x, offset) ||
-                                (hit->distance < 3.f * mm && !nearest_exterior(a, offset, reach, filter)))
+                                (hit->distance < 3.f * mm && !has_exterior_within(a, offset, reach, filter)))
                                 spread_finish *= .45f;
                         }
                     }
@@ -673,6 +676,13 @@ MtgOutputGroom views(GroomStorage &owner, const CanonicalFrame &frame, const Mtg
 struct FeatureCounts {
     std::size_t wisp_regions{}, emitted_wisp_regions{};
 };
+} // namespace
+
+void append_head_stats(std::ostream &, const SourceAnalysis &);
+void append_root_stats(std::ostream &, const SourceAnalysis &);
+void append_refinement_stats(std::ostream &, const SourceAnalysis &);
+
+namespace {
 std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, const FeatureCounts &features,
                             const FlowAndFeatures &flow, double dijkstra_ms,
                             double tracing_ms, double crown_flow_ms, const SourceAnalysis &a, std::size_t paths, std::uint32_t refill) {
@@ -713,9 +723,9 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
          << ",\"surface_trace_count\":" << paths << ",\"coverage_refill_count\":" << refill
          << ",\"skull_radius_world\":" << a.frame.world_length(a.cranial.skull_radius)
          << ",\"groom_mm_world\":" << a.frame.world_length(a.frame.canonical_mm(1))
-         << ",\"rejected_render_curves\":0"
          << ",\"rejected_candidate_curves\":" << draft.rejected_candidate_curves
          << ",\"footprint_rejected_candidates\":" << draft.footprint_rejections
+         << ",\"footprint_rejections\":" << draft.footprint_rejections
          << ",\"conformal_undercoat_curves\":" << draft.undercoat_curves
          << ",\"thin_shell_undercoat_curves\":" << draft.thin_shell_curves
          << ",\"unresolved_sampling_curves\":" << draft.unresolved_sampling_curves
@@ -723,6 +733,9 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
          << ',' << a.frame.world_position(a.cranial.head_center).y
          << ',' << a.frame.world_position(a.cranial.head_center).z << ']'
          << ",\"fringe_depth_world\":" << a.frame.world_length(a.cavity.aperture_x);
+    append_head_stats(json, a);
+    append_root_stats(json, a);
+    append_refinement_stats(json, a);
     if (a.parting.split()) {
         json << ",\"crown_parting_world\":[";
         bool comma = false;

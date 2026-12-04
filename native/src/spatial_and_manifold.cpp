@@ -1,6 +1,8 @@
 #include "groom_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <ostream>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -10,6 +12,14 @@
 #include <thread>
 #include <tuple>
 #include <unordered_set>
+#ifdef MTG_USE_TBB
+#include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_arena.h>
+#endif
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <xmmintrin.h>
+#define MTG_HAS_SSE2 1
+#endif
 
 namespace mtg {
 // The callback owns disjoint index ranges. Exceptions on workers are rethrown on
@@ -24,6 +34,22 @@ void ranges(std::size_t n, std::size_t grain, unsigned requested, void *context,
     (void)requested;
     run(context, 0, n);
     return;
+#elif defined(MTG_USE_TBB)
+    const auto budget = requested ? requested : std::max(1u, std::thread::hardware_concurrency());
+    const auto teams = std::min<std::size_t>({budget, (n + grain - 1) / grain, 64});
+    if (teams == 1) {
+        run(context, 0, n);
+        return;
+    }
+    const std::size_t step = std::max<std::size_t>(1, grain);
+    oneapi::tbb::task_arena arena(static_cast<int>(budget));
+    arena.execute([&] {
+        oneapi::tbb::parallel_for(
+            oneapi::tbb::blocked_range<std::size_t>(0, n, step),
+            [&](const oneapi::tbb::blocked_range<std::size_t> &r) {
+                run(context, r.begin(), r.end());
+            });
+    });
 #else
     const auto budget = requested ? requested : std::max(1u, std::thread::hardware_concurrency());
     const auto teams = std::min<std::size_t>({budget, (n + grain - 1) / grain, 64});
@@ -111,11 +137,23 @@ float area(const Aabb &b) {
     const auto d = b.max - b.min;
     return d.x * d.y + d.x * d.z + d.y * d.z;
 }
-float box_distance2(const Aabb &b, Vec3f p) {
+inline float box_distance2(const Aabb &b, Vec3f p) noexcept {
+#ifdef MTG_HAS_SSE2
+    const __m128 vp = _mm_set_ps(0.f, p.z, p.y, p.x);
+    const __m128 vmin = _mm_set_ps(0.f, b.min.z, b.min.y, b.min.x);
+    const __m128 vmax = _mm_set_ps(0.f, b.max.z, b.max.y, b.max.x);
+    const __m128 clamped = _mm_min_ps(_mm_max_ps(vp, vmin), vmax);
+    const __m128 diff = _mm_sub_ps(vp, clamped);
+    const __m128 sq = _mm_mul_ps(diff, diff);
+    alignas(16) float out[4];
+    _mm_store_ps(out, sq);
+    return out[0] + out[1] + out[2];
+#else
     const Vec3f v{std::max({b.min.x - p.x, p.x - b.max.x, 0.f}),
                   std::max({b.min.y - p.y, p.y - b.max.y, 0.f}),
                   std::max({b.min.z - p.z, p.z - b.max.z, 0.f})};
     return dot(v, v);
+#endif
 }
 Vec3f position(const CanonicalMesh &m, FaceId f, Vec3f w = mid_bary) {
     const auto &t = m.triangles[f];
@@ -140,7 +178,102 @@ struct Bin {
 
 // Breadth-first construction keeps siblings adjacent and lets each worker
 // partition an independent range. Limits on skew and depth bound query stacks.
-TriangleBvh make_bvh(const CanonicalMesh &m, std::span<const FaceId> faces, unsigned threads) {
+void build_bvh4(TriangleBvh &tree) {
+    tree.nodes4.clear();
+    if (tree.nodes.empty()) {
+        tree.root_bounds = empty_box();
+        return;
+    }
+    tree.root_bounds = tree.nodes[0].bounds;
+    constexpr std::uint32_t empty_slot = ~0u;
+    const auto init_empty = [&](Bvh4Node &out) {
+        for (int k = 0; k < 4; ++k) {
+            out.min_x[k] = inf;
+            out.min_y[k] = inf;
+            out.min_z[k] = inf;
+            out.max_x[k] = -inf;
+            out.max_y[k] = -inf;
+            out.max_z[k] = -inf;
+            out.child[k] = empty_slot;
+            out.count[k] = 0;
+        }
+    };
+    if (tree.nodes[0].count) {
+        tree.nodes4.resize(1);
+        init_empty(tree.nodes4[0]);
+        const auto &r = tree.nodes[0];
+        tree.nodes4[0].min_x[0] = r.bounds.min.x;
+        tree.nodes4[0].min_y[0] = r.bounds.min.y;
+        tree.nodes4[0].min_z[0] = r.bounds.min.z;
+        tree.nodes4[0].max_x[0] = r.bounds.max.x;
+        tree.nodes4[0].max_y[0] = r.bounds.max.y;
+        tree.nodes4[0].max_z[0] = r.bounds.max.z;
+        tree.nodes4[0].child[0] = r.first;
+        tree.nodes4[0].count[0] = r.count;
+        return;
+    }
+    tree.nodes4.reserve(tree.nodes.size() / 2 + 16);
+    tree.nodes4.emplace_back();
+    struct Work {
+        std::uint32_t dst;
+        std::uint32_t src;
+    };
+    std::vector<Work> stack;
+    stack.reserve(128);
+    stack.push_back({0u, 0u});
+    while (!stack.empty()) {
+        const auto [dst, src] = stack.back();
+        stack.pop_back();
+        std::array<std::uint32_t, 4> kids{};
+        int count = 2;
+        kids[0] = tree.nodes[src].first;
+        kids[1] = tree.nodes[src].first + 1;
+        while (count < 4) {
+            int best = -1;
+            float best_area = -1.f;
+            for (int k = 0; k < count; ++k) {
+                const auto &bn = tree.nodes[kids[k]];
+                if (bn.count)
+                    continue;
+                const float a = area(bn.bounds);
+                if (a > best_area) {
+                    best_area = a;
+                    best = k;
+                }
+            }
+            if (best < 0)
+                break;
+            const auto left = tree.nodes[kids[best]].first;
+            kids[best] = left;
+            kids[count++] = left + 1;
+        }
+        Bvh4Node out;
+        init_empty(out);
+        for (int k = 0; k < count; ++k) {
+            const auto bn_idx = kids[k];
+            const auto &bn = tree.nodes[bn_idx];
+            out.min_x[k] = bn.bounds.min.x;
+            out.min_y[k] = bn.bounds.min.y;
+            out.min_z[k] = bn.bounds.min.z;
+            out.max_x[k] = bn.bounds.max.x;
+            out.max_y[k] = bn.bounds.max.y;
+            out.max_z[k] = bn.bounds.max.z;
+            if (bn.count) {
+                out.child[k] = bn.first;
+                out.count[k] = bn.count;
+            } else {
+                const auto next_dst = static_cast<std::uint32_t>(tree.nodes4.size());
+                tree.nodes4.emplace_back();
+                out.child[k] = next_dst;
+                out.count[k] = 0;
+                stack.push_back({next_dst, bn_idx});
+            }
+        }
+        tree.nodes4[dst] = out;
+    }
+}
+
+TriangleBvh make_bvh(const CanonicalMesh &m, std::span<const FaceId> faces, unsigned threads, bool with_bvh4 = true) {
     TriangleBvh tree;
     if (faces.empty())
         return tree;
@@ -242,7 +375,21 @@ TriangleBvh make_bvh(const CanonicalMesh &m, std::span<const FaceId> faces, unsi
         level.swap(next);
     }
     tree.primitives.resize(p.size());
-    parallel(p.size(), threads, [&](std::size_t i) { tree.primitives[i] = p[i].face; });
+    tree.leaf_tris.resize(p.size());
+    parallel(p.size(), threads, [&](std::size_t i) {
+        const auto f = p[i].face;
+        tree.primitives[i] = f;
+        const auto &t = m.triangles[f];
+        const auto v0 = m.vertices[t[0]];
+        const auto e1 = m.vertices[t[1]] - v0;
+        const auto e2 = m.vertices[t[2]] - v0;
+        const auto n = cross(e1, e2);
+        tree.leaf_tris[i] = {v0, f, e1, e2, dot(n, n)};
+    });
+    if (with_bvh4)
+        build_bvh4(tree);
+    else if (!tree.nodes.empty())
+        tree.root_bounds = tree.nodes[0].bounds;
     return tree;
 }
 
@@ -252,6 +399,8 @@ template <class Keep> TriangleBvh filtered_tree(const TriangleBvh &in, const Can
     TriangleBvh out;
     if (in.nodes.empty())
         return out;
+    out.primitives.reserve(in.primitives.size());
+    out.leaf_tris.reserve(in.primitives.size());
     std::vector<BvhNode> work(in.nodes.size());
     for (std::size_t i = in.nodes.size(); i--;) {
         const auto &n = in.nodes[i];
@@ -264,6 +413,16 @@ template <class Keep> TriangleBvh filtered_tree(const TriangleBvh &in, const Can
                 if (!keep(f))
                     continue;
                 out.primitives.push_back(f);
+                if (j < in.leaf_tris.size()) {
+                    out.leaf_tris.push_back(in.leaf_tris[j]);
+                } else {
+                    const auto &t = mesh.triangles[f];
+                    const auto v0 = mesh.vertices[t[0]];
+                    const auto e1 = mesh.vertices[t[1]] - v0;
+                    const auto e2 = mesh.vertices[t[2]] - v0;
+                    const auto cr = cross(e1, e2);
+                    out.leaf_tris.push_back({v0, f, e1, e2, dot(cr, cr)});
+                }
                 ++v.count;
                 for (auto id : mesh.triangles[f])
                     include(v.bounds, mesh.vertices[id]);
@@ -296,16 +455,19 @@ template <class Keep> TriangleBvh filtered_tree(const TriangleBvh &in, const Can
         }
     };
     emit(emit, 0, 0);
+    out.primitives.shrink_to_fit();
+    out.leaf_tris.shrink_to_fit();
+    build_bvh4(out);
     return out;
 }
 
-// Closest point in the seven Voronoi regions, retaining original corner weights.
-Vec3f closest_weights(Vec3f a, Vec3f b, Vec3f c, Vec3f p) {
-    const auto ab = b - a, ac = c - a, ap = p - a;
+// Closest point in the seven Voronoi regions using precomputed edges (ab = b-a, ac = c-a).
+inline Vec3f closest_weights_edges(Vec3f a, Vec3f ab, Vec3f ac, Vec3f p) noexcept {
+    const auto ap = p - a;
     const float d1 = dot(ab, ap), d2 = dot(ac, ap);
     if (d1 <= 0 && d2 <= 0)
         return {1, 0, 0};
-    const auto bp = p - b;
+    const auto bp = ap - ab;
     const float d3 = dot(ab, bp), d4 = dot(ac, bp);
     if (d3 >= 0 && d4 <= d3)
         return {0, 1, 0};
@@ -314,7 +476,7 @@ Vec3f closest_weights(Vec3f a, Vec3f b, Vec3f c, Vec3f p) {
         float v = d1 / (d1 - d3);
         return {1 - v, v, 0};
     }
-    const auto cp = p - c;
+    const auto cp = ap - ac;
     const float d5 = dot(ab, cp), d6 = dot(ac, cp);
     if (d6 >= 0 && d5 <= d6)
         return {0, 0, 1};
@@ -332,8 +494,9 @@ Vec3f closest_weights(Vec3f a, Vec3f b, Vec3f c, Vec3f p) {
     float v = vb * inv, w = vc * inv;
     return {1 - v - w, v, w};
 }
+
 template <class Distance, class Leaf>
-void traverse(const TriangleBvh &b, Distance distance, Leaf visit, float &limit) {
+void traverse_slots(const TriangleBvh &b, Distance distance, Leaf visit, float &limit) {
     if (b.nodes.empty())
         return;
     struct Entry {
@@ -350,7 +513,7 @@ void traverse(const TriangleBvh &b, Distance distance, Leaf visit, float &limit)
         const auto &n = b.nodes[e.node];
         if (n.count) {
             for (unsigned j = n.first; j < n.first + n.count; ++j)
-                visit(b.primitives[j]);
+                visit(j);
             continue;
         }
         Entry a{n.first, distance(b.nodes[n.first].bounds)},
@@ -363,28 +526,281 @@ void traverse(const TriangleBvh &b, Distance distance, Leaf visit, float &limit)
             stack[top++] = c;
     }
 }
+
+struct Entry4 {
+    std::uint32_t idx;
+    std::uint32_t count;
+    float dist;
+};
+
+inline void push_sorted4(std::array<Entry4, 128> &stack, int &top, Entry4 *hits, int nhit) noexcept {
+    // Sort ascending by dist, then push farthest first so closest sits on top of stack.
+    for (int i = 1; i < nhit; ++i) {
+        const auto key = hits[i];
+        int j = i - 1;
+        while (j >= 0 && hits[j].dist > key.dist) {
+            hits[j + 1] = hits[j];
+            --j;
+        }
+        hits[j + 1] = key;
+    }
+    for (int i = nhit - 1; i >= 0; --i)
+        stack[top++] = hits[i];
+}
+
+inline int box4_distance2(const Bvh4Node &n, Vec3f p, float limit, float out_d2[4]) noexcept {
+#ifdef MTG_HAS_SSE2
+    const __m128 px = _mm_set1_ps(p.x), py = _mm_set1_ps(p.y), pz = _mm_set1_ps(p.z);
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 dx = _mm_max_ps(_mm_max_ps(_mm_sub_ps(_mm_load_ps(n.min_x), px), _mm_sub_ps(px, _mm_load_ps(n.max_x))), zero);
+    const __m128 dy = _mm_max_ps(_mm_max_ps(_mm_sub_ps(_mm_load_ps(n.min_y), py), _mm_sub_ps(py, _mm_load_ps(n.max_y))), zero);
+    const __m128 dz = _mm_max_ps(_mm_max_ps(_mm_sub_ps(_mm_load_ps(n.min_z), pz), _mm_sub_ps(pz, _mm_load_ps(n.max_z))), zero);
+    const __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz));
+    _mm_storeu_ps(out_d2, d2);
+    return _mm_movemask_ps(_mm_cmple_ps(d2, _mm_set1_ps(limit)));
+#else
+    int mask = 0;
+    for (int k = 0; k < 4; ++k) {
+        const float dx = std::max({n.min_x[k] - p.x, p.x - n.max_x[k], 0.f});
+        const float dy = std::max({n.min_y[k] - p.y, p.y - n.max_y[k], 0.f});
+        const float dz = std::max({n.min_z[k] - p.z, p.z - n.max_z[k], 0.f});
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        out_d2[k] = d2;
+        if (d2 <= limit)
+            mask |= (1 << k);
+    }
+    return mask;
+#endif
+}
+
+inline int ray_box4_entry(const Bvh4Node &n, Vec3f origin, Vec3f dir, Vec3f inv_dir, float limit, float out_t[4]) noexcept {
+#ifdef MTG_HAS_SSE2
+    if (dir.x != 0.f && dir.y != 0.f && dir.z != 0.f) {
+        const __m128 ox = _mm_set1_ps(origin.x), oy = _mm_set1_ps(origin.y), oz = _mm_set1_ps(origin.z);
+        const __m128 ix = _mm_set1_ps(inv_dir.x), iy = _mm_set1_ps(inv_dir.y), iz = _mm_set1_ps(inv_dir.z);
+        const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(n.min_x), ox), ix);
+        const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(n.max_x), ox), ix);
+        const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(n.min_y), oy), iy);
+        const __m128 ty1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(n.max_y), oy), iy);
+        const __m128 tz0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(n.min_z), oz), iz);
+        const __m128 tz1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(n.max_z), oz), iz);
+        const __m128 tmin = _mm_max_ps(_mm_max_ps(_mm_setzero_ps(), _mm_min_ps(tx0, tx1)),
+                                       _mm_max_ps(_mm_min_ps(ty0, ty1), _mm_min_ps(tz0, tz1)));
+        const __m128 tmax = _mm_min_ps(_mm_min_ps(_mm_set1_ps(limit), _mm_max_ps(tx0, tx1)),
+                                       _mm_min_ps(_mm_max_ps(ty0, ty1), _mm_max_ps(tz0, tz1)));
+        _mm_storeu_ps(out_t, tmin);
+        return _mm_movemask_ps(_mm_cmple_ps(tmin, tmax));
+    }
+#endif
+    int mask = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (n.child[k] == ~0u) {
+            out_t[k] = inf;
+            continue;
+        }
+        const Aabb b{{n.min_x[k], n.min_y[k], n.min_z[k]}, {n.max_x[k], n.max_y[k], n.max_z[k]}};
+        float lo = 0.f, hi = limit;
+        bool ok = true;
+        for (int ax = 0; ax < 3; ++ax) {
+            const float x = axis(origin, ax), d = axis(dir, ax), a = axis(b.min, ax), c = axis(b.max, ax);
+            if (d == 0.f) {
+                if (x < a || x > c) {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            float u = (a - x) * axis(inv_dir, ax), v = (c - x) * axis(inv_dir, ax);
+            if (u > v)
+                std::swap(u, v);
+            lo = std::max(lo, u);
+            hi = std::min(hi, v);
+            if (lo > hi) {
+                ok = false;
+                break;
+            }
+        }
+        out_t[k] = ok ? lo : inf;
+        if (ok)
+            mask |= (1 << k);
+    }
+    return mask;
+}
+
+template <class Accept>
+bool has_within(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float reach, Accept accept) {
+    if (b.nodes.empty() || !(reach >= 0.f))
+        return false;
+    const float limit = reach * reach;
+    const bool packed = b.leaf_tris.size() == b.primitives.size();
+    const float root_d = box_distance2(b.nodes[0].bounds, p);
+    if (root_d > limit || !std::isfinite(root_d))
+        return false;
+    auto check_leaf = [&](std::uint32_t first, std::uint32_t count) -> bool {
+        for (std::uint32_t j = first; j < first + count; ++j) {
+            if (packed) {
+                const auto &tri = b.leaf_tris[j];
+                if (!accept(tri.face))
+                    continue;
+                const auto w = closest_weights_edges(tri.v0, tri.e1, tri.e2, p);
+                const auto q = tri.v0 + tri.e1 * w.y + tri.e2 * w.z;
+                const auto diff = q - p;
+                if (dot(diff, diff) <= limit)
+                    return true;
+            } else {
+                const auto f = b.primitives[j];
+                if (!accept(f))
+                    continue;
+                const auto &t = m.triangles[f];
+                const auto v0 = m.vertices[t[0]];
+                const auto e1 = m.vertices[t[1]] - v0;
+                const auto e2 = m.vertices[t[2]] - v0;
+                const auto w = closest_weights_edges(v0, e1, e2, p);
+                const auto q = v0 + e1 * w.y + e2 * w.z;
+                const auto diff = q - p;
+                if (dot(diff, diff) <= limit)
+                    return true;
+            }
+        }
+        return false;
+    };
+    if (!b.nodes4.empty()) {
+        std::array<Entry4, 128> stack{};
+        int top = 1;
+        stack[0] = {0u, 0u, root_d};
+        while (top) {
+            const auto e = stack[--top];
+            if (e.dist > limit)
+                continue;
+            if (e.count) {
+                if (check_leaf(e.idx, e.count))
+                    return true;
+                continue;
+            }
+            const auto &n = b.nodes4[e.idx];
+            float d2[4];
+            const int mask = box4_distance2(n, p, limit, d2);
+            if (!mask)
+                continue;
+            Entry4 hits[4];
+            int nhit = 0;
+            for (int k = 0; k < 4; ++k)
+                if ((mask & (1 << k)) && n.child[k] != ~0u)
+                    hits[nhit++] = {n.child[k], n.count[k], d2[k]};
+            push_sorted4(stack, top, hits, nhit);
+        }
+        return false;
+    }
+    struct Entry {
+        unsigned node;
+        float distance;
+    };
+    std::array<Entry, 64> stack{};
+    int top = 1;
+    stack[0] = {0, root_d};
+    while (top) {
+        const auto e = stack[--top];
+        if (e.distance > limit)
+            continue;
+        const auto &n = b.nodes[e.node];
+        if (n.count) {
+            if (check_leaf(n.first, n.count))
+                return true;
+            continue;
+        }
+        Entry a{n.first, box_distance2(b.nodes[n.first].bounds, p)},
+            c{n.first + 1, box_distance2(b.nodes[n.first + 1].bounds, p)};
+        if (a.distance < c.distance)
+            std::swap(a, c);
+        if (a.distance <= limit)
+            stack[top++] = a;
+        if (c.distance <= limit)
+            stack[top++] = c;
+    }
+    return false;
+}
+
 template <class Accept>
 std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float reach,
-                                  Accept accept) {
+                                  Accept accept, FaceId seed_face = invalid_id) {
     std::optional<SurfaceHit> hit;
-    if (!(reach >= 0))
+    if (!(reach >= 0) || b.nodes.empty())
         return hit;
     float limit = reach * reach;
-    traverse(
-        b, [&](const Aabb &box) { return box_distance2(box, p); },
-        [&](FaceId f) {
+    if (seed_face >= 0 && static_cast<std::size_t>(seed_face) < m.triangles.size() && accept(seed_face)) {
+        const auto &t = m.triangles[seed_face];
+        const auto v0 = m.vertices[t[0]];
+        const auto e1 = m.vertices[t[1]] - v0;
+        const auto e2 = m.vertices[t[2]] - v0;
+        const auto w = closest_weights_edges(v0, e1, e2, p);
+        const auto q = v0 + e1 * w.y + e2 * w.z;
+        const float d = dot(q - p, q - p);
+        if (d <= limit) {
+            limit = d;
+            hit = SurfaceHit{{seed_face, w}, q, {}, 0};
+        }
+    }
+    const bool packed = b.leaf_tris.size() == b.primitives.size();
+    auto visit_slot = [&](unsigned j) {
+        if (packed) {
+            const auto &tri = b.leaf_tris[j];
+            if (!accept(tri.face))
+                return;
+            const auto w = closest_weights_edges(tri.v0, tri.e1, tri.e2, p);
+            const auto q = tri.v0 + tri.e1 * w.y + tri.e2 * w.z;
+            const float d = dot(q - p, q - p);
+            if (d < limit || (d == limit && (!hit || tri.face < hit->ref.face))) {
+                limit = d;
+                hit = SurfaceHit{{tri.face, w}, q, {}, 0};
+            }
+        } else {
+            const auto f = b.primitives[j];
             if (!accept(f))
                 return;
             const auto &t = m.triangles[f];
-            auto w = closest_weights(m.vertices[t[0]], m.vertices[t[1]], m.vertices[t[2]], p);
-            auto q = position(m, f, w);
-            float d = dot(q - p, q - p);
+            const auto v0 = m.vertices[t[0]];
+            const auto e1 = m.vertices[t[1]] - v0;
+            const auto e2 = m.vertices[t[2]] - v0;
+            const auto w = closest_weights_edges(v0, e1, e2, p);
+            const auto q = v0 + e1 * w.y + e2 * w.z;
+            const float d = dot(q - p, q - p);
             if (d < limit || (d == limit && (!hit || f < hit->ref.face))) {
                 limit = d;
                 hit = SurfaceHit{{f, w}, q, {}, 0};
             }
-        },
-        limit);
+        }
+    };
+    if (!b.nodes4.empty()) {
+        const float root_d = box_distance2(b.root_bounds, p);
+        if (root_d <= limit && std::isfinite(root_d)) {
+            std::array<Entry4, 128> stack{};
+            int top = 1;
+            stack[0] = {0u, 0u, root_d};
+            while (top) {
+                const auto e = stack[--top];
+                if (e.dist > limit)
+                    continue;
+                if (e.count) {
+                    for (std::uint32_t j = e.idx; j < e.idx + e.count; ++j)
+                        visit_slot(j);
+                    continue;
+                }
+                const auto &n = b.nodes4[e.idx];
+                float d2[4];
+                const int mask = box4_distance2(n, p, limit, d2);
+                if (!mask)
+                    continue;
+                Entry4 hits[4];
+                int nhit = 0;
+                for (int k = 0; k < 4; ++k)
+                    if ((mask & (1 << k)) && n.child[k] != ~0u)
+                        hits[nhit++] = {n.child[k], n.count[k], d2[k]};
+                push_sorted4(stack, top, hits, nhit);
+            }
+        }
+    } else {
+        traverse_slots(b, [&](const Aabb &box) { return box_distance2(box, p); }, visit_slot, limit);
+    }
     if (hit) {
         hit->distance = std::sqrt(limit);
         hit->normal = unit(face_cross(m, hit->ref.face));
@@ -506,72 +922,292 @@ ManifoldTopology build_manifold_topology(const CanonicalMesh &m, std::span<const
     return topology(m, faces, 1);
 }
 
+inline float ray_box_entry(Vec3f origin, Vec3f dir, Vec3f inv_dir, const Aabb &b, float limit) noexcept {
+#ifdef MTG_HAS_SSE2
+    if (dir.x != 0.f && dir.y != 0.f && dir.z != 0.f) {
+        const __m128 vo = _mm_set_ps(0.f, origin.z, origin.y, origin.x);
+        const __m128 vi = _mm_set_ps(0.f, inv_dir.z, inv_dir.y, inv_dir.x);
+        const __m128 t0 = _mm_mul_ps(_mm_sub_ps(_mm_set_ps(0.f, b.min.z, b.min.y, b.min.x), vo), vi);
+        const __m128 t1 = _mm_mul_ps(_mm_sub_ps(_mm_set_ps(0.f, b.max.z, b.max.y, b.max.x), vo), vi);
+        const __m128 tmin = _mm_min_ps(t0, t1);
+        const __m128 tmax = _mm_max_ps(t0, t1);
+        alignas(16) float lo_arr[4], hi_arr[4];
+        _mm_store_ps(lo_arr, tmin);
+        _mm_store_ps(hi_arr, tmax);
+        const float lo = std::max({0.f, lo_arr[0], lo_arr[1], lo_arr[2]});
+        const float hi = std::min({limit, hi_arr[0], hi_arr[1], hi_arr[2]});
+        return lo <= hi ? lo : inf;
+    }
+#endif
+    float lo = 0.f, hi = limit;
+    if (dir.x == 0.f) {
+        if (origin.x < b.min.x || origin.x > b.max.x)
+            return inf;
+    } else {
+        float u = (b.min.x - origin.x) * inv_dir.x, v = (b.max.x - origin.x) * inv_dir.x;
+        if (u > v)
+            std::swap(u, v);
+        lo = std::max(lo, u);
+        hi = std::min(hi, v);
+        if (lo > hi)
+            return inf;
+    }
+    if (dir.y == 0.f) {
+        if (origin.y < b.min.y || origin.y > b.max.y)
+            return inf;
+    } else {
+        float u = (b.min.y - origin.y) * inv_dir.y, v = (b.max.y - origin.y) * inv_dir.y;
+        if (u > v)
+            std::swap(u, v);
+        lo = std::max(lo, u);
+        hi = std::min(hi, v);
+        if (lo > hi)
+            return inf;
+    }
+    if (dir.z == 0.f) {
+        if (origin.z < b.min.z || origin.z > b.max.z)
+            return inf;
+    } else {
+        float u = (b.min.z - origin.z) * inv_dir.z, v = (b.max.z - origin.z) * inv_dir.z;
+        if (u > v)
+            std::swap(u, v);
+        lo = std::max(lo, u);
+        hi = std::min(hi, v);
+        if (lo > hi)
+            return inf;
+    }
+    return lo;
+}
+
+bool ray_any_hit(const CanonicalMesh &m, const TriangleBvh &tree, Vec3f origin, Vec3f dir,
+                 float max_distance, FaceId ignore = invalid_id) {
+    if (tree.nodes.empty() || !(max_distance >= 0.f))
+        return false;
+    const Vec3f inv_dir{dir.x != 0.f ? 1.f / dir.x : 0.f,
+                        dir.y != 0.f ? 1.f / dir.y : 0.f,
+                        dir.z != 0.f ? 1.f / dir.z : 0.f};
+    const float root_t = ray_box_entry(origin, dir, inv_dir, tree.nodes[0].bounds, max_distance);
+    if (root_t > max_distance || !std::isfinite(root_t))
+        return false;
+    const bool packed = tree.leaf_tris.size() == tree.primitives.size();
+    auto test_leaf = [&](std::uint32_t first, std::uint32_t count) -> bool {
+        for (std::uint32_t j = first; j < first + count; ++j) {
+            FaceId f;
+            Vec3f a, e1, e2;
+            float n2;
+            if (packed) {
+                const auto &tri = tree.leaf_tris[j];
+                f = tri.face;
+                a = tri.v0;
+                e1 = tri.e1;
+                e2 = tri.e2;
+                n2 = tri.n2;
+            } else {
+                f = tree.primitives[j];
+                const auto &t = m.triangles[f];
+                a = m.vertices[t[0]];
+                e1 = m.vertices[t[1]] - a;
+                e2 = m.vertices[t[2]] - a;
+                const auto cr = cross(e1, e2);
+                n2 = dot(cr, cr);
+            }
+            if (f == ignore)
+                continue;
+            const auto h = cross(dir, e2);
+            const float det = dot(e1, h);
+            if (det * det <= 1e-18f * n2)
+                continue;
+            const float inv_det = 1.f / det;
+            const auto s = origin - a;
+            const float u = dot(s, h) * inv_det;
+            if (u < 0.f || u > 1.f)
+                continue;
+            const auto q = cross(s, e1);
+            const float v = dot(dir, q) * inv_det;
+            if (v < 0.f || u + v > 1.f)
+                continue;
+            const float d = dot(e2, q) * inv_det;
+            if (d >= 0.f && d <= max_distance)
+                return true;
+        }
+        return false;
+    };
+    if (!tree.nodes4.empty()) {
+        std::array<Entry4, 128> stack{};
+        int top = 1;
+        stack[0] = {0u, 0u, root_t};
+        while (top) {
+            const auto e = stack[--top];
+            if (e.dist > max_distance)
+                continue;
+            if (e.count) {
+                if (test_leaf(e.idx, e.count))
+                    return true;
+                continue;
+            }
+            const auto &n = tree.nodes4[e.idx];
+            float t_ent[4];
+            const int mask = ray_box4_entry(n, origin, dir, inv_dir, max_distance, t_ent);
+            if (!mask)
+                continue;
+            Entry4 hits[4];
+            int nhit = 0;
+            for (int k = 0; k < 4; ++k)
+                if ((mask & (1 << k)) && n.child[k] != ~0u)
+                    hits[nhit++] = {n.child[k], n.count[k], t_ent[k]};
+            push_sorted4(stack, top, hits, nhit);
+        }
+        return false;
+    }
+    struct Entry {
+        unsigned node;
+        float distance;
+    };
+    std::array<Entry, 64> stack{};
+    int top = 1;
+    stack[0] = {0, root_t};
+    while (top) {
+        const auto e = stack[--top];
+        if (e.distance > max_distance)
+            continue;
+        const auto &n = tree.nodes[e.node];
+        if (n.count) {
+            if (test_leaf(n.first, n.count))
+                return true;
+            continue;
+        }
+        Entry a{n.first, ray_box_entry(origin, dir, inv_dir, tree.nodes[n.first].bounds, max_distance)},
+            c{n.first + 1, ray_box_entry(origin, dir, inv_dir, tree.nodes[n.first + 1].bounds, max_distance)};
+        if (a.distance < c.distance)
+            std::swap(a, c);
+        if (a.distance <= max_distance)
+            stack[top++] = a;
+        if (c.distance <= max_distance)
+            stack[top++] = c;
+    }
+    return false;
+}
+
 std::optional<SurfaceHit> ray_cast(const CanonicalMesh &m, const TriangleBvh &tree, Vec3f origin, Vec3f dir,
                                    float max_distance, FaceId ignore) {
     std::optional<SurfaceHit> hit;
     float limit = max_distance;
-    if (!(limit >= 0))
+    if (!(limit >= 0) || tree.nodes.empty())
         return hit;
-    auto entry = [&](const Aabb &b) {
-        float lo = 0, hi = limit;
-        for (int k = 0; k < 3; ++k) {
-            float x = axis(origin, k), d = axis(dir, k), a = axis(b.min, k), c = axis(b.max, k);
-            if (d == 0) {
-                if (x < a || x > c)
-                    return inf;
-                continue;
-            }
-            float u = (a - x) / d, v = (c - x) / d;
-            if (u > v)
-                std::swap(u, v);
-            lo = std::max(lo, u);
-            hi = std::min(hi, v);
-            if (lo > hi)
-                return inf;
+    const Vec3f inv_dir{dir.x != 0.f ? 1.f / dir.x : 0.f,
+                        dir.y != 0.f ? 1.f / dir.y : 0.f,
+                        dir.z != 0.f ? 1.f / dir.z : 0.f};
+    const bool packed = tree.leaf_tris.size() == tree.primitives.size();
+    auto visit_slot = [&](unsigned j) {
+        FaceId f;
+        Vec3f a, e1, e2;
+        float n2;
+        if (packed) {
+            const auto &tri = tree.leaf_tris[j];
+            f = tri.face;
+            a = tri.v0;
+            e1 = tri.e1;
+            e2 = tri.e2;
+            n2 = tri.n2;
+        } else {
+            f = tree.primitives[j];
+            const auto &t = m.triangles[f];
+            a = m.vertices[t[0]];
+            e1 = m.vertices[t[1]] - a;
+            e2 = m.vertices[t[2]] - a;
+            const auto cr = cross(e1, e2);
+            n2 = dot(cr, cr);
         }
-        return lo;
+        if (f == ignore)
+            return;
+        const auto h = cross(dir, e2);
+        const float det = dot(e1, h);
+        if (det * det <= 1e-18f * n2)
+            return;
+        const float inv_det = 1.f / det;
+        const auto s = origin - a;
+        const float u = dot(s, h) * inv_det;
+        if (u < 0.f || u > 1.f)
+            return;
+        const auto q = cross(s, e1);
+        const float v = dot(dir, q) * inv_det;
+        const float uv = u + v;
+        if (v < 0.f || uv > 1.f)
+            return;
+        const float d = dot(e2, q) * inv_det;
+        if (d < 0.f || d > limit || (hit && d == limit && f >= hit->ref.face))
+            return;
+        limit = d;
+        // Evaluate the complement of the same sum used by the bounds
+        // test. Success on an edge must not give a negative root weight.
+        hit = SurfaceHit{{f, {1.f - uv, u, v}}, {}, {}, d};
     };
-    traverse(
-        tree, entry,
-        [&](FaceId f) {
-            if (f == ignore)
-                return;
-            const auto t = m.triangles[f];
-            const auto a = m.vertices[t[0]], e1 = m.vertices[t[1]] - a, e2 = m.vertices[t[2]] - a,
-                       h = cross(dir, e2);
-            const float det = dot(e1, h);
-            if (std::abs(det) <= 1e-9f * length(cross(e1, e2)))
-                return;
-            const auto s = origin - a, q = cross(s, e1);
-            const float u = dot(s, h) / det, v = dot(dir, q) / det, d = dot(e2, q) / det;
-            const float uv = u + v;
-            if (u < 0 || v < 0 || uv > 1 || d < 0 || d > limit ||
-                (hit && d == limit && f >= hit->ref.face))
-                return;
-            limit = d;
-            // Evaluate the complement of the same sum used by the bounds
-            // test. Success on an edge must not give a negative root weight.
-            hit = SurfaceHit{{f, {1 - uv, u, v}}, origin + dir * d, unit(cross(e1, e2)), d};
-        },
-        limit);
+    if (!tree.nodes4.empty()) {
+        const float root_t = ray_box_entry(origin, dir, inv_dir, tree.root_bounds, limit);
+        if (root_t <= limit && std::isfinite(root_t)) {
+            std::array<Entry4, 128> stack{};
+            int top = 1;
+            stack[0] = {0u, 0u, root_t};
+            while (top) {
+                const auto e = stack[--top];
+                if (e.dist > limit)
+                    continue;
+                if (e.count) {
+                    for (std::uint32_t j = e.idx; j < e.idx + e.count; ++j)
+                        visit_slot(j);
+                    continue;
+                }
+                const auto &n = tree.nodes4[e.idx];
+                float t_ent[4];
+                const int mask = ray_box4_entry(n, origin, dir, inv_dir, limit, t_ent);
+                if (!mask)
+                    continue;
+                Entry4 hits[4];
+                int nhit = 0;
+                for (int k = 0; k < 4; ++k)
+                    if ((mask & (1 << k)) && n.child[k] != ~0u)
+                        hits[nhit++] = {n.child[k], n.count[k], t_ent[k]};
+                push_sorted4(stack, top, hits, nhit);
+            }
+        }
+    } else {
+        traverse_slots(tree, [&](const Aabb &b) { return ray_box_entry(origin, dir, inv_dir, b, limit); }, visit_slot, limit);
+    }
+    if (hit) {
+        hit->position = origin + dir * hit->distance;
+        hit->normal = unit(face_cross(m, hit->ref.face));
+    }
     return hit;
 }
 std::optional<SurfaceHit> nearest_exterior(const SourceAnalysis &s, Vec3f p, float d,
                                            const SurfaceFilter &filter) {
+    if (filter.component < 0 && filter.feature < 0 && filter.min_normal_dot <= -1.f)
+        return nearest(s.mesh, s.exterior_bvh, p, d, [](FaceId) { return true; });
     return nearest(s.mesh, s.exterior_bvh, p, d, [&](FaceId f) { return accepts(s.faces[f], f, filter); });
 }
+std::optional<SurfaceHit> nearest_exterior_seeded(const SourceAnalysis &s, Vec3f p, float d,
+                                                  const SurfaceFilter &filter, FaceId seed_face) {
+    if (filter.component < 0 && filter.feature < 0 && filter.min_normal_dot <= -1.f)
+        return nearest(s.mesh, s.exterior_bvh, p, d, [](FaceId) { return true; }, seed_face);
+    return nearest(s.mesh, s.exterior_bvh, p, d, [&](FaceId f) { return accepts(s.faces[f], f, filter); }, seed_face);
+}
+bool has_exterior_within(const SourceAnalysis &s, Vec3f p, float d, const SurfaceFilter &filter) {
+    if (filter.component < 0 && filter.feature < 0 && filter.min_normal_dot <= -1.f)
+        return has_within(s.mesh, s.exterior_bvh, p, d, [](FaceId) { return true; });
+    return has_within(s.mesh, s.exterior_bvh, p, d, [&](FaceId f) { return accepts(s.faces[f], f, filter); });
+}
 bool source_span_supported(const SourceAnalysis &s, Vec3f from, Vec3f to, float reach, ComponentId component) {
-    const SurfaceFilter filter{{}, -1.f, component};
+    const auto accept = [&](FaceId f) { return component < 0 || s.faces[f].component == component; };
     const auto delta = to - from;
-    if (!nearest_exterior(s, from + delta * .5f, reach, filter))
+    if (!has_within(s.mesh, s.exterior_bvh, from + delta * .5f, reach, accept))
         return false;
     return length(delta) <= 2.f * reach ||
-        (nearest_exterior(s, from + delta * .25f, reach, filter) &&
-         nearest_exterior(s, from + delta * .75f, reach, filter));
+        (has_within(s.mesh, s.exterior_bvh, from + delta * .25f, reach, accept) &&
+         has_within(s.mesh, s.exterior_bvh, from + delta * .75f, reach, accept));
 }
 
-bool scalp_approach_supported(const SourceAnalysis &s, Vec3f from, Vec3f to) {
-    if (crosses_cavity(s, from, to))
+bool scalp_approach_supported(const SourceAnalysis &s, Vec3f from, Vec3f to, bool check_cavity) {
+    if (check_cavity && crosses_cavity(s, from, to))
         return false;
     const float radius = s.cranial.skull_radius;
     const float shell_reach = s.frame.canonical_mm(4.2f);
@@ -579,11 +1215,11 @@ bool scalp_approach_supported(const SourceAnalysis &s, Vec3f from, Vec3f to) {
     const auto delta = to - from;
     auto supported = [&](float station) {
         const auto p = from + delta * station;
-        if (nearest_exterior(s, p, shell_reach))
+        if (has_within(s.mesh, s.exterior_bvh, p, shell_reach, [](FaceId) { return true; }))
             return true;
         // The follicle is on the inner cap. Allow the local root bed only;
         // a distant roof on the same viewing ray cannot license a jump.
-        if (nearest(s.scalp.mesh, s.scalp.bvh, p, bed_reach, [](FaceId) { return true; }))
+        if (has_within(s.scalp.mesh, s.scalp.bvh, p, bed_reach, [](FaceId) { return true; }))
             return true;
         // In a thick lock resolve the section between outward-facing walls.
         // A chord in a hook's empty center sees inward-facing walls instead.
@@ -620,6 +1256,10 @@ bool scalp_approach_supported(const SourceAnalysis &s, Vec3f from, Vec3f to) {
         if (!supported((i + .5f) / extra))
             return false;
     return true;
+}
+
+bool near_scalp(const ScalpSurface &s, Vec3f p, float max_distance) {
+    return has_within(s.mesh, s.bvh, p, max_distance, [](FaceId) { return true; });
 }
 
 std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p) {
@@ -683,13 +1323,15 @@ bool aperture_zone(const SourceAnalysis &s, Vec3f p) noexcept {
            p.z < s.cavity.brow_hem_z + .12f * r;
 }
 bool crosses_cavity(const SourceAnalysis &s, Vec3f a, Vec3f b) {
+    if (s.cavity_barrier_bvh.nodes.empty())
+        return false;
     auto d = b - a;
     float len = length(d);
     if (len <= 1e-8f)
         return false;
     const float eps = std::min(len * .001f, 1e-6f);
     d = d * (1 / len);
-    return ray_cast(s.mesh, s.cavity_barrier_bvh, a + d * eps, d, len - 2 * eps).has_value();
+    return ray_any_hit(s.mesh, s.cavity_barrier_bvh, a + d * eps, d, len - 2 * eps);
 }
 
 namespace {
@@ -1309,7 +1951,26 @@ PlaneSupport compatible_plane(const SourceAnalysis &s, Vec3f p, float max_distan
     fit.confidence = u * u * (3 - 2 * u);
     return fit;
 }
-float solid_gap(const SourceAnalysis &s, Vec3f p) {
+namespace {
+using HeadClock = std::chrono::steady_clock;
+struct HeadTimings {
+    double ingest{}, topology{}, bvh{}, scalp{};
+};
+thread_local HeadTimings head_timings;
+
+double head_elapsed(HeadClock::time_point start) {
+    return std::chrono::duration<double, std::milli>(HeadClock::now() - start).count();
+}
+
+std::optional<SurfaceHit> head_exit(const MeshBarrier &head, Vec3f p) {
+    if (!head.closed_oriented || box_distance2(head.bvh.nodes.front().bounds, p) > 0.f)
+        return {};
+    static const auto direction = unit({.37139f, .52473f, .76623f});
+    const auto hit = ray_cast(head.mesh, head.bvh, p, direction, inf);
+    return hit && dot(direction, hit->normal) > 0.f ? hit : std::nullopt;
+}
+
+float inferred_gap(const SourceAnalysis &s, Vec3f p) {
     auto d = p - s.cranial.head_center, r = s.cranial.head_radii;
     auto q = Vec3f{d.x / r.x, d.y / r.y, d.z / r.z};
     float gap = (length(q) - 1) * std::min({r.x, r.y, r.z});
@@ -1324,22 +1985,99 @@ float solid_gap(const SourceAnalysis &s, Vec3f p) {
         gap = std::min(gap, std::min(std::max(side, end), 0.f) +
                                 std::hypot(std::max(side, 0.f), std::max(end, 0.f)));
     }
-    if (s.explicit_head) {
-        const auto &h = *s.explicit_head;
-        auto hit = nearest(h.mesh, h.bvh, p, inf, [](FaceId) { return true; });
-        if (hit) {
-            float g = hit->distance;
-            if (h.closed_oriented) {
-                const Vec3f dir = unit({.37139f, .52473f, .76623f});
-                auto exit = ray_cast(h.mesh, h.bvh, p, dir, inf);
-                if (exit && dot(dir, exit->normal) > 0)
-                    g = -g;
-            }
-            gap = std::min(gap, g);
-        }
-    }
     return gap;
 }
+} // namespace
+
+// These queries use the supplied head as the physical barrier. The inferred
+// skull remains useful for source classification and bounds on volume loft.
+bool explicit_head_clear(const SourceAnalysis &s, Vec3f p, float clearance) {
+    if (!s.explicit_head)
+        return true;
+    const auto &head = *s.explicit_head;
+    const float box_gap2 = box_distance2(head.bvh.nodes.front().bounds, p);
+    if (box_gap2 > clearance * clearance)
+        return true;
+    if (clearance > 0.f && has_within(head.mesh, head.bvh, p, clearance, [](FaceId) { return true; }))
+        return false;
+    return !head_exit(head, p);
+}
+
+HeadBandStatus test_explicit_head_band(const SourceAnalysis &s, Vec3f p, float outer_radius, float inner_radius) {
+    if (!s.explicit_head)
+        return HeadBandStatus::clear;
+    const auto &head = *s.explicit_head;
+    const float box_gap2 = box_distance2(head.bvh.nodes.front().bounds, p);
+    if (box_gap2 > outer_radius * outer_radius)
+        return HeadBandStatus::clear;
+    const bool near_outer = outer_radius > 0.f && has_within(head.mesh, head.bvh, p, outer_radius, [](FaceId) { return true; });
+    if (!near_outer)
+        return head_exit(head, p) ? HeadBandStatus::inside_or_touching : HeadBandStatus::clear;
+    if (inner_radius > 0.f && has_within(head.mesh, head.bvh, p, inner_radius, [](FaceId) { return true; }))
+        return HeadBandStatus::inside_or_touching;
+    if (head_exit(head, p))
+        return HeadBandStatus::inside_or_touching;
+    return HeadBandStatus::near_outside;
+}
+
+float solid_gap(const SourceAnalysis &s, Vec3f p) {
+    float gap = inferred_gap(s, p);
+    if (!s.explicit_head)
+        return gap;
+    const auto &head = *s.explicit_head;
+    const auto box_gap2 = box_distance2(head.bvh.nodes.front().bounds, p);
+    if (box_gap2 > 0.f && (gap <= 0.f || box_gap2 >= gap * gap))
+        return gap;
+    const auto exit = head_exit(head, p);
+    if (!exit && gap <= 0.f)
+        return gap;
+    if (const auto hit = nearest(head.mesh, head.bvh, p, exit ? exit->distance + 1e-6f : gap, [](FaceId) { return true; }))
+        gap = std::min(gap, exit ? -hit->distance : hit->distance);
+    return gap;
+}
+
+float available_solid_room(const SourceAnalysis &s, Vec3f p, float clearance, float limit) {
+    if (!s.explicit_head)
+        return std::min(limit, std::max(0.f, inferred_gap(s, p) - clearance));
+    const auto &head = *s.explicit_head;
+    const float room = std::min(limit, std::max(0.f, inferred_gap(s, p) - clearance));
+    if (room == 0.f || head_exit(head, p))
+        return 0.f;
+    if (const auto hit = nearest(head.mesh, head.bvh, p, clearance + room, [](FaceId) { return true; }))
+        return std::clamp(hit->distance - clearance, 0.f, room);
+    return room;
+}
+
+// A bounded nearest query suffices outside the solid. Inside, an exit ray
+// supplies a finite upper bound on the distance to the closest boundary.
+Vec3f head_clearance_offset(const SourceAnalysis &s, Vec3f p, float margin) {
+    const auto &head = *s.explicit_head;
+    if (box_distance2(head.bvh.nodes.front().bounds, p) > margin * margin)
+        return {};
+    const auto exit = head_exit(head, p);
+    const auto hit = nearest(head.mesh, head.bvh, p, exit ? exit->distance + 1e-6f : margin,
+        [](FaceId) { return true; });
+    if (!hit)
+        return {};
+    const auto d = exit ? hit->position - p : p - hit->position;
+    const auto outward = hit->distance > 1e-6f ? unit(d) : hit->normal;
+    return outward * std::max(0.f, margin + (exit ? hit->distance : -hit->distance));
+}
+
+bool inside_inferred_head(const SourceAnalysis &s, Vec3f p) {
+    return inferred_gap(s, p) < 0.f;
+}
+
+void append_head_stats(std::ostream &json, const SourceAnalysis &s) {
+    if (!s.explicit_head)
+        return;
+    json << ",\"explicit_head_closed\":" << (s.explicit_head->closed_oriented ? "true" : "false")
+         << ",\"explicit_head_ingest_ms\":" << head_timings.ingest
+         << ",\"explicit_head_topology_ms\":" << head_timings.topology
+         << ",\"explicit_head_bvh_ms\":" << head_timings.bvh
+         << ",\"explicit_head_scalp_fit_ms\":" << head_timings.scalp;
+}
+
 namespace {
 // Follow actual manifold crossings inside a narrow 3D corridor between knots.
 // This rejects neighboring lips that only meet in the projected front view.
@@ -1700,17 +2438,80 @@ void measure_parting(SourceAnalysis &s, const SolveOptions &o, const CranialRoof
     }
 }
 
+// A clear vertex set can still bridge over a convex forehead. Check the
+// actual planar faces that root barycentrics will interpolate.
+float scalp_face_lift(const SourceAnalysis &s, Vec3f p, Vec3f q, Vec3f r, float margin, unsigned depth) {
+    const auto center = (p + q + r) * (1.f / 3);
+    const auto extent = std::max({length(p - center), length(q - center), length(r - center)});
+    if (explicit_head_clear(s, center, margin + extent))
+        return 0.f;
+    if (!depth || !explicit_head_clear(s, center, margin)) {
+        const auto offset = head_clearance_offset(s, center, margin + (!depth ? extent : 0.f));
+        const auto radial = unit(center - s.cranial.head_center);
+        return length(offset) / std::max(.25f, dot(unit(offset), radial));
+    }
+    const auto pq = (p + q) * .5f, qr = (q + r) * .5f, rp = (r + p) * .5f;
+    return std::max({scalp_face_lift(s, p, pq, rp, margin, depth - 1),
+                     scalp_face_lift(s, pq, q, qr, margin, depth - 1),
+                     scalp_face_lift(s, rp, qr, r, margin, depth - 1),
+                     scalp_face_lift(s, pq, qr, rp, margin, depth - 1)});
+}
+
+void seat_scalp_on_head(const SourceAnalysis &s, const SolveOptions &o, CanonicalMesh &mesh) {
+    const auto &head = *s.explicit_head;
+    const auto center = s.cranial.head_center;
+    const float mm = s.frame.canonical_mm(1.f);
+    const float pin_margin = (o.root_radius_mm + .20f) * mm;
+    const float vertex_margin = pin_margin + .8f * mm;
+    for (auto &p : mesh.vertices) {
+        if (explicit_head_clear(s, p, vertex_margin))
+            continue;
+        const auto direction = unit(p - center);
+        if (head_exit(head, p))
+            if (const auto exit = ray_cast(head.mesh, head.bvh, p, direction, inf))
+                p = exit->position;
+        for (int step = 0; step < 8 && !explicit_head_clear(s, p, vertex_margin); ++step) {
+            auto offset = head_clearance_offset(s, p, vertex_margin + .05f * mm);
+            const auto along = length(offset) / std::max(.25f, dot(unit(offset), direction));
+            p = p + direction * along;
+        }
+    }
+    std::vector<float> lift(mesh.vertices.size()), faces(mesh.triangles.size());
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        parallel(faces.size(), o.thread_count, [&](auto i) {
+            const auto t = mesh.triangles[i];
+            faces[i] = scalp_face_lift(s, mesh.vertices[t[0]], mesh.vertices[t[1]], mesh.vertices[t[2]],
+                                     pin_margin, 5);
+        }, 32);
+        std::fill(lift.begin(), lift.end(), 0.f);
+        for (std::size_t i = 0; i < faces.size(); ++i) {
+            const auto t = mesh.triangles[i];
+            const auto height = faces[i];
+            if (height > 0.f)
+                for (const auto v : t)
+                    lift[v] = std::max(lift[v], height + .35f * mm);
+        }
+        if (std::none_of(lift.begin(), lift.end(), [](float height) { return height > 0.f; }))
+            break;
+        for (std::size_t i = 0; i < lift.size(); ++i)
+            mesh.vertices[i] = mesh.vertices[i] + unit(mesh.vertices[i] - center) * lift[i];
+    }
+}
+
 ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const CranialRoof &envelope) {
     constexpr int rings = 24, segments = 96;
     ScalpSurface scalp;
     auto &m = scalp.mesh;
     const auto r = s.cranial.head_radii;
     const float inset = o.scalp_inset_ratio;
-    auto dir = [](int i, int j) {
+    const bool closed_head = s.explicit_head && s.explicit_head->closed_oriented;
+    auto dir = [closed_head](int i, int j) {
         float a = 2 * pi * static_cast<float>(j) / segments, c = std::cos(a);
-        float theta =
-            static_cast<float>(i) / rings *
-            (1.46f - .515f * std::pow(std::max(0.f, c), 4.f) + .36f * std::min(0.f, c) * std::min(0.f, c));
+        // Where there is a measured head, include the lateral skin down to
+        // the hairline. Coverage checks still mask unroofed chart samples.
+        const float sides = closed_head ? .31f * (1.f - c * c) : 0.f;
+        float theta = static_cast<float>(i) / rings *
+            (1.46f - .515f * std::pow(std::max(0.f, c), 4.f) + .36f * std::min(0.f, c) * std::min(0.f, c) + sides);
         return Vec3f{std::sin(theta) * c, std::sin(theta) * std::sin(a), std::cos(theta)};
     };
     std::vector<float> radii((rings + 1) * segments);
@@ -1750,7 +2551,7 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const Cra
         const float fore = q.x > 0.f ? .91f : 1.06f;
         const float station = length({q.x / fore, q.y / .97f, 0.f}) / skull;
         const float blend = (1.f - smooth((station - .68f) / .31f)) * smooth((q.z / skull - .34f) / .28f);
-        if (blend <= 0.f || aperture_zone(s, p) || s.explicit_head)
+        if (blend <= 0.f || aperture_zone(s, p))
             return p;
         float roof = envelope.height(p.x, p.y);
         if (!std::isfinite(roof))
@@ -1780,7 +2581,7 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const Cra
             if (i > 1)
                 m.triangles.push_back({id(i - 1, j), id(i, j + 1), id(i - 1, j + 1)});
         }
-    if (s.parting.split() && !s.explicit_head) {
+    if (s.parting.split()) {
         // A scalp chart follows the low-frequency crown, including the part.
         // Recess convex bumps from the source lock lips so they cannot clip a
         // rising shaft. A one-sided filter retains the fitted roof clearance.
@@ -1821,6 +2622,9 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const Cra
         for (std::size_t i = 0; i < height.size(); ++i)
             m.vertices[i].z = height[i];
     }
+    // Keep the measured source roof wherever it clears the real head.
+    if (closed_head)
+        seat_scalp_on_head(s, o, m);
     std::vector<FaceId> ids(m.triangles.size());
     std::iota(ids.begin(), ids.end(), 0);
     scalp.vertex_normals.resize(m.vertices.size());
@@ -1886,6 +2690,7 @@ SurfaceCloud sample_shell(const SourceAnalysis &s, unsigned threads) {
 
 SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, const SolveOptions &o,
                               MtgSolveStats &stats) {
+    head_timings = {};
     SourceAnalysis s;
     s.frame = rough_frame(source, o);
     s.mesh = canonical_mesh(source, s.frame, o.thread_count);
@@ -1928,11 +2733,14 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
         raw = {};
     }
     if (head) {
+        auto stage = HeadClock::now();
         MeshBarrier h;
         h.mesh = canonical_mesh(*head, s.frame, o.thread_count);
         std::vector<FaceInfo> info;
         auto usable = measure_faces(h.mesh, info, o.thread_count);
+        head_timings.ingest = head_elapsed(stage);
         if (!usable.empty()) {
+            stage = HeadClock::now();
             auto twins = topology(h.mesh, info, o.thread_count);
             h.closed_oriented = true;
             double volume = 0;
@@ -1946,14 +2754,19 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
             if (h.closed_oriented && volume < 0)
                 for (auto &t : h.mesh.triangles)
                     std::swap(t[1], t[2]);
+            head_timings.topology = head_elapsed(stage);
+            stage = HeadClock::now();
             h.bvh = make_bvh(h.mesh, usable, o.thread_count);
+            head_timings.bvh = head_elapsed(stage);
             s.explicit_head = std::move(h);
         }
     }
     measure_profiles(s, o);
     const CranialRoof roof(s);
     measure_parting(s, o, roof);
+    const auto scalp_start = HeadClock::now();
     s.scalp = fit_scalp(s, o, roof);
+    head_timings.scalp = head_elapsed(scalp_start);
     s.exterior_cloud = sample_shell(s, o.thread_count);
     stats.input_vertex_count = static_cast<unsigned>(s.mesh.vertices.size());
     stats.input_triangle_count = static_cast<unsigned>(s.faces.size());

@@ -187,9 +187,27 @@ struct BvhNode {
     std::uint32_t count{}; // Zero for an internal node.
 };
 
+struct BvhTri {
+    Vec3f v0;
+    FaceId face{};
+    Vec3f e1;
+    Vec3f e2;
+    float n2{};
+};
+
+struct alignas(16) Bvh4Node {
+    float min_x[4], min_y[4], min_z[4];
+    float max_x[4], max_y[4], max_z[4];
+    std::uint32_t child[4]; // Leaf: first primitive slot. Internal: child Bvh4Node index. Empty: ~0u.
+    std::uint32_t count[4]; // >0: leaf primitive count. 0: internal (or empty when child == ~0u).
+};
+
 struct TriangleBvh {
     std::vector<BvhNode> nodes; // Empty or rooted at node 0.
     std::vector<FaceId> primitives;
+    std::vector<BvhTri> leaf_tris; // Cache-local triangle geometry parallel to primitives.
+    std::vector<Bvh4Node> nodes4;  // 4-wide SoA BVH collapsed from binary nodes for SIMD traversal.
+    Aabb root_bounds{};
 };
 
 // Exactly one face classification. Secondary appearance eligibility lives in
@@ -412,6 +430,13 @@ struct FlowAndFeatures {
     Vec3f origin, Vec3f unit_direction, float max_distance, FaceId ignore = invalid_id);
 [[nodiscard]] std::optional<SurfaceHit> nearest_exterior(const SourceAnalysis&, Vec3f point,
     float max_distance, const SurfaceFilter& filter = {});
+[[nodiscard]] std::optional<SurfaceHit> nearest_exterior_seeded(const SourceAnalysis&, Vec3f point,
+    float max_distance, const SurfaceFilter& filter, FaceId seed_face);
+[[nodiscard]] bool has_exterior_within(const SourceAnalysis&, Vec3f point,
+    float max_distance, const SurfaceFilter& filter = {});
+[[nodiscard]] float available_solid_room(const SourceAnalysis&, Vec3f point, float clearance, float limit);
+enum class HeadBandStatus : std::uint8_t { clear, near_outside, inside_or_touching };
+[[nodiscard]] HeadBandStatus test_explicit_head_band(const SourceAnalysis&, Vec3f point, float outer_radius, float inner_radius);
 // A compatible plane is a locally weighted fit of same-sheet samples. Reject
 // opposing normals even if the unsigned nearest surface is close.
 [[nodiscard]] PlaneSupport compatible_plane(const SourceAnalysis&, Vec3f point,
@@ -420,7 +445,8 @@ struct FlowAndFeatures {
 // Midpoint and, on longer spans, quarter-point witnesses on the same local shell.
 [[nodiscard]] bool source_span_supported(const SourceAnalysis&, Vec3f, Vec3f, float reach,
     ComponentId component = invalid_id);
-[[nodiscard]] bool scalp_approach_supported(const SourceAnalysis&, Vec3f, Vec3f);
+[[nodiscard]] bool scalp_approach_supported(const SourceAnalysis&, Vec3f, Vec3f, bool check_cavity = true);
+[[nodiscard]] bool near_scalp(const ScalpSurface&, Vec3f point, float max_distance);
 [[nodiscard]] bool on_part(const SourceAnalysis&, Vec3f) noexcept;
 [[nodiscard]] bool crosses_part(const SourceAnalysis&, Vec3f, Vec3f) noexcept;
 [[nodiscard]] bool aperture_zone(const SourceAnalysis&, Vec3f) noexcept;

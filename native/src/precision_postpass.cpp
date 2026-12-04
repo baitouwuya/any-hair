@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <chrono>
+#include <ostream>
 #include <numbers>
 #include <unordered_map>
 #if defined(MTG_USE_TBB)
@@ -16,10 +17,19 @@
 #include <numeric>
 
 namespace mtg {
+bool inside_inferred_head(const SourceAnalysis &, Vec3f);
+bool explicit_head_clear(const SourceAnalysis &, Vec3f, float);
+Vec3f head_clearance_offset(const SourceAnalysis &, Vec3f, float);
 bool distal_tube_contains(const SourceAnalysis &, Vec3f, const SurfaceHit &, float);
 void parallel_ranges(std::size_t, std::uint32_t, std::size_t,
                      const std::function<void(std::size_t, std::size_t)> &);
 namespace {
+// Keep the inferred guard for open barriers. Closed barriers constrain the
+// final spline tube, after source-driven refinement.
+inline bool open_head_edit_blocked(const SourceAnalysis &a, Vec3f p) {
+    return a.explicit_head && !a.explicit_head->closed_oriented && inside_inferred_head(a, p);
+}
+
 struct CellKey {
     int x, y, z, bank;
     bool operator==(const CellKey &) const = default;
@@ -1215,7 +1225,7 @@ bool reseat_crown_span(const SourceAnalysis &a, std::span<const DraftPoint> path
                     if (width < (left + j > candidate_join ? 2.01f : .12f) || width > 25.98f ||
                         (left + j > 1 && turning(tangent, step) > .725f) ||
                         unsupported(previous, x) > 1.35f || (!crosses_bank && crosses_part(a, previous, x)) ||
-                        crosses_cavity(a, previous, x) || (a.explicit_head && solid_gap(a, x) < 0.f))
+                        crosses_cavity(a, previous, x) || open_head_edit_blocked(a, x))
                         break;
                     out.push_back(sample);
                     previous = x;
@@ -1370,7 +1380,7 @@ bool reseat_unsupported_return(const SourceAnalysis &a, std::span<const DraftPoi
                             departure = left + j;
                         const bool shell = left + j > departure;
                         if (crosses_part(a, prior, pt) || crosses_cavity(a, prior, pt) ||
-                            (a.explicit_head && solid_gap(a, pt) < 0.f) ||
+                            open_head_edit_blocked(a, pt) ||
                             (shell ? !surface || !source_span_supported(a, prior, pt, 3.25f * mm) : !scalp_approach_supported(a, prior, pt)))
                             break;
                         auto point = j == pieces ? path[right] :
@@ -1452,7 +1462,7 @@ bool release_folded_tip(const SourceAnalysis &a, std::span<const DraftPoint> pat
                     length(tip.sample.position - measured) <= 1.02f * mm;
                 if (!supported || turning(incoming, step) > .725f ||
                     (!crosses_liner && crosses_cavity(a, p, tip.sample.position)) ||
-                    (a.explicit_head && solid_gap(a, tip.sample.position) < 0.f))
+                    open_head_edit_blocked(a, tip.sample.position))
                     continue;
                 out.push_back(tip);
                 if (curve_residual(out, join, mm, false) <= 1.f)
@@ -1939,7 +1949,7 @@ bool bed_short_crown_tip(const SourceAnalysis &a, const DraftCurve &curve, std::
             if (gap < -3.1f * mm)
                 continue;
             const auto q = p - wall->normal * (fade * weight * std::clamp(gap + 3.1f * mm, 0.f, 5.f * mm));
-            if ((a.explicit_head && solid_gap(a, q) < 0.f) || crosses_cavity(a, out[j - 1].sample.position, q) ||
+            if (open_head_edit_blocked(a, q) || crosses_cavity(a, out[j - 1].sample.position, q) ||
                 (j + 1 < path.size() && crosses_cavity(a, q, path[j + 1].sample.position)))
                 continue;
             out[j].sample = {q, unit(mix(path[j].sample.outward, wall->normal, fade)), wall->ref};
@@ -2245,7 +2255,7 @@ class CurveRefiner {
     std::vector<std::array<Chord, chord_choices>> incoming;
 
     bool barrier_clear(Vec3f a, Vec3f b) const {
-        return !crosses_cavity(source, a, b) && (!source.explicit_head || solid_gap(source, b) >= 0.f);
+        return !crosses_cavity(source, a, b) && !open_head_edit_blocked(source, b);
     }
 
     bool fit_span(Vec3f a, Vec3f b) const {
@@ -4430,6 +4440,20 @@ public:
             }
             first = last + 1;
         }
+        // Pre-validate invariant comb targets once instead of re-querying the BVH every Jacobi iteration.
+        for (unsigned j = pre; j + 1 < work.size(); ++j) {
+            const float mag = length(comb_target[j]);
+            if (mag <= .12f * mm)
+                continue;
+            const auto correction = comb_target[j] * std::min(1.f, 5.f * mm / mag);
+            const auto combed = authored[j].sample.position + correction;
+            const auto &seat = authored[j].sample;
+            if (!crosses_part(source, seat.position, combed) &&
+                exterior_edit_supported(source, seat.position, combed, mm, false))
+                comb_target[j] = correction;
+            else
+                comb_target[j] = {};
+        }
         // Jacobi relaxation is local to a strand. Arc-length weights avoid
         // dragging a short bend toward the endpoint of a longer adjacent span.
         for (unsigned iteration = 0; iteration < refinement_iterations; ++iteration) {
@@ -4454,12 +4478,8 @@ public:
                     target = mix(target, mix(left, right, u / std::max(u + v, 1e-8f)), .46f * excess);
                 }
                 if (j >= pre && length(comb_target[j]) > .12f * mm) {
-                    const auto correction = comb_target[j] * std::min(1.f, 5.f * mm / length(comb_target[j]));
-                    const auto combed = authored[j].sample.position + correction;
-                    const auto &seat = authored[j].sample;
-                    if (!crosses_part(source, seat.position, combed) &&
-                        exterior_edit_supported(source, seat.position, combed, mm, false))
-                        target = mix(target, combed, .56f);
+                    const auto combed = authored[j].sample.position + comb_target[j];
+                    target = mix(target, combed, .56f);
                 }
                 const float reach = (ribbon ? 2.2f : j <= pre + 2 ? 12.f : 9.5f) * mm;
                 const float normal = (ribbon ? 1.65f : j <= pre + 2 ? 7.f : 5.5f) * mm;
@@ -4475,10 +4495,11 @@ public:
                     const auto q = proposal[j];
                     auto &current = work[j].sample.position;
                     if (length(q - current) > .025f * mm &&
-                        (j <= pre || exterior_edit_supported(source, work[j - 1].sample.position, q, mm)) &&
-                        (j < pre || exterior_edit_supported(source, q, work[j + 1].sample.position, mm)) &&
+                        return_supported(q, return_reach[j]) &&
                         barrier_clear(work[j - 1].sample.position, q) &&
-                        barrier_clear(q, work[j + 1].sample.position) && return_supported(q, return_reach[j]))
+                        barrier_clear(q, work[j + 1].sample.position) &&
+                        (j <= pre || exterior_edit_supported(source, work[j - 1].sample.position, q, mm)) &&
+                        (j < pre || exterior_edit_supported(source, q, work[j + 1].sample.position, mm)))
                         current = q;
                 }
         }
@@ -4623,7 +4644,13 @@ public:
 };
 
 float curve_residual(std::span<const DraftPoint> path, unsigned join, float mm, bool physical) {
-    std::array<float, max_curve_controls> chords{}, angle{};
+    // The final physical chord subdivision can exceed the fitter's work budget.
+    std::array<float, 2 * max_curve_controls> scratch{};
+    std::vector<float> overflow;
+    if (path.size() > max_curve_controls)
+        overflow.resize(2 * path.size());
+    auto samples = overflow.empty() ? std::span<float>(scratch) : std::span<float>(overflow);
+    auto chords = samples.first(path.size()), angle = samples.subspan(path.size(), path.size());
     float score = 1.f;
     Vec3f previous{};
     const unsigned last = unsigned(path.size() - 1);
@@ -4759,7 +4786,7 @@ bool finish_sampling(const SourceAnalysis &a, std::span<const DraftPoint> input,
                     for (unsigned k = lo; k < lo + edges; ++k) {
                         const auto x = trial[k].sample.position, y = trial[k + 1].sample.position;
                         const auto mid = mix(x, y, .5f);
-                        if (crosses_cavity(a, x, y) || (a.explicit_head && (solid_gap(a, mid) < 0.f || solid_gap(a, y) < 0.f))) {
+                        if (crosses_cavity(a, x, y) || open_head_edit_blocked(a, mid) || open_head_edit_blocked(a, y)) {
                             feasible = false;
                             break;
                         }
@@ -4838,7 +4865,7 @@ bool align_with_sibling(const SourceAnalysis &a, std::span<const DraftPoint> pat
             q = path.back().sample.position;
         if (length(q - own.sample.position) > (i < sibling_join ? 8.f : 10.f) * mm ||
             crosses_part(a, q, own.sample.position) || crosses_cavity(a, result.back().sample.position, q) ||
-            (a.explicit_head && solid_gap(a, q) < 0.f))
+            open_head_edit_blocked(a, q))
             return false;
         if (i > sibling_join && !exterior_edit_supported(a, result.back().sample.position, q, mm))
             return false;
@@ -4849,8 +4876,190 @@ bool align_with_sibling(const SourceAnalysis &a, std::span<const DraftPoint> pat
 }
 } // namespace
 
+namespace {
+using PostpassClock = std::chrono::steady_clock;
+struct RefineDiagnostics {
+    double refine_ms{}, clearance_ms{};
+    std::uint32_t adjusted{}, trimmed{}, blocked_roots{}, rejected{}, rejected_render{};
+};
+thread_local RefineDiagnostics refine_diagnostics;
+
+double refine_elapsed(PostpassClock::time_point start) {
+    return std::chrono::duration<double, std::milli>(PostpassClock::now() - start).count();
+}
+
+struct TubePoint {
+    Vec3f center;
+    float radius;
+};
+
+TubePoint tube_mix(const TubePoint &a, const TubePoint &b, float t) {
+    return {mix(a.center, b.center, t), std::lerp(a.radius, b.radius, t)};
+}
+
+using TubeSpan = std::array<TubePoint, 4>;
+
+TubeSpan spline_span(std::span<const DraftPoint> path, unsigned span) {
+    // Blossom the endpoint-clamped, uniform order-4 B-spline used for the
+    // Blender curves. The same positive weights interpolate point radii.
+    TubeSpan controls, bezier;
+    for (unsigned j = 0; j < 4; ++j)
+        controls[j] = {path[span + j].sample.position, path[span + j].radius};
+    const auto knot = [last = int(path.size()) - 3](int i) { return std::clamp(i - 3, 0, last); };
+    for (int end = 0; end < 4; ++end) {
+        auto work = controls;
+        for (int r = 1; r < 4; ++r) {
+            const int u = int(span) + (r > 3 - end);
+            for (int j = 3; j >= r; --j) {
+                const int k = int(span) + j;
+                const auto lo = knot(k), hi = knot(k + 4 - r);
+                work[j] = tube_mix(work[j - 1], work[j], float(u - lo) / float(hi - lo));
+            }
+        }
+        bezier[end] = work.back();
+    }
+    return bezier;
+}
+
+struct SpanContact {
+    Vec3f offset{};
+    float station{};
+};
+
+// The convex hull of the position/radius control pairs bounds the entire
+// swept tube. A clear enclosing ball certifies the interval; subdivision
+// tightens the bound near the head without relying on fixed sample spacing.
+bool certify_span(const SourceAnalysis &a, const TubeSpan &span, float padding,
+                  float from, float to, unsigned depth, SpanContact &contact) {
+    const auto ab = tube_mix(span[0], span[1], .5f), bc = tube_mix(span[1], span[2], .5f),
+               cd = tube_mix(span[2], span[3], .5f);
+    const auto left = tube_mix(ab, bc, .5f), right = tube_mix(bc, cd, .5f);
+    const auto middle = tube_mix(left, right, .5f);
+    float extent = 0.f;
+    for (const auto &point : span)
+        extent = std::max(extent, length(point.center - middle.center) + point.radius);
+    const auto status = test_explicit_head_band(a, middle.center, extent + padding, middle.radius + padding);
+    if (status == HeadBandStatus::clear)
+        return true;
+    const float station = (from + to) * .5f;
+    if (depth == 0 || status == HeadBandStatus::inside_or_touching) {
+        const float radius = depth == 0 ? extent : middle.radius;
+        contact = {head_clearance_offset(a, middle.center, radius + 4.f * padding), station};
+        return false;
+    }
+    return certify_span(a, {span[0], ab, left, middle}, padding, from, station, depth - 1, contact) &&
+           certify_span(a, {middle, right, cd, span[3]}, padding, station, to, depth - 1, contact);
+}
+
+enum class TubeClearance { clear, adjusted, trimmed, blocked_pin, no_clear_prefix };
+
+TubeClearance clear_curve_tube(const SourceAnalysis &a, const SolveOptions &o, std::span<DraftPoint> path,
+                               std::vector<Vec3f> &offsets, std::vector<unsigned> &votes, unsigned &kept) {
+    const float mm = a.frame.canonical_mm(1.f);
+    // Leave room for recomputing point zero from world-space float scalp
+    // vertices and for interpolation in Blender after the native solve.
+    const float padding = .055f * mm;
+    if (!explicit_head_clear(a, path.front().sample.position, path.front().radius + padding))
+        return TubeClearance::blocked_pin;
+    const float settle = std::max(o.head_clearance_mm, .35f) * mm;
+    for (unsigned pass = 0; pass <= 12; ++pass) {
+        offsets.assign(path.size(), {});
+        votes.assign(path.size(), 0);
+        bool clear = true;
+        for (unsigned i = 0; i + 3 < path.size(); ++i) {
+            SpanContact contact;
+            if (certify_span(a, spline_span(path, i), padding, 0.f, 1.f, 9, contact))
+                continue;
+            clear = false;
+            const float mag = length(contact.offset);
+            if (mag <= 0.f)
+                continue;
+            auto move = contact.offset * (1.f + settle / mag);
+            if (i == 0) {
+                // The root's basis weight is (1-t)^3 on the first span.
+                const float t = 1.f - contact.station;
+                move = move * (1.f / std::max(.12f, 1.f - t * t * t));
+            }
+            for (unsigned j = std::max(1u, i); j <= i + 3; ++j) {
+                offsets[j] = offsets[j] + move;
+                ++votes[j];
+            }
+        }
+        if (clear)
+            return pass ? TubeClearance::adjusted : TubeClearance::clear;
+        if (pass == 12)
+            break;
+        for (unsigned j = 1; j < path.size(); ++j)
+            if (votes[j])
+                offsets[j] = offsets[j] * (1.f / votes[j]);
+        for (unsigned j = 1; j < path.size(); ++j) {
+            auto move = offsets[j];
+            if (!votes[j])
+                move = (offsets[j - 1] + offsets[std::min<unsigned>(j + 1, unsigned(path.size() - 1))]) * .35f;
+            path[j].sample.position = path[j].sample.position + move;
+        }
+    }
+    // Adjacent contact corrections can cancel where the head crosses a lock.
+    // Resolve the remaining contacts sequentially and check them again.
+    for (unsigned sweep = 0; sweep < 10; ++sweep) {
+        bool clear = true;
+        for (unsigned span = 0; span + 3 < path.size(); ++span) {
+            SpanContact contact;
+            if (certify_span(a, spline_span(path, span), padding, 0.f, 1.f, 9, contact))
+                continue;
+            clear = false;
+            const float distance = length(contact.offset);
+            if (distance <= 0.f)
+                continue;
+            const auto shift = contact.offset * (1.f + settle / distance);
+            for (unsigned j = std::max(1u, span); j <= span + 3; ++j)
+                path[j].sample.position = path[j].sample.position + shift;
+        }
+        if (clear)
+            return TubeClearance::adjusted;
+    }
+
+    // Keep the longest safe prefix when the distal geometry cannot be seated.
+    // Removing a tail changes the final knot spans, so certify the clamped
+    // prefix again before using it. Point zero stays at its original pin.
+    const float tip_radius = path.back().radius;
+    for (unsigned size = unsigned(path.size()) - 1; size >= 4; --size) {
+        auto prefix = path.first(size);
+        prefix.back().radius = std::min(prefix.back().radius, tip_radius);
+        bool clear = true;
+        for (unsigned span = 0; span + 3 < size; ++span) {
+            SpanContact contact;
+            if (!certify_span(a, spline_span(prefix, span), padding, 0.f, 1.f, 9, contact)) {
+                clear = false;
+                break;
+            }
+        }
+        if (clear) {
+            kept = size;
+            prefix.back().stream_u = 1.f;
+            return TubeClearance::trimmed;
+        }
+    }
+    return TubeClearance::no_clear_prefix;
+}
+} // namespace
+
+void append_refinement_stats(std::ostream &json, const SourceAnalysis &a) {
+    json << ",\"rejected_render_curves\":" << refine_diagnostics.rejected_render;
+    if (!a.explicit_head)
+        return;
+    json << ",\"rooted_refinement_ms\":" << refine_diagnostics.refine_ms
+         << ",\"head_spline_clearance_ms\":" << refine_diagnostics.clearance_ms
+         << ",\"head_clearance_adjusted_curves\":" << refine_diagnostics.adjusted
+         << ",\"head_clearance_trimmed_curves\":" << refine_diagnostics.trimmed
+         << ",\"head_clearance_blocked_pins\":" << refine_diagnostics.blocked_roots
+         << ",\"head_clearance_rejected_curves\":" << refine_diagnostics.rejected;
+}
+
 double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                            const SolveOptions &o, GroomDraft &d) {
+    refine_diagnostics = {};
+    const auto refine_start = PostpassClock::now();
 #if defined(MTG_USE_TBB)
     oneapi::tbb::task_arena arena(o.thread_count ? int(o.thread_count) : oneapi::tbb::task_arena::automatic);
 #endif
@@ -5211,7 +5420,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                         const auto step = length(q - p);
                         if ((j >= join && (step < 2.005f * mm || step > 26.f * mm)) || step < .18f * mm ||
                             crosses_cavity(a, p, q) || crosses_part(a, authored, q) ||
-                            (a.explicit_head && solid_gap(a, q) < 0.f) ||
+                            open_head_edit_blocked(a, q) ||
                             (j >= join && !exterior_edit_supported(a, p, q, mm, false))) {
                             clear = false;
                             break;
@@ -5396,7 +5605,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                 return false;
             if (!relax_cavity && check_cav && (ext ? orig_ext_cav_free : orig_gather_cav_free) && crosses_cavity(a, p, q))
                 return false;
-            if (a.explicit_head && (solid_gap(a, q) < 0.f || solid_gap(a, mix(p, q, 0.5f)) < 0.f))
+            if (open_head_edit_blocked(a, q) || open_head_edit_blocked(a, mix(p, q, 0.5f)))
                 return false;
             if (!ext || !check_cav)
                 return true;
@@ -5973,6 +6182,11 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         result.assign(input.begin(), input.end());
         const unsigned last = unsigned(result.size() - 1);
         const auto at = [&](unsigned j) -> Vec3f & { return result[j].sample.position; };
+        thread_local std::vector<std::uint32_t> ver;
+        thread_local std::vector<std::pair<std::uint32_t, std::uint32_t>> seg_clean;
+        ver.assign(result.size(), 1u);
+        seg_clean.assign(result.size(), {0u, 0u});
+        bool any_moved = false;
         const auto move = [&](unsigned j, Vec3f step) {
             if (!j || length(step) < .003f * mm)
                 return;
@@ -5983,14 +6197,22 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             const auto displacement = q - seat;
             if (length(displacement) > reach)
                 q = seat + unit(displacement) * reach;
-            if (crosses_cavity(a, old, q) || (a.explicit_head && solid_gap(a, q) < 0.f) ||
+            if (crosses_cavity(a, old, q) || open_head_edit_blocked(a, q) ||
                 (j <= join && crosses_part(a, old, q)))
                 return;
-            at(j) = q;
+            if (q.x != old.x || q.y != old.y || q.z != old.z) {
+                at(j) = q;
+                ++ver[j];
+                any_moved = true;
+            }
         };
         for (unsigned pass = 0; pass < (roof_only ? 74u : finish_joint ? 120u : initial_error > 3.1f ? 42u : 18u); ++pass) {
+            any_moved = false;
             if (!finish_joint) {
                 for (unsigned i = 1; i <= last; ++i) {
+                    const auto v0 = ver[i - 1], v1 = ver[i];
+                    if (seg_clean[i].first == v0 && seg_clean[i].second == v1)
+                        continue;
                     for (float t : {.25f, .50f, .75f, 1.f}) {
                         const auto delta = correction(mix(at(i - 1), at(i), t), i > join);
                         const float u = 1.f - t;
@@ -5998,6 +6220,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                         move(i - 1, delta * (w * u));
                         move(i, delta * (w * t));
                     }
+                    if (ver[i - 1] == v0 && ver[i] == v1)
+                        seg_clean[i] = {v0, v1};
                 }
             }
             for (unsigned i = 1; i < last; ++i) {
@@ -6037,6 +6261,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                 move(i, stretch);
                 move(i - 1, stretch * -1.f);
             }
+            if (!any_moved)
+                break;
         }
         const float after = span_error(result);
         const float bending = curve_residual(result, join, mm);
@@ -6349,6 +6575,11 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         }
         if (recovered)
             continue;
+        if (a.explicit_head && a.explicit_head->closed_oriented) {
+            // Keep the follicle at its authored scalp coordinate.
+            ++d.unresolved_sampling_curves;
+            continue;
+        }
         for (const auto &[score, id] : candidates) {
             const auto &near = d.curves[id];
             const auto donor = final_path(id);
@@ -6374,7 +6605,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                 point.sample.position = point.sample.position + (root - start) * (1.f - ease(u / .14f));
                 point.radius = at_stream(path, u).radius;
                 if (j && (crosses_cavity(a, alternate[j - 1].sample.position, point.sample.position) ||
-                          (a.explicit_head && solid_gap(a, point.sample.position) < 0.f))) {
+                          open_head_edit_blocked(a, point.sample.position))) {
                     clear = false;
                     break;
                 }
@@ -6529,7 +6760,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             for (unsigned j = first; j <= std::min(last + 1, unsigned(path.size() - 1)); ++j) {
                 const auto from = seam[j - 1].sample.position, to = seam[j].sample.position;
                 if (crosses_cavity(a, from, to) || !source_span_supported(a, from, to, 4.2f * mm, component) ||
-                    (a.explicit_head && solid_gap(a, to) < 0.f)) {
+                    open_head_edit_blocked(a, to)) {
                     valid = false;
                     break;
                 }
@@ -6562,6 +6793,66 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         packed.insert(packed.end(), span.begin(), span.end());
     }
     d.points.swap(packed);
+    refine_diagnostics.refine_ms = refine_elapsed(refine_start);
+    if (a.explicit_head) {
+        const auto clearance_start = PostpassClock::now();
+        std::vector<TubeClearance> results(count);
+        std::vector<unsigned> keeps(count);
+        parallel_ranges(count, o.thread_count, 128, [&](auto first, auto last) {
+            std::vector<Vec3f> offsets;
+            std::vector<unsigned> votes;
+            for (auto i = first; i < last; ++i) {
+                const auto range = d.curves[i].points;
+                results[i] = clear_curve_tube(a, o, std::span(d.points).subspan(range.first, range.count),
+                    offsets, votes, keeps[i]);
+            }
+        });
+        for (const auto result : results) {
+            refine_diagnostics.adjusted += result == TubeClearance::adjusted;
+            refine_diagnostics.trimmed += result == TubeClearance::trimmed;
+            refine_diagnostics.blocked_roots += result == TubeClearance::blocked_pin;
+        }
+        const auto blocked = [](TubeClearance result) {
+            return result == TubeClearance::blocked_pin || result == TubeClearance::no_clear_prefix;
+        };
+        const bool reject = std::any_of(results.begin(), results.end(), blocked);
+        if (refine_diagnostics.trimmed || reject) {
+            std::vector<CurveId> guide_remap(d.guide_curve_count, invalid_id);
+            std::vector<LockId> lock_remap(d.guide_curve_count, invalid_id);
+            CurveId guides = 0;
+            LockId locks = 0;
+            std::size_t points_written = 0, curves_written = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                auto curve = d.curves[i];
+                if (blocked(results[i]) || (i >= d.guide_curve_count && guide_remap[curve.guide_curve_index] < 0))
+                    continue;
+                if (i < d.guide_curve_count) {
+                    guide_remap[i] = guides++;
+                    if (lock_remap[curve.lock_id] < 0)
+                        lock_remap[curve.lock_id] = locks++;
+                }
+                const auto size = keeps[i] ? keeps[i] : curve.points.count;
+                const auto first = d.points.begin() + curve.points.first;
+                if (points_written != curve.points.first)
+                    std::move(first, first + size, d.points.begin() + points_written);
+                curve.points = {std::uint32_t(points_written), size};
+                curve.scalp_gather_end = std::min(curve.scalp_gather_end, size - 2);
+                curve.guide_curve_index = guide_remap[curve.guide_curve_index];
+                if (reject)
+                    curve.lock_id = lock_remap[curve.lock_id];
+                points_written += size;
+                d.curves[curves_written++] = curve;
+            }
+            if (!guides || curves_written == std::size_t(guides))
+                throw SolveError(MTG_NO_GROOM, "Head barrier leaves no complete pinned groom");
+            refine_diagnostics.rejected = std::uint32_t(count - curves_written);
+            refine_diagnostics.rejected_render = refine_diagnostics.rejected - (d.guide_curve_count - guides);
+            d.guide_curve_count = guides;
+            d.curves.resize(curves_written);
+            d.points.resize(points_written);
+        }
+        refine_diagnostics.clearance_ms = refine_elapsed(clearance_start);
+    }
     return crown_ms;
 }
 } // namespace mtg
