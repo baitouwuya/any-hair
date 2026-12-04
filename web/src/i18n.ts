@@ -113,10 +113,13 @@ const STRINGS = {
     // Right 04: Export
     'export.kicker': '04 · EXPORT',
     'export.title': '导出资产',
-    'export.label': 'Alembic 毛发与头皮资产',
+    'export.label': 'UE / Blender Alembic 毛发与头皮',
     'export.fullAbc': '完整毛发 .abc',
     'export.guidesAbc': '仅导发 .abc',
     'export.scalpObj': '导出绑定头皮 .obj',
+    'export.xgenLabel': 'Maya XGen (.abc + 头皮 + 一键导入脚本)',
+    'export.xgenGuides': 'XGen 导发 .zip',
+    'export.xgenInteractive': 'XGen 交互毛发 .zip',
     'export.pending': '待解算生成',
 
     // Bottom Solver
@@ -264,10 +267,13 @@ const STRINGS = {
     // Right 04: Export
     'export.kicker': '04 · EXPORT',
     'export.title': 'Export Assets',
-    'export.label': 'Alembic Groom & Scalp',
+    'export.label': 'UE / Blender Alembic & Scalp',
     'export.fullAbc': 'Full Groom .abc',
     'export.guidesAbc': 'Guides Only .abc',
     'export.scalpObj': 'Export Scalp .obj',
+    'export.xgenLabel': 'Maya XGen (.abc + Scalp + Loader .py)',
+    'export.xgenGuides': 'XGen Guides .zip',
+    'export.xgenInteractive': 'XGen Interactive .zip',
     'export.pending': 'Ready to solve',
 
     // Bottom Solver

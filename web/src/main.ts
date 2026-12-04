@@ -1,4 +1,5 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
+import { exportXGenBundleZip } from './xgenExport';
 import { applyDomTranslations, formatTriCount, getLang, onLangChange, setLang, t, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
@@ -46,6 +47,8 @@ async function bootstrap() {
   const btnExportAbc = $<HTMLButtonElement>('btn-export-abc');
   const btnExportGuides = $<HTMLButtonElement>('btn-export-guides');
   const btnExportScalp = $<HTMLButtonElement>('btn-export-scalp');
+  const btnExportXgenGuides = $<HTMLButtonElement>('btn-export-xgen-guides');
+  const btnExportXgenInteractive = $<HTMLButtonElement>('btn-export-xgen-interactive');
   const btnHeadShake = $<HTMLButtonElement>('btn-head-shake');
   const btnDockShake = document.getElementById('btn-dock-shake') as HTMLButtonElement | null;
   const btnXpbdReset = $<HTMLButtonElement>('btn-xpbd-reset');
@@ -393,7 +396,7 @@ async function bootstrap() {
     } else if (sourceMesh) {
       $('sum-export').textContent = t('export.pending');
     } else {
-      $('sum-export').textContent = 'UE / Blender .abc';
+      $('sum-export').textContent = 'UE / Maya XGen';
     }
   };
 
@@ -449,6 +452,8 @@ async function bootstrap() {
       btnExportAbc.disabled = false;
       btnExportGuides.disabled = false;
       btnExportScalp.disabled = false;
+      btnExportXgenGuides.disabled = false;
+      btnExportXgenInteractive.disabled = false;
       btnHeadShake.disabled = false;
       if (btnDockShake) btnDockShake.disabled = false;
       btnXpbdReset.disabled = false;
@@ -772,6 +777,8 @@ async function bootstrap() {
       btnExportAbc.disabled = true;
       btnExportGuides.disabled = true;
       btnExportScalp.disabled = true;
+      btnExportXgenGuides.disabled = true;
+      btnExportXgenInteractive.disabled = true;
       btnHeadShake.disabled = true;
       if (btnDockShake) btnDockShake.disabled = true;
       btnXpbdReset.disabled = true;
@@ -859,6 +866,8 @@ async function bootstrap() {
     btnExportAbc.disabled = true;
     btnExportGuides.disabled = true;
     btnExportScalp.disabled = true;
+    btnExportXgenGuides.disabled = true;
+    btnExportXgenInteractive.disabled = true;
     btnHeadShake.disabled = true;
     if (btnDockShake) btnDockShake.disabled = true;
     btnXpbdReset.disabled = true;
@@ -1118,6 +1127,18 @@ async function bootstrap() {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const blob = exportScalpObj(currentGroom);
     triggerDownload(blob, `${base}_scalp.obj`);
+  });
+  btnExportXgenGuides.addEventListener('click', () => {
+    if (!currentGroom) return;
+    const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
+    const { blob, filename } = exportXGenBundleZip(currentGroom, base, 'XGEN_GUIDES');
+    triggerDownload(blob, filename);
+  });
+  btnExportXgenInteractive.addEventListener('click', () => {
+    if (!currentGroom) return;
+    const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
+    const { blob, filename } = exportXGenBundleZip(currentGroom, base, 'XGEN_INTERACTIVE');
+    triggerDownload(blob, filename);
   });
 
   // Load the full P2.0 & H3.5 test-set catalog and launch the interactive Liquid-Glass Start Screen!

@@ -5,18 +5,19 @@
  */
 import type { GroomBuffers } from './types';
 
-const DATA_BIT = 1n << 63n;
-const SCALAR = 1;
-const ARRAY = 2;
-const POD_BOOL = 0;
-const POD_UINT8 = 1;
-const POD_INT16 = 4;
-const POD_INT32 = 6;
-const POD_F32 = 10;
-const POD_F64 = 11;
+export const DATA_BIT = 1n << 63n;
+export const SCALAR = 1;
+export const ARRAY = 2;
+export const POD_BOOL = 0;
+export const POD_UINT8 = 1;
+export const POD_INT16 = 4;
+export const POD_UINT32 = 5;
+export const POD_INT32 = 6;
+export const POD_F32 = 10;
+export const POD_F64 = 11;
 
-const CURVE_SCHEMA = 'schema=AbcGeom_Curve_v2;schemaBaseType=AbcGeom_GeomBase_v1';
-const XFORM_SCHEMA = 'schema=AbcGeom_Xform_v3';
+export const CURVE_SCHEMA = 'schema=AbcGeom_Curve_v2;schemaBaseType=AbcGeom_GeomBase_v1';
+export const XFORM_SCHEMA = 'schema=AbcGeom_Xform_v3';
 
 const enc = new TextEncoder();
 
@@ -36,6 +37,10 @@ class ByteSink {
 
   toBlob(mime = 'application/octet-stream'): Blob {
     return new Blob(this.chunks as BlobPart[], { type: mime });
+  }
+
+  toUint8Array(): Uint8Array {
+    return concatBytes(this.chunks);
   }
 }
 
@@ -97,7 +102,7 @@ function contentKey(blocks: Uint8Array[]): Uint8Array {
   return out;
 }
 
-interface PropNode {
+export interface PropNode {
   name: string;
   flags: number;
   meta: string;
@@ -116,7 +121,7 @@ function propHeader(p: PropNode): Uint8Array {
   return concatBytes(parts);
 }
 
-class OgawaWriter {
+export class OgawaWriter {
   private sink = new ByteSink();
   private headerBytes = new Uint8Array(16);
 
@@ -185,7 +190,7 @@ class OgawaWriter {
     return { header, pointer, key: contentKey([props.key, childKey]) };
   }
 
-  finish(top: bigint): Blob {
+  private finalizeArchive(top: bigint, archiveInfo: string): void {
     const tsBuf = new Uint8Array(24);
     const dv = new DataView(tsBuf.buffer);
     dv.setUint32(0, 1, true);
@@ -197,7 +202,7 @@ class OgawaWriter {
       this.data(i32LE(0)),
       this.data(i32LE(10809)),
       top,
-      this.data(enc.encode('_ai_Application=AnyHair WebGPU;_ai_Description=Static UE Groom (cm)')),
+      this.data(enc.encode(archiveInfo)),
       this.data(tsBuf),
       DATA_BIT,
     ]);
@@ -206,7 +211,16 @@ class OgawaWriter {
     this.headerBytes[6] = 0x00;
     this.headerBytes[7] = 0x01;
     new DataView(this.headerBytes.buffer).setBigUint64(8, archive, true);
+  }
+
+  finish(top: bigint, archiveInfo = '_ai_Application=AnyHair WebGPU;_ai_Description=Static UE Groom (cm)'): Blob {
+    this.finalizeArchive(top, archiveInfo);
     return this.sink.toBlob('application/octet-stream');
+  }
+
+  finishBytes(top: bigint, archiveInfo = '_ai_Application=AnyHair WebGPU;_ai_Description=Static UE Groom (cm)'): Uint8Array {
+    this.finalizeArchive(top, archiveInfo);
+    return this.sink.toUint8Array();
   }
 }
 
@@ -227,7 +241,7 @@ interface StrandPayload {
   rgb: Float32Array;
 }
 
-function asBytes(arr: ArrayBufferView): Uint8Array {
+export function asBytes(arr: ArrayBufferView): Uint8Array {
   return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
 }
 

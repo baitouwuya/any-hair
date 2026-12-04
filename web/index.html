@@ -394,20 +394,27 @@
               <span class="bento-chevron" aria-hidden="true">+</span>
             </div>
             <div class="bento-mini-cells">
-              <span id="sum-export" class="mini-cell">UE / Blender .abc</span>
-              <span class="mini-cell mini-tag">ABC / OBJ</span>
+              <span id="sum-export" class="mini-cell">UE / Maya XGen</span>
+              <span class="mini-cell mini-tag">ABC / XGEN</span>
             </div>
           </button>
           <div class="bento-body">
             <div class="bento-grid">
               <div class="bento-tile span-2">
-                <div class="tile-label" data-i18n="export.label">Alembic 毛发与头皮资产</div>
+                <div class="tile-label" data-i18n="export.label">UE / Blender Alembic 毛发与头皮</div>
                 <div class="btn-row">
                   <button id="btn-export-abc" class="btn btn-primary" data-i18n="export.fullAbc" disabled>完整毛发 .abc</button>
                   <button id="btn-export-guides" class="btn" data-i18n="export.guidesAbc" disabled>仅导发 .abc</button>
                 </div>
                 <div class="btn-row" style="margin-top:6px;">
                   <button id="btn-export-scalp" class="btn btn-subtle" data-i18n="export.scalpObj" disabled>导出绑定头皮 .obj</button>
+                </div>
+              </div>
+              <div class="bento-tile span-2">
+                <div class="tile-label" data-i18n="export.xgenLabel">Maya XGen (.abc + 头皮 + 一键导入脚本)</div>
+                <div class="btn-row">
+                  <button id="btn-export-xgen-guides" class="btn btn-primary" data-i18n="export.xgenGuides" disabled>XGen 导发 .zip</button>
+                  <button id="btn-export-xgen-interactive" class="btn" data-i18n="export.xgenInteractive" disabled>XGen 交互毛发 .zip</button>
                 </div>
               </div>
             </div>
