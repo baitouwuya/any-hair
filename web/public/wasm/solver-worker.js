@@ -1,4 +1,4 @@
-const WASM_BUILD_TAG = 'v473_20261203_1926';
+const WASM_BUILD_TAG = 'v474_20261204_1910';
 
 let modulePromise = null;
 let useWasm64 = false;

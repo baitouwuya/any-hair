@@ -493,7 +493,7 @@ async function bootstrap() {
   const createSolverWorker = (): Worker => {
     workerBooted = false;
     workerBootError = null;
-    const workerUrl = new URL('./wasm/solver-worker.js?v=v473_20261203_1926', window.location.href).href;
+    const workerUrl = new URL('./wasm/solver-worker.js?v=v474_20261204_1910', window.location.href).href;
     const w = new Worker(workerUrl, { type: 'module' });
     w.onmessage = handleWorkerMessage;
     w.onerror = (ev: ErrorEvent) => {

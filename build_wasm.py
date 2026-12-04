@@ -48,6 +48,7 @@ def build_variant(empp_exe: str, env: dict | None, *, memory64: bool) -> None:
         "-fno-rtti",
         "-DNDEBUG",
         "-msimd128",
+        "-msse2",
         "-pthread",
         "-fwasm-exceptions",
         *(["-sMEMORY64=1"] if memory64 else []),
