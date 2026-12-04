@@ -258,13 +258,23 @@ html, body, #app {
   pointer-events: auto;
   cursor: pointer;
 }
-.status-pill.error .status-row {
+.status-pill.warn {
+  background: linear-gradient(135deg, rgba(180, 83, 9, 0.92), rgba(217, 119, 6, 0.88));
+  box-shadow: 0 12px 28px rgba(180, 83, 9, 0.28);
+  padding: 11px 16px;
+  border-radius: 16px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.status-pill.error .status-row,
+.status-pill.warn .status-row {
   white-space: normal;
   align-items: flex-start;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.status-pill.error #status-text {
+.status-pill.error #status-text,
+.status-pill.warn #status-text {
   white-space: pre-line;
 }
 .landing-stage.webgpu-unavailable .landing-hub {

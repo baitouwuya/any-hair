@@ -55,6 +55,11 @@ const STRINGS = {
     'import.headLabel': '可选：角色头模避让',
     'import.headBtn': '导入避让头模',
     'import.headClearTitle': '清除头模',
+    'import.rotateUpTitle': '旋转模型朝向 90°（修复平躺/倒置）',
+    'meshWarn.hairCards': '检测到透明发片 / 薄片网格（非实体发块）：AnyHair 专为实体雕刻发块（如 Tripo AI、ZBrush / Blender 实体模型）设计，零厚度发片易出现破碎与空洞。\n建议导入闭合实体发块，或先在 Blender 中使用 Voxel Remesh 合并后再导入。（点击关闭）',
+    'meshWarn.openSheets': '检测到大量开放薄片边界（非闭合实体）：发丝追踪在薄片断口处容易中断破碎。\n建议使用闭合实体发块模型，或先在 Blender 中实体化 / Voxel Remesh 后再导入。（点击关闭）',
+    'meshWarn.lowPoly': '检测到低面数网格（< 2.5k 面）：表面流场与发束细节可能较粗糙。\n建议使用 1 万面以上的实体雕刻发块模型以获得丝滑效果。（点击关闭）',
+    'meshWarn.fullBody': '检测到模型纵向比例较高，可能包含完整身体或头部。请尽量仅导出独立发块网格（可选单独上传头模用于避让），以防发丝错位。（点击关闭）',
 
     // Right 01: Finish
     'finish.kicker': '01 · FINISH',
@@ -201,6 +206,11 @@ const STRINGS = {
     'import.headLabel': 'Optional: Head Collision Mesh',
     'import.headBtn': 'Import Head Mesh',
     'import.headClearTitle': 'Clear head mesh',
+    'import.rotateUpTitle': 'Rotate mesh orientation 90° (fix sideways/Z-up OBJ)',
+    'meshWarn.hairCards': 'Hair-card / alpha thin-sheet mesh detected: AnyHair is built for solid volumetric hair meshes (e.g. Tripo AI, ZBrush, or Blender Sculpt). Zero-thickness cards cause gaps & fragmented strands.\nUse a solid sculpted hair block, or run Voxel Remesh in Blender first. (Click to dismiss)',
+    'meshWarn.openSheets': 'High open-boundary thin-sheet mesh detected: strand tracing breaks across disconnected sheet edges.\nUse a solid closed hair mesh, or solidify / Voxel Remesh in Blender first. (Click to dismiss)',
+    'meshWarn.lowPoly': 'Very low-poly mesh (< 2.5k tris) detected: surface flow and lock detail may look coarse.\nA 10k+ sculpted solid hair mesh is recommended for smooth results. (Click to dismiss)',
+    'meshWarn.fullBody': 'Tall full-body aspect ratio detected: please upload an isolated hair mesh (and optionally load the head mesh separately for collision avoidance). (Click to dismiss)',
 
     // Right 01: Finish
     'finish.kicker': '01 · FINISH',

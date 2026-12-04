@@ -1,3 +1,14 @@
+export type MeshWarningKind = 'hair_cards' | 'open_sheets' | 'low_poly' | 'full_body' | null;
+
+export interface MeshDiagnostics {
+  boundaryRatio: number;
+  componentCount: number;
+  alphaCutoutRatio: number;
+  repairedSeams: number;
+  repairedWindingTris: number;
+  warningKind: MeshWarningKind;
+}
+
 export interface LoadedMesh {
   name: string;
   vertexCount: number;
@@ -19,6 +30,7 @@ export interface LoadedMesh {
   baseColorLinear: [number, number, number];
   boundsMin: [number, number, number];
   boundsMax: [number, number, number];
+  diagnostics?: MeshDiagnostics;
 }
 
 export type ThreadMode = 'auto' | 'max' | 'half' | 'single';

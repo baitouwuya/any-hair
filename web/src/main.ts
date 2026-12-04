@@ -1,8 +1,8 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
 import { applyDomTranslations, formatTriCount, getLang, onLangChange, setLang, t, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
-import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl } from './meshLoader';
-import type { FinishParams, GroomBuffers, LoadedMesh, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
+import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
+import type { FinishParams, GroomBuffers, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
 import { WebGPUGroomRenderer } from './webgpuRenderer';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -38,6 +38,7 @@ async function bootstrap() {
   const statusProgressWrap = $('status-progress-wrap');
   const statusProgressBar = $('status-progress-bar');
   const meshMeta = $('mesh-meta');
+  const btnRotateUp = document.getElementById('btn-rotate-up') as HTMLButtonElement | null;
   const btnSolve = $<HTMLButtonElement>('btn-solve');
   const btnDockSolve = document.getElementById('btn-dock-solve') as HTMLButtonElement | null;
   const bottomSolverModule = document.getElementById('bottom-solver-module');
@@ -168,10 +169,29 @@ async function bootstrap() {
     }
   };
 
-  const setStatus = (msg: string | null, isError = false, progressPct: number | null = null, stageIdx?: number) => {
+  let activeWarnKind: MeshWarningKind = null;
+  const meshWarnKey = (kind: MeshWarningKind): I18nKey | null => {
+    switch (kind) {
+      case 'hair_cards': return 'meshWarn.hairCards';
+      case 'open_sheets': return 'meshWarn.openSheets';
+      case 'low_poly': return 'meshWarn.lowPoly';
+      case 'full_body': return 'meshWarn.fullBody';
+      default: return null;
+    }
+  };
+
+  const setStatus = (
+    msg: string | null,
+    isError: boolean | 'warn' = false,
+    progressPct: number | null = null,
+    stageIdx?: number,
+  ) => {
+    const isWarn = isError === 'warn';
+    const isErr = isError === true;
+    if (!isWarn) activeWarnKind = null;
     if (!msg) {
       statusPill.classList.add('hidden');
-      statusPill.classList.remove('error');
+      statusPill.classList.remove('error', 'warn');
       statusPct.classList.add('hidden');
       statusTime.classList.add('hidden');
       statusProgressWrap.classList.add('hidden');
@@ -181,7 +201,7 @@ async function bootstrap() {
       return;
     }
 
-    if (progressPct !== null && !isError) {
+    if (progressPct !== null && !isErr && !isWarn) {
       const clamped = Math.max(0, Math.min(100, Math.round(progressPct)));
       solveCurrentPct = Math.max(solveCurrentPct, clamped);
       const displayPct = clamped === 100 ? 100 : solveCurrentPct;
@@ -191,6 +211,7 @@ async function bootstrap() {
       // Strip leading "N/5 " prefix for clean bottom progress bar badge + label display
       const cleanLabel = msg.replace(/^\d\/5\s*/, '');
       statusPill.classList.add('hidden');
+      statusPill.classList.remove('error', 'warn');
       updateBottomProgress(true, activeStage, cleanLabel, displayPct, elapsedSec);
       if (solving && displayPct < 100) {
         renderer?.setSolveVisual(true, activeStage, displayPct / 100);
@@ -200,14 +221,15 @@ async function bootstrap() {
       return;
     }
 
-    // Errors or brief non-solve status messages (e.g. loading head mesh) use compact top pill
+    // Errors, advisories, or brief non-solve status messages use compact top pill
     updateBottomProgress(false, 1, '', 0, 0);
-    if (isError) renderer?.setSolveVisual(false);
+    if (isErr) renderer?.setSolveVisual(false);
     statusText.textContent = msg;
     statusPill.classList.remove('hidden');
-    statusPill.classList.toggle('error', isError);
+    statusPill.classList.toggle('error', isErr);
+    statusPill.classList.toggle('warn', isWarn);
     const spinner = statusPill.querySelector('.spinner') as HTMLElement | null;
-    if (spinner) spinner.style.display = isError ? 'none' : 'inline-block';
+    if (spinner) spinner.style.display = (isErr || isWarn) ? 'none' : 'inline-block';
     statusPct.classList.add('hidden');
     statusTime.classList.add('hidden');
     statusProgressWrap.classList.add('hidden');
@@ -251,7 +273,7 @@ async function bootstrap() {
   };
 
   statusPill.addEventListener('click', () => {
-    if (statusPill.classList.contains('error') && !statusPill.dataset.stickyError) {
+    if ((statusPill.classList.contains('error') || statusPill.classList.contains('warn')) && !statusPill.dataset.stickyError) {
       setStatus(null);
     }
   });
@@ -641,10 +663,22 @@ async function bootstrap() {
     const texNote = sourceMesh.baseColorTex
       ? (isEn ? ` · Tex ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}` : ` · 贴图 ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}`)
       : '';
+    const diag = sourceMesh.diagnostics;
+    let repairNote = '';
+    if (diag && (diag.repairedSeams > 0 || diag.repairedWindingTris > 0)) {
+      const parts: string[] = [];
+      if (diag.repairedSeams > 0) {
+        parts.push(isEn ? `${diag.repairedSeams.toLocaleString()} seams` : `${diag.repairedSeams.toLocaleString()} 接缝`);
+      }
+      if (diag.repairedWindingTris > 0) {
+        parts.push(isEn ? `${diag.repairedWindingTris.toLocaleString()} normals` : `${diag.repairedWindingTris.toLocaleString()} 法线`);
+      }
+      repairNote = isEn ? ` · Repaired ${parts.join(' / ')}` : ` · 已自动修复 ${parts.join(' / ')}`;
+    }
     const headNote = headMesh ? (isEn ? ` | Head: ${headMesh.name}` : ` | 头模: ${headMesh.name}`) : '';
     meshMeta.textContent = isEn
-      ? `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} verts, ${sourceMesh.triangleCount.toLocaleString()} tris${texNote})${headNote}`
-      : `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} 顶点, ${sourceMesh.triangleCount.toLocaleString()} 面${texNote})${headNote}`;
+      ? `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} verts, ${sourceMesh.triangleCount.toLocaleString()} tris${texNote}${repairNote})${headNote}`
+      : `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} 顶点, ${sourceMesh.triangleCount.toLocaleString()} 面${texNote}${repairNote})${headNote}`;
     const shortName = sourceMesh.name.replace(/_No_Headband_P2|_P2|\.[^.]+$/g, '').replace(/_/g, ' ');
     const triBadge = formatTriCount(sourceMesh.triangleCount, 0);
     $('sum-input').textContent = `${shortName} · ${triBadge}`;
@@ -755,10 +789,16 @@ async function bootstrap() {
       }
       btnSolve.disabled = false;
       if (btnDockSolve) btnDockSolve.disabled = false;
+      if (btnRotateUp) btnRotateUp.disabled = false;
       updateMeshMeta();
       updateHud();
+      const warnKind = sourceMesh.diagnostics?.warningKind ?? null;
+      const warnKey = meshWarnKey(warnKind);
       if (autoSolve) {
         runSolve();
+      } else if (warnKey) {
+        activeWarnKind = warnKind;
+        setStatus(t(warnKey), 'warn');
       } else {
         setStatus(null);
       }
@@ -806,6 +846,25 @@ async function bootstrap() {
   $('btn-clear-head').addEventListener('click', () => {
     headMesh = null;
     updateMeshMeta();
+  });
+
+  btnRotateUp?.addEventListener('click', () => {
+    if (!sourceMesh || solving) return;
+    sourceMesh = rotateMeshUpAxis(sourceMesh);
+    currentGroom = null;
+    solverSettingsPending = false;
+    autoFrontRetried = false;
+    autoFrontNoticeAxis = null;
+    $<HTMLSelectElement>('sel-front').value = '0';
+    btnExportAbc.disabled = true;
+    btnExportGuides.disabled = true;
+    btnExportScalp.disabled = true;
+    btnHeadShake.disabled = true;
+    if (btnDockShake) btnDockShake.disabled = true;
+    btnXpbdReset.disabled = true;
+    syncExportSummary();
+    renderer.setSourceMesh(sourceMesh);
+    updateHud();
   });
 
   // Dynamic P2.0 & H3.5 Sample Catalog + 3-Column Visual Thumbnail Grid (no names, top-left P2.0/H3.5 badge)
@@ -1099,6 +1158,10 @@ async function bootstrap() {
     updateMeshMeta();
     updateHud();
     if (!solving) setDockSolveLabel(null);
+    if (activeWarnKind && !statusPill.classList.contains('hidden')) {
+      const wk = meshWarnKey(activeWarnKind);
+      if (wk) setStatus(t(wk), 'warn');
+    }
     renderSampleGrid();
   });
   renderSampleGrid();
