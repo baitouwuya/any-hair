@@ -8,15 +8,21 @@ export interface SampleItem {
 }
 
 const GITHUB_REPO_URL = 'https://github.com/baitouwuya/any-hair';
+const TRIPO_INVITE_URL =
+  'https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607';
 const GITHUB_OCTOCAT_PATH =
   'M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z';
+const TRIPO_GOLD_PATH =
+  'M12.661 4.752a.04.04 0 00-.013-.055.038.038 0 00-.02-.005H6.496a.19.19 0 01-.165-.092L4.245 1.052a.034.034 0 01.014-.047A.038.038 0 014.275 1c5.492 0 10.733 0 15.721.002 2.089 0 3.699 1.54 4.003 3.598.008.062-.019.092-.08.092h-6.67a.204.204 0 00-.174.1c-1.414 2.41-2.82 4.803-4.218 7.178-.28.472-.92.62-1.373.342-.19-.116-.357-.304-.502-.561a37.917 37.917 0 00-.882-1.489c-.222-.356-.234-.707-.035-1.052a661.77 661.77 0 012.597-4.46v.002z';
+const TRIPO_BODY_PATH =
+  'M10.772 16.986c.57.972 1.935.916 2.489-.028L19 7.164a.127.127 0 01.116-.067h4.23c.017 0 .03.014.028.03 0 .005-.001.01-.003.013-2.605 4.432-5.232 8.906-7.88 13.42-1.283 2.191-4.278 2.517-6.179.947-.308-.254-.665-.727-1.069-1.417-2.525-4.324-5.098-8.71-7.72-13.162-1.063-1.803-.424-3.947 1.19-5.2.053-.041.095-.033.129.023 2.905 4.95 5.882 10.029 8.93 15.236z';
 
 const SPRITE_SHADOW_PAD = 24;
 const DEG2RAD = Math.PI / 180;
 
 interface FloatingBody {
   id: string;
-  tag: 'P2.0' | 'H3.5' | 'GH';
+  tag: 'P2.0' | 'H3.5' | 'GH' | 'TRIPO';
   sample: SampleItem | null;
   href?: string;
   img: HTMLImageElement | null;
@@ -75,6 +81,8 @@ export class LiquidLandingStage {
   private liquidLayer: HTMLElement;
   private callbacks: LandingStageCallbacks;
   private ghPath: Path2D | null = null;
+  private tripoGoldPath: Path2D | null = null;
+  private tripoBodyPath: Path2D | null = null;
 
   private bodies: FloatingBody[] = [];
   private active = true;
@@ -121,6 +129,8 @@ export class LiquidLandingStage {
     this.callbacks = callbacks;
     if (typeof Path2D !== 'undefined') {
       this.ghPath = new Path2D(GITHUB_OCTOCAT_PATH);
+      this.tripoGoldPath = new Path2D(TRIPO_GOLD_PATH);
+      this.tripoBodyPath = new Path2D(TRIPO_BODY_PATH);
     }
     this.resizeCanvas(true);
     this.bindGlobalEvents();
@@ -206,6 +216,10 @@ export class LiquidLandingStage {
       bg.addColorStop(0, 'rgba(248, 250, 255, 0.90)');
       bg.addColorStop(0.58, 'rgba(226, 232, 244, 0.78)');
       bg.addColorStop(1, 'rgba(204, 213, 229, 0.72)');
+    } else if (b.tag === 'TRIPO') {
+      bg.addColorStop(0, 'rgba(255, 253, 244, 0.92)');
+      bg.addColorStop(0.58, 'rgba(235, 238, 246, 0.80)');
+      bg.addColorStop(1, 'rgba(216, 222, 234, 0.74)');
     } else {
       bg.addColorStop(0, 'rgba(246, 249, 254, 0.84)');
       bg.addColorStop(0.55, 'rgba(226, 232, 244, 0.68)');
@@ -228,15 +242,26 @@ export class LiquidLandingStage {
     g.fillStyle = sheen;
     g.fillRect(x, y, size, size);
 
-    // 3. Thumbnail image or crisp GitHub Octocat vector
+    // 3. Thumbnail image or crisp GitHub / Tripo vector mark
     if (b.tag === 'GH' && this.ghPath) {
       const iconSize = size * 0.52;
       const scale = iconSize / 24;
       g.save();
-      g.translate(x + (size - iconSize) * 0.5, y + (size - iconSize) * 0.5);
+      g.translate(x + (size - iconSize) * 0.5, y + (size - iconSize) * 0.5 + 3);
       g.scale(scale, scale);
       g.fillStyle = '#1c2432';
       g.fill(this.ghPath);
+      g.restore();
+    } else if (b.tag === 'TRIPO' && this.tripoGoldPath && this.tripoBodyPath) {
+      const iconSize = size * 0.50;
+      const scale = iconSize / 24;
+      g.save();
+      g.translate(x + (size - iconSize) * 0.5, y + (size - iconSize) * 0.5 + 4);
+      g.scale(scale, scale);
+      g.fillStyle = '#1c2432';
+      g.fill(this.tripoBodyPath);
+      g.fillStyle = '#F6D85A';
+      g.fill(this.tripoGoldPath);
       g.restore();
     } else if (b.img && b.imgReady && b.img.naturalWidth > 0) {
       const innerPad = 7;
@@ -249,8 +274,8 @@ export class LiquidLandingStage {
       g.drawImage(b.img, x + (size - dw) * 0.5, y + (size - dh) * 0.5, dw, dh);
     }
 
-    // 4. Top-left crisp pill badge (P2.0 / H3.5 / GH ↗)
-    const label = b.tag === 'GH' ? 'GH ↗' : b.tag;
+    // 4. Top-left crisp pill badge (P2.0 / H3.5 / GH ↗ / Tripo ↗)
+    const label = b.tag === 'GH' ? 'GH ↗' : b.tag === 'TRIPO' ? 'Tripo ↗' : b.tag;
     g.font = '800 9px system-ui, -apple-system, "Segoe UI", sans-serif';
     const textW = g.measureText(label).width;
     const bw = Math.ceil(textW + 11);
@@ -261,14 +286,14 @@ export class LiquidLandingStage {
     g.fillStyle =
       b.tag === 'H3.5'
         ? 'rgba(124, 58, 237, 0.92)'
-        : b.tag === 'GH'
-          ? 'rgba(24, 30, 42, 0.88)'
+        : b.tag === 'GH' || b.tag === 'TRIPO'
+          ? 'rgba(24, 30, 42, 0.90)'
           : 'rgba(37, 99, 235, 0.92)';
     g.fill();
     g.lineWidth = 1;
-    g.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    g.strokeStyle = b.tag === 'TRIPO' ? 'rgba(246, 216, 90, 0.85)' : 'rgba(255, 255, 255, 0.72)';
     g.stroke();
-    g.fillStyle = '#ffffff';
+    g.fillStyle = b.tag === 'TRIPO' ? '#F6D85A' : '#ffffff';
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.fillText(label, bx + bw * 0.5, by + bh * 0.52);
@@ -294,9 +319,22 @@ export class LiquidLandingStage {
     const cx = W * 0.5;
     const cy = H * 0.5;
 
-    const poolEntries: Array<{ sample: SampleItem | null; href?: string }> = samples.map((sample) => ({ sample }));
-    const ghInsertIdx = Math.min(4, poolEntries.length);
-    poolEntries.splice(ghInsertIdx, 0, { sample: null, href: GITHUB_REPO_URL });
+    const poolEntries: Array<{ sample: SampleItem | null; id?: string; tag?: 'GH' | 'TRIPO'; href?: string }> =
+      samples.map((sample) => ({ sample }));
+    const tripoInsertIdx = Math.min(1, poolEntries.length);
+    poolEntries.splice(tripoInsertIdx, 0, {
+      sample: null,
+      id: 'tripo-invite',
+      tag: 'TRIPO',
+      href: TRIPO_INVITE_URL,
+    });
+    const ghInsertIdx = Math.min(5, poolEntries.length);
+    poolEntries.splice(ghInsertIdx, 0, {
+      sample: null,
+      id: 'github-repo',
+      tag: 'GH',
+      href: GITHUB_REPO_URL,
+    });
 
     const count = poolEntries.length;
     const size = this.tileSize(count);
@@ -321,8 +359,8 @@ export class LiquidLandingStage {
       const rotFreq = 0.45 + (i % 6) * 0.11;
       const phase = i * 0.9;
       const body: FloatingBody = {
-        id: entry.sample ? entry.sample.id : 'github-repo',
-        tag: entry.sample ? entry.sample.tag : 'GH',
+        id: entry.sample ? entry.sample.id : (entry.id ?? 'github-repo'),
+        tag: entry.sample ? entry.sample.tag : (entry.tag ?? 'GH'),
         sample: entry.sample,
         href: entry.href,
         img: null,
@@ -434,7 +472,12 @@ export class LiquidLandingStage {
       if (hit !== this.hovered) {
         this.hovered = hit;
         this.canvas.style.cursor = hit ? 'grab' : 'default';
-        this.canvas.title = hit?.tag === 'GH' ? t('landing.githubTitle') : '';
+        this.canvas.title =
+          hit?.tag === 'GH'
+            ? t('landing.githubTitle')
+            : hit?.tag === 'TRIPO'
+              ? t('landing.tripoTitle')
+              : '';
       }
     }, { passive: true });
 

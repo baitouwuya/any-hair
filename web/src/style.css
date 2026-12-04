@@ -648,7 +648,7 @@ html, body, #app {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 172px;
+  width: 152px;
   padding: 8px 10px;
   text-decoration: none;
   pointer-events: auto;
@@ -693,6 +693,15 @@ html, body, #app {
   color: #ffffff !important;
   border-color: rgba(255, 255, 255, 0.45) !important;
   box-shadow: 0 6px 14px rgba(15, 23, 42, 0.28);
+}
+.bento-icon-tripo {
+  background: linear-gradient(135deg, #24292f, #111827) !important;
+  border-color: rgba(246, 216, 90, 0.72) !important;
+  box-shadow: 0 6px 14px rgba(15, 23, 42, 0.28);
+}
+.bento-icon-tripo svg {
+  width: 15px;
+  height: 15px;
 }
 
 /* BOTTOM CENTER SINGLE BUTTON -> EXPANDS UPWARD INTO SOLVER BENTO BOX */

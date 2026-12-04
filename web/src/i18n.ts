@@ -9,6 +9,7 @@ const STRINGS = {
     'landing.hubTitle': '点击导入本地模型，或拖动/点击任意参考案例开始',
     'landing.hubAria': '导入或投放参考案例',
     'landing.githubTitle': '访问 GitHub 仓库',
+    'landing.tripoTitle': '使用 Tripo 生成 AI 3D 发块模型（创作者邀请）',
     'lang.aria': '语言切换',
     'drop.hint': '松开以加载发块模型 (.glb / .gltf / .obj)',
 
@@ -154,8 +155,9 @@ const STRINGS = {
     'solver.stage4': '精度后处理与发束轮廓贴合',
     'solver.stage5': '体积发丝烘培与曲线组装',
 
-    // Top GitHub
+    // Top GitHub & Tripo
     'github.title': '访问 GitHub 仓库',
+    'tripo.title': '使用 Tripo 生成 AI 3D 发块模型（创作者邀请）',
   },
   en: {
     // Document & Start Screen
@@ -163,6 +165,7 @@ const STRINGS = {
     'landing.hubTitle': 'Click to import a local mesh, or drag/click any sample to start',
     'landing.hubAria': 'Import local mesh or drop a sample',
     'landing.githubTitle': 'Open GitHub Repository',
+    'landing.tripoTitle': 'Generate AI 3D Hair Meshes with Tripo (Creator Invite)',
     'lang.aria': 'Language Switcher',
     'drop.hint': 'Drop to load hair mesh (.glb / .gltf / .obj)',
 
@@ -308,8 +311,9 @@ const STRINGS = {
     'solver.stage4': 'Precision Post-Pass & Contour Fit',
     'solver.stage5': 'Strand Baking & GPU Assembly',
 
-    // Top GitHub
+    // Top GitHub & Tripo
     'github.title': 'Open GitHub Repository',
+    'tripo.title': 'Generate AI 3D Hair Meshes with Tripo (Creator Invite)',
   },
 } as const;
 
