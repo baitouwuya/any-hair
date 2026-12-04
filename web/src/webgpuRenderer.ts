@@ -423,6 +423,15 @@ export class WebGPUGroomRenderer {
     });
   }
 
+  public getCameraFrontAxis(): number {
+    const cx = Math.cos(this.targetCamAzimuth);
+    const cy = Math.sin(this.targetCamAzimuth);
+    if (Math.abs(cx) >= Math.abs(cy)) {
+      return cx >= 0 ? 1 : 2; // 1 = +X, 2 = -X
+    }
+    return cy >= 0 ? 3 : 4; // 3 = +Y, 4 = -Y
+  }
+
   public resetView(): void {
     this.targetCamTarget = [...this.baseCamTarget];
     this.targetCamDistance = this.baseCamDistance;
@@ -487,19 +496,62 @@ export class WebGPUGroomRenderer {
           : '当前浏览器不支持 WebGPU（请使用最新版 Chrome / Edge 并开启硬件加速）',
       );
     }
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) {
+
+    // Try multiple adapter strategies (high-performance -> low-power -> software fallback)
+    // to recover automatically when a Windows D3D12 driver hits dxil.dll / DXC load errors.
+    const adapterOptions: GPURequestAdapterOptions[] = [
+      { powerPreference: 'high-performance' },
+      { powerPreference: 'low-power' },
+      { forceFallbackAdapter: true },
+    ];
+    let device: GPUDevice | null = null;
+    let lastErr: unknown = null;
+
+    for (const opts of adapterOptions) {
+      let adapter: GPUAdapter | null = null;
+      try {
+        adapter = await navigator.gpu.requestAdapter(opts);
+      } catch (err) {
+        lastErr = err;
+        continue;
+      }
+      if (!adapter) continue;
+      const requiredLimits: Record<string, number> = {
+        maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 1024 * 1024 * 1024),
+        maxBufferSize: Math.min(adapter.limits.maxBufferSize, 1024 * 1024 * 1024),
+      };
+      try {
+        device = await adapter.requestDevice({ requiredLimits });
+        break;
+      } catch (err1) {
+        lastErr = err1;
+        try {
+          device = await adapter.requestDevice();
+          break;
+        } catch (err2) {
+          lastErr = err2;
+        }
+      }
+    }
+
+    if (!device) {
+      const rawMsg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? '');
+      if (/dxil\.dll|EnsureDXCLibraries|PlatformFunctionsD3D12/i.test(rawMsg)) {
+        throw new Error(
+          getLang() === 'en'
+            ? 'WebGPU D3D12 initialization failed (dxil.dll error 87). Please update Chrome/Edge & GPU drivers, or open chrome://flags → enable Vulkan / switch ANGLE backend and relaunch.'
+            : 'WebGPU 显卡驱动初始化失败（Windows D3D12 加载 dxil.dll 错误 87）。请更新 Chrome/Edge 与显卡驱动，或在 chrome://flags 中切换 ANGLE/Vulkan 图形后端后重启浏览器。',
+        );
+      }
       throw new Error(
-        getLang() === 'en'
-          ? 'Failed to acquire a WebGPU graphics adapter'
-          : '未能获取 WebGPU 显卡适配器',
+        rawMsg ||
+          (getLang() === 'en'
+            ? 'Failed to acquire a WebGPU graphics device'
+            : '未能获取 WebGPU 显卡设备'),
       );
     }
-    const requiredLimits: Record<string, number> = {
-      maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 1024 * 1024 * 1024),
-      maxBufferSize: Math.min(adapter.limits.maxBufferSize, 1024 * 1024 * 1024),
-    };
-    this.device = await adapter.requestDevice({ requiredLimits });
+
+    this.device = device;
     this.maxStorageBindingBytes = this.device.limits.maxStorageBufferBindingSize;
     this.device.addEventListener('uncapturederror', (ev) => {
       const msg = (ev as GPUUncapturedErrorEvent).error?.message ?? String(ev);

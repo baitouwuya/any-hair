@@ -199,13 +199,13 @@ html, body, #app {
   top: 66px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 35;
+  z-index: 70;
   display: inline-flex;
   flex-direction: column;
   align-items: stretch;
   gap: 7px;
   min-width: 240px;
-  max-width: 460px;
+  max-width: min(560px, calc(100vw - 32px));
   background: linear-gradient(135deg, rgba(30, 64, 175, 0.88), rgba(37, 99, 235, 0.84));
   border: 1px solid rgba(255, 255, 255, 0.46);
   color: #ffffff;
@@ -251,8 +251,25 @@ html, body, #app {
   transition: width 140ms ease-out;
 }
 .status-pill.error {
-  background: linear-gradient(135deg, rgba(220, 38, 38, 0.9), rgba(185, 28, 28, 0.85));
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.92), rgba(185, 28, 28, 0.88));
   box-shadow: 0 12px 28px rgba(185, 28, 28, 0.30);
+  padding: 11px 16px;
+  border-radius: 16px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.status-pill.error .status-row {
+  white-space: normal;
+  align-items: flex-start;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.status-pill.error #status-text {
+  white-space: pre-line;
+}
+.landing-stage.webgpu-unavailable .landing-hub {
+  opacity: 0.35;
+  pointer-events: none;
 }
 
 .spinner {

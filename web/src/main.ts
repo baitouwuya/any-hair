@@ -250,13 +250,32 @@ async function bootstrap() {
     }, 90);
   };
 
+  statusPill.addEventListener('click', () => {
+    if (statusPill.classList.contains('error') && !statusPill.dataset.stickyError) {
+      setStatus(null);
+    }
+  });
+
   const renderer = new WebGPUGroomRenderer(canvas, viewportHit);
   renderer.onGpuError = (msg) => setStatus(`WebGPU: ${msg}`, true);
   btnDockResetCam?.addEventListener('click', () => renderer.resetView());
   try {
     await renderer.init();
   } catch (err) {
-    setStatus(err instanceof Error ? err.message : String(err), true);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isDxil = /dxil\.dll|EnsureDXCLibraries|PlatformFunctionsD3D12|错误 87|error 87/i.test(rawMsg);
+    const showInitError = () => {
+      const msg = isDxil
+        ? (getLang() === 'en'
+          ? 'WebGPU D3D12 initialization failed (dxil.dll error 87).\nPlease update Chrome/Edge & GPU drivers, or open chrome://flags → switch ANGLE/Vulkan backend and relaunch.'
+          : 'WebGPU 显卡驱动初始化失败（Windows D3D12 加载 dxil.dll 错误 87）。\n请更新 Chrome/Edge 与显卡驱动，或在 chrome://flags 中切换 ANGLE/Vulkan 图形后端后重启浏览器。')
+        : rawMsg;
+      statusPill.dataset.stickyError = '1';
+      setStatus(msg, true);
+    };
+    document.getElementById('landing-stage')?.classList.add('webgpu-unavailable');
+    showInitError();
+    onLangChange(showInitError);
     return;
   }
 
@@ -265,6 +284,9 @@ async function bootstrap() {
   let currentGroom: GroomBuffers | null = null;
   let pendingPresetChildren: number | null = null;
   let solving = false;
+  let autoFrontRetried = false;
+  let lastSolveFrontAxis = 0;
+  let autoFrontNoticeAxis: number | null = null;
   let reqId = 0;
   let workerAckTimer: number | null = null;
   let workerReclaimTimer: number | null = null;
@@ -409,18 +431,40 @@ async function bootstrap() {
       if (btnDockShake) btnDockShake.disabled = false;
       btnXpbdReset.disabled = false;
       syncExportSummary();
-      const doneMsg = getLang() === 'en'
-        ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
-        : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`;
+      const fallbackAxisLabel = autoFrontNoticeAxis !== null ? (FRONT_LABELS[autoFrontNoticeAxis] ?? '+X') : null;
+      const doneMsg = fallbackAxisLabel
+        ? (getLang() === 'en'
+          ? `Done · ${currentGroom.renderCount.toLocaleString()} strands (view front ${fallbackAxisLabel})`
+          : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝（已按视角正脸 ${fallbackAxisLabel}）`)
+        : (getLang() === 'en'
+          ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
+          : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`);
+      const doneHideDelay = fallbackAxisLabel ? 2600 : 650;
+      autoFrontNoticeAxis = null;
       setStatus(doneMsg, false, 100);
       solveDoneHideTimer = window.setTimeout(() => {
         if (!solving) setStatus(null);
-      }, 650);
+      }, doneHideDelay);
       updateHud();
       // Reclaim multi-GB WASM heap + 24 pthreads after 15s idle (GPU rendering & export keep working!)
       scheduleWorkerReclaim(15000);
     } else if (data.type === 'error') {
-      failSolve(getLang() === 'en' ? `Solve failed: ${data.error}` : `求解失败: ${data.error}`, false);
+      const errText = String(data.error ?? '');
+      if (
+        !autoFrontRetried &&
+        lastSolveFrontAxis === 0 &&
+        /Facial aperture is ambiguous|select the world front axis/i.test(errText)
+      ) {
+        autoFrontRetried = true;
+        const fallbackAxis = renderer.getCameraFrontAxis();
+        autoFrontNoticeAxis = fallbackAxis;
+        $<HTMLSelectElement>('sel-front').value = String(fallbackAxis);
+        stopProgressTimers();
+        solving = false;
+        runSolve(true);
+        return;
+      }
+      failSolve(getLang() === 'en' ? `Solve failed: ${errText}` : `求解失败: ${errText}`, false);
     }
   };
 
@@ -606,7 +650,7 @@ async function bootstrap() {
     $('sum-input').textContent = `${shortName} · ${triBadge}`;
   };
 
-  const runSolve = () => {
+  const runSolve = (isAutoFrontRetry = false) => {
     if (!sourceMesh || solving) return;
     if (workerBootError) {
       failSolve(
@@ -615,6 +659,12 @@ async function bootstrap() {
       );
       return;
     }
+    if (!isAutoFrontRetry) {
+      autoFrontRetried = false;
+      autoFrontNoticeAxis = null;
+    }
+    const params = readSolveParams();
+    lastSolveFrontAxis = params.frontAxis;
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
     solving = true;
     solveStartMs = performance.now();
@@ -624,7 +674,13 @@ async function bootstrap() {
     btnSolve.disabled = true;
     if (btnDockSolve) btnDockSolve.disabled = true;
     setDockSolveLabel(getLang() === 'en' ? 'Solving 2%' : '解算中 2%');
-    setStatus(t('solver.stage1'), false, 2, 1);
+    const retryAxisLabel = FRONT_LABELS[params.frontAxis] ?? '+X';
+    const initialStageMsg = isAutoFrontRetry
+      ? (getLang() === 'en'
+        ? `Symmetric hair · retrying with view front (${retryAxisLabel})`
+        : `模型轮廓对称 · 已按当前视角正脸 (${retryAxisLabel}) 自动求解`)
+      : t('solver.stage1');
+    setStatus(initialStageMsg, false, 2, 1);
     const id = ++reqId;
     clearWorkerAckTimer();
     workerAckTimer = window.setTimeout(() => {
@@ -646,7 +702,7 @@ async function bootstrap() {
         id,
         mesh: sourceMesh,
         headMesh,
-        params: readSolveParams(),
+        params,
       });
     } catch (err) {
       failSolve(
@@ -675,6 +731,9 @@ async function bootstrap() {
       sourceMesh = await loader;
       currentGroom = null;
       solverSettingsPending = false;
+      autoFrontRetried = false;
+      autoFrontNoticeAxis = null;
+      $<HTMLSelectElement>('sel-front').value = '0';
       setDockSolveLabel(null);
       btnExportAbc.disabled = true;
       btnExportGuides.disabled = true;
@@ -903,8 +962,8 @@ async function bootstrap() {
   ['sel-front', 'sel-parting', 'sel-flow', 'sel-threads'].forEach((id) => {
     $(id).addEventListener('change', markSolverSettingsPending);
   });
-  btnSolve.addEventListener('click', runSolve);
-  btnDockSolve?.addEventListener('click', runSolve);
+  btnSolve.addEventListener('click', () => runSolve(false));
+  btnDockSolve?.addEventListener('click', () => runSolve(false));
 
   // Real-time WebGPU Finish controls (instant 60 FPS update!)
   const syncFinish = () => {
