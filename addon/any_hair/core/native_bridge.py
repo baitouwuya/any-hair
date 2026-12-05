@@ -4,8 +4,14 @@ import sys
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    import numpy as np
 
 MTG_ABI_VERSION = 101
+MTG_SCALP_INPUT_V1_VERSION = 1
+MTG_SCALP_FLAG_FLIP_NORMALS = 1 << 0
 ATTR_XPBD_BIND_U = 'xpbd_bind_u'
 U32, I32, U64, F32, F64 = C.c_uint32, C.c_int32, C.c_uint64, C.c_float, C.c_double
 PF, PI = C.POINTER(F32), C.POINTER(I32)
@@ -54,6 +60,18 @@ class MtgInputMesh(C.Structure):
         ("triangle_material_slot", PI),
         ("material_count", U32),
         ("color_domain", U32),
+    ]
+
+
+class MtgScalpInputV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ("struct_size", U32),
+        ("version", U32),
+        ("mesh", C.POINTER(MtgInputMesh)),
+        ("face_mask_count", U32),
+        ("flags", U32),
+        ("face_mask", C.POINTER(C.c_uint8)),
     ]
 
 
@@ -251,6 +269,14 @@ ABI_LAYOUT = {
         "material_count": 72,
         "color_domain": 76,
     }),
+    MtgScalpInputV1: (32, 8, {
+        "struct_size": 0,
+        "version": 4,
+        "mesh": 8,
+        "face_mask_count": 16,
+        "flags": 20,
+        "face_mask": 24,
+    }),
     MtgSolveConfig: (96, 8, {
         "struct_size": 0,
         "abi_version": 4,
@@ -404,6 +430,11 @@ def load_library(path=None):
     version = lib.mtg_abi_version()
     if version != MTG_ABI_VERSION:
         raise RuntimeError(f'{filename} exports ABI {version}, expected {MTG_ABI_VERSION}')
+    solve_ex = getattr(lib, 'mtg_solve_groom_ex', None)
+    if solve_ex is not None:
+        solve_ex.argtypes = [C.POINTER(MtgInputMesh), C.POINTER(MtgSolveConfig),
+                             C.POINTER(MtgScalpInputV1), C.POINTER(MtgOutputGroom)]
+        solve_ex.restype = I32
     return lib
 
 
@@ -631,14 +662,34 @@ def _texture_uv(node, default_name):
     raise ValueError(f'{node.name}: the native image sampler requires UV coordinates')
 
 
+class ScalpBindingSnapshot(NamedTuple):
+    """Evaluated binding data, independent of native output and Blender's depsgraph lifetime.
+
+    Triangle rows follow Blender's evaluated loop-triangle order. The three
+    corners of each row use the marshaled order, including reflection correction.
+    """
+    uv_layer_name: str
+    reflected: bool
+    eval_vertex_count: int
+    eval_tri_verts: 'np.ndarray'
+    eval_tri_loops: 'np.ndarray'
+    eval_tri_polygons: 'np.ndarray'
+    eval_tri_uv: 'np.ndarray'
+
+
 class MeshSnapshot:
     """Own every pointed-to allocation through synchronous solve, including per-slot images."""
-    def __init__(self, depsgraph, obj, *, geometry_only=False):
+    def __init__(self, depsgraph, obj, *, geometry_only=False, explicit_scalp=False, scalp_vertex_group=None):
         import numpy as np
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.data
         mesh.calc_loop_triangles()
         tri = mesh.loop_triangles
+        if explicit_scalp:
+            if len(mesh.vertices) < 3 or not len(tri):
+                raise ValueError(f'{obj.name}: evaluated scalp mesh has no triangles')
+            if len(mesh.vertices) > 0x7fffffff or len(tri) > 0x7fffffff // 3:
+                raise ValueError(f'{obj.name}: evaluated scalp exceeds native signed index limits')
         self.data = MtgInputMesh(struct_size=C.sizeof(MtgInputMesh), abi_version=MTG_ABI_VERSION,
                                  vertex_count=len(mesh.vertices), triangle_count=len(tri))
         self._owners = []
@@ -658,6 +709,9 @@ class MeshSnapshot:
         if det < 0:
             ids = np.ascontiguousarray(ids[:, ::-1])
         self.data.triangle_indices = self.pointer(ids, PI)
+        if explicit_scalp:
+            self._capture_scalp(evaluated, ids, bool(det < 0), scalp_vertex_group)
+            return
         if geometry_only:
             return
         loops = _read(tri, 'loops', 3, np.int32)
@@ -729,6 +783,48 @@ class MeshSnapshot:
             self.data.color_domain = 1 if color.domain == 'POINT' else 2
             self.data.colors_rgba = self.pointer(rgba, PF)
 
+    def _capture_scalp(self, evaluated, ids, reflected, group_name):
+        import numpy as np
+
+        mesh = evaluated.data
+        tri = mesh.loop_triangles
+        layer = next((layer for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers.active)
+        if layer is None:
+            raise ValueError(f'{evaluated.name}: evaluated scalp needs an active render or active UV layer')
+        loops = _read(tri, 'loops', 3, np.int32)
+        if reflected:
+            loops = np.ascontiguousarray(loops[:, ::-1])
+        uv = _read(layer.uv, 'vector', 2, np.float32)[loops]
+
+        self.face_mask = None
+        if group_name is not None:
+            group = evaluated.vertex_groups.get(group_name)
+            if group is None:
+                raise ValueError(f'{evaluated.name}: evaluated scalp has no vertex group {group_name!r}')
+            group_index = group.index
+            selected = np.fromiter(
+                (any(member.group == group_index and member.weight >= 0.5 for member in vertex.groups)
+                 for vertex in mesh.vertices), dtype=np.bool_, count=len(mesh.vertices))
+            self.face_mask = selected[ids].all(axis=1).astype(np.uint8)
+            eligible_uv = uv[self.face_mask != 0]
+            if not len(eligible_uv):
+                raise ValueError(f'{evaluated.name}: group {group_name!r} selects no evaluated triangles '
+                                 '(all three vertices must have weight >= 0.5)')
+        else:
+            eligible_uv = uv
+
+        if not np.isfinite(eligible_uv).all():
+            raise ValueError(f'{evaluated.name}: UV layer {layer.name!r} has non-finite UVs on selected triangles')
+        # Match native's exact-zero signed double-area test on authored float32 UVs.
+        corners = eligible_uv.astype(np.float64)
+        ab = corners[:, 1] - corners[:, 0]
+        ac = corners[:, 2] - corners[:, 0]
+        if np.any(ab[:, 0] * ac[:, 1] == ab[:, 1] * ac[:, 0]):
+            raise ValueError(f'{evaluated.name}: UV layer {layer.name!r} has zero-area UVs on selected triangles')
+        self.data.triangle_uv = self.pointer(uv, PF)
+        polygons = _read(tri, 'polygon_index', 1, np.int32).ravel()
+        self.scalp_binding = ScalpBindingSnapshot(layer.name, reflected, len(mesh.vertices), ids, loops, polygons, uv)
+
     def pointer(self, array, kind):
         self._owners.append(array)
         return array.ctypes.data_as(kind)
@@ -769,12 +865,55 @@ FRONTS = ('AUTO', 'POS_X', 'NEG_X', 'POS_Y', 'NEG_Y')
 
 
 @contextmanager
-def solve(context, source_object, head_object, options):
-    """Yield borrowed output. Consumers must finish every foreach_set inside this scope."""
+def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp_vertex_group=None,
+          scalp_flip_normals=False):
+    """Yield borrowed output with optional Python-owned ``out.scalp_binding`` provenance.
+
+    Head Vertex Group mode supplies a group on ``head_object`` with ``scalp_obj=None``.
+    Consumers must finish reading native buffers inside this scope.
+    """
+    if scalp_vertex_group is not None:
+        if scalp_obj is not None or head_object is None or not scalp_vertex_group:
+            raise ValueError('Select a scalp object or a non-empty scalp vertex group on the head mesh')
+        scalp_obj = head_object
+    if scalp_obj is not None:
+        if scalp_obj == source_object or scalp_obj.type != 'MESH':
+            raise ValueError('Choose a scalp mesh separate from the source hair mesh')
+    elif scalp_flip_normals:
+        raise ValueError('Flipping scalp normals requires an explicit scalp')
+
     lib = load_library()
+    if scalp_obj is None:
+        solve_native = lib.mtg_solve_groom
+    else:
+        solve_native = getattr(lib, 'mtg_solve_groom_ex', None)
+        if solve_native is None:
+            raise RuntimeError('The installed native library lacks explicit scalp support (mtg_solve_groom_ex). '
+                               'Rebuild and install the AnyHair native DLL before using explicit scalp mode.')
+
     depsgraph = context.evaluated_depsgraph_get()
     source = MeshSnapshot(depsgraph, source_object)
-    head = MeshSnapshot(depsgraph, head_object, geometry_only=True) if head_object else None
+    scalp = None
+    scalp_input = None
+    if scalp_obj is not None:
+        scalp = MeshSnapshot(depsgraph, scalp_obj, explicit_scalp=True, scalp_vertex_group=scalp_vertex_group)
+        mask = scalp.face_mask
+        scalp_input = MtgScalpInputV1(
+            struct_size=C.sizeof(MtgScalpInputV1), version=MTG_SCALP_INPUT_V1_VERSION,
+            mesh=C.pointer(scalp.data), face_mask_count=mask.size if mask is not None else 0,
+            flags=MTG_SCALP_FLAG_FLIP_NORMALS if scalp_flip_normals else 0,
+            face_mask=scalp.pointer(mask, C.POINTER(C.c_uint8)) if mask is not None else None)
+    head = None
+    head_mesh = None
+    if head_object is not None:
+        if scalp is not None and scalp_obj == head_object:
+            # Share evaluated geometry. Collision validation reads the whole mesh,
+            # whereas explicit scalp validation checks UVs only on eligible faces.
+            head_mesh = MtgInputMesh.from_buffer_copy(scalp.data)
+            head_mesh.triangle_uv = None
+        else:
+            head = MeshSnapshot(depsgraph, head_object, geometry_only=True)
+            head_mesh = head.data
     cfg = MtgSolveConfig(struct_size=C.sizeof(MtgSolveConfig), abi_version=MTG_ABI_VERSION,
         front_axis=FRONTS.index(options.front_axis),
         parting_mode=('AUTO', 'CENTER', 'LEFT_SIDE', 'RIGHT_SIDE', 'WHORL').index(options.parting_mode),
@@ -784,17 +923,22 @@ def solve(context, source_object, head_object, options):
         meters_per_world_unit=context.scene.unit_settings.scale_length, root_radius_mm=options.root_radius_mm,
         tip_radius_mm=options.tip_radius_mm, volume_loft=options.volume_loft, scalp_inset_ratio=options.scalp_inset_ratio,
         head_clearance_mm=options.head_clearance_mm, depth_step_mm=options.depth_step_mm,
-        fallback_color_linear_rgb=(F32 * 3)(*options.root_color), head_mesh=C.pointer(head.data) if head else None)
+        fallback_color_linear_rgb=(F32 * 3)(*options.root_color),
+        head_mesh=C.pointer(head_mesh) if head_mesh is not None else None)
     out = MtgOutputGroom(struct_size=C.sizeof(MtgOutputGroom), abi_version=MTG_ABI_VERSION)
     try:
-        status = lib.mtg_solve_groom(C.byref(source.data), C.byref(cfg), C.byref(out))
+        if scalp_input is None:
+            status = solve_native(C.byref(source.data), C.byref(cfg), C.byref(out))
+        else:
+            status = solve_native(C.byref(source.data), C.byref(cfg), C.byref(scalp_input), C.byref(out))
         if status:
             error = (lib.mtg_last_error() or b'').decode('utf-8', 'replace')
-            raise RuntimeError(f'mtg_solve_groom returned {status}: {error}')
-        # After solve returns, all C views are independent of the input snapshot.
-        del source, head, cfg
+            raise RuntimeError(f'{solve_native.__name__} returned {status}: {error}')
         if not out.stats_json or not out.owner:
             raise RuntimeError('ABI 101 success returned an incomplete owned groom')
+        out.scalp_binding = scalp.scalp_binding if scalp is not None else None
+        # Native input borrows have ended. Only the Python binding provenance is retained.
+        del source, head, head_mesh, cfg, scalp, scalp_input
         yield out
     finally:
         lib.mtg_free_groom(C.byref(out))

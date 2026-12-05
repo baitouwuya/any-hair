@@ -222,7 +222,7 @@ class BlenderTests(unittest.TestCase):
     def test_registration(self):
         self.assertEqual(bpy.context.scene.any_hair.to_config().shader_mode, 'SOURCE_TEXTURE')
         self.assertEqual(bpy.context.scene.any_hair.gn_children, 3)
-        self.assertTrue(hasattr(bpy.types, 'MESH_TO_GROOM_OT_generate'))
+        self.assertTrue(hasattr(bpy.types, 'ANY_HAIR_OT_generate'))
 
     def test_reflected_mesh_corner_order(self):
         mesh = bpy.data.meshes.new('seam')
@@ -266,12 +266,9 @@ class BlenderTests(unittest.TestCase):
         self.assertEqual(view.materials[0].base_color.contents.encoding, 0)
         self.assertEqual(view.materials[0].normal_gl.contents.encoding, 2)
 
-    def test_blender_output_views(self):
-        # Exercise the Blender half of the ABI before a platform library exists.
-        from contextlib import nullcontext
-        from unittest.mock import patch
-        from any_hair.core import GroomConfig, generate_volumetric_groom
+    def _mock_output(self, *, snapshot=None, face_map=None, root=None, root_uv=None, bary=None):
         out = abi.MtgOutputGroom(curve_count=2, point_count=8)
+        out.scalp_binding = snapshot
         keep = []
         def buffer(owner, field, ptr_type, values):
             array = (ptr_type._type_ * len(values))(*values)
@@ -281,6 +278,10 @@ class BlenderTests(unittest.TestCase):
             values = dict(offsets=[0,4,8], root_uv=[0,0,-1,-1], root_triangle=[0,-1],
                           root_barycentric=[1,0,0,0,0,0], groom_guide=[1,0],
                           parent_lock_id=[-1,0], parent_u=[-1,.5], scalp_gather_end=[2,2]).get(field, [0,0])
+            if snapshot is not None:
+                values = dict(root_uv=list(root_uv) * 2, root_triangle=[0, 0],
+                              root_barycentric=list(bary) * 2, parent_lock_id=[-1, -1],
+                              parent_u=[-1, -1]).get(field, values)
             buffer(out.curves, field, ty, values)
         for field, ty in abi.MtgPointBuffers._fields_:
             width = 4 if field.endswith('rgba') else (3 if field.endswith('xyz') else 1)
@@ -288,20 +289,40 @@ class BlenderTests(unittest.TestCase):
                           radius=[.01]*8, surf_normal_xyz=[0,0,1]*8,
                           source_color_rgba=[.8,.6,.4,1]*8, xpbd_bind_u=[0,.25,.5,1]*2,
                           parent_point_u=[-1,-1,-1,-1,.5,.625,.75,1]).get(field, [0.]*(8*width))
+            if snapshot is not None and field == 'positions_xyz':
+                values = (root + np.arange(4)[:, None] * np.array([.001, -.002, .015])).ravel().tolist() * 2
             buffer(out.points, field, ty, values)
         out.scalp.vertex_count, out.scalp.triangle_count = 3, 1
         buffer(out.scalp, 'positions_xyz', abi.PF, [0,0,0,1,0,0,0,1,0])
         buffer(out.scalp, 'triangle_indices', abi.PI, [0,1,2])
         buffer(out.scalp, 'vertex_uv', abi.PF, [0,0,1,0,0,1])
-        stats_json = b'{"cranial_center_world":[0.0,0.0,0.0],"skull_radius_world":1.0}'
+        stats = dict(cranial_center_world=[0., 0., 0.], skull_radius_world=1.)
+        if snapshot is not None:
+            stats.update(scalp_mode='explicit_object', explicit_scalp_face_map=face_map)
+        stats_json = json.dumps(stats).encode()
         buffer(out, 'stats_json', C.POINTER(C.c_char), stats_json + b'\x00')
         out.stats_json_byte_count = len(stats_json)
         out.stats.guide_curve_count = out.stats.render_curve_count = out.stats.macro_lock_count = 1
         out.frame.front_axis, out.frame.world_units_per_canonical_unit = 1, 1.
+        return out, keep
+
+    def test_blender_output_views(self):
+        # Exercise the Blender half of the ABI before a platform library exists.
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        from any_hair.core import GroomConfig, generate_volumetric_groom
+
+        out, keep = self._mock_output()
         bpy.ops.mesh.primitive_cube_add()
         with patch.object(abi, 'solve', return_value=nullcontext(out)):
             result = generate_volumetric_groom(bpy.context, bpy.context.object, None, GroomConfig(gn_children=1))
         groom = bpy.data.objects[result.groom_object_name]
+        scalp = bpy.data.objects[result.scalp_object_name]
+        guide = bpy.data.objects[result.stats['guide_object_name']]
+        self.assertTrue(scalp.get('is_groom_scalp') and scalp.data.get('any_hair_owned'))
+        self.assertEqual(groom.data.surface, scalp)
+        self.assertEqual(guide.data.surface, scalp)
+        self.assertEqual(groom.parent, scalp)
         np.testing.assert_equal(_column(groom.data, 'xpbd_bind_u', 'POINT', np.float32), [0., .25, .5, 1.])
         groom.data.attributes.remove(groom.data.attributes['scalp_gather_end'])
         bind = bind_blender(groom)
@@ -328,6 +349,287 @@ class BlenderTests(unittest.TestCase):
         evaluated = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
         self.assertEqual(len(evaluated.data.curves), 3)
 
+    @staticmethod
+    def _binding_mesh(name, vertices, faces, *, with_uv=False):
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        if with_uv:
+            layer = mesh.uv_layers.new(name='Authored Scalp UV')
+            side = int(np.ceil(np.sqrt(len(faces))))
+            for poly in mesh.polygons:
+                tile = np.array([poly.index % side, poly.index // side])
+                for loop, corner in zip(poly.loop_indices, ((.05, .05), (.95, .05), (.95, .95), (.05, .95))):
+                    layer.uv[loop].vector = (tile + corner) / side
+        return obj
+
+    @staticmethod
+    def _world_roots(obj):
+        points, offsets = _geometry(obj.data)
+        matrix = np.asarray(obj.matrix_world, np.float64)
+        return points[offsets[:-1]] @ matrix[:3, :3].T + matrix[:3, 3]
+
+    def _check_direct_pins(self, groom, surface, allowed=None):
+        mesh = surface.data
+        mesh.calc_loop_triangles()
+        corners = abi._read(mesh.loop_triangles, 'vertices', 3, np.int32)
+        loops = abi._read(mesh.loop_triangles, 'loops', 3, np.int32)
+        xyz = abi._read(mesh.vertices, 'co', 3, np.float32)
+        uv = abi._read(mesh.uv_layers[groom.data.surface_uv_map].uv, 'vector', 2, np.float32)
+        index = _column(groom.data, 'xpbd_root_triangle', 'CURVE', np.int32)
+        weight = abi._read(groom.data.attributes['xpbd_root_barycentric'].data, 'vector', 3, np.float32)
+        for target in (groom.data.surface, groom.parent):
+            self.assertEqual(target.original if target.is_evaluated else target, surface)
+        self.assertTrue(np.all((index >= 0) & (index < len(corners))))
+        if allowed is not None:
+            self.assertTrue(np.all(allowed[corners[index]]))
+        self.assertTrue(np.all(weight >= 0.))
+        np.testing.assert_allclose(weight.sum(axis=1), 1., atol=1e-6)
+        matrix = np.asarray(surface.matrix_world, np.float64)
+        root = np.einsum('ij,ijk->ik', weight, xyz[corners[index]]).astype(np.float64)
+        np.testing.assert_allclose(self._world_roots(groom), root @ matrix[:3, :3].T + matrix[:3, 3],
+                                   atol=3e-7, rtol=0.)
+        answer = np.einsum('ij,ijk->ik', weight, uv[loops[index]])
+        for name in ('groom_root_uv', 'surface_uv_coordinate'):
+            actual = abi._read(groom.data.attributes[name].data, 'vector', 2, np.float32)
+            np.testing.assert_allclose(actual, answer, atol=2e-6, rtol=0.)
+        return index, weight
+
+    def test_direct_binding_reflected_quad_finish_and_exports(self):
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from any_hair.core import GroomConfig, generate_volumetric_groom
+        from any_hair.core.ue_groom_export import UE_GUIDES_ONLY, export_ue_groom_alembic
+        from any_hair.core.xgen_export import export_xgen_groom
+
+        scalp = self._binding_mesh('Caller scalp', [(0,0,0), (.08,0,0), (.08,.08,0), (0,.08,0)],
+                                   [(0, 1, 2, 3)], with_uv=True)
+        scalp.location = (.13, -.07, .23)
+        scalp.rotation_euler.y = .27
+        scalp.scale = (-1., .8, 1.2)
+        bpy.ops.mesh.primitive_cube_add()
+        source = bpy.context.object
+        context = bpy.context
+        context.view_layer.update()
+        snap = abi.MeshSnapshot(context.evaluated_depsgraph_get(), scalp, explicit_scalp=True)
+        self.assertTrue(snap.scalp_binding.reflected)
+        tri, corners = 1, np.array([2, 0, 1])
+        bary = np.array([.18, .27, .55], np.float32)
+        xyz = abi._view(snap.data.positions_xyz, snap.data.vertex_count, 3)
+        root = bary @ xyz[snap.scalp_binding.eval_tri_verts[tri, corners]]
+        uv = bary @ snap.scalp_binding.eval_tri_uv[tri, corners]
+        out, keep = self._mock_output(snapshot=snap.scalp_binding, face_map=[[tri, *corners.tolist()]],
+                                      root=root, root_uv=uv, bary=bary)
+        original_data = scalp.data
+        with patch.object(abi, 'solve', return_value=nullcontext(out)) as solve:
+            result = generate_volumetric_groom(context, source, None, GroomConfig(gn_children=3), scalp_obj=scalp)
+        context.view_layer.update()
+        self.assertEqual(solve.call_args.kwargs['scalp_obj'], scalp)
+        groom = context.scene.objects[result.groom_object_name]
+        guide = context.scene.objects[result.stats['guide_object_name']]
+        self.assertEqual(result.scalp_object_name, scalp.name)
+        self.assertEqual(scalp.data, original_data)
+        self.assertFalse(any(o.get('is_groom_scalp') for o in context.scene.objects))
+        self.assertFalse(scalp.add_rest_position_attribute)
+        self.assertFalse(len(scalp.modifiers) or len(scalp.data.materials) or scalp.hide_render or scalp.hide_viewport)
+        for obj in (groom, guide):
+            index, weights = self._check_direct_pins(obj, scalp)
+            np.testing.assert_array_equal(index, [tri])
+            np.testing.assert_allclose(weights[0, 2 - corners], bary, atol=1e-7)
+            np.testing.assert_allclose(self._world_roots(obj)[0], root, atol=3e-7, rtol=0.)
+        evaluated = groom.evaluated_get(context.evaluated_depsgraph_get())
+        self.assertEqual(len(evaluated.data.curves), 3)
+        self._check_direct_pins(evaluated, scalp)
+
+        scalp.location.z += .031
+        shift = np.array([0., 0., .031])
+        context.view_layer.update()
+        evaluated = groom.evaluated_get(context.evaluated_depsgraph_get())
+        np.testing.assert_allclose(self._world_roots(evaluated), np.tile(root + shift, (3, 1)), atol=3e-7, rtol=0.)
+        scalp.shape_key_add(name='Basis')
+        lift = scalp.shape_key_add(name='Deform surface')
+        for vertex in lift.data:
+            vertex.co.z += .018
+        lift.value = 1.
+        context.view_layer.update()
+        evaluated = groom.evaluated_get(context.evaluated_depsgraph_get())
+        shift += np.asarray(scalp.matrix_world, np.float64)[:3, :3] @ [0., 0., .018]
+        np.testing.assert_allclose(self._world_roots(evaluated), np.tile(root + shift, (3, 1)), atol=3e-7, rtol=0.)
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            maya = export_xgen_groom(context, groom, folder / 'maya.abc', export_maya_script=False)
+            self.assertEqual(maya.scalp_face_count, 1)
+            self.assertEqual(maya.scalp_path.name, 'maya_scalp.abc')
+            self.assertTrue(maya.scalp_path.is_file())
+            export_ue_groom_alembic(folder / 'ue.abc', groom, profile=UE_GUIDES_ONLY, export_xpbd_pins=True, context=context)
+            pins = json.loads((folder / 'ue.xpbd_pins.json').read_text())
+            self.assertEqual(pins['root_triangle_domain'], 'blender_loop_triangles')
+            self.assertEqual(pins['root_triangle_indices'], [tri])
+            self.assertEqual(pins['scalp_triangle_count'], 2)
+            np.testing.assert_allclose(pins['root_barycentrics'], weights, atol=1e-7)
+            self.assertTrue((folder / 'ue.abc').is_file())
+
+        # A topology-changing evaluation must fail before replacing the groom.
+        mod = scalp.modifiers.new('Incompatible topology', 'TRIANGULATE')
+        context.view_layer.update()
+        changed = abi.MeshSnapshot(context.evaluated_depsgraph_get(), scalp, explicit_scalp=True)
+        out.scalp_binding = changed.scalp_binding
+        with patch.object(abi, 'solve', return_value=nullcontext(out)):
+            with self.assertRaisesRegex(ValueError, 'changed binding triangle topology'):
+                generate_volumetric_groom(context, source, None, GroomConfig(), scalp_obj=scalp)
+        self.assertEqual(context.scene.objects.get(groom.name), groom)
+        self.assertEqual(scalp.modifiers[0], mod)
+
+    def _explicit_native_fixture(self):
+        from any_hair.core import GroomConfig
+
+        # A grooved hair shell with a lining. The open cap and collision head
+        # use the same vertices and quads in the growth region.
+        sectors, rings = 40, 22
+        def patch(radii, center_z, stop, rows, groove=0.):
+            angles = 2 * np.pi * np.arange(sectors) / sectors
+            verts, faces = [(0., 0., center_z + radii[2] - groove)], []
+            for ring in range(1, rows + 1):
+                t = stop * ring / rows
+                x, y = radii[0] * np.sin(t) * np.cos(angles), radii[1] * np.sin(t) * np.sin(angles)
+                z = center_z + radii[2] * np.cos(t) - groove * np.exp(-((x - .004 - .07*y) / .004)**2)
+                verts.extend(zip(x, y, z))
+                for k in range(sectors):
+                    a = 1 + (ring - 1) * sectors + k
+                    b = 1 + (ring - 1) * sectors + (k + 1) % sectors
+                    faces.append((0, a, b) if ring == 1 else (a - sectors, a, b, b - sectors))
+            return verts, faces
+
+        def rim_indices(vertex_count):
+            rim = list(range(vertex_count - sectors, vertex_count))
+            return zip(rim, rim[1:] + rim[:1])
+
+        outer, outer_faces = patch((.116, .101, .132), .15, 1.70, rings, .006)
+        inner, inner_faces = patch((.109, .096, .132), .105, 1.70, rings, .006)
+        n = len(outer)
+        bridge = [(b, a, a + n, b + n) for a, b in rim_indices(n)]
+        lining = [tuple(v + n for v in reversed(face)) for face in inner_faces]
+        source = self._binding_mesh('Hair shell', outer + inner, outer_faces + lining + bridge)
+        nhead, cap_rings = 21, 8
+        head_points, head_faces = patch((.097, .086, .106), .15, np.pi * nhead / (nhead + 1), nhead)
+        bottom = len(head_points)
+        head = self._binding_mesh('Closed Head', head_points + [(0., 0., .044)],
+                                  head_faces + [(b, a, bottom) for a, b in rim_indices(bottom)], with_uv=True)
+        open_head = self._binding_mesh('Open-neck Head', head_points, head_faces, with_uv=True)
+        top_count = 1 + cap_rings * sectors
+        scalp = self._binding_mesh('Open Scalp', head_points[:top_count], head_faces[:cap_rings * sectors], with_uv=True)
+        group = head.vertex_groups.new(name='Growth area')
+        group.add(list(range(top_count)), 1., 'REPLACE')
+        head.vertex_groups.new(name='Empty area')
+        config = GroomConfig(front_axis='NEG_Y', auto_budget=False, strand_count=750, points_per_strand=16,
+                             gn_children=1, hide_source_mesh=False, thread_count=2)
+        bpy.context.view_layer.update()
+        return source, head, open_head, scalp, group.name, top_count, config
+
+    def test_direct_binding_native_modes(self):
+        from tempfile import TemporaryDirectory
+        from any_hair.core import generate_volumetric_groom
+        from any_hair.core.ue_groom_export import UE_GUIDES_ONLY, export_ue_groom_alembic
+        from any_hair.core.xgen_export import export_xgen_groom
+
+        context = bpy.context
+        source, head, open_head, scalp, group, top_count, config = self._explicit_native_fixture()
+        for collision, mode in ((head, 'closed'), (open_head, 'open_surface')):
+            with self.subTest(head=mode):
+                result = generate_volumetric_groom(context, source, collision, config)
+                self.assertEqual(result.stats['head_barrier_mode'], mode)
+                self.assertEqual(result.stats['scalp_mode'], 'auto')
+                proxy = context.scene.objects[result.scalp_object_name]
+                self.assertTrue(proxy.get('is_groom_scalp') and proxy.hide_viewport)
+                self.assertEqual(proxy['any_hair_fitted_head'], collision)
+
+        def object_state(obj):
+            return (obj.name, obj.data, obj.hide_viewport, obj.hide_render, obj.add_rest_position_attribute,
+                    tuple(obj.modifiers), tuple(obj.data.materials), tuple(obj.keys()))
+
+        reflected = scalp.copy()
+        reflected.name = 'Reflected Scalp'
+        reflected.scale.x = -1.
+        context.scene.collection.objects.link(reflected)
+        context.view_layer.update()
+        authored = (head, open_head, scalp, reflected)
+        states = [object_state(o) for o in authored]
+        for collision, surface, mode in ((None, scalp, 'explicit_object'), (None, reflected, 'explicit_object'),
+                                         (head, scalp, 'explicit_object'), (head, head, 'explicit_subset')):
+            with self.subTest(head=collision and collision.name, scalp=surface.name):
+                kwargs = dict(scalp_vertex_group=group) if mode == 'explicit_subset' else dict(scalp_obj=surface)
+                result = generate_volumetric_groom(context, source, collision, config, **kwargs)
+                context.view_layer.update()
+                self.assertEqual(result.stats['scalp_mode'], mode)
+                self.assertEqual(result.stats['head_barrier_mode'], 'closed' if collision else 'none')
+                self.assertGreater(result.stats['explicit_scalp_surviving_pins'], 0)
+                if collision:
+                    self.assertGreater(result.stats['explicit_scalp_head_contact_launches'], 0)
+                self.assertFalse(any(o.get('is_groom_scalp') for o in context.scene.objects))
+                allowed = np.arange(len(surface.data.vertices)) < top_count if mode == 'explicit_subset' else None
+                groom = context.scene.objects[result.groom_object_name]
+                for obj in (groom, context.scene.objects[result.stats['guide_object_name']]):
+                    self._check_direct_pins(obj, surface, allowed)
+                if collision:
+                    self._check_contact_clearance(groom, head, result.stats['groom_mm_world'])
+                if mode == 'explicit_subset':
+                    points, _ = _geometry(groom.data)
+                    growth_floor = min(vertex.co.z for vertex in head.data.vertices[:top_count])
+                    self.assertTrue(np.any(points[:, 2] < growth_floor - .003))
+                    with TemporaryDirectory() as tmp:
+                        folder = Path(tmp)
+                        maya = export_xgen_groom(context, groom, folder / 'head.abc', export_maya_script=False)
+                        self.assertEqual(maya.scalp_face_count, len(head.data.polygons))
+                        self.assertTrue(maya.scalp_path.is_file())
+                        export_ue_groom_alembic(folder / 'head_ue.abc', groom, profile=UE_GUIDES_ONLY, context=context)
+                    for invalid, message in (('Missing area', 'no vertex group'), ('Empty area', 'selects no')):
+                        with self.assertRaisesRegex(ValueError, message):
+                            generate_volumetric_groom(context, source, head, config, scalp_vertex_group=invalid)
+                        self.assertEqual(context.scene.objects.get(groom.name), groom)
+        self.assertEqual(states, [object_state(o) for o in authored])
+
+    def _check_contact_clearance(self, groom, head, mm):
+        from mathutils import Vector
+        from mathutils.bvhtree import BVHTree
+
+        mesh = head.data
+        mesh.calc_loop_triangles()
+        verts = abi._read(mesh.vertices, 'co', 3, np.float32)
+        triangles = abi._read(mesh.loop_triangles, 'vertices', 3, np.int32)
+        tree = BVHTree.FromPolygons(verts, triangles, all_triangles=True)
+        points, offsets = _geometry(groom.data)
+        radius = _column(groom.data, 'radius', 'POINT', np.float32)
+        for i in np.linspace(0, len(offsets) - 2, min(20, len(offsets) - 1), dtype=int):
+            lo, hi = offsets[i:i+2]
+            control = np.column_stack((points[lo:hi], radius[lo:hi])).astype(np.float64)
+            n = len(control)
+            gauge = control[0, 3] + .055 * mm
+            root = Vector(control[0, :3])
+            local = {face for _, _, face, _ in tree.find_nearest_range(root, 5. * gauge + .1 * mm)}
+            # Sample the endpoint-clamped cubic. Interior controls need not sit
+            # on the strand and cannot be used to assert swept clearance.
+            knots = np.clip(np.arange(n + 4) - 3, 0, n - 3)
+            for t in np.linspace(0., n - 3., 7 * (n - 3) + 1):
+                span = min(n - 1, 3 + int(t))
+                values = control[span-3:span+1].copy()
+                for step in range(1, 4):
+                    for j in range(3, step - 1, -1):
+                        k = span - 3 + j
+                        w = (t - knots[k]) / (knots[k + 4 - step] - knots[k])
+                        values[j] = (1. - w) * values[j-1] + w * values[j]
+                pos = Vector(values[3, :3])
+                extent = values[3, 3] + .055 * mm
+                hit, normal, _, _ = tree.find_nearest(pos)
+                self.assertGreaterEqual((pos - hit).dot(normal), -.06 * mm)
+                for _, _, face, dist in tree.find_nearest_range(pos, extent):
+                    if face in local and (pos - root).length <= 4. * gauge:
+                        continue
+                    self.assertGreaterEqual(dist, extent - .085 * mm)
+
     def test_visibility_finish_helper_and_xgen_operator(self):
         from contextlib import nullcontext
         from unittest.mock import patch
@@ -345,6 +647,7 @@ class BlenderTests(unittest.TestCase):
         if not hasattr(bpy.types.Scene, 'any_hair'):
             any_hair.register()
         out, keep = abi.MtgOutputGroom(curve_count=2, point_count=8), []
+        out.scalp_binding = None
 
         def buffer(owner, field, ptr_type, values):
             array = (ptr_type._type_ * len(values))(*values)

@@ -199,6 +199,51 @@ MeshView validate_mesh(const MtgInputMesh *m) {
     }
     return view;
 }
+std::optional<ExplicitScalpInput> validate_scalp_input(const MtgScalpInputV1 *scalp) {
+    if (!scalp)
+        return {};
+    if (!aligned(scalp))
+        invalid("Misaligned explicit scalp descriptor");
+    if (scalp->struct_size != sizeof(*scalp) || scalp->version != MTG_SCALP_INPUT_V1_VERSION)
+        throw SolveError(MTG_ABI_MISMATCH, "Explicit scalp descriptor size or version mismatch");
+    if (scalp->flags & ~MTG_SCALP_FLAG_FLIP_NORMALS)
+        invalid("Unknown explicit scalp flag");
+    if (!scalp->mesh) {
+        if (scalp->face_mask || scalp->face_mask_count || scalp->flags)
+            invalid("Explicit scalp mask or flags require a mesh");
+        return {};
+    }
+    const auto *mesh = scalp->mesh;
+    header(mesh);
+    const auto vertices = std::size_t(mesh->vertex_count), faces = std::size_t(mesh->triangle_count);
+    if (vertices < 3 || !faces)
+        invalid("Explicit scalp needs vertices and triangles");
+    if (vertices > INT32_MAX || faces > INT32_MAX / 3)
+        limit("Explicit scalp exceeds signed index domain");
+    if ((scalp->face_mask || scalp->face_mask_count) &&
+        (!scalp->face_mask || scalp->face_mask_count != faces))
+        invalid("Explicit scalp mask must contain one byte per input triangle");
+    if (!mesh->triangle_uv)
+        invalid("Explicit scalp requires face-corner triangle UVs");
+    ExplicitScalpInput view{buffer(mesh->positions_xyz, 3 * vertices), buffer(mesh->triangle_indices, 3 * faces),
+        buffer(mesh->triangle_uv, 6 * faces), buffer(scalp->face_mask, scalp->face_mask_count),
+        (scalp->flags & MTG_SCALP_FLAG_FLIP_NORMALS) != 0};
+    finite_buffer(view.world_positions_xyz);
+    for (auto index : view.triangle_indices)
+        if (index < 0 || std::size_t(index) >= vertices)
+            invalid("Explicit scalp triangle vertex index out of range");
+    if (!view.face_mask.empty()) {
+        bool selected = false;
+        for (auto value : view.face_mask) {
+            if (value > 1)
+                invalid("Explicit scalp mask values must be 0 or 1");
+            selected |= value == 1;
+        }
+        if (!selected)
+            invalid("Explicit scalp mask selects no triangles");
+    }
+    return view;
+}
 SolveOptions validate_options(const MtgSolveConfig *c) {
     SolveOptions o;
     if (!c)
@@ -350,7 +395,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
     sc.vertex_uv.resize(scalp.vertices.size() * 2);
     sc.triangle_indices.reserve(scalp.triangles.size() * 3);
     for (std::size_t i = 0; i < scalp.vertices.size(); ++i) {
-        put(sc.positions_xyz, i, a.frame.world_position(scalp.vertices[i]));
+        put(sc.positions_xyz, i, a.scalp.is_explicit ? a.scalp.world_vertices[i]
+                                                    : a.frame.world_position(scalp.vertices[i]));
         sc.vertex_uv[2 * i] = a.scalp.vertex_uv[i].x;
         sc.vertex_uv[2 * i + 1] = a.scalp.vertex_uv[i].y;
     }
@@ -388,8 +434,10 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             cv.scalp_gather_end[i] = std::int32_t(c.scalp_gather_end);
             cv.root_triangle[i] = c.pin.triangle;
             put(cv.root_barycentric, i, c.pin.barycentric);
-            cv.root_uv[2 * i] = c.pin.uv.x;
-            cv.root_uv[2 * i + 1] = c.pin.uv.y;
+            const auto uv = a.scalp.is_explicit && c.pin.triangle >= 0
+                ? scalp_pin_uv(a.scalp, c.pin.triangle, c.pin.barycentric) : c.pin.uv;
+            cv.root_uv[2 * i] = uv.x;
+            cv.root_uv[2 * i + 1] = uv.y;
             float distance = 0, gather_distance = 0;
             for (std::size_t j = 1; j < path.size(); ++j) {
                 distance += length(path[j].sample.position - path[j - 1].sample.position);
@@ -409,7 +457,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             const auto end = path.back().sample.position - a.cranial.head_center;
             const bool undercoat = c.kind == CurveKind::conformal_undercoat;
             const bool free_curl = !undercoat && !plume && !c.stem_routed && c.braid_bundle < 0 && c.updo_region < 0 &&
-                f.features[c.feature].kind != FeatureKind::ahoge && end.z < -2.05f * a.cranial.skull_radius &&
+                (c.feature < 0 || f.features[c.feature].kind != FeatureKind::ahoge) && end.z < -2.05f * a.cranial.skull_radius &&
                 std::abs(end.y) > .48f * a.cranial.skull_radius;
             ribbon_axes.clear();
             plume_room.clear();
@@ -489,10 +537,14 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                     support_mm[k] = float(a.frame.millimeters(hit->distance));
                 auto world = a.frame.world_position(x);
                 if (!j && c.pin.triangle >= 0) {
-                    auto t = scalp.triangles[c.pin.triangle];
-                    auto w = c.pin.barycentric;
-                    world = get(sc.positions_xyz, t[0]) * w.x + get(sc.positions_xyz, t[1]) * w.y +
-                            get(sc.positions_xyz, t[2]) * w.z;
+                    if (a.scalp.is_explicit) {
+                        world = explicit_scalp_world_pin_position(a.scalp, c.pin);
+                    } else {
+                        auto t = scalp.triangles[c.pin.triangle];
+                        auto w = c.pin.barycentric;
+                        world = get(sc.positions_xyz, t[0]) * w.x + get(sc.positions_xyz, t[1]) * w.y +
+                                get(sc.positions_xyz, t[2]) * w.z;
+                    }
                 }
                 put(pt.positions_xyz, k, world);
                 pt.radius[k] = p.radius * scale;
@@ -734,6 +786,28 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
          << ',' << a.frame.world_position(a.cranial.head_center).z << ']'
          << ",\"fringe_depth_world\":" << a.frame.world_length(a.cavity.aperture_x);
     append_head_stats(json, a);
+    json << ",\"head_barrier_mode\":\"" << (!a.explicit_head ? "none" :
+        (a.explicit_head->closed_oriented ? "closed" : "open_surface")) << '"';
+    const auto &scalp = a.scalp;
+    json << ",\"scalp_mode\":\"" << (!scalp.is_explicit ? "auto" :
+        (scalp.is_subset ? "explicit_subset" : "explicit_object")) << '"'
+        << ",\"explicit_scalp_triangles\":" << scalp.face_binding.size()
+        << ",\"explicit_scalp_islands\":" << scalp.island_count
+        << ",\"explicit_scalp_flipped\":" << (scalp.flipped_faces ? "true" : "false")
+        << ",\"explicit_scalp_flipped_faces\":" << scalp.flipped_faces
+        << ",\"explicit_scalp_flip_requested\":" << (scalp.flip_requested ? "true" : "false");
+    if (scalp.is_explicit) {
+        json << ",\"explicit_scalp_face_map\":[";
+        bool comma = false;
+        for (const auto &face : scalp.face_binding) {
+            if (comma)
+                json << ',';
+            comma = true;
+            const auto c = face.original_corners;
+            json << '[' << face.original_triangle << ',' << unsigned(c[0]) << ',' << unsigned(c[1]) << ',' << unsigned(c[2]) << ']';
+        }
+        json << ']';
+    }
     append_root_stats(json, a);
     append_refinement_stats(json, a);
     if (a.parting.split()) {
@@ -754,7 +828,8 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
     return json.str();
 }
 template <bool Cards, class Finish>
-void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish) {
+void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish,
+                 const ExplicitScalpInput *scalp = nullptr) {
     auto o = validate_options(config);
     auto mesh = validate_mesh(source);
     const std::uint64_t renders =
@@ -766,7 +841,12 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
         head = validate_mesh(config->head_mesh);
     MtgSolveStats stats{};
     auto stage = Clock::now();
-    auto a = analyze_source(mesh, head ? &*head : nullptr, o, stats);
+    auto a = [&] {
+        if constexpr (Cards)
+            return analyze_source(mesh, head ? &*head : nullptr, o, stats);
+        else
+            return analyze_source(mesh, head ? &*head : nullptr, o, stats, scalp);
+    }();
     if (!(a.frame.canonical_mm(1) > 0) || !std::isfinite(a.frame.canonical_mm(1000)) ||
         !(a.frame.world_length(1) > 0) || !std::isfinite(a.frame.world_length(1)) ||
         !(a.frame.canonical_mm(o.tip_radius_mm) > 0) || !std::isfinite(a.frame.canonical_mm(o.root_radius_mm)))
@@ -822,12 +902,14 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     finish(mesh, a, f, o, draft, card_witnesses, stats, dijkstra_ms, tracing_ms, crown_flow_ms,
            path_count, refill_count);
 }
-void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGroom *out) {
+void solve(const MtgInputMesh *source, const MtgSolveConfig *config, const MtgScalpInputV1 *scalp,
+           MtgOutputGroom *out) {
     const auto start = Clock::now();
     header(out);
     const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(MtgOutputGroom, curve_count));
     if (std::any_of(payload.begin(), payload.end(), [](std::byte x) { return x != std::byte{}; }))
         invalid("Destination must be an empty native result");
+    const auto explicit_scalp = validate_scalp_input(scalp);
     solve_draft<false>(source, config, [&](const MeshView &mesh, const SourceAnalysis &a,
         const FlowAndFeatures &f, const SolveOptions &o, const GroomDraft &draft, const CardWitnesses &,
         MtgSolveStats &stats, double dijkstra_ms, double tracing_ms, double crown_flow_ms,
@@ -847,9 +929,11 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, MtgOutputGr
         stats.bake_pack_ms = elapsed(stage);
         stats.elapsed_ms = elapsed(start);
         storage->stats_json = make_stats_json(stats, draft, features, f, dijkstra_ms, tracing_ms, crown_flow_ms, a, path_count, refill_count);
+        if (storage->stats_json.size() > UINT32_MAX)
+            limit("Groom diagnostics exceed the ABI byte count");
         *out = views(*storage, a.frame, stats);
         storage.release();
-    });
+    }, explicit_scalp ? &*explicit_scalp : nullptr);
 }
 
 #ifndef __EMSCRIPTEN__
@@ -936,8 +1020,12 @@ thread_local std::array<char, 512> cards_error{};
 
 extern "C" MTG_API MtgStatus MTG_CALL mtg_solve_groom(const MtgInputMesh *mesh, const MtgSolveConfig *config,
                                                       MtgOutputGroom *out) noexcept {
+    return mtg_solve_groom_ex(mesh, config, nullptr, out);
+}
+extern "C" MTG_API MtgStatus MTG_CALL mtg_solve_groom_ex(const MtgInputMesh *mesh, const MtgSolveConfig *config,
+                                                         const MtgScalpInputV1 *scalp, MtgOutputGroom *out) noexcept {
     try {
-        mtg::solve(mesh, config, out);
+        mtg::solve(mesh, config, scalp, out);
         mtg::last_error[0] = '\0';
         return MTG_OK;
     } catch (const mtg::SolveError &e) {

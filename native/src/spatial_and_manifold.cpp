@@ -720,20 +720,37 @@ bool has_within(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float rea
     return false;
 }
 
-template <class Accept>
+Vec3f closest_scalp_weights(Vec3f a, Vec3f b, Vec3f c, Vec3f p) noexcept;
+Vec3f scalp_interpolant(const std::vector<Vec3f> &vertices, Triangle t, Vec3f w) noexcept;
+
+template <bool ExplicitScalp = false, class Accept>
 std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float reach,
                                   Accept accept, FaceId seed_face = invalid_id) {
     std::optional<SurfaceHit> hit;
     if (!(reach >= 0) || b.nodes.empty())
         return hit;
     float limit = reach * reach;
+    const auto weights = [&](FaceId face, Vec3f a, Vec3f ab, Vec3f ac) {
+        if constexpr (ExplicitScalp) {
+            const auto &t = m.triangles[face];
+            return closest_scalp_weights(a, m.vertices[t[1]], m.vertices[t[2]], p);
+        } else {
+            return closest_weights_edges(a, ab, ac, p);
+        }
+    };
+    const auto closest_point = [&](FaceId face, Vec3f a, Vec3f ab, Vec3f ac, Vec3f w) {
+        if constexpr (ExplicitScalp)
+            return scalp_interpolant(m.vertices, m.triangles[face], w);
+        else
+            return a + ab * w.y + ac * w.z;
+    };
     if (seed_face >= 0 && static_cast<std::size_t>(seed_face) < m.triangles.size() && accept(seed_face)) {
         const auto &t = m.triangles[seed_face];
         const auto v0 = m.vertices[t[0]];
         const auto e1 = m.vertices[t[1]] - v0;
         const auto e2 = m.vertices[t[2]] - v0;
-        const auto w = closest_weights_edges(v0, e1, e2, p);
-        const auto q = v0 + e1 * w.y + e2 * w.z;
+        const auto w = weights(seed_face, v0, e1, e2);
+        const auto q = closest_point(seed_face, v0, e1, e2, w);
         const float d = dot(q - p, q - p);
         if (d <= limit) {
             limit = d;
@@ -746,8 +763,8 @@ std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, 
             const auto &tri = b.leaf_tris[j];
             if (!accept(tri.face))
                 return;
-            const auto w = closest_weights_edges(tri.v0, tri.e1, tri.e2, p);
-            const auto q = tri.v0 + tri.e1 * w.y + tri.e2 * w.z;
+            const auto w = weights(tri.face, tri.v0, tri.e1, tri.e2);
+            const auto q = closest_point(tri.face, tri.v0, tri.e1, tri.e2, w);
             const float d = dot(q - p, q - p);
             if (d < limit || (d == limit && (!hit || tri.face < hit->ref.face))) {
                 limit = d;
@@ -761,8 +778,8 @@ std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, 
             const auto v0 = m.vertices[t[0]];
             const auto e1 = m.vertices[t[1]] - v0;
             const auto e2 = m.vertices[t[2]] - v0;
-            const auto w = closest_weights_edges(v0, e1, e2, p);
-            const auto q = v0 + e1 * w.y + e2 * w.z;
+            const auto w = weights(f, v0, e1, e2);
+            const auto q = closest_point(f, v0, e1, e2, w);
             const float d = dot(q - p, q - p);
             if (d < limit || (d == limit && (!hit || f < hit->ref.face))) {
                 limit = d;
@@ -1262,8 +1279,61 @@ bool near_scalp(const ScalpSurface &s, Vec3f p, float max_distance) {
     return has_within(s.mesh, s.bvh, p, max_distance, [](FaceId) { return true; });
 }
 
+std::optional<ExplicitScalpProjection> project_explicit_scalp(const ScalpSurface &s, Vec3f p, float reach,
+                                                               const ScalpProjectionFilter &filter) {
+    if (!s.is_explicit || !std::isfinite(reach) || reach < 0.f)
+        return {};
+    const auto hit = nearest<true>(s.mesh, s.bvh, p, reach, [&](FaceId f) {
+        return filter.island == invalid_id || s.face_binding[f].island == filter.island;
+    });
+    if (!hit || dot(hit->normal, filter.normal_hint) < filter.min_normal_dot)
+        return {};
+    const auto &binding = s.face_binding[hit->ref.face];
+    const auto b = hit->ref.barycentric;
+    const auto w = Vec3f{std::max(0.f, b.x), std::max(0.f, b.y), std::max(0.f, b.z)};
+    const auto weights = w * (1.f / (w.x + w.y + w.z));
+    unsigned on_edges = 0;
+    for (int k = 0; k < 3; ++k)
+        if (axis(weights, k) <= 8.f * std::numeric_limits<float>::epsilon())
+            on_edges |= 1u << k;
+    if (filter.reject_rim && ((binding.boundary_edges & on_edges) ||
+        (std::popcount(on_edges) == 2 && (binding.boundary_vertices & (~on_edges & 7u)))))
+        return {};
+    const ScalpPin pin{hit->ref.face, weights, scalp_pin_uv(s, hit->ref.face, weights)};
+    const auto position = scalp_pin_position(s, pin);
+    const auto side = local_sheet_side(p, position, hit->normal);
+    const auto distance = length(p - position);
+    if (side < -filter.backface_tolerance || distance > reach)
+        return {};
+    return ExplicitScalpProjection{pin, position, hit->normal, distance, side};
+}
+
+namespace {
+float scalp_interpolant(float a, float b, float c, Vec3f w) noexcept {
+    // Normalize in double to keep even extreme finite inputs within the convex hull.
+    return float((double(a) * w.x + double(b) * w.y + double(c) * w.z) / (double(w.x) + w.y + w.z));
+}
+Vec3f scalp_interpolant(const std::vector<Vec3f> &vertices, Triangle t, Vec3f w) noexcept {
+    const auto a = vertices[t[0]], b = vertices[t[1]], c = vertices[t[2]];
+    return {scalp_interpolant(a.x, b.x, c.x, w), scalp_interpolant(a.y, b.y, c.y, w),
+            scalp_interpolant(a.z, b.z, c.z, w)};
+}
+} // namespace
+
+Vec2f scalp_pin_uv(const ScalpSurface &s, ScalpFaceId face, Vec3f w) noexcept {
+    const auto &t = s.mesh.triangles[face];
+    const auto a = s.vertex_uv[t[0]], b = s.vertex_uv[t[1]], c = s.vertex_uv[t[2]];
+    return {scalp_interpolant(a.x, b.x, c.x, w), scalp_interpolant(a.y, b.y, c.y, w)};
+}
+
+float local_sheet_side(Vec3f point, Vec3f seat, Vec3f normal) noexcept {
+    return dot(point - seat, normal);
+}
+
 std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p) {
-    auto h = nearest(s.mesh, s.bvh, p, inf, [](FaceId) { return true; });
+    const auto any_face = [](FaceId) { return true; };
+    const auto h = s.is_explicit ? nearest<true>(s.mesh, s.bvh, p, inf, any_face)
+                                 : nearest(s.mesh, s.bvh, p, inf, any_face);
     if (!h)
         return {};
     const auto t = s.mesh.triangles[h->ref.face];
@@ -1271,16 +1341,25 @@ std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p) {
     auto w = Vec3f{std::max(0.f, b.x), std::max(0.f, b.y), std::max(0.f, b.z)};
     w = w * (1.f / (w.x + w.y + w.z));
     Vec2f uv{};
-    for (int k = 0; k < 3; ++k) {
-        uv.x += s.vertex_uv[t[k]].x * axis(w, k);
-        uv.y += s.vertex_uv[t[k]].y * axis(w, k);
+    if (s.is_explicit) {
+        uv = scalp_pin_uv(s, h->ref.face, w);
+    } else {
+        for (int k = 0; k < 3; ++k) {
+            uv.x += s.vertex_uv[t[k]].x * axis(w, k);
+            uv.y += s.vertex_uv[t[k]].y * axis(w, k);
+        }
     }
     return ScalpPin{h->ref.face, w, uv};
 }
 Vec3f scalp_pin_position(const ScalpSurface &s, const ScalpPin &pin) noexcept {
-    return pin.triangle >= 0 && static_cast<std::size_t>(pin.triangle) < s.mesh.triangles.size()
-               ? position(s.mesh, pin.triangle, pin.barycentric)
-               : Vec3f{};
+    if (pin.triangle < 0 || static_cast<std::size_t>(pin.triangle) >= s.mesh.triangles.size())
+        return {};
+    if (s.is_explicit)
+        return scalp_interpolant(s.mesh.vertices, s.mesh.triangles[pin.triangle], pin.barycentric);
+    return position(s.mesh, pin.triangle, pin.barycentric);
+}
+Vec3f explicit_scalp_world_pin_position(const ScalpSurface &s, const ScalpPin &pin) noexcept {
+    return scalp_interpolant(s.world_vertices, s.mesh.triangles[pin.triangle], pin.barycentric);
 }
 CrownPartKnot PartingProfile::at(float x) const noexcept {
     if (knots.empty())
@@ -1970,6 +2049,30 @@ std::optional<SurfaceHit> head_exit(const MeshBarrier &head, Vec3f p) {
     return hit && dot(direction, hit->normal) > 0.f ? hit : std::nullopt;
 }
 
+// A local reference normal must separate exterior from interior on both sides.
+// Agreeing, non-grazing first-hit rays give a stronger witness than the legacy
+// single exit ray. Keep the legacy collider's classification policy separate.
+std::optional<bool> reliable_head_inside(const MeshBarrier &head, Vec3f p) {
+    if (box_distance2(head.bvh.nodes.front().bounds, p) > 0.f)
+        return false;
+    static const std::array directions{unit({.37139f, .52473f, .76623f}),
+        unit({-.832f, .401f, .383f}), unit({.192f, -.953f, -.235f})};
+    std::optional<bool> inside;
+    unsigned votes = 0;
+    for (const auto dir : directions) {
+        const auto hit = ray_cast(head.mesh, head.bvh, p, dir, inf);
+        const auto facing = hit ? dot(hit->normal, dir) : -1.f;
+        if (std::abs(facing) < .005f)
+            continue;
+        const bool vote = facing > 0.f;
+        if (inside && *inside != vote)
+            return {};
+        inside = vote;
+        ++votes;
+    }
+    return votes >= 2 ? inside : std::nullopt;
+}
+
 float inferred_gap(const SourceAnalysis &s, Vec3f p) {
     auto d = p - s.cranial.head_center, r = s.cranial.head_radii;
     auto q = Vec3f{d.x / r.x, d.y / r.y, d.z / r.z};
@@ -1988,6 +2091,150 @@ float inferred_gap(const SourceAnalysis &s, Vec3f p) {
     return gap;
 }
 } // namespace
+
+namespace {
+Vec3d widen(Vec3f v) { return {v.x, v.y, v.z}; }
+Vec3d subtract(Vec3d a, Vec3d b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+Vec3d scaled(Vec3d v, double s) { return {v.x * s, v.y * s, v.z * s}; }
+double dot3(Vec3d a, Vec3d b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3d cross3(Vec3d a, Vec3d b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+Vec3f closest_scalp_weights(Vec3f a, Vec3f b, Vec3f c, Vec3f p) noexcept {
+    const std::array vertices{widen(a), widen(b), widen(c)};
+    const auto query = widen(p);
+    const auto ab = subtract(vertices[1], vertices[0]), ac = subtract(vertices[2], vertices[0]);
+    const auto offset = subtract(query, vertices[0]);
+    const auto normal = cross3(ab, ac);
+    const auto normal2 = dot3(normal, normal);
+    const auto u = dot3(cross3(offset, ac), normal) / normal2;
+    const auto v = dot3(cross3(ab, offset), normal) / normal2;
+    if (u >= 0. && v >= 0. && u + v <= 1.)
+        return {float(1. - u - v), float(u), float(v)};
+    Vec3f weights{};
+    double best = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 3; ++i) {
+        const auto j = (i + 1) % 3;
+        const auto edge = subtract(vertices[j], vertices[i]);
+        const auto delta = subtract(query, vertices[i]);
+        const auto t = std::clamp(dot3(delta, edge) / dot3(edge, edge), 0., 1.);
+        const auto gap = subtract(delta, scaled(edge, t));
+        const auto distance2 = dot3(gap, gap);
+        if (distance2 < best) {
+            best = distance2;
+            std::array<float, 3> bary{};
+            bary[i] = float(1. - t);
+            bary[j] = float(t);
+            weights = {bary[0], bary[1], bary[2]};
+        }
+    }
+    return weights;
+}
+
+bool capsule_hits_triangle(Vec3d from, Vec3d to, double radius, Vec3d a, Vec3d b, Vec3d c) {
+    const auto ab = subtract(b, a), ac = subtract(c, a), span = subtract(to, from);
+    const auto normal = cross3(ab, ac);
+    const auto normal2 = dot3(normal, normal), span2 = dot3(span, span);
+    const auto start = subtract(from, a), end = subtract(to, a);
+    const auto h0 = dot3(start, normal), h1 = dot3(end, normal);
+    const auto roundoff = 32. * std::numeric_limits<double>::epsilon();
+    const auto tol = radius + roundoff * std::sqrt(std::max({span2, dot3(ab, ab), dot3(ac, ac)}));
+    const auto limit = tol * tol;
+    const auto in_face = [&](Vec3d offset) {
+        // These triple products ignore displacement along the face normal.
+        const double u = dot3(cross3(offset, ac), normal) / normal2;
+        const double v = dot3(cross3(ab, offset), normal) / normal2;
+        return u >= -roundoff && v >= -roundoff && u + v <= 1. + roundoff;
+    };
+    if ((h0 * h0 <= normal2 * limit && in_face(start)) ||
+        (h1 * h1 <= normal2 * limit && in_face(end)))
+        return true;
+    if (((h0 < 0. && h1 > 0.) || (h0 > 0. && h1 < 0.)) &&
+        in_face(subtract(start, scaled(span, -h0 / (h0 - h1)))))
+        return true;
+    const auto point_segment = [&](Vec3d delta, Vec3d axis, double axis2) {
+        const auto t = axis2 > 0. ? std::clamp(dot3(delta, axis) / axis2, 0., 1.) : 0.;
+        const auto gap = subtract(delta, scaled(axis, t));
+        return dot3(gap, gap) <= limit;
+    };
+    const std::array corners{a, b, c};
+    for (int i = 0; i < 3; ++i) {
+        const auto edge_start = corners[i];
+        const auto edge = subtract(corners[(i + 1) % 3], edge_start);
+        const auto delta = subtract(edge_start, from);
+        const auto edge2 = dot3(edge, edge);
+        if (point_segment(delta, span, span2) || point_segment(subtract(from, edge_start), edge, edge2) ||
+            point_segment(subtract(to, edge_start), edge, edge2))
+            return true;
+        const auto perpendicular = cross3(span, edge);
+        const auto denom = dot3(perpendicular, perpendicular);
+        if (denom == 0.)
+            continue; // Parallel closest pairs include an endpoint.
+        const auto u = dot3(cross3(delta, edge), perpendicular) / denom;
+        const auto v = dot3(cross3(delta, span), perpendicular) / denom;
+        if (u >= 0. && u <= 1. && v >= 0. && v <= 1.) {
+            const auto gap = dot3(delta, perpendicular);
+            if (gap * gap <= denom * limit)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool sheet_intersects(const CanonicalMesh &mesh, const TriangleBvh &bvh, Vec3f from, Vec3f to, float radius) {
+    if (!(radius >= 0.f) || !std::isfinite(radius))
+        return false;
+    auto query = empty_box();
+    include(query, from);
+    include(query, to);
+    const auto overlaps = [&](const Aabb &bounds) {
+        for (int i = 0; i < 3; ++i)
+            if (double(axis(query.min, i)) - axis(bounds.max, i) > radius ||
+                double(axis(bounds.min, i)) - axis(query.max, i) > radius)
+                return inf;
+        return 0.f;
+    };
+    float remaining = 0.f;
+    traverse_slots(bvh, overlaps, [&](unsigned slot) {
+        if (remaining < 0.f)
+            return;
+        const auto &t = mesh.triangles[bvh.primitives[slot]];
+        if (capsule_hits_triangle(widen(from), widen(to), radius,
+            widen(mesh.vertices[t[0]]), widen(mesh.vertices[t[1]]), widen(mesh.vertices[t[2]])))
+            remaining = -1.f;
+    }, remaining);
+    return remaining < 0.f;
+}
+} // namespace
+
+bool explicit_scalp_sheet_intersects(const ScalpSurface &s, Vec3f from, Vec3f to, float radius) {
+    return s.is_explicit && sheet_intersects(s.mesh, s.bvh, from, to, radius);
+}
+
+bool open_head_sheet_intersects(const SourceAnalysis &s, Vec3f from, Vec3f to, float radius) {
+    return s.explicit_head && !s.explicit_head->closed_oriented &&
+        sheet_intersects(s.explicit_head->mesh, s.explicit_head->bvh, from, to, radius);
+}
+
+std::optional<SurfaceHit> project_open_head(const SourceAnalysis &s, Vec3f p, float reach) {
+    if (!s.explicit_head || s.explicit_head->closed_oriented || !std::isfinite(reach) || reach < 0.f)
+        return {};
+    const auto &head = *s.explicit_head;
+    return nearest<true>(head.mesh, head.bvh, p, reach, [](FaceId) { return true; });
+}
+
+std::optional<SurfaceHit> local_head_contact(const SourceAnalysis &s, const ScalpPin &pin,
+                                             float reach, float min_normal_dot) {
+    if (!s.explicit_head || !s.scalp.is_explicit || !std::isfinite(reach) || reach < 0.f)
+        return {};
+    const auto &head = *s.explicit_head;
+    const auto p = scalp_pin_position(s.scalp, pin);
+    const auto hit = nearest<true>(head.mesh, head.bvh, p, reach, [](FaceId) { return true; });
+    if (!hit || dot(unit(face_cross(s.scalp.mesh, pin.triangle)), hit->normal) < min_normal_dot)
+        return {};
+    return hit;
+}
 
 // These queries use the supplied head as the physical barrier. The inferred
 // skull remains useful for source classification and bounds on volume loft.
@@ -2018,6 +2265,137 @@ HeadBandStatus test_explicit_head_band(const SourceAnalysis &s, Vec3f p, float o
     if (head_exit(head, p))
         return HeadBandStatus::inside_or_touching;
     return HeadBandStatus::near_outside;
+}
+
+namespace {
+// Clip against the same open box used by aperture_zone. A short span can
+// intersect two of its sides even when neither endpoint is in the aperture.
+bool crosses_aperture(const SourceAnalysis &s, Vec3f from, Vec3f to) {
+    const float r = s.cranial.skull_radius;
+    const auto center = s.cranial.head_center;
+    const auto delta = to - from;
+    float lo = 0.f, hi = 1.f;
+    const auto above = [&](float start, float step, float bound) {
+        if (step > 0.f)
+            lo = std::max(lo, (bound - start) / step);
+        else if (step < 0.f)
+            hi = std::min(hi, (bound - start) / step);
+        else if (start <= bound)
+            return false;
+        return lo < hi;
+    };
+    return above(from.x, delta.x, center.x + .12f * r) &&
+           above(from.y, delta.y, center.y - .84f * r) &&
+           above(-from.y, -delta.y, -center.y - .84f * r) &&
+           above(from.z, delta.z, center.z - 1.48f * r) &&
+           above(-from.z, -delta.z, -s.cavity.brow_hem_z - .12f * r);
+}
+
+// Only this root-to-entry corridor can cross a peeled lining. The barrier BVH
+// also contains mannequin and neck-plug faces, which remain obstructions.
+struct AuthoredRootCorridor {
+    const SourceAnalysis &source;
+    ScalpPin pin;
+    Vec3f root, axis, scalp_normal;
+    float depth, end_slack;
+    ComponentId component;
+    unsigned lining_hits{}, head_hits{}, exterior_hits{};
+    bool started{};
+
+    bool span(Vec3f from, Vec3f to) {
+        const auto &s = source;
+        const auto delta = to - from;
+        const float distance = length(delta);
+        if (!(distance > 0.f) || dot(delta, axis) <= .05f * distance ||
+            crosses_aperture(s, from, to) || crosses_part(s, from, to))
+            return false;
+        const auto dir = delta * (1.f / distance);
+        const float eps = std::min(distance * .001f, s.frame.scene_mm(.005f));
+        const bool first = !started;
+        if (first && dot(dir, scalp_normal) <= .10f)
+            return false;
+        started = true;
+        const auto start = first ? from + dir * eps : from;
+        const float reach = first ? distance - eps : distance;
+        if (explicit_scalp_sheet_intersects(s.scalp, start, to, 0.f) ||
+            open_head_sheet_intersects(s, start, to, 0.f))
+            return false;
+        if (s.explicit_head && s.explicit_head->closed_oriented) {
+            const auto &head = *s.explicit_head;
+            if (const auto hit = ray_cast(head.mesh, head.bvh, start, dir, reach)) {
+                const float seat_tolerance = s.frame.scene_mm(2.2f);
+                if (head_hits++ || length(hit->position - root) > 1.5f * seat_tolerance ||
+                    dot(hit->normal, dir) < .35f)
+                    return false;
+                const auto local = local_head_contact(s, pin, seat_tolerance, .70f);
+                if (!local || length(hit->position - local->position) > seat_tolerance)
+                    return false;
+                const float passed = hit->distance + eps;
+                if (passed < reach && ray_cast(head.mesh, head.bvh, start + dir * passed, dir, reach - passed))
+                    return false;
+            }
+        }
+        if (const auto hit = ray_cast(s.mesh, s.cavity_barrier_bvh, start, dir, reach)) {
+            if (lining_hits++ || s.faces[hit->ref.face].classification != FaceClass::cavity ||
+                dot(hit->normal, dir) >= -.08f)
+                return false;
+            const float passed = hit->distance + eps;
+            if (passed < reach && ray_cast(s.mesh, s.cavity_barrier_bvh, start + dir * passed, dir, reach - passed))
+                return false;
+        }
+        // Buried explicit roots may pass through overlapping inner hair sheets
+        // (e.g. layered waves or raised ponytail bases), matching Auto mode's
+        // buried-stem rule, while still forbidding head/scalp/aperture/part hits.
+        return true;
+    }
+};
+
+std::optional<AuthoredRootCorridor> authored_root_corridor(
+    const SourceAnalysis &s, const ScalpPin &pin, const PathSample &entry) {
+    const auto face = entry.support.face;
+    if (face < 0 || s.faces[face].classification != FaceClass::exterior)
+        return {};
+    const auto root = scalp_pin_position(s.scalp, pin);
+    const auto delta = entry.position - root;
+    const float depth = length(delta), r = s.cranial.skull_radius;
+    if (depth < s.frame.scene_mm(1.f) || depth > authored_roof_reach * r)
+        return {};
+    const auto axis = delta * (1.f / depth);
+    const auto t = s.scalp.mesh.triangles[pin.triangle];
+    const auto &v = s.scalp.mesh.vertices;
+    const auto normal = unit(cross(v[t[1]] - v[t[0]], v[t[2]] - v[t[0]]));
+    const auto radial = unit(root - s.cranial.head_center);
+    const float slack = std::min(.095f * r, s.frame.scene_mm(8.f));
+    const auto seat = position(s.mesh, face, entry.support.barycentric);
+    if (dot(axis, normal) < .16f || dot(axis, radial) < .05f ||
+        length(entry.position - seat) > slack || dot(entry.position - seat, s.faces[face].normal) > .50f * slack)
+        return {};
+    return AuthoredRootCorridor{s, pin, root, axis, normal, depth, slack, s.faces[face].component};
+}
+} // namespace
+
+bool authored_root_entry_supported(const SourceAnalysis &s, const ScalpPin &pin, const PathSample &entry) {
+    auto corridor = authored_root_corridor(s, pin, entry);
+    return corridor && corridor->span(corridor->root, entry.position) &&
+        (!s.explicit_head || explicit_head_clear(s, entry.position, 0.f));
+}
+
+bool authored_root_prefix_supported(const SourceAnalysis &s, const ScalpPin &pin,
+                                    std::span<const DraftPoint> prefix) {
+    auto corridor = authored_root_corridor(s, pin, prefix.back().sample);
+    if (!corridor || length(prefix.front().sample.position - corridor->root) > s.frame.scene_mm(.005f))
+        return false;
+    auto previous = corridor->root;
+    for (const auto &point : prefix.subspan(1)) {
+        const auto p = point.sample.position;
+        const auto delta = p - corridor->root;
+        const auto along = dot(delta, corridor->axis);
+        if (length(delta - corridor->axis * along) > std::min(corridor->depth * .21f, corridor->end_slack) ||
+            !corridor->span(previous, p))
+            return false;
+        previous = p;
+    }
+    return !s.explicit_head || explicit_head_clear(s, previous, 0.f);
 }
 
 float solid_gap(const SourceAnalysis &s, Vec3f p) {
@@ -2498,6 +2876,329 @@ void seat_scalp_on_head(const SourceAnalysis &s, const SolveOptions &o, Canonica
     }
 }
 
+// Explicit scalp topology is indexed geometry topology, before UV splitting.
+// Coincident but separately indexed banks remain separate islands.
+struct ScalpBuildFace {
+    Triangle vertices;
+    std::array<Vec2f, 3> uv;
+    std::array<HalfEdgeId, 3> twins{-1, -1, -1};
+    ScalpFaceBinding binding;
+    Vec3f area_normal;
+    int orientation{};
+};
+
+float head_orientation_vote(const SourceAnalysis &s, Vec3f p, Vec3f normal, float reach) {
+    if (!s.explicit_head || !s.explicit_head->closed_oriented)
+        return 0.f;
+    const auto &head = *s.explicit_head;
+    const auto hit = nearest(head.mesh, head.bvh, p, reach, [](FaceId) { return true; });
+    if (!hit || std::abs(dot(normal, hit->normal)) < .35f)
+        return 0.f;
+    const auto probe = std::max(2e-5f * s.cranial.skull_radius, s.frame.scene_mm(.05f));
+    const auto outer = reliable_head_inside(head, hit->position + hit->normal * probe);
+    const auto inner = reliable_head_inside(head, hit->position - hit->normal * probe);
+    return outer == false && inner == true ? dot(normal, hit->normal) : 0.f;
+}
+
+float roof_orientation_vote(const SourceAnalysis &s, Vec3f p, Vec3f normal, float reach) {
+    const auto hit = nearest_exterior(s, p, reach);
+    if (!hit)
+        return 0.f;
+    // The hair exterior must lie on the outward side of the selected root bed.
+    const auto offset = hit->position - p;
+    const auto outward = s.faces[hit->ref.face].normal;
+    if (dot(offset, outward) < -.15f * hit->distance)
+        return 0.f;
+    const auto vote = dot(normal, outward);
+    return std::abs(vote) >= .35f ? vote : 0.f;
+}
+
+float roof_ray_orientation_vote(const SourceAnalysis &s, Vec3f p, Vec3f normal, float reach) {
+    const float eps = std::max(1e-4f * s.cranial.skull_radius, s.frame.scene_mm(.05f));
+    const auto probe = [&](Vec3f dir) -> float {
+        const auto hit = ray_cast(s.mesh, s.exterior_bvh, p + dir * eps, dir, reach);
+        if (!hit)
+            return 0.f;
+        const auto outward = s.faces[hit->ref.face].normal;
+        // Leaving hair volume through an exterior face means dir points outward from scalp into hair.
+        const float align = dot(dir, outward);
+        return align >= .15f ? align : 0.f;
+    };
+    const float pos = probe(normal);
+    const float neg = probe(normal * -1.f);
+    if (pos > 0.f && neg <= 0.f)
+        return pos;
+    if (neg > 0.f && pos <= 0.f)
+        return -neg;
+    return 0.f;
+}
+
+float cranial_radial_vote(const SourceAnalysis &s, Vec3f p, Vec3f normal, float reach) {
+    const auto radial = p - s.cranial.head_center;
+    const float dist = length(radial);
+    if (!(dist > 1e-4f * s.cranial.skull_radius) || dist > reach)
+        return 0.f;
+    const float vote = dot(normal, radial * (1.f / dist));
+    return std::abs(vote) >= .35f ? vote : 0.f;
+}
+
+void orient_scalp_island(const SourceAnalysis &s, const CanonicalMesh &mesh,
+                         std::vector<ScalpBuildFace> &faces, std::span<const FaceId> island, bool flip) {
+    double total_area = 0.;
+    for (auto id : island)
+        total_area += length(faces[id].area_normal);
+    // Deterministic area-stratified witnesses. An island's tessellation density
+    // does not give its small faces more influence over the outward sign.
+    const auto samples = std::min<std::size_t>(64, island.size());
+    std::vector<std::pair<Vec3f, Vec3f>> witnesses;
+    witnesses.reserve(samples);
+    double cumulative = 0.;
+    for (auto id : island) {
+        const auto &face = faces[id];
+        const auto area = length(face.area_normal);
+        cumulative += area;
+        while (witnesses.size() < samples && cumulative >= (witnesses.size() + .5) * total_area / samples) {
+            const auto t = face.vertices;
+            const auto a = mesh.vertices[t[0]], b = mesh.vertices[t[1]], c = mesh.vertices[t[2]];
+            const auto center = a + (b - a) * (1.f / 3) + (c - a) * (1.f / 3);
+            witnesses.emplace_back(center, face.area_normal * (float(face.orientation) / area));
+        }
+    }
+    const auto decide = [&](auto vote, float reach) {
+        double balance = 0., support = 0.;
+        for (const auto &[p, normal] : witnesses) {
+            const auto v = vote(s, p, normal, reach);
+            balance += v;
+            support += std::abs(v);
+        }
+        const auto threshold = std::max(.35, .30 * support);
+        return balance >= threshold ? 1 : (balance <= -threshold ? -1 : 0);
+    };
+    auto outward = decide(head_orientation_vote, .22f * s.cranial.skull_radius);
+    if (!outward)
+        outward = decide(roof_orientation_vote, .48f * s.cranial.skull_radius);
+    if (!outward)
+        outward = decide(roof_ray_orientation_vote, 1.8f * s.cranial.skull_radius);
+    if (!outward)
+        outward = decide(cranial_radial_vote, 2.2f * s.cranial.skull_radius);
+    if (!outward)
+        throw SolveError(MTG_INVALID_ARGUMENT, "Cannot resolve explicit scalp island outward orientation from head or hair exterior");
+    for (auto id : island)
+        faces[id].orientation *= flip ? -outward : outward;
+}
+
+ScalpSurface build_explicit_scalp(const SourceAnalysis &s, const ExplicitScalpInput &input, unsigned threads) {
+    ScalpSurface scalp;
+    scalp.is_explicit = true;
+    scalp.is_subset = !input.face_mask.empty();
+    scalp.flip_requested = input.flip_normals;
+    CanonicalMesh raw;
+    std::vector<ScalpBuildFace> faces;
+    const auto input_faces = input.triangle_indices.size() / 3;
+    const auto input_vertices = input.world_positions_xyz.size() / 3;
+    const auto selected = scalp.is_subset ? std::size_t(std::count(input.face_mask.begin(), input.face_mask.end(), 1))
+                                          : input_faces;
+    faces.reserve(selected);
+    std::vector<VertexId> vertex_map(input_vertices, invalid_id);
+    std::vector<Vec3f> world;
+    for (std::size_t i = 0; i < input_faces; ++i) {
+        if (scalp.is_subset && !input.face_mask[i])
+            continue;
+        ScalpBuildFace face{};
+        face.binding.original_triangle = FaceId(i);
+        for (int k = 0; k < 3; ++k) {
+            const auto original_vertex = input.triangle_indices[3 * i + k];
+            auto &vertex = vertex_map[original_vertex];
+            if (vertex == invalid_id) {
+                vertex = VertexId(world.size());
+                const auto xyz = input.world_positions_xyz.subspan(3 * std::size_t(original_vertex), 3);
+                const Vec3f p{xyz[0], xyz[1], xyz[2]};
+                const auto canonical = s.frame.canonical_position(p);
+                if (!std::isfinite(canonical.x) || !std::isfinite(canonical.y) || !std::isfinite(canonical.z))
+                    throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp exceeds the source canonical coordinate range");
+                raw.vertices.push_back(canonical);
+                world.push_back(p);
+            }
+            face.vertices[k] = vertex;
+            const auto uv = input.triangle_uv.subspan(6 * i + 2 * k, 2);
+            if (!std::isfinite(uv[0]) || !std::isfinite(uv[1]))
+                throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has non-finite face-corner UVs on a selected triangle");
+            face.uv[k] = {uv[0], uv[1]};
+        }
+        const auto uv0 = face.uv[0], uv1 = face.uv[1], uv2 = face.uv[2];
+        const auto uv_area = (double(uv1.x) - uv0.x) * (double(uv2.y) - uv0.y) -
+                             (double(uv1.y) - uv0.y) * (double(uv2.x) - uv0.x);
+        if (uv_area == 0.)
+            throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has zero-area face-corner UVs on a selected triangle");
+        const auto t = face.vertices;
+        const auto a = raw.vertices[t[0]], b = raw.vertices[t[1]], c = raw.vertices[t[2]];
+        const auto edge_scale2 = std::max({dot(b - a, b - a), dot(c - a, c - a), dot(c - b, c - b)});
+        face.area_normal = cross(b - a, c - a);
+        const auto area = length(face.area_normal);
+        // The float32 BVH uses squared edges and float barycentrics. Reject
+        // triangles which have collapsed or are too ill-conditioned for it.
+        if (!std::isfinite(area) || !std::isfinite(edge_scale2) ||
+            area <= std::max(1e-16f, 4.f * std::numeric_limits<float>::epsilon() * edge_scale2))
+            throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has a degenerate selected triangle in source canonical space");
+        faces.push_back(face);
+    }
+
+    struct Edge { VertexId low, high; HalfEdgeId id; };
+    std::vector<Edge> edges;
+    edges.reserve(3 * faces.size());
+    const auto edge_corner = [](HalfEdgeId id, bool opposite_endpoint = false) {
+        return (id % 3 + (opposite_endpoint ? 2 : 1)) % 3;
+    };
+    const auto edge_forward = [&](HalfEdgeId id) {
+        const auto t = faces[id / 3].vertices;
+        return t[edge_corner(id)] < t[edge_corner(id, true)];
+    };
+    for (std::size_t f = 0; f < faces.size(); ++f) {
+        const auto &t = faces[f].vertices;
+        for (int k = 0; k < 3; ++k) {
+            const auto a = t[(k + 1) % 3], b = t[(k + 2) % 3];
+            edges.push_back({std::min(a, b), std::max(a, b), HalfEdgeId(3 * f + k)});
+        }
+    }
+    sort_runs(edges, [](const Edge &a, const Edge &b) {
+        return std::tie(a.low, a.high, a.id) < std::tie(b.low, b.high, b.id);
+    }, threads);
+    std::vector<bool> rim_vertex(raw.vertices.size());
+    std::vector<HalfEdgeId> fans(3 * faces.size());
+    std::iota(fans.begin(), fans.end(), 0);
+    const auto fan_root = [&](HalfEdgeId id) {
+        while (fans[id] != id) {
+            fans[id] = fans[fans[id]];
+            id = fans[id];
+        }
+        return id;
+    };
+    for (std::size_t i = 0; i < edges.size();) {
+        const auto first = edges[i++];
+        const auto same_edge = [&](const Edge &e) { return e.low == first.low && e.high == first.high; };
+        if (i == edges.size() || !same_edge(edges[i])) {
+            faces[first.id / 3].binding.boundary_edges |= std::uint8_t(1u << (first.id % 3));
+            rim_vertex[first.low] = rim_vertex[first.high] = true;
+            continue;
+        }
+        const auto second = edges[i++];
+        if (i < edges.size() && same_edge(edges[i]))
+            throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has a non-manifold edge (more than two selected faces)");
+        const auto a = first.id, b = second.id;
+        if (faces[a / 3].vertices[a % 3] == faces[b / 3].vertices[b % 3])
+            throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has duplicate selected triangles");
+        faces[a / 3].twins[a % 3] = b;
+        faces[b / 3].twins[b % 3] = a;
+        const auto same_direction = edge_forward(a) == edge_forward(b);
+        for (bool second_endpoint : {false, true}) {
+            const auto x = fan_root(a - a % 3 + edge_corner(a, second_endpoint));
+            const auto y = fan_root(b - b % 3 + edge_corner(b, same_direction ? second_endpoint : !second_endpoint));
+            if (x != y)
+                fans[std::max(x, y)] = std::min(x, y);
+        }
+    }
+    std::vector<HalfEdgeId> vertex_fan(raw.vertices.size(), invalid_id);
+    for (std::size_t i = 0; i < fans.size(); ++i) {
+        auto &fan = vertex_fan[faces[i / 3].vertices[i % 3]];
+        const auto root = fan_root(HalfEdgeId(i));
+        if (fan != invalid_id && fan != root)
+            throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has disconnected face fans at a selected vertex");
+        fan = root;
+    }
+    std::vector<FaceId> island;
+    for (std::size_t seed = 0; seed < faces.size(); ++seed) {
+        if (faces[seed].orientation)
+            continue;
+        const auto island_id = ComponentId(scalp.island_count++);
+        faces[seed].orientation = 1;
+        island.clear();
+        island.push_back(FaceId(seed));
+        for (std::size_t i = 0; i < island.size(); ++i) {
+            const auto id = island[i];
+            auto &face = faces[id];
+            face.binding.island = island_id;
+            for (int k = 0; k < 3; ++k) {
+                const auto twin = face.twins[k];
+                if (twin < 0)
+                    continue;
+                auto &neighbor = faces[twin / 3];
+                const auto direction = edge_forward(3 * id + k) == edge_forward(twin) ? -1 : 1;
+                const auto expected = face.orientation * direction;
+                if (!neighbor.orientation) {
+                    neighbor.orientation = expected;
+                    island.push_back(twin / 3);
+                } else if (neighbor.orientation != expected) {
+                    throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has a non-orientable selected island");
+                }
+            }
+        }
+        orient_scalp_island(s, raw, faces, island, input.flip_normals);
+    }
+
+    // Accumulate geometric normals before splitting chart vertices at UV seams.
+    std::vector<Vec3d> normal_sum(raw.vertices.size());
+    for (const auto &f : faces) {
+        const auto n = widen(f.area_normal * float(f.orientation));
+        for (auto v : f.vertices) {
+            auto &sum = normal_sum[v];
+            sum = {sum.x + n.x, sum.y + n.y, sum.z + n.z};
+        }
+    }
+    std::vector<Vec3f> normals(raw.vertices.size());
+    for (std::size_t i = 0; i < normals.size(); ++i) {
+        const auto n = normal_sum[i];
+        const auto magnitude = std::sqrt(dot3(n, n));
+        if (!(magnitude > 0.))
+            throw SolveError(MTG_INVALID_ARGUMENT, "Explicit scalp has a selected vertex with cancelling normals");
+        const auto v = scaled(n, 1. / magnitude);
+        normals[i] = {float(v.x), float(v.y), float(v.z)};
+    }
+    struct ChartCorner { VertexId vertex; Vec2f uv; HalfEdgeId corner; };
+    std::vector<ChartCorner> chart;
+    chart.reserve(3 * faces.size());
+    scalp.mesh.triangles.resize(faces.size());
+    scalp.face_binding.reserve(faces.size());
+    for (std::size_t f = 0; f < faces.size(); ++f) {
+        const auto &face = faces[f];
+        auto binding = face.binding;
+        if (face.orientation < 0) {
+            std::swap(binding.original_corners[1], binding.original_corners[2]);
+            ++scalp.flipped_faces;
+        }
+        binding.boundary_edges = 0;
+        for (int k = 0; k < 3; ++k) {
+            const auto corner = binding.original_corners[k];
+            const auto v = face.vertices[corner];
+            chart.push_back({v, face.uv[corner], HalfEdgeId(3 * f + k)});
+            if (face.binding.boundary_edges & (1u << corner))
+                binding.boundary_edges |= std::uint8_t(1u << k);
+            if (rim_vertex[v])
+                binding.boundary_vertices |= std::uint8_t(1u << k);
+        }
+        scalp.face_binding.push_back(binding);
+    }
+    sort_runs(chart, [](const ChartCorner &a, const ChartCorner &b) {
+        return std::tie(a.vertex, a.uv.x, a.uv.y, a.corner) < std::tie(b.vertex, b.uv.x, b.uv.y, b.corner);
+    }, threads);
+    VertexId output_vertex = invalid_id;
+    ChartCorner previous{invalid_id, {}, invalid_id};
+    for (const auto &corner : chart) {
+        if (corner.vertex != previous.vertex || corner.uv.x != previous.uv.x || corner.uv.y != previous.uv.y) {
+            output_vertex = VertexId(scalp.mesh.vertices.size());
+            scalp.mesh.vertices.push_back(raw.vertices[corner.vertex]);
+            scalp.world_vertices.push_back(world[corner.vertex]);
+            scalp.vertex_uv.push_back(corner.uv);
+            scalp.vertex_normals.push_back(normals[corner.vertex]);
+            previous = corner;
+        }
+        scalp.mesh.triangles[corner.corner / 3][corner.corner % 3] = output_vertex;
+    }
+    std::vector<FaceId> ids(faces.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    scalp.bvh = make_bvh(scalp.mesh, ids, threads);
+    return scalp;
+}
+
 ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const CranialRoof &envelope) {
     constexpr int rings = 24, segments = 96;
     ScalpSurface scalp;
@@ -2689,7 +3390,7 @@ SurfaceCloud sample_shell(const SourceAnalysis &s, unsigned threads) {
 } // namespace
 
 SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, const SolveOptions &o,
-                              MtgSolveStats &stats) {
+                              MtgSolveStats &stats, const ExplicitScalpInput *scalp) {
     head_timings = {};
     SourceAnalysis s;
     s.frame = rough_frame(source, o);
@@ -2759,13 +3460,21 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
             h.bvh = make_bvh(h.mesh, usable, o.thread_count);
             head_timings.bvh = head_elapsed(stage);
             s.explicit_head = std::move(h);
+        } else if (scalp) {
+            throw SolveError(MTG_INVALID_ARGUMENT, "Explicit head has no usable collision triangles");
         }
     }
     measure_profiles(s, o);
     const CranialRoof roof(s);
     measure_parting(s, o, roof);
     const auto scalp_start = HeadClock::now();
-    s.scalp = fit_scalp(s, o, roof);
+    s.scalp = scalp ? build_explicit_scalp(s, *scalp, o.thread_count) : fit_scalp(s, o, roof);
+    if (s.scalp.is_explicit) {
+        const auto crown = s.cranial.crown_center;
+        s.source_crown_roof_z = roof.height(crown.x, crown.y);
+        if (!std::isfinite(s.source_crown_roof_z))
+            s.source_crown_roof_z = crown.z;
+    }
     head_timings.scalp = head_elapsed(scalp_start);
     s.exterior_cloud = sample_shell(s, o.thread_count);
     stats.input_vertex_count = static_cast<unsigned>(s.mesh.vertices.size());

@@ -8,6 +8,8 @@
 #define MTG_ABI_VERSION 101u  /* 64-bit little-endian ABI */
 #define MTG_INVALID_ID (-1)
 #define MTG_MAX_MACRO_LOCKS 32768u
+#define MTG_SCALP_INPUT_V1_VERSION 1u
+#define MTG_SCALP_FLAG_FLIP_NORMALS (1u << 0)
 
 #if UINTPTR_MAX != UINT64_MAX && !defined(__EMSCRIPTEN__)
 #  error "mesh_to_groom ABI 101 requires 64-bit pointers"
@@ -153,6 +155,21 @@ typedef struct MtgInputMesh {
     uint32_t material_count;
     MtgColorDomain color_domain;        /* NONE requires colors_rgba == NULL */
 } MtgInputMesh;
+
+/* Optional root surface in the same world space as the source. Positions,
+ * indices and face-corner triangle_uv are used; material/color data is ignored.
+ * A mask has one byte per original triangle (0 = exclude, 1 = include).
+ * Mesh, mask and their buffers are borrowed only until the solve returns.
+ * Apply object transforms and their winding parity before passing the mesh.
+ * FLIP_NORMALS reverses the resolved winding and its corner order. */
+typedef struct MtgScalpInputV1 {
+    uint32_t struct_size; /* sizeof(MtgScalpInputV1) */
+    uint32_t version;     /* MTG_SCALP_INPUT_V1_VERSION */
+    const MtgInputMesh* mesh;
+    uint32_t face_mask_count;
+    uint32_t flags;
+    const uint8_t* face_mask; /* NULL with zero count selects all faces */
+} MtgScalpInputV1;
 
 /* NULL config selects the defaults below. A supplied config uses explicit
  * finite floats. Discrete modes, seed and auto budgets can be zero. Physical
@@ -345,6 +362,16 @@ MTG_API MtgStatus MTG_CALL mtg_solve_groom(const MtgInputMesh* source,
                                         const MtgSolveConfig* config,
                                         MtgOutputGroom* out_groom) MTG_NOEXCEPT;
 
+/* Same ownership and output contract as mtg_solve_groom. NULL scalp, or a
+ * valid descriptor with NULL mesh, NULL mask, zero count and zero flags, uses
+ * Auto. For an explicit scalp, stats_json includes explicit_scalp_face_map:
+ * one [input triangle, c0, c1, c2] row per output triangle, where ck names
+ * the input corner corresponding to output corner k. */
+MTG_API MtgStatus MTG_CALL mtg_solve_groom_ex(const MtgInputMesh* source,
+                                            const MtgSolveConfig* config,
+                                            const MtgScalpInputV1* scalp,
+                                            MtgOutputGroom* out_groom) MTG_NOEXCEPT;
+
 /* Releases one result via its originating DLL and clears all payload fields,
  * preserving a valid header. NULL, mismatched headers, and already empty
  * outputs are no-ops. Do not race a reader/solve/free on the same result. */
@@ -414,6 +441,14 @@ MTG_OFFSET(MtgInputMesh, materials, 56);
 MTG_OFFSET(MtgInputMesh, triangle_material_slot, 64);
 MTG_OFFSET(MtgInputMesh, material_count, 72);
 MTG_OFFSET(MtgInputMesh, color_domain, 76);
+
+MTG_LAYOUT(MtgScalpInputV1, 32, 8);
+MTG_OFFSET(MtgScalpInputV1, struct_size, 0);
+MTG_OFFSET(MtgScalpInputV1, version, 4);
+MTG_OFFSET(MtgScalpInputV1, mesh, 8);
+MTG_OFFSET(MtgScalpInputV1, face_mask_count, 16);
+MTG_OFFSET(MtgScalpInputV1, flags, 20);
+MTG_OFFSET(MtgScalpInputV1, face_mask, 24);
 
 MTG_LAYOUT(MtgSolveConfig, 96, 8);
 MTG_OFFSET(MtgSolveConfig, struct_size, 0);

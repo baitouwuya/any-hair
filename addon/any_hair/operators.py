@@ -13,6 +13,7 @@ from .core import (
     bind_scalp_to_head,
     create_preview_studio,
     export_cards_gltf,
+    fit_prefab_scalp_to_hair,
     generate_hair_cards,
     generate_volumetric_groom,
     setup_xpbd_hair_dynamics,
@@ -137,6 +138,70 @@ class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def groom_scalp_kwargs(settings, source):
+    """Validate authored selections before the evaluated-mesh checks in the native bridge."""
+    head = settings.head_mesh
+    if head is not None:
+        if head == source:
+            raise ValueError("头部碰撞网格不能是源发块")
+        if head.type != "MESH":
+            raise ValueError("请选择有效的头部碰撞网格")
+    if settings.scalp_mode == "AUTO":
+        return {}
+
+    group = None
+    if settings.scalp_mode == "SCALP_OBJECT":
+        scalp = settings.scalp_mesh
+        if scalp is not None and scalp == source:
+            raise ValueError("头皮网格不能是源发块")
+        if scalp is None or scalp.type != "MESH" or not len(scalp.data.polygons):
+            raise ValueError("请选择有面的头皮网格")
+        binding_mesh = scalp
+    elif settings.scalp_mode == "HEAD_VERTEX_GROUP":
+        if head is None:
+            raise ValueError("请先指定头部碰撞网格")
+        group = settings.scalp_vertex_group
+        if not group or head.vertex_groups.get(group) is None:
+            raise ValueError("请选择头部碰撞网格上已有的头皮顶点组")
+        if not len(head.data.polygons):
+            raise ValueError("头部碰撞网格没有面")
+        scalp = None
+        binding_mesh = head
+    else:
+        raise ValueError(f"未知头皮模式：{settings.scalp_mode}")
+    if not len(binding_mesh.data.uv_layers):
+        raise ValueError(f"{binding_mesh.name} 缺少头皮绑定所需的 UV 图层")
+    return dict(scalp_obj=scalp, scalp_vertex_group=group, scalp_flip_normals=settings.scalp_flip_normals)
+
+
+class ANY_HAIR_OT_fit_prefab_scalp(bpy.types.Operator):
+    bl_idname = "any_hair.fit_prefab_scalp"
+    bl_label = "Fit Prefab Scalp"
+    bl_description = "Fit an editable quad scalp to the hair cavity or to the optional head surface"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        settings = context.scene.any_hair
+        return context.mode == "OBJECT" and settings.output_mode == "CURVES" and resolve_source_mesh(context) is not None
+
+    def execute(self, context):
+        settings = context.scene.any_hair
+        source = resolve_source_mesh(context)
+        try:
+            prefab = fit_prefab_scalp_to_hair(source, settings.head_mesh, settings.prefab_scalp_preset,
+                                             front_axis=settings.front_axis, context=context)
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        settings.source_mesh = source
+        settings.scalp_mode = "SCALP_OBJECT"
+        settings.scalp_mesh = prefab
+        settings.scalp_flip_normals = False
+        self.report({"INFO"}, f"Fitted {prefab.name}")
+        return {"FINISHED"}
+
+
 class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
     bl_idname = "any_hair.generate"
     bl_label = "一键生成体积 Groom 毛发"
@@ -154,7 +219,12 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
             return {"CANCELLED"}
 
         settings = context.scene.any_hair
-        head = settings.head_mesh if (settings.head_mesh and settings.head_mesh != src) else None
+        try:
+            scalp_kwargs = groom_scalp_kwargs(settings, src)
+        except ValueError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        head = settings.head_mesh
         config = settings.to_config()
 
         if context.mode != "OBJECT":
@@ -173,6 +243,7 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
                 head_obj=head,
                 config=config,
                 progress_cb=lambda p: wm.progress_update(int(max(0, min(100, p)))),
+                **scalp_kwargs,
             )
         except Exception as exc:
             wm.progress_end()
@@ -184,10 +255,20 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
         requested = result.stats.get("requested_strand_count", result.curve_count)
         summary = (f"{result.curve_count:,}/{requested:,} fibers | {result.stats['macro_lock_count']:,} locks | "
                    f"{result.stats['elapsed_ms']:.0f} ms native | {dt:.2f} s total")
-        warning = result.stats.get("shortfall_warning", "")
-        if warning:
+        stats = result.stats
+        if stats.get("scalp_mode") in {"explicit_object", "explicit_subset"} and "explicit_scalp_surviving_pins" in stats:
+            summary += f" | 头皮根部绑定 {stats['explicit_scalp_surviving_pins']:,}"
+        warnings = []
+        if stats.get("shortfall_warning"):
+            warnings.append(f"发丝产出偏低：{stats['shortfall_warning']}")
+        if stats.get("head_barrier_mode") == "open_surface":
+            warnings.append("头部碰撞网格以开放表面处理，无法作为封闭体积测试内外侧")
+        invalid_pins = stats.get("explicit_scalp_invalid_pins", 0)
+        if invalid_pins:
+            warnings.append(f"已排除 {invalid_pins:,} 个无效的头皮根部绑定")
+        if warnings:
             settings.last_summary = f"警告: {summary}"
-            self.report({"WARNING"}, f"体积 Groom 产出偏低：{warning}（{summary}）")
+            self.report({"WARNING"}, f"{'；'.join(warnings)}（{summary}）")
         else:
             settings.last_summary = summary
             self.report({"INFO"}, f"体积 Groom 生成完成：{summary}")
@@ -246,17 +327,28 @@ class MESH_TO_GROOM_OT_bind_to_head(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        head = context.scene.any_hair.head_mesh
-        return head is not None and resolve_active_groom(context) is not None
+        groom = resolve_active_groom(context)
+        return groom is not None and (
+            context.scene.any_hair.head_mesh is not None or groom.data.surface is not None
+        )
 
     def execute(self, context: bpy.types.Context):
         groom = resolve_active_groom(context)
         head = context.scene.any_hair.head_mesh
-        if groom is None or head is None:
+        if groom is None:
             return {"CANCELLED"}
         scalp = groom.data.surface or groom.parent
         if scalp is None or scalp.type != "MESH":
-            self.report({"ERROR"}, "未找到当前 Groom 关联的代理 UV 头皮网格")
+            self.report({"ERROR"}, "未找到当前 Groom 关联的 UV 头皮网格")
+            return {"CANCELLED"}
+        if not (scalp.get("is_groom_scalp") and scalp.data.get("any_hair_owned")):
+            self.report({"INFO"}, f"Groom 已直接绑定到 {scalp.name}。仅支持对生成的代理头皮应用缩裹")
+            return {"CANCELLED"}
+        if head is None:
+            self.report({"ERROR"}, "请先指定头部碰撞网格")
+            return {"CANCELLED"}
+        if scalp == head:
+            self.report({"ERROR"}, "代理头皮与头部碰撞网格必须是不同物体")
             return {"CANCELLED"}
         bind_scalp_to_head(scalp, head, offset_mm=context.scene.any_hair.head_clearance_mm * 0.35)
         self.report({"INFO"}, f"已将 {scalp.name} 缩裹绑定至 {head.name}")
@@ -572,6 +664,7 @@ class ANY_HAIR_OT_export_cards_gltf(bpy.types.Operator, ExportHelper):
 CLASSES = (
     MESH_TO_GROOM_OT_import_mesh,
     MESH_TO_GROOM_OT_apply_preset,
+    ANY_HAIR_OT_fit_prefab_scalp,
     MESH_TO_GROOM_OT_generate,
     MESH_TO_GROOM_OT_update_shader,
     MESH_TO_GROOM_OT_toggle_sculpt,

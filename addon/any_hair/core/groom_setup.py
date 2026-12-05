@@ -21,6 +21,7 @@ _GROOM = "any_hair_generated"
 _GUIDES = "any_hair_guides"
 _GUIDES_LINK = "any_hair_guide_object"
 _SCALP = "is_groom_scalp"
+_DIRECT_BINDING = "any_hair_direct_binding"
 _CASCADE_RIM = "any_hair_cascade_rim"
 _BIND = "Head Fit | Shrinkwrap"
 _HEAD_FOLLOW = "Head Fit | Rigid Follow"
@@ -265,6 +266,18 @@ def _modifiers(groom, config, scale, created):
         final_curves = hide.outputs["Curve"]
     position = g.node("GeometryNodeSetPosition", 3480, 720, "Offset children only")
     g.set(position.inputs["Geometry"], final_curves)
+    if groom.get(_DIRECT_BINDING):
+        endpoint = g.node("GeometryNodeCurveEndpointSelection", 3070, 490, "Keep every child root seated")
+        endpoint.inputs["Start Size"].default_value = 1
+        endpoint.inputs["End Size"].default_value = 0
+        body = g.node("FunctionNodeBooleanMath", 3260, 490)
+        body.operation = "NOT"
+        g.set(body.inputs[0], endpoint.outputs["Selection"])
+        selected = g.node("FunctionNodeBooleanMath", 3440, 490)
+        selected.operation = "AND"
+        g.set(selected.inputs[0], body.outputs[0])
+        g.set(selected.inputs[1], child)
+        child = selected.outputs[0]
     g.set(position.inputs["Selection"], child)
     g.set(position.inputs["Offset"], offset)
     g.set(g.node("NodeGroupOutput", 3730, 720).inputs["Geometry"], position.outputs["Geometry"])
@@ -915,9 +928,173 @@ def setup_studio_lighting(context, target_obj) -> str:
     return collection.name
 
 
-def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
+def _loop_triangle_table(mesh):
+    mesh.calc_loop_triangles()
+    read = native_bridge._read
+    triangles = mesh.loop_triangles
+    return (read(triangles, 'vertices', 3, np.int32), read(triangles, 'loops', 3, np.int32),
+            read(triangles, 'polygon_index', 1, np.int32).ravel())
+
+
+def _direct_binding(context, surface, out, stats):
+    """Resolve emitted chart faces/corners to the original Blender loop triangles."""
+    snapshot = out.scalp_binding
+    mapping = np.asarray(stats['explicit_scalp_face_map'], dtype=np.int64)
+    face_count = len(snapshot.eval_tri_verts)
+    if (mapping.shape != (out.scalp.triangle_count, 4) or not len(mapping) or
+            np.any((mapping[:, 0] < 0) | (mapping[:, 0] >= face_count)) or
+            np.any(np.sort(mapping[:, 1:], axis=1) != (0, 1, 2))):
+        raise RuntimeError('Native explicit scalp returned an invalid triangle/corner map')
+    selected = mapping[:, 0]
+    authored = surface.data
+    mesh_layer = authored.uv_layers.get(snapshot.uv_layer_name)
+    if mesh_layer is None:
+        raise ValueError(f'{surface.name}: the binding UV layer {snapshot.uv_layer_name!r} must exist on the original mesh')
+    vertex_ids, loops, polygons = _loop_triangle_table(authored)
+    expected_vertices, expected_loops = snapshot.eval_tri_verts, snapshot.eval_tri_loops
+    if snapshot.reflected:
+        expected_vertices, expected_loops = expected_vertices[:, ::-1], expected_loops[:, ::-1]
+    if (len(authored.vertices) != snapshot.eval_vertex_count or
+            not np.array_equal(vertex_ids, expected_vertices) or not np.array_equal(loops, expected_loops) or
+            not np.array_equal(polygons, snapshot.eval_tri_polygons)):
+        raise ValueError(f'{surface.name}: modifiers changed binding triangle topology or corner order. '
+                         'Apply topology changes before grooming.')
+    authored_uv = native_bridge._read(mesh_layer.uv, 'vector', 2, np.float32)
+    expected_uv = snapshot.eval_tri_uv[selected]
+    if snapshot.reflected:
+        expected_uv = expected_uv[:, ::-1]
+    if not np.array_equal(authored_uv[loops[selected]], expected_uv):
+        raise ValueError(f'{surface.name}: modifiers changed the selected binding UVs. Apply the UV changes first.')
+
+    evaluated = surface.evaluated_get(context.evaluated_depsgraph_get())
+    matrix = evaluated.matrix_world.copy()
+    world = np.asarray(matrix, np.float64)
+    xyz = native_bridge._read(evaluated.data.vertices, 'co', 3, np.float32)
+    pins = native_bridge._view(out.curves.root_triangle, out.curve_count).ravel()
+    weights = native_bridge._view(out.curves.root_barycentric, out.curve_count, 3)
+    pinned = pins != -1
+    guide_count = out.stats.guide_curve_count
+    if (not np.all(pinned[:guide_count]) or np.any(pins[pinned] < 0) or np.any(pins[pinned] >= len(mapping)) or
+            np.any(weights[pinned] < 0.) or not np.allclose(weights[pinned].sum(axis=1), 1., atol=1e-6, rtol=0.)):
+        raise RuntimeError('Native explicit scalp returned invalid root pins')
+    input_tri = np.full(out.curve_count, -1, np.int32)
+    input_tri[pinned] = selected[pins[pinned]]
+    corner_order = mapping[pins[pinned], 1:]
+    if snapshot.reflected:
+        corner_order = 2 - corner_order
+    bary = np.zeros_like(weights)
+    bary[np.flatnonzero(pinned)[:, None], corner_order] = weights[pinned]
+    offsets = native_bridge._view(out.curves.offsets, out.curve_count + 1).ravel()
+    positions = native_bridge._view(out.points.positions_xyz, out.point_count, 3)
+    solved_roots = positions[offsets[:-1][pinned]]
+    uv = native_bridge._view(out.curves.root_uv, out.curve_count, 2)
+    # Check the bind pose against the exact solved output before publishing it.
+    skin = xyz[vertex_ids[input_tri[pinned]]] @ world[:3, :3].T + world[:3, 3]
+    seated = np.einsum('ij,ijk->ik', bary[pinned], skin)
+    expected_root_uv = np.einsum('ij,ijk->ik', bary[pinned], authored_uv[loops[input_tri[pinned]]])
+    if (not np.allclose(seated, solved_roots, atol=2e-7, rtol=3e-7) or
+            not np.allclose(expected_root_uv, uv[pinned], atol=2e-6, rtol=2e-7)):
+        raise ValueError(f'{surface.name}: binding mesh or UVs no longer match the solved scalp pins')
+
+    # Attached details keep their no-pin sentinel. Transport them using their
+    # guide's triangle and weights so the attachment survives head motion.
+    driver = np.arange(out.curve_count)
+    driver[~pinned] = native_bridge._view(out.curves.guide_curve_index, out.curve_count).ravel()[~pinned]
+    if np.any((driver[~pinned] < 0) | (driver[~pinned] >= guide_count)):
+        raise RuntimeError('Native attached detail has no valid driving guide')
+    transport = bary[driver]
+    vertices = vertex_ids[input_tri[driver]]
+    skin = xyz[vertices] @ world[:3, :3].T + world[:3, 3]
+    root = np.einsum('ij,ijk->ik', transport, skin)
+    edge = skin[:, 1] - skin[:, 0]
+    normal = np.cross(edge, skin[:, 2] - skin[:, 0])
+    edge_length = np.linalg.norm(edge, axis=1)
+    area = np.linalg.norm(normal, axis=1)
+    if np.any(edge_length <= 0.) or np.any(area <= 0.):
+        raise ValueError(f'{surface.name}: a binding triangle collapsed in the evaluated pose')
+    edge /= edge_length[:, None]
+    normal /= area[:, None]
+    return matrix.inverted(), input_tri, bary, vertices, transport, root, edge, normal
+
+
+def _write_direct_binding(obj, surface, uv_layer, binding, selection):
+    parent_inverse, triangles, bary, vertices, transport, root, edge, normal = binding
+    # Keep solved coordinates, radii and direction fields in bind-world axes.
+    # Parenting contributes exactly the delta from the binding object's pose.
+    obj.parent = surface
+    obj.matrix_parent_inverse = parent_inverse
+    obj.data.surface, obj.data.surface_uv_map = surface, uv_layer
+    obj[_DIRECT_BINDING] = True
+    attributes = obj.data.attributes
+    attributes['xpbd_root_triangle'].data.foreach_set('value', triangles[selection].ravel())
+    attributes['xpbd_root_barycentric'].data.foreach_set('vector', bary[selection].ravel())
+    for index in range(3):
+        native_bridge._attribute(obj.data, f'any_hair_bind_vertex_{index}', 'CURVE', 'INT', vertices[selection, index])
+    for name, values in (('weights', transport), ('root', root), ('edge', edge), ('normal', normal)):
+        native_bridge._attribute(obj.data, f'any_hair_bind_{name}', 'CURVE', 'FLOAT_VECTOR',
+                                 values[selection].astype(np.float32))
+
+
+def _add_direct_surface_deform(groom, guide, surface, created):
+    # Drive the transform from the pinned triangle in the evaluated surface.
+    # This avoids reverse UV lookup ambiguity and a rest_position attribute on
+    # the caller's mesh. Object Info converts into each Curves object's space.
+    name = 'Deform Curves on Surface | Pinned Triangles'
+    group = _geometry_group(name, created)
+    group['any_hair_surface_deform'] = True
+    graph = _Graph(group)
+    inputs = graph.node('NodeGroupInput', 0, 560).outputs
+    info = graph.node('GeometryNodeObjectInfo', 0, 270)
+    info.transform_space = 'RELATIVE'
+    info.inputs['Object'].default_value = surface
+    info.inputs['As Instance'].default_value = False
+    position = graph.node('GeometryNodeInputPosition', 0, -60).outputs['Position']
+    corners = []
+    for corner in range(3):
+        y = 270 - 250 * corner
+        sample = graph.node('GeometryNodeSampleIndex', 500, y, f'Pin corner {corner + 1}')
+        sample.data_type, sample.domain = 'FLOAT_VECTOR', 'POINT'
+        graph.set(sample.inputs['Geometry'], info.outputs['Geometry'])
+        graph.set(sample.inputs['Value'], position)
+        graph.set(sample.inputs['Index'], graph.attribute(f'any_hair_bind_vertex_{corner}', 'INT', 240, y))
+        corners.append(sample.outputs['Value'])
+    weights = graph.node('ShaderNodeSeparateXYZ', 740, 0)
+    graph.set(weights.inputs['Vector'], graph.attribute('any_hair_bind_weights', 'FLOAT_VECTOR', 500, 0))
+    weighted = [graph.vector('SCALE', 980, -190 * k, corner, weights.outputs[axis])
+                for k, (corner, axis) in enumerate(zip(corners, 'XYZ'))]
+    anchor = graph.vector('ADD', 1430, -220, graph.vector('ADD', 1210, -150, *weighted[:2]), weighted[2])
+    edge = graph.vector('SUBTRACT', 740, 270, corners[1], corners[0])
+    across = graph.vector('SUBTRACT', 740, 460, corners[2], corners[0])
+    normal = graph.vector('NORMALIZE', 1210, 460, graph.vector('CROSS_PRODUCT', 980, 460, edge, across))
+    edge = graph.vector('NORMALIZE', 1210, 270, edge)
+    transverse = graph.vector('CROSS_PRODUCT', 1430, 460, normal, edge)
+    rest_root = graph.attribute('any_hair_bind_root', 'FLOAT_VECTOR', 740, -620)
+    rest_edge = graph.attribute('any_hair_bind_edge', 'FLOAT_VECTOR', 740, -820)
+    rest_normal = graph.attribute('any_hair_bind_normal', 'FLOAT_VECTOR', 740, -1020)
+    rest_transverse = graph.vector('CROSS_PRODUCT', 980, -900, rest_normal, rest_edge)
+    delta = graph.vector('SUBTRACT', 1210, -620, position, rest_root)
+    rotated = []
+    for k, (rest_axis, current_axis) in enumerate(zip((rest_edge, rest_transverse, rest_normal),
+                                                     (edge, transverse, normal))):
+        y = -470 - 210 * k
+        component = graph.vector('DOT_PRODUCT', 1430, y, delta, rest_axis)
+        rotated.append(graph.vector('SCALE', 1650, y, current_axis, component))
+    displacement = graph.vector('ADD', 2090, -550, graph.vector('ADD', 1870, -490, *rotated[:2]), rotated[2])
+    set_position = graph.node('GeometryNodeSetPosition', 2540, 560)
+    graph.set(set_position.inputs['Geometry'], inputs['Geometry'])
+    graph.set(set_position.inputs['Position'], graph.vector('ADD', 2320, 0, anchor, displacement))
+    graph.set(graph.node('NodeGroupOutput', 2760, 560).inputs['Geometry'], set_position.outputs['Geometry'])
+    for obj in (groom, guide):
+        obj.modifiers.new(name, 'NODES').node_group = group
+
+
+def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, *, scalp_obj=None,
+                       scalp_vertex_group=None, scalp_flip_normals=False):
     if source_obj is None or source_obj.type != 'MESH' or head_obj == source_obj:
         raise ValueError('Choose a source hair mesh and an optional separate head mesh')
+    binding_obj = head_obj if scalp_vertex_group is not None else scalp_obj
+    if binding_obj is not None and binding_obj.get(_SCALP) and binding_obj.data.get(_OWNED):
+        raise ValueError('Choose an authored binding mesh. Generated proxy caps belong to their original groom.')
     if progress_cb:
         progress_cb(0)
     created, objects = [], []
@@ -930,31 +1107,44 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
         obj['any_hair_source'] = source_obj
         return obj
 
-    previous = [o for o in context.scene.objects if o.get('any_hair_source') == source_obj
+    protected = (head_obj, scalp_obj)
+    previous = [o for o in context.scene.objects if o not in protected and o.get('any_hair_source') == source_obj
                 and (is_render_groom(o) or is_guide_groom(o) or o.get(_SCALP))]
     try:
-        with native_bridge.solve(context, source_obj, head_obj, config) as out:
+        with native_bridge.solve(context, source_obj, head_obj, config, scalp_obj=scalp_obj,
+                                 scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals) as out:
             if progress_cb:
                 progress_cb(70)
             stats = json.loads(ctypes.string_at(out.stats_json, out.stats_json_byte_count))
             stats.update({key: getattr(out.stats, key) for key, _ in out.stats._fields_})
             axis = native_bridge.FRONTS[out.frame.front_axis]
             scale = out.frame.world_units_per_canonical_unit
+            snapshot = out.scalp_binding
+            if snapshot is not None:
+                binding = _direct_binding(context, binding_obj, out, stats)
             collection = _collection(context.scene, config.collection_name, created)
-            scalp = create_object(bpy.data.meshes, _SCALP_NAME)
-            native_bridge.write_scalp(scalp.data, out.scalp)
-            scalp[_SCALP] = True
-            scalp.add_rest_position_attribute = True
-            scalp.hide_viewport = True
-            if head_obj:
-                scalp['any_hair_fitted_head'] = head_obj
+            if snapshot is None:
+                scalp = create_object(bpy.data.meshes, _SCALP_NAME)
+                native_bridge.write_scalp(scalp.data, out.scalp)
+                scalp[_SCALP] = True
+                scalp.add_rest_position_attribute = True
+                scalp.hide_viewport = True
+                if head_obj:
+                    scalp['any_hair_fitted_head'] = head_obj
+            else:
+                scalp = binding_obj
             if progress_cb:
                 progress_cb(78)
             for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
                 obj = create_object(bpy.data.hair_curves, name)
                 reference = native_bridge.write_curves(obj.data, out, guides=guides)
-                obj.parent = scalp  # Both contain world-space rest coordinates. Scalp transform is identity.
-                obj.data.surface, obj.data.surface_uv_map = scalp, UV_NAME
+                if snapshot is None:
+                    obj.parent = scalp  # The proxy and the curves use world coordinates and identity transforms.
+                    obj.data.surface, obj.data.surface_uv_map = scalp, UV_NAME
+                else:
+                    split = out.stats.guide_curve_count
+                    selection = slice(None, split) if guides else slice(split, None)
+                    _write_direct_binding(obj, scalp, snapshot.uv_layer_name, binding, selection)
                 if guides:
                     guide = obj
                     guide[_GUIDES] = True
@@ -978,10 +1168,14 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
         material = build_or_update_hair_material(groom, config)
         if material is not None and material.get(_OWNED):
             created.append((bpy.data.materials, material))
-        ensure_matte_scalp(groom, created, render_visible=(head_obj is None))
+        if snapshot is None:
+            ensure_matte_scalp(groom, created, render_visible=(head_obj is None))
         _modifiers(groom, config, scale, created)
-        deform = _add_surface_deform(groom, created)
-        guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform
+        if snapshot is None:
+            deform = _add_surface_deform(groom, created)
+            guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform
+        else:
+            _add_direct_surface_deform(groom, guide, scalp, created)
         # Publish only complete objects to the view layer. Bulk point writes do
         # not need to notify the viewport about a partially authored groom.
         for obj in objects:
@@ -999,7 +1193,9 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None):
     if progress_cb:
         progress_cb(95)
     _remove_generated(previous)
-    scalp.name, guide.name, groom.name = _SCALP_NAME, _GUIDES_NAME, _GROOM_NAME
+    if snapshot is None:
+        scalp.name = _SCALP_NAME
+    guide.name, groom.name = _GUIDES_NAME, _GROOM_NAME
     if config.hide_source_mesh:
         source_obj.hide_render = True
         source_obj.hide_set(True)

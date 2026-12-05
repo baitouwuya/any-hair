@@ -621,7 +621,7 @@ std::vector<Piece> describe_pieces(const SourceAnalysis &s, const FlowAndFeature
 void detect_updo_bun(const SourceAnalysis &s, FlowAndFeatures &out) {
     const float r = s.cranial.skull_radius;
     const auto hc = s.cranial.head_center;
-    const float roof = s.scalp.bvh.nodes.front().bounds.max.z;
+    const float roof = s.scalp.is_explicit ? s.source_crown_roof_z : s.scalp.bvh.nodes.front().bounds.max.z;
     // Find a compact projection with an exposed underside. Its center can
     // sit above the crown or off to one side of the rear of the cap.
     Vec3f peak{};
@@ -688,9 +688,20 @@ void detect_updo_bun(const SourceAnalysis &s, FlowAndFeatures &out) {
     out.updo_gather = coil_center - axis * (.36f * r);
     out.updo_coil_reach = std::clamp(.60f * norm(extent), .45f * r, .85f * r);
 }
+std::optional<ScalpPin> flow_scalp_pin(const SourceAnalysis &s, Vec3f p, Vec3f normal, float reach) {
+    if (!s.scalp.is_explicit)
+        return pin_to_scalp(s.scalp, p);
+    const bool use_hint = dot(normal, normal) > .25f;
+    const auto hit = project_explicit_scalp(s.scalp, p, reach,
+        {invalid_id, use_hint ? normal : Vec3f{}, use_hint ? .12f : -1.f, s.frame.scene_mm(.05f)});
+    return hit ? std::optional(hit->pin) : std::nullopt;
+}
+
 void find_raised_stems(const SourceAnalysis &s, const std::vector<Piece> &pieces, FlowAndFeatures &out) {
     const float r = s.cranial.skull_radius;
-    const float roof = s.scalp.bvh.nodes.front().bounds.max.z;
+    const float roof = s.scalp.is_explicit ?
+        std::min(s.source_crown_roof_z, s.scalp.bvh.nodes.front().bounds.max.z) :
+        s.scalp.bvh.nodes.front().bounds.max.z;
     const auto center0 = s.cranial.head_center;
     std::vector<std::uint8_t> candidates(pieces.size());
     out.raised_stems.assign(pieces.size(), invalid_id);
@@ -708,13 +719,14 @@ void find_raised_stems(const SourceAnalysis &s, const std::vector<Piece> &pieces
         const auto p = center(s.mesh, f);
         if (p.z > roof + .13f * r || std::hypot(p.x - center0.x, p.y - center0.y) > .89f * r)
             continue;
-        const auto pin = pin_to_scalp(s.scalp, p);
+        const auto pin = flow_scalp_pin(s, p, {}, (s.scalp.is_explicit ? authored_roof_reach : .23f) * r);
         if (!pin)
             continue;
         const auto root = scalp_pin_position(s.scalp, *pin);
         const float gap = norm(p - root);
         const float cost = gap + .13f * norm(p - s.cranial.crown_center);
-        if (gap < .23f * r && cost < score[face.component] && scalp_approach_supported(s, root, p)) {
+        if (cost < score[face.component] && ((gap < .23f * r && scalp_approach_supported(s, root, p)) ||
+            (s.scalp.is_explicit && authored_root_entry_supported(s, *pin, {p, face.normal, {f, centroid_weights}})))) {
             out.raised_stems[face.component] = f;
             score[face.component] = cost;
         }
@@ -726,7 +738,9 @@ void find_raised_stems(const SourceAnalysis &s, const std::vector<Piece> &pieces
 // left to its regular surface flow.
 void find_connected_crests(const SourceAnalysis &s, FlowAndFeatures &out) {
     const float r = s.cranial.skull_radius;
-    const float roof = s.scalp.bvh.nodes.front().bounds.max.z;
+    const float roof = s.scalp.is_explicit ?
+        std::min(s.source_crown_roof_z, s.scalp.bvh.nodes.front().bounds.max.z) :
+        s.scalp.bvh.nodes.front().bounds.max.z;
     const auto head = s.cranial.head_center;
     std::vector<std::pair<float, FaceId>> peaks;
     for (FaceId i = 0; i < FaceId(s.faces.size()); ++i) {
@@ -770,15 +784,16 @@ void find_connected_crests(const SourceAnalysis &s, FlowAndFeatures &out) {
         if (part.size() < 16 || size.z < .22f * r || std::max(size.x, size.y) > .95f * r || area > 1.08f * r * r)
             continue;
         FaceId stem = invalid_id;
-        float nearest = .22f * r;
+        float nearest = (s.scalp.is_explicit ? authored_roof_reach : .22f) * r;
         for (auto face : part) {
             const auto p = center(s.mesh, face);
             if (p.z > roof + .12f * r)
                 continue;
-            if (const auto pin = pin_to_scalp(s.scalp, p)) {
+            if (const auto pin = flow_scalp_pin(s, p, s.faces[face].normal, nearest)) {
                 const auto root = scalp_pin_position(s.scalp, *pin);
                 const float gap = norm(p - root);
-                if (gap < nearest && scalp_approach_supported(s, root, p)) {
+                if (gap < nearest && (scalp_approach_supported(s, root, p) || (s.scalp.is_explicit &&
+                    authored_root_entry_supported(s, *pin, {p, s.faces[face].normal, {face, centroid_weights}})))) {
                     stem = face;
                     nearest = gap;
                 }
@@ -1300,14 +1315,17 @@ void emit_seeds(const SourceAnalysis &s, const SegmentResult &seg, FlowAndFeatur
         if (p.z < -.42f * r || std::hypot(p.x, p.y) > 1.48f * r ||
             dot(part.normal, unit(p - s.cranial.head_center)) < .22f)
             return std::numeric_limits<float>::infinity();
-        auto pin = pin_to_scalp(s.scalp, p);
+        const float reach = s.scalp.is_explicit ? std::max(max_distance, authored_roof_reach * r) : max_distance;
+        auto pin = flow_scalp_pin(s, p, part.normal, reach);
         if (!pin)
             return std::numeric_limits<float>::infinity();
         auto base = scalp_pin_position(s.scalp, *pin);
         float d = norm(p - base);
-        if (d > max_distance || !scalp_approach_supported(s, base, p))
-            return std::numeric_limits<float>::infinity();
-        return d;
+        if (d <= max_distance && scalp_approach_supported(s, base, p))
+            return d;
+        if (s.scalp.is_explicit && authored_root_entry_supported(s, *pin, {p, part.normal, {f, centroid_weights}}))
+            return d;
+        return std::numeric_limits<float>::infinity();
     };
     // Use the ellipsoid only to shortlist candidates. Exact scalp and barrier
     // queries are reserved for the best candidates below.

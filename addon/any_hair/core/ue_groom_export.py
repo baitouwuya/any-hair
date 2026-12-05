@@ -326,7 +326,7 @@ def _solver_grid(guides):
                    width=np.ascontiguousarray(samples[:, 3]), rgb=np.ascontiguousarray(samples[:, 4:]))
 
 
-def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True):
+def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True, evaluated_mesh=None):
     n, cv = len(abc.cv), int(abc.cv[0])
     if len(np.unique(abc.ids)) != n:
         raise ValueError("Guide IDs must be unique")
@@ -342,30 +342,65 @@ def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True)
         if np.any(np.sum(direction[:, 1:] * direction[:, :-1], axis=-1) <= 0.):
             raise ValueError("Guide export has a 90-degree kink or reversal. Regenerate the guides.")
 
-    mesh = scalp.data  # Pins refer to the unmodified binding/rest topology.
-    starts = np.empty(len(mesh.polygons), "<i4")
-    sizes = np.empty_like(starts)
-    mesh.polygons.foreach_get("loop_start", starts)
-    mesh.polygons.foreach_get("loop_total", sizes)
+    mesh = scalp.data
+    if evaluated_mesh is not None:
+        from .groom_setup import _loop_triangle_table
+
+        faces, corner, polygons = _loop_triangle_table(mesh)
+        evaluated_table = _loop_triangle_table(evaluated_mesh)
+        if len(mesh.vertices) != len(evaluated_mesh.vertices) or not all(
+            np.array_equal(a, b) for a, b in zip((faces, corner, polygons), evaluated_table)
+        ):
+            raise ValueError("Evaluated scalp topology differs from the binding triangles. Regenerate the groom.")
+    else:
+        # Legacy proxy IDs are triangle polygon IDs.
+        starts = np.empty(len(mesh.polygons), "<i4")
+        sizes = np.empty_like(starts)
+        mesh.polygons.foreach_get("loop_start", starts)
+        mesh.polygons.foreach_get("loop_total", sizes)
+        if np.any(sizes != 3):
+            raise ValueError("Guide pins no longer match the triangular proxy scalp. Regenerate the groom.")
+        corner = starts[:, None] + np.arange(3)
+        verts = np.empty(len(mesh.loops), "<i4")
+        mesh.loops.foreach_get("vertex_index", verts)
+        faces = np.ascontiguousarray(verts[corner])
     index = _attribute(guides.data, "xpbd_root_triangle", "CURVE", "INT", "value", n)
     bary = _attribute(guides.data, "xpbd_root_barycentric", "CURVE", "FLOAT_VECTOR", "vector", n, 3)
-    if (np.any(sizes != 3) or np.any(index < 0) or np.any(index >= len(starts)) or
-            np.any(bary < 0.) or not np.allclose(bary.sum(axis=1), 1., atol=1e-6, rtol=0.)):
-        raise ValueError("Guide pins no longer match the triangular scalp; regenerate the groom")
-    corner = starts[:, None] + np.arange(3)
-    verts = np.empty(len(mesh.loops), "<i4")
-    mesh.loops.foreach_get("vertex_index", verts)
-    faces = np.ascontiguousarray(verts[corner])
-    xyz = np.empty((len(mesh.vertices), 3), "<f4")
-    mesh.vertices.foreach_get("co", xyz.ravel())
+    if (np.any(index < 0) or np.any(index >= len(faces)) or np.any(bary < 0.) or
+            not np.allclose(bary.sum(axis=1), 1., atol=1e-6, rtol=0.)):
+        raise ValueError("Guide pins no longer match the binding triangles. Regenerate the groom.")
+    if evaluated_mesh is not None:
+        bind_vertices = np.column_stack([
+            _attribute(guides.data, f"any_hair_bind_vertex_{k}", "CURVE", "INT", "value", n) for k in range(3)
+        ])
+        if not np.array_equal(faces[index], bind_vertices):
+            raise ValueError("Binding triangle vertex order changed. Regenerate the groom.")
+    position_mesh = evaluated_mesh if evaluated_mesh is not None else mesh
+    xyz = np.empty((len(position_mesh.vertices), 3), "<f4")
+    position_mesh.vertices.foreach_get("co", xyz.ravel())
     layer = mesh.uv_layers.get(guides.data.surface_uv_map)
     if layer is None:
         raise ValueError("The XPBD binding scalp is missing its UV map")
     uv = np.empty((len(mesh.loops), 2), "<f4")
     layer.uv.foreach_get("vector", uv.ravel())
-    linear, offset, _ = _world_to_ue(scalp_matrix, cm_per_unit)
-    root = np.einsum("ij,ijk->ik", bary, xyz[faces[index]].astype(np.float64)) @ linear.T + offset
-    root_uv = np.einsum("ij,ijk->ik", bary, uv[corner[index]])
+    pinned_uv = uv[corner[index]]
+    if evaluated_mesh is not None:
+        evaluated_layer = evaluated_mesh.uv_layers.get(guides.data.surface_uv_map)
+        if evaluated_layer is None:
+            raise ValueError("The evaluated XPBD binding scalp is missing its UV map")
+        evaluated_uv = np.empty((len(evaluated_mesh.loops), 2), "<f4")
+        evaluated_layer.uv.foreach_get("vector", evaluated_uv.ravel())
+        if not np.array_equal(pinned_uv, evaluated_uv[corner[index]]):
+            raise ValueError("Evaluated scalp UVs differ from the pinned UVs. Regenerate the groom.")
+    # Scalp transforms affect points only. Fiber widths use the curve object's scale.
+    local = np.einsum("ij,ijk->ik", bary, xyz[faces[index]].astype(np.float64))
+    if evaluated_mesh is not None:
+        matrix = np.asarray(scalp_matrix, np.float64)
+        root = ((local @ matrix[:3, :3].T + matrix[:3, 3]) @ _UE_BASIS.T) * cm_per_unit
+    else:
+        linear, offset, _ = _world_to_ue(scalp_matrix, cm_per_unit)
+        root = local @ linear.T + offset
+    root_uv = np.einsum("ij,ijk->ik", bary, pinned_uv)
     if not (np.allclose(abc.xyz[curve_starts], root, atol=2e-5, rtol=2e-7) and
             np.allclose(abc.uv, root_uv, atol=2e-6, rtol=0.)):
         raise ValueError("Guide roots or UVs moved off their pinned rest triangles; regenerate the groom")
@@ -378,7 +413,8 @@ def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True)
         "root_triangle_indices": index.tolist(), "root_barycentrics": bary.tolist(),
         "rest_lengths": rest.tolist(), "scalp_vertex_count": len(xyz), "scalp_triangle_count": len(faces),
         "scalp_triangle_vertices": faces[index].tolist(),
-        "scalp_topology_sha256": hashlib.sha256(faces).hexdigest(),
+        "scalp_topology_sha256": hashlib.sha256(faces.astype("<i4", copy=False)).hexdigest(),
+        **({"root_triangle_domain": "blender_loop_triangles"} if evaluated_mesh is not None else {}),
     }
 
 
@@ -386,12 +422,12 @@ def export_ue_groom_alembic(filepath, groom_obj, *, profile=UE_GROOM_FULL, expor
     """Export the current static groom, returning the paths and curve counts.
 
     Full mode exports editable CVs after the viewport modifiers (including
-    Finish). Guides-only uses the original guide polylines, even when hidden.
-    XPBD pins refer to the scalp's *rest* face and corner order, not a re-exported
-    or triangulated head. With no supplied interpolation table, UE builds it.
+    Finish). Proxy grooms use the original guide polylines. Direct-bound guides
+    use the evaluated binding pose. Their XPBD pins use Blender's original
+    loop-triangle rows and corner order, including for n-gons and reflections.
     """
     import bpy
-    from .groom_setup import find_groom_guides
+    from .groom_setup import _DIRECT_BINDING, find_groom_guides
 
     if profile not in (UE_GROOM_FULL, UE_GUIDES_ONLY):
         raise ValueError(f"Unsupported UE groom profile: {profile}")
@@ -414,12 +450,25 @@ def export_ue_groom_alembic(filepath, groom_obj, *, profile=UE_GROOM_FULL, expor
     scalp = guide.data.surface
     if scalp is None or guide.parent != scalp:
         raise ValueError("The guide object is not attached to its binding scalp")
-    scalp_matrix = scalp.evaluated_get(deps).matrix_world
-    guide_matrix = scalp_matrix @ guide.matrix_parent_inverse @ guide.matrix_basis
-    guides = _read_curves(guide, guide_matrix, cm, is_guide=True)
-    if export_xpbd_pins:
-        guides = _solver_grid(guides)
-    pins = _pin_payload(guide, guides, scalp, cm, scalp_matrix, sidecar=export_xpbd_pins)
+    if guide.get(_DIRECT_BINDING):
+        from .xgen_export import _evaluation
+
+        with _evaluation(context, guide) as guide_deps:
+            evaluated_guide = guide.evaluated_get(guide_deps)
+            evaluated_scalp = scalp.evaluated_get(guide_deps)
+            guides = _read_curves(evaluated_guide, evaluated_guide.matrix_world, cm, is_guide=True)
+            if export_xpbd_pins:
+                guides = _solver_grid(guides)
+            pins = _pin_payload(evaluated_guide, guides, scalp, cm, evaluated_scalp.matrix_world,
+                                sidecar=export_xpbd_pins, evaluated_mesh=evaluated_scalp.data)
+        deps = context.evaluated_depsgraph_get()
+    else:
+        scalp_matrix = scalp.evaluated_get(deps).matrix_world
+        guide_matrix = scalp_matrix @ guide.matrix_parent_inverse @ guide.matrix_basis
+        guides = _read_curves(guide, guide_matrix, cm, is_guide=True)
+        if export_xpbd_pins:
+            guides = _solver_grid(guides)
+        pins = _pin_payload(guide, guides, scalp, cm, scalp_matrix, sidecar=export_xpbd_pins)
     render = None
     if profile == UE_GROOM_FULL:
         evaluated = groom_obj.evaluated_get(deps)

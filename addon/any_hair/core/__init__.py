@@ -16,6 +16,10 @@ def generate_volumetric_groom(
     head_obj: bpy.types.Object | None,
     config: GroomConfig,
     progress_cb: Callable[[float], None] | None = None,
+    *,
+    scalp_obj: bpy.types.Object | None = None,
+    scalp_vertex_group: str | None = None,
+    scalp_flip_normals: bool = False,
 ) -> GroomResult:
     from .groom_setup import run_groom_pipeline
 
@@ -25,6 +29,9 @@ def generate_volumetric_groom(
         head_obj=head_obj,
         config=config,
         progress_cb=progress_cb,
+        scalp_obj=scalp_obj,
+        scalp_vertex_group=scalp_vertex_group,
+        scalp_flip_normals=scalp_flip_normals,
     )
 
 
@@ -108,10 +115,17 @@ def export_cards_gltf(filepath, cards_obj: bpy.types.Object, context: bpy.types.
     return export_hair_cards_gltf(filepath, cards_obj, context=context)
 
 
+def fit_prefab_scalp_to_hair(hair_obj, head_obj=None, preset="AUTO", **kwargs):
+    from .prefab_scalp import fit_prefab_scalp_to_hair as fit
+
+    return fit(hair_obj, head_obj, preset, **kwargs)
+
+
 __all__ = [
     "GroomConfig",
     "GroomResult",
     "generate_volumetric_groom",
+    "fit_prefab_scalp_to_hair",
     "generate_hair_cards",
     "apply_hair_shader",
     "apply_card_shader",

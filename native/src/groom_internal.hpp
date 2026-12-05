@@ -129,6 +129,14 @@ struct MeshView {
     MtgColorDomain color_domain{MTG_COLOR_NONE};
 };
 
+struct ExplicitScalpInput {
+    std::span<const float> world_positions_xyz;
+    std::span<const std::int32_t> triangle_indices;
+    std::span<const float> triangle_uv;
+    std::span<const std::uint8_t> face_mask;
+    bool flip_normals{};
+};
+
 struct SolveOptions {
     MtgFrontAxis front_axis{MTG_FRONT_AUTO};
     MtgPartingMode parting_mode{MTG_PART_AUTO};
@@ -271,11 +279,42 @@ struct ScalpPin {
     Vec2f uv{-1.0f, -1.0f};
 };
 
+struct ScalpFaceBinding {
+    FaceId original_triangle{invalid_id};
+    std::array<std::uint8_t, 3> original_corners{0, 1, 2}; // Chart corner -> input corner.
+    std::uint8_t boundary_edges{}; // Bit k marks the edge opposite chart corner k.
+    ComponentId island{invalid_id};
+    std::uint8_t boundary_vertices{}; // Bit k marks chart corner k on the patch rim.
+};
+
 struct ScalpSurface {
     CanonicalMesh mesh;
-    std::vector<Vec2f> vertex_uv; // Nonoverlapping chart, same vertex order as mesh.
+    std::vector<Vec2f> vertex_uv; // Chart vertex order. Explicit UVs are authored.
     std::vector<Vec3f> vertex_normals;
     TriangleBvh bvh;
+    bool is_explicit{};
+    bool is_subset{}; // A face mask was supplied, even if all faces were selected.
+    bool flip_requested{};
+    std::uint32_t flipped_faces{};
+    std::uint32_t island_count{};
+    std::vector<Vec3f> world_vertices; // Original float32 world positions, in chart vertex order.
+    std::vector<ScalpFaceBinding> face_binding; // Indexed by the emitted chart triangle.
+};
+
+struct ExplicitScalpProjection {
+    ScalpPin pin;
+    Vec3f position;
+    Vec3f normal; // Oriented geometric face normal, including any explicit flip.
+    float distance{};
+    float signed_side{}; // Local plane-side test only, never a solid distance.
+};
+
+struct ScalpProjectionFilter {
+    ComponentId island{invalid_id};
+    Vec3f normal_hint; // Unit direction when min_normal_dot > -1.
+    float min_normal_dot{-1.f};
+    float backface_tolerance{}; // Canonical length. Set to infinity to allow either side.
+    bool reject_rim{true};
 };
 
 struct MeshBarrier {
@@ -357,6 +396,7 @@ struct SourceAnalysis {
     PartingProfile parting;
     BangRim bang_rim;
     ScalpSurface scalp;
+    float source_crown_roof_z{}; // Source envelope reference, independent of the authored scalp height.
 };
 
 enum class FeatureKind : std::uint8_t {
@@ -446,19 +486,40 @@ enum class HeadBandStatus : std::uint8_t { clear, near_outside, inside_or_touchi
 [[nodiscard]] bool source_span_supported(const SourceAnalysis&, Vec3f, Vec3f, float reach,
     ComponentId component = invalid_id);
 [[nodiscard]] bool scalp_approach_supported(const SourceAnalysis&, Vec3f, Vec3f, bool check_cavity = true);
+inline constexpr float authored_roof_reach = .82f;
 [[nodiscard]] bool near_scalp(const ScalpSurface&, Vec3f point, float max_distance);
 [[nodiscard]] bool on_part(const SourceAnalysis&, Vec3f) noexcept;
 [[nodiscard]] bool crosses_part(const SourceAnalysis&, Vec3f, Vec3f) noexcept;
 [[nodiscard]] bool aperture_zone(const SourceAnalysis&, Vec3f) noexcept;
 [[nodiscard]] std::optional<ScalpPin> pin_to_scalp(const ScalpSurface&, Vec3f point);
 [[nodiscard]] Vec3f scalp_pin_position(const ScalpSurface&, const ScalpPin&) noexcept;
+[[nodiscard]] Vec2f scalp_pin_uv(const ScalpSurface&, ScalpFaceId, Vec3f barycentric) noexcept;
+// Require a valid explicit pin. Uses the same original floats as MtgScalpBuffers.
+[[nodiscard]] Vec3f explicit_scalp_world_pin_position(const ScalpSurface&, const ScalpPin&) noexcept;
+[[nodiscard]] float local_sheet_side(Vec3f point, Vec3f seat, Vec3f unit_normal) noexcept;
+// Canonical point, bounds and tolerances must be finite (backface tolerance may
+// be infinity). Select the nearest point on the requested island, then reject
+// an incompatible normal, wrong side or rim clamp without retrying across folds.
+[[nodiscard]] std::optional<ExplicitScalpProjection> project_explicit_scalp(
+    const ScalpSurface&, Vec3f point, float max_distance, const ScalpProjectionFilter& = {});
+// Canonical-space closed capsule against a two-sided sheet, including tangency.
+// A zero radius tests the segment itself. Contact at the start counts as a hit.
+[[nodiscard]] bool explicit_scalp_sheet_intersects(const ScalpSurface&, Vec3f from, Vec3f to, float radius);
+[[nodiscard]] bool open_head_sheet_intersects(const SourceAnalysis&, Vec3f from, Vec3f to, float radius);
+// Nearest local point on an open explicit head, with that face's authored
+// winding. Use local_sheet_side only where the local head winding is reliable.
+[[nodiscard]] std::optional<SurfaceHit> project_open_head(const SourceAnalysis&, Vec3f point, float max_distance);
+// Require a valid explicit scalp pin. Identify the neighboring head face
+// within the capture distance and normal cone. The caller verifies launch.
+[[nodiscard]] std::optional<SurfaceHit> local_head_contact(
+    const SourceAnalysis&, const ScalpPin&, float max_distance, float min_normal_dot);
 // Clearance against the inferred head/finite neck and explicit head. Use signed
 // interior tests only for closed, oriented solids, and unsigned clearance for
 // open barriers. Peeled cavity sheets are tested separately along segments.
 [[nodiscard]] float solid_gap(const SourceAnalysis&, Vec3f point);
 [[nodiscard]] bool crosses_cavity(const SourceAnalysis&, Vec3f a, Vec3f b);
 [[nodiscard]] SourceAnalysis analyze_source(const MeshView& source, const MeshView* explicit_head,
-    const SolveOptions&, MtgSolveStats&);
+    const SolveOptions&, MtgSolveStats&, const ExplicitScalpInput* scalp = nullptr);
 
 // Group 1, flow_and_features.cpp. Form per-channel Sobel outer products at
 // an adaptive resolution (2K for dense texture evidence). Convert rows to +V.
@@ -485,6 +546,9 @@ struct PathSample {
     Vec3f outward; // Unit support/reference normal. Remains available off the scan.
     SurfaceRef support;
 };
+
+// A local, outward connection from an exact authored pin to a measured shell station.
+[[nodiscard]] bool authored_root_entry_supported(const SourceAnalysis&, const ScalpPin&, const PathSample&);
 
 struct TracedPath {
     IndexRange samples;
@@ -522,6 +586,7 @@ struct DraftCurve {
     Vec3f plume_width_axis{}; // Measured lateral axis at the stem exit, zero for ordinary lanes.
     std::uint32_t scalp_gather_end{}; // Local index of the departure from the scalp gather.
     std::uint32_t scalp_route{}; // Lane route, shared by fibers with the same exterior patch.
+    std::uint32_t authored_shell_entry{}; // First measured shell station of a certified gap bridge, or zero.
 };
 
 struct DraftPoint {
@@ -530,6 +595,9 @@ struct DraftPoint {
     float volume_depth{};
     float stream_u{}; // Full-span master arc station.
 };
+
+[[nodiscard]] bool authored_root_prefix_supported(
+    const SourceAnalysis&, const ScalpPin&, std::span<const DraftPoint> prefix);
 
 struct ScalpRoute {
     ScalpPin pin;
@@ -731,6 +799,7 @@ MTG_INTERNAL_LAYOUT(FaceInfo, 24, 4);
 MTG_INTERNAL_LAYOUT(SurfaceSample, 40, 4);
 MTG_INTERNAL_LAYOUT(KdNode, 16, 4);
 MTG_INTERNAL_LAYOUT(ScalpPin, 24, 4);
+MTG_INTERNAL_LAYOUT(ScalpFaceBinding, 16, 4);
 MTG_INTERNAL_LAYOUT(PlaneSupport, 48, 4);
 MTG_INTERNAL_LAYOUT(FaceFlow, 20, 4);
 MTG_INTERNAL_LAYOUT(FeatureRegion, 36, 4);
@@ -739,7 +808,7 @@ MTG_INTERNAL_LAYOUT(RouteLink, 36, 4);
 MTG_INTERNAL_LAYOUT(IndexRange, 8, 4);
 MTG_INTERNAL_LAYOUT(PathSample, 40, 4);
 MTG_INTERNAL_LAYOUT(TracedPath, 20, 4);
-MTG_INTERNAL_LAYOUT(DraftCurve, 100, 4);
+MTG_INTERNAL_LAYOUT(DraftCurve, 104, 4);
 MTG_INTERNAL_LAYOUT(DraftPoint, 52, 4);
 #undef MTG_INTERNAL_LAYOUT
 
@@ -747,6 +816,7 @@ static_assert(offsetof(SurfaceRef, barycentric) == 4);
 static_assert(offsetof(FaceInfo, classification) == 20);
 static_assert(offsetof(BvhNode, first) == 24);
 static_assert(offsetof(DraftCurve, pin) == 16);
+static_assert(offsetof(DraftCurve, authored_shell_entry) == 100);
 
 } // namespace mtg
 #pragma pack(pop)

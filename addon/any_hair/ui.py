@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bpy
 
-from .operators import resolve_active_cards, resolve_active_groom, resolve_source_mesh
+from .operators import groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh
 from .core.groom_setup import find_groom_guides
 from .core.ue_groom_export import UE_GUIDES_ONLY
 from .core.xgen_export import XGEN_INTERACTIVE
@@ -45,7 +45,26 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
             sub.alert = True
             sub.label(text="请选中或导入一个发片网格物体", icon="INFO")
 
-        box.prop(s, "head_mesh", text="角色头模")
+        if s.output_mode == "CURVES":
+            box.prop(s, "head_mesh")
+            box.prop(s, "scalp_mode")
+            row = box.row(align=True)
+            row.prop(s, "prefab_scalp_preset", text="")
+            row.operator("any_hair.fit_prefab_scalp", icon="MOD_SHRINKWRAP")
+            if s.scalp_mode == "SCALP_OBJECT":
+                box.prop(s, "scalp_mesh")
+                box.prop(s, "scalp_flip_normals")
+            elif s.scalp_mode == "HEAD_VERTEX_GROUP" and s.head_mesh is not None:
+                box.prop_search(s, "scalp_vertex_group", s.head_mesh, "vertex_groups", text="头皮顶点组")
+                box.prop(s, "scalp_flip_normals")
+            try:
+                groom_scalp_kwargs(s, src)
+            except ValueError as exc:
+                sub = box.row()
+                sub.alert = True
+                sub.label(text=str(exc), icon="ERROR")
+        else:
+            box.prop(s, "head_mesh", text="角色头模")
         box.prop(s, "front_axis")
         box.prop(s, "parting_mode")
         box.prop(s, "flow_precision")

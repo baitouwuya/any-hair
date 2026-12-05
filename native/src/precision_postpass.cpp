@@ -26,8 +26,22 @@ void parallel_ranges(std::size_t, std::uint32_t, std::size_t,
 namespace {
 // Keep the inferred guard for open barriers. Closed barriers constrain the
 // final spline tube, after source-driven refinement.
+bool open_head_normal_supported(const SourceAnalysis &a, const SurfaceHit &hit) {
+    const auto p = hit.position;
+    auto outward = Vec3f{p.x - a.cranial.head_center.x, p.y - a.cranial.head_center.y, p.z - a.cranial.head_center.z};
+    if (a.cranial.neck && p.z < a.cranial.neck->z_top && p.z > a.cranial.neck->z_bottom) {
+        const auto xy = a.cranial.neck->center_xy;
+        outward = {p.x - xy.x, p.y - xy.y, 0.f};
+    }
+    const auto alignment = local_sheet_side(outward, {}, hit.normal);
+    return alignment > .25f * std::sqrt(outward.x * outward.x + outward.y * outward.y + outward.z * outward.z);
+}
+
 inline bool open_head_edit_blocked(const SourceAnalysis &a, Vec3f p) {
-    return a.explicit_head && !a.explicit_head->closed_oriented && inside_inferred_head(a, p);
+    if (!a.explicit_head || a.explicit_head->closed_oriented || !inside_inferred_head(a, p))
+        return false;
+    const auto hit = project_open_head(a, p, .08f * a.cranial.skull_radius);
+    return !hit || !open_head_normal_supported(a, *hit) || local_sheet_side(p, hit->position, hit->normal) < 0.f;
 }
 
 struct CellKey {
@@ -63,6 +77,9 @@ float length(Vec3f v) {
 }
 Vec3f unit(Vec3f v) {
     return v * (1.f / std::max(length(v), 1e-20f));
+}
+Vec3f cross(Vec3f a, Vec3f b) {
+    return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
 }
 Vec3f mix(Vec3f a, Vec3f b, float t) {
     return a + (b - a) * t;
@@ -255,7 +272,7 @@ void open_ahoge_tips(const SourceAnalysis &a, const FlowAndFeatures &f, const So
         if (apex < 2 || apex + 2 >= n || drop < .065f * radius)
             continue;
         const bool plume = length(c.plume_width_axis) > .5f;
-        const bool typed = c.stem_routed || f.features[c.feature].kind == FeatureKind::ahoge;
+        const bool typed = c.stem_routed || (c.feature >= 0 && f.features[c.feature].kind == FeatureKind::ahoge);
         const bool low_crest = !plume && peak.z > roof + .16f * radius && stem.z > roof - .18f * radius &&
             rise > .12f * radius && rise < .35f * radius && length(peak - stem) < .57f * radius &&
             drop > .24f * radius;
@@ -304,7 +321,7 @@ void snap_bang_rim(const SourceAnalysis &a, const FlowAndFeatures &f, const Solv
         for (auto i = first; i < last; ++i) {
             auto &c = d.curves[i];
             if (c.kind != CurveKind::macro_guide && !c.stem_routed &&
-                f.features[c.feature].kind == FeatureKind::bang && c.points.count >= 3)
+                c.feature >= 0 && f.features[c.feature].kind == FeatureKind::bang && c.points.count >= 3)
                 fit_tip(a, f, c, std::span(d.points).subspan(c.points.first, c.points.count), splines);
         }
     });
@@ -771,6 +788,17 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
                     valley_seed = true;
                 }
             }
+            std::optional<ScalpPin> explicit_pin;
+            if (a.scalp.is_explicit) {
+                const auto normal = unit(cross(cap.vertices[t[1]] - cap.vertices[t[0]], cap.vertices[t[2]] - cap.vertices[t[0]]));
+                const auto hit = project_explicit_scalp(a.scalp, pin, .12f * mm,
+                    {a.scalp.face_binding[face].island, normal, .65f, .05f * mm});
+                if (!hit)
+                    continue;
+                explicit_pin = hit->pin;
+                face = hit->pin.triangle;
+                pin = hit->position;
+            }
             auto dir = unit(pin - center);
             const float side = std::copysign(1.f, part(pin));
             const bool part_bank = bank_weight(pin) > .015f;
@@ -976,8 +1004,9 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
             }
             const auto &uv = a.scalp.vertex_uv;
             auto &c = out.curve;
-            c.pin = {face, bary, {uv[t[0]].x * bary.x + uv[t[1]].x * bary.y + uv[t[2]].x * bary.z,
-                                  uv[t[0]].y * bary.x + uv[t[1]].y * bary.y + uv[t[2]].y * bary.z}};
+            c.pin = explicit_pin ? *explicit_pin : ScalpPin{face, bary,
+                {uv[t[0]].x * bary.x + uv[t[1]].x * bary.y + uv[t[2]].x * bary.z,
+                 uv[t[0]].y * bary.x + uv[t[1]].y * bary.y + uv[t[2]].y * bary.z}};
             c.kind = CurveKind::crown_bridge;
             c.layer = depth < .36f ? MTG_LAYER_UNDERCOAT : MTG_LAYER_BODY;
             c.foreground_tier = MTG_TIER_BODY;
@@ -1550,6 +1579,61 @@ unsigned distal_retrace_cap(const SourceAnalysis &a, std::span<const DraftPoint>
     return end;
 }
 
+// A low return may be the exposed end of a lock. Test the whole removed
+// arm, since a fixed number of controls depends on the fit's sampling.
+bool supported_distal_hook(const SourceAnalysis &a, std::span<const DraftPoint> path,
+                           const ArcStations &arc, unsigned join, unsigned cut, float mm) {
+    if (a.scalp.is_explicit || cut <= join || cut + 1 >= path.size())
+        return false;
+    const float r = a.cranial.skull_radius;
+    const float floor = a.cranial.head_center.z - 1.65f * r;
+    const auto pos = [&](unsigned i) { return path[i].sample.position; };
+    if (pos(cut).z > floor || arc.distance.back() - arc.distance[cut] < 7.f * mm)
+        return false;
+    const auto base = arc.sample_at(path, std::max(arc.distance[join], arc.distance[cut] - 15.f * mm)).sample.position;
+    const auto incoming = unit(pos(cut) - base);
+    float low = pos(cut).z, rise = 0.f, separation = 0.f;
+    for (unsigned j = cut + 1; j < path.size(); ++j) {
+        const auto p = pos(j);
+        if (p.z > floor || (p.y - a.cranial.head_center.y) * (pos(cut).y - a.cranial.head_center.y) <= 0.f)
+            return false;
+        low = std::min(low, p.z);
+        rise = std::max(rise, p.z - low);
+        separation = std::max(separation, length(cross(incoming, p - pos(cut))));
+    }
+    if (rise < 2.4f * mm || separation < 6.f * mm)
+        return false;
+    const float reach = 4.5f * mm;
+    const auto anchor = nearest_exterior(a, pos(cut), reach);
+    if (!anchor)
+        return false;
+    auto component = a.faces[anchor->ref.face].component;
+    for (unsigned j = cut + 1; j < path.size(); ++j) {
+        const auto from = pos(j - 1), to = pos(j);
+        if (crosses_cavity(a, from, to) || crosses_part(a, from, to) || open_head_edit_blocked(a, to))
+            return false;
+        if (source_span_supported(a, from, to, reach, component) &&
+            nearest_exterior(a, to, reach, {{}, -1.f, component}))
+            continue;
+        const auto next = nearest_exterior(a, to, reach);
+        if (!next)
+            return false;
+        const auto next_component = a.faces[next->ref.face].component;
+        if (next_component == component)
+            return false;
+        // A seam can change component only where both source witnesses
+        // overlap. This keeps a disconnected or airborne return ineligible.
+        const auto cross_station = mix(from, to, .5f);
+        if (!source_span_supported(a, from, cross_station, reach, component) ||
+            !source_span_supported(a, cross_station, to, reach, next_component) ||
+            !nearest_exterior(a, cross_station, reach, {{}, -1.f, component}) ||
+            !nearest_exterior(a, cross_station, reach, {{}, -1.f, next_component}))
+            return false;
+        component = next_component;
+    }
+    return true;
+}
+
 // Find a coherent spatial return. Opposite bends of an S cancel in the
 // rotation vector; projecting into any fixed view would conflate the two.
 bool open_compact_crown_return(const SourceAnalysis &a, const DraftCurve &curve,
@@ -1682,7 +1766,7 @@ float closed_return_station(const SourceAnalysis &a, std::span<const DraftPoint>
 // the source lock and satisfy the same physical envelope as the fitted fiber.
 bool feather_terminal(const SourceAnalysis &a, const DraftCurve &curve, std::span<const DraftPoint> path,
                       std::span<const DraftPoint> guide, unsigned join, float mm, bool has_plait,
-                      bool paired_tails, std::vector<DraftPoint> &out) {
+                      bool paired_tails, std::vector<DraftPoint> &out, bool preserve_hooks = true) {
     const auto head = a.cranial.head_center;
     const float radius = a.cranial.skull_radius;
     const auto tip = path.back().sample.position;
@@ -1759,6 +1843,13 @@ bool feather_terminal(const SourceAnalysis &a, const DraftCurve &curve, std::spa
                 }
             }
         }
+        // The paired-tail cut is a silhouette heuristic. A supported upward
+        // turn must keep its full run after the ordinary retrace tests.
+        const auto cut = unsigned(std::upper_bound(arc.distance.begin(), arc.distance.end(), end) -
+                                  arc.distance.begin() - 1);
+        if (preserve_hooks && supported_distal_hook(a, path, arc, join, cut, mm) &&
+            distal_retrace_cap(a, path, join, mm) + 1 == path.size())
+            return false;
         if (end >= full - 2.f * mm || !trim_free_tip(path, arc, join, end, mm, out))
             return false;
         // Keep the lane spacing of the J. Feathering the free length and
@@ -2279,7 +2370,7 @@ class CurveRefiner {
         return seat.position + delta;
     }
 
-    void trim_return(const DraftCurve &curve, unsigned pre) {
+    void trim_return(const DraftCurve &curve, unsigned pre, bool preserve_hooks) {
         if (curve.stem_routed || curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_COIL)
             return;
         // Reversing along the same stroke after a sharp turn is an ambiguous
@@ -2306,6 +2397,29 @@ class CurveRefiner {
         const auto progress = [&](unsigned i) {
             const auto face = work[i].sample.support.face;
             return face >= 0 ? geodesic.distance[face] : INFINITY;
+        };
+        const auto preserves_auto_hook = [&](unsigned pivot, unsigned future_i) {
+            if (preserve_hooks && support_cap + 1 == work.size() &&
+                supported_distal_hook(source, work, arc, pre, pivot, mm))
+                return true;
+            if (source.scalp.is_explicit || pivot == 0 || future_i >= work.size())
+                return false;
+            const auto &pivot_sample = work[pivot].sample;
+            const auto incoming = unit(pivot_sample.position - work[pivot - 1].sample.position);
+            const auto first_return = unit(work[pivot + 1].sample.position - pivot_sample.position);
+            const auto future = work[future_i].sample.position;
+            const auto return_dir = unit(future - pivot_sample.position);
+            const auto component = pivot_sample.support.face >= 0 ?
+                source.faces[pivot_sample.support.face].component : invalid_id;
+            for (unsigned k = pivot + 1; k <= future_i; ++k) {
+                const auto &from = work[k - 1].sample;
+                const auto &to = work[k].sample;
+                if (crosses_cavity(source, from.position, to.position) ||
+                    !source_span_supported(source, from.position, to.position, 4.5f * mm, component))
+                    return false;
+            }
+            return dot(return_dir, first_return) > .45f &&
+                length(cross(incoming, future - pivot_sample.position)) > .18f * radius;
         };
         // A paired return through the same tube can have little change in
         // global potential. Match oppositely directed strokes across its
@@ -2363,7 +2477,8 @@ class CurveRefiner {
                     outermost = lateral;
                     outer_hem = j;
                 } else if (j >= outer_hem + 4 && outermost > lateral + .30f * radius &&
-                           work[outer_hem].sample.position.z < b.position.z + .75f * radius) {
+                           work[outer_hem].sample.position.z < b.position.z + .75f * radius &&
+                           !preserves_auto_hook(outer_hem, j + 5)) {
                     // The descent has ended and the rail is walking back
                     // across the hem. Keep the outer lock that it followed.
                     terminal = outer_hem;
@@ -2424,7 +2539,8 @@ class CurveRefiner {
                 walked > 3.0f * radius && j + 8 < work.size() &&
                 dot(unit(b.position - work[j - 4].sample.position),
                     unit(work[j + 8].sample.position - b.position)) < -.20f;
-            if ((retrace && (extended || (new_lock && dot(a.outward, c.outward) < .20f))) || terminal_return) {
+            if (((retrace && (extended || (new_lock && dot(a.outward, c.outward) < .20f))) || terminal_return) &&
+                !preserves_auto_hook(j, j + 5)) {
                 if (!exceeds_reach || walked < route_reach - .10f * radius) {
                     terminal = j;
                     break;
@@ -2437,8 +2553,13 @@ class CurveRefiner {
                 b.position.z < head.z - .22f * radius &&
                 ((u.z < -.08f && v.z > .08f && alignment < .78f) ||
                  (alignment < .12f && separation < 12.f * mm))) {
+                // An Auto path can contain a real C-shaped distal return. Keep it
+                // only when the rising arm separates from the incoming axis and
+                // every intervening chord remains source-supported and cavity-clear.
+                // Folded-back sheet retraces stay on the incoming axis and still
+                // take the terminal heuristic below.
                 const float score = walked + (.8f - alignment) * radius - (b.position.z - head.z) * .20f;
-                if (score > best) {
+                if (score > best && !preserves_auto_hook(j, j + 5)) {
                     terminal = j;
                     best = score;
                 }
@@ -4360,7 +4481,7 @@ public:
     // sample_cap is shared by the budget allocator with a lower density in
     // large solves. The geometric maximum takes priority over this target.
     unsigned run(const DraftCurve &curve, std::span<const DraftPoint> path, float base_spacing,
-                 const CrownDirections &directions, std::vector<DraftPoint> &output) {
+                 const CrownDirections &directions, std::vector<DraftPoint> &output, bool preserve_hooks = true) {
         const unsigned gather = std::clamp(curve.scalp_gather_end, 1u, unsigned(path.size() - 2));
         const bool ribbon = curve.stem_routed || length(curve.plume_width_axis) > .5f;
         arc.set(path);
@@ -4377,7 +4498,7 @@ public:
             work.push_back(arc.sample_at(path, std::lerp(entry, total, float(i) / post), edge));
         work.front() = path.front();
         work.back() = path.back();
-        trim_return(curve, pre);
+        trim_return(curve, pre, preserve_hooks);
         if (curve.braid_bundle < 0 && curve.updo_region != MTG_UPDO_COIL)
             remove_repeated_stroke(pre, ribbon);
         post = unsigned(work.size() - pre - 1);
@@ -4881,6 +5002,7 @@ using PostpassClock = std::chrono::steady_clock;
 struct RefineDiagnostics {
     double refine_ms{}, clearance_ms{};
     std::uint32_t adjusted{}, trimmed{}, blocked_roots{}, rejected{}, rejected_render{};
+    std::uint32_t contact_launches{}, invalid_scalp_pins{}, surviving_scalp_roots{};
 };
 thread_local RefineDiagnostics refine_diagnostics;
 
@@ -5042,11 +5164,611 @@ TubeClearance clear_curve_tube(const SourceAnalysis &a, const SolveOptions &o, s
     }
     return TubeClearance::no_clear_prefix;
 }
+
+// Only the launch needs a face-filtered query. The ordinary sheet queries
+// use the solver BVHs, including the full radius at nonlocal triangles.
+struct LaunchPatch {
+    SurfaceHit seat;
+    std::vector<FaceId> faces;
+    float seating_tolerance{};
+    bool active() const { return seat.ref.face >= 0; }
+};
+
+float ball_box_gap2(Vec3f p, const Aabb &b) {
+    const auto x = std::max({0.f, b.min.x - p.x, p.x - b.max.x});
+    const auto y = std::max({0.f, b.min.y - p.y, p.y - b.max.y});
+    const auto z = std::max({0.f, b.min.z - p.z, p.z - b.max.z});
+    return x*x + y*y + z*z;
+}
+
+template <class Visit>
+bool any_face_near(const TriangleBvh &bvh, Vec3f p, float radius, Visit visit) {
+    if (bvh.nodes.empty())
+        return false;
+    const auto radius2 = radius * radius;
+    std::array<std::uint32_t, 64> stack{0};
+    unsigned size = 1;
+    while (size) {
+        const auto &node = bvh.nodes[stack[--size]];
+        if (ball_box_gap2(p, node.bounds) > radius2)
+            continue;
+        if (node.count) {
+            for (auto i = node.first; i < node.first + node.count; ++i)
+                if (visit(bvh.primitives[i]))
+                    return true;
+        } else {
+            stack[size++] = node.first;
+            stack[size++] = node.first + 1;
+        }
+    }
+    return false;
+}
+
+Vec3f face_normal(const CanonicalMesh &mesh, FaceId id) {
+    const auto &t = mesh.triangles[id];
+    return unit(cross(mesh.vertices[t[1]] - mesh.vertices[t[0]], mesh.vertices[t[2]] - mesh.vertices[t[0]]));
+}
+
+bool face_touches_ball(const CanonicalMesh &mesh, FaceId id, Vec3f center, float radius) {
+    const auto &t = mesh.triangles[id];
+    const std::array p{mesh.vertices[t[0]], mesh.vertices[t[1]], mesh.vertices[t[2]]};
+    const auto n = face_normal(mesh, id);
+    if (std::abs(local_sheet_side(center, p[0], n)) > radius)
+        return false;
+    bool interior = true;
+    for (int k = 0; k < 3; ++k) {
+        const auto edge = p[(k + 1) % 3] - p[k];
+        const auto rel = center - p[k];
+        const auto foot = rel - edge * std::clamp(dot(rel, edge) / dot(edge, edge), 0.f, 1.f);
+        if (dot(foot, foot) <= radius * radius)
+            return true;
+        interior &= dot(cross(edge, rel), n) >= 0.f;
+    }
+    return interior;
+}
+
+bool shares_sheet_edge(const CanonicalMesh &mesh, FaceId a, FaceId b, bool split_uv_seams) {
+    // The scalp chart duplicates geometric vertices at UV seams. Require an
+    // oppositely directed edge, even when its endpoints have different IDs.
+    const auto same_vertex = [&](VertexId a, VertexId b) {
+        if (a == b)
+            return true;
+        if (!split_uv_seams)
+            return false;
+        const auto p = mesh.vertices[a], q = mesh.vertices[b];
+        return p.x == q.x && p.y == q.y && p.z == q.z;
+    };
+    const auto &u = mesh.triangles[a], &v = mesh.triangles[b];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            if (same_vertex(u[i], v[(j + 1) % 3]) && same_vertex(u[(i + 1) % 3], v[j]))
+                return true;
+    return false;
+}
+
+LaunchPatch make_launch_patch(const CanonicalMesh &mesh, const TriangleBvh &bvh, const SurfaceHit &seat,
+                              Vec3f root, float reach, float seating_tolerance, const ScalpSurface *scalp = nullptr) {
+    LaunchPatch patch{seat, {seat.ref.face}, seating_tolerance};
+    std::vector<FaceId> candidates;
+    any_face_near(bvh, root, reach, [&](FaceId face) {
+        if (face != seat.ref.face && (!scalp || scalp->face_binding[face].island ==
+                                              scalp->face_binding[seat.ref.face].island) &&
+            face_touches_ball(mesh, face, root, reach) && dot(face_normal(mesh, face), seat.normal) >= .75f)
+            candidates.push_back(face);
+        return false;
+    });
+    if (scalp) {
+        // Chart vertex IDs may be split at a UV seam.
+        for (std::size_t next = 0; next < patch.faces.size() && !candidates.empty(); ++next) {
+            const auto face = patch.faces[next];
+            const auto disconnected = std::remove_if(candidates.begin(), candidates.end(), [&](FaceId neighbor) {
+                if (!shares_sheet_edge(mesh, face, neighbor, true))
+                    return false;
+                patch.faces.push_back(neighbor);
+                return true;
+            });
+            candidates.erase(disconnected, candidates.end());
+        }
+    } else {
+        // Index edges once instead of scanning the dense local head patch per face.
+        const auto edge_key = [](VertexId a, VertexId b) {
+            return (std::uint64_t(a) << 32) | std::uint32_t(b);
+        };
+        struct Edge {
+            std::uint64_t key;
+            std::size_t candidate;
+        };
+        std::vector<Edge> edges;
+        edges.reserve(3 * candidates.size());
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const auto &t = mesh.triangles[candidates[i]];
+            for (unsigned k = 0; k < 3; ++k)
+                edges.push_back({edge_key(t[k], t[(k + 1) % 3]), i});
+        }
+        std::sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) { return a.key < b.key; });
+        for (std::size_t next = 0; next < patch.faces.size(); ++next) {
+            const auto &t = mesh.triangles[patch.faces[next]];
+            for (unsigned k = 0; k < 3; ++k) {
+                const auto key = edge_key(t[(k + 1) % 3], t[k]);
+                const auto edge = std::lower_bound(edges.begin(), edges.end(), key,
+                    [](const Edge &entry, std::uint64_t target) { return entry.key < target; });
+                if (edge == edges.end() || edge->key != key ||
+                    (edge + 1 != edges.end() && (edge + 1)->key == key))
+                    continue;
+                auto &face = candidates[edge->candidate];
+                if (face != invalid_id) {
+                    patch.faces.push_back(face);
+                    face = invalid_id;
+                }
+            }
+        }
+    }
+    std::sort(patch.faces.begin(), patch.faces.end());
+    return patch;
+}
+
+struct LaunchChecks {
+    LaunchPatch scalp, head;
+    Vec3f root;
+    float length{}, padding{};
+    ComponentId island{invalid_id};
+};
+
+struct LaunchState {
+    bool scalp_departed{}, head_departed{};
+    float travel{};
+};
+
+Vec2f inferred_neck_radii(const NeckFit &neck, float z, float extent) {
+    const auto depth = neck.z_top - neck.z_bottom;
+    const float lo = std::clamp((z - extent - neck.z_bottom) / depth, 0.f, 1.f);
+    const float hi = std::clamp((z + extent - neck.z_bottom) / depth, 0.f, 1.f);
+    const auto max_radius = [&](float bottom, float top) {
+        return std::max(std::lerp(bottom, top, lo), std::lerp(bottom, top, hi));
+    };
+    return {max_radius(neck.bottom_radii_xy.x, neck.top_radii_xy.x),
+            max_radius(neck.bottom_radii_xy.y, neck.top_radii_xy.y)};
+}
+
+bool clears_inferred_volume(const SourceAnalysis &a, Vec3f p, float extent) {
+    const auto &fit = a.cranial;
+    const auto d = p - fit.head_center;
+    const auto r = fit.head_radii;
+    const auto minimum_radius = std::min({r.x, r.y, r.z});
+    // (||diag(1/r) d|| - 1) * min(r) is a lower bound on the outside distance.
+    if ((length({d.x / r.x, d.y / r.y, d.z / r.z}) - 1.f) * minimum_radius <= extent)
+        return false;
+    if (!fit.neck || p.z - extent > fit.neck->z_top || p.z + extent < fit.neck->z_bottom)
+        return true;
+    const auto &neck = *fit.neck;
+    const auto rxy = inferred_neck_radii(neck, p.z, extent);
+    const auto radial = std::hypot((p.x - neck.center_xy.x) / rxy.x, (p.y - neck.center_xy.y) / rxy.y);
+    return (radial - 1.f) * std::min(rxy.x, rxy.y) > extent;
+}
+
+bool outward_interval(const TubeSpan &span, Vec3f normal) {
+    // Bernstein derivative controls bound the signed derivative everywhere.
+    for (unsigned i = 1; i < span.size(); ++i)
+        if (dot(span[i].center - span[i - 1].center, normal) <
+            std::max(0.f, span[i].radius - span[i - 1].radius))
+            return false;
+    return dot(span.back().center - span.front().center, normal) > 0.f;
+}
+
+bool clears_other_faces(const CanonicalMesh &mesh, const TriangleBvh &bvh, const LaunchPatch &patch,
+                        const LaunchChecks &checks, const TubeSpan &span, Vec3f center, float extent,
+                        bool allow_contact) {
+    if (!patch.active())
+        return false;
+    if (allow_contact && (local_sheet_side(span.front().center, patch.seat.position, patch.seat.normal) <
+                           -patch.seating_tolerance || !outward_interval(span, patch.seat.normal)))
+        return false;
+    return !any_face_near(bvh, center, extent, [&](FaceId face) {
+        if (!face_touches_ball(mesh, face, center, extent))
+            return false;
+        if (!std::binary_search(patch.faces.begin(), patch.faces.end(), face))
+            return true;
+        const auto normal = face_normal(mesh, face);
+        const auto vertex = mesh.vertices[mesh.triangles[face][0]];
+        const auto separated = std::all_of(span.begin(), span.end(), [&](const TubePoint &p) {
+            return local_sheet_side(p.center, vertex, normal) > p.radius + checks.padding;
+        });
+        // The actual seat bounds burial. Neighboring tangent planes can lie
+        // above that seat on a convex surface. Each touched face still needs
+        // outward tube motion during launch or full-radius separation later.
+        return !separated && (!allow_contact || !outward_interval(span, normal));
+    });
+}
+
+std::pair<TubeSpan, TubeSpan> split_tube(const TubeSpan &span) {
+    const auto a = tube_mix(span[0], span[1], .5f), b = tube_mix(span[1], span[2], .5f),
+               c = tube_mix(span[2], span[3], .5f);
+    const auto l = tube_mix(a, b, .5f), r = tube_mix(b, c, .5f), middle = tube_mix(l, r, .5f);
+    return {{span[0], a, l, middle}, {middle, r, c, span[3]}};
+}
+
+bool clears_inferred_or_authored(const SourceAnalysis &a, const LaunchChecks &checks, Vec3f center, float extent) {
+    if ((a.explicit_head && a.explicit_head->closed_oriented) || clears_inferred_volume(a, center, extent))
+        return true;
+    // A nearby measured sheet supersedes the approximate fit on its exterior
+    // side. Away from the sheet, keep the inferred skull and finite neck.
+    if (checks.scalp.active()) {
+        const auto collar = .12f * a.cranial.skull_radius;
+        if (extent < collar) {
+            const auto hit = project_explicit_scalp(a.scalp, center, collar - extent,
+                {checks.island, checks.scalp.seat.normal, .35f, 0.f});
+            if (hit && hit->signed_side > extent)
+                return true;
+        }
+    }
+    if (a.explicit_head) {
+        const auto collar = .08f * a.cranial.skull_radius;
+        if (extent < collar) {
+            const auto hit = project_open_head(a, center, collar - extent);
+            if (hit && open_head_normal_supported(a, *hit) && local_sheet_side(center, hit->position, hit->normal) > extent)
+                return true;
+        }
+    }
+    return false;
+}
+
+struct AuthoredContact {
+    Vec3f center{};
+    float station{}, radius{};
+    bool scalp{}, head{}, inferred{}, scalp_launch_pending{}, head_launch_pending{};
+};
+
+bool certify_authored_span(const SourceAnalysis &a, const LaunchChecks &checks, LaunchState &state,
+                           const TubeSpan &span, unsigned depth, float from, float to, AuthoredContact *contact) {
+    const auto [first, last] = split_tube(span);
+    const auto middle = first.back();
+    const auto center = middle.center;
+    const auto radius = middle.radius + checks.padding;
+    const auto station = (from + to) * .5f;
+    float extent = radius;
+    for (const auto &control : span)
+        extent = std::max(extent, length(control.center - center) + control.radius + checks.padding);
+    const bool scalp_clear = !explicit_scalp_sheet_intersects(a.scalp, center, center, extent) ||
+        (state.scalp_departed && clears_other_faces(a.scalp.mesh, a.scalp.bvh, checks.scalp,
+                                                    checks, span, center, extent, false));
+    const bool closed_head = a.explicit_head && a.explicit_head->closed_oriented;
+    const auto head_band = closed_head ? test_explicit_head_band(a, center, extent, radius) : HeadBandStatus::clear;
+    const bool head_clear = (closed_head ? head_band == HeadBandStatus::clear
+        : !open_head_sheet_intersects(a, center, center, extent)) ||
+        (state.head_departed && checks.head.active() &&
+         (!closed_head || explicit_head_clear(a, center, 0.f)) &&
+         clears_other_faces(a.explicit_head->mesh, a.explicit_head->bvh, checks.head,
+                            checks, span, center, extent, false));
+    const bool scalp_pending = checks.scalp.active() && !state.scalp_departed;
+    const bool head_pending = checks.head.active() && !state.head_departed;
+    const auto arc_bound = length(span[1].center - span[0].center) +
+                           length(span[2].center - span[1].center) + length(span[3].center - span[2].center);
+    const bool in_launch_range = (scalp_pending || head_pending) && state.travel + arc_bound <= checks.length;
+    const bool scalp_launch = !scalp_clear && scalp_pending && in_launch_range &&
+        clears_other_faces(a.scalp.mesh, a.scalp.bvh, checks.scalp, checks, span, center, extent, true);
+    const bool head_launch = !head_clear && head_pending && in_launch_range &&
+        clears_other_faces(a.explicit_head->mesh, a.explicit_head->bvh, checks.head, checks, span, center, extent, true);
+    const bool inferred_clear = scalp_launch || head_launch || clears_inferred_or_authored(a, checks, center, extent);
+    if ((scalp_clear || scalp_launch) && (head_clear || head_launch) && inferred_clear) {
+        const auto end = span.back();
+        const auto end_radius = end.radius + checks.padding;
+        const bool scalp_exit = scalp_launch && !explicit_scalp_sheet_intersects(a.scalp, end.center, end.center, end_radius);
+        const bool head_exit = head_launch && explicit_head_clear(a, end.center, end_radius);
+        // Split if an endpoint or midpoint first clears the actual tube. The
+        // next interval then uses ordinary clearance, including these faces.
+        const bool scalp_mid_exit = depth && scalp_launch && !scalp_exit &&
+            !explicit_scalp_sheet_intersects(a.scalp, center, center, radius);
+        const bool head_mid_exit = depth && head_launch && !head_exit &&
+            (closed_head ? head_band != HeadBandStatus::inside_or_touching :
+             !open_head_sheet_intersects(a, center, center, radius));
+        if (!depth || !(scalp_exit || head_exit || scalp_mid_exit || head_mid_exit)) {
+            state.scalp_departed |= scalp_clear || scalp_exit;
+            state.head_departed |= head_clear || head_exit;
+            state.travel += arc_bound;
+            return true;
+        }
+    }
+
+    // Away from launch, an actual midpoint collision can stop subdivision
+    // early. Use this witness for correction rather than the larger hull ball.
+    if (!scalp_pending && !head_pending) {
+        const bool head_hit = !head_clear && (closed_head ? head_band == HeadBandStatus::inside_or_touching :
+            (depth <= 7 && open_head_sheet_intersects(a, center, center, radius)));
+        const bool scalp_hit = !scalp_clear && depth <= 7 && explicit_scalp_sheet_intersects(a.scalp, center, center, radius);
+        const bool inferred_hit = !inferred_clear && depth <= 7 && !clears_inferred_or_authored(a, checks, center, radius);
+        if (head_hit || scalp_hit || inferred_hit) {
+            if (contact)
+                *contact = {center, station, radius, scalp_hit, head_hit, inferred_hit};
+            return false;
+        }
+    }
+    if (!depth) {
+        if (contact)
+            *contact = {center, station, extent, !scalp_clear && !scalp_launch, !head_clear && !head_launch,
+                        !inferred_clear, scalp_pending, head_pending};
+        return false;
+    }
+    return certify_authored_span(a, checks, state, first, depth - 1, from, station, contact) &&
+           certify_authored_span(a, checks, state, last, depth - 1, station, to, contact);
+}
+
+Vec3f sheet_clearance_offset(Vec3f point, Vec3f seat, Vec3f normal, float margin) {
+    const auto delta = point - seat;
+    const auto distance = length(delta);
+    if (dot(delta, normal) < 0.f)
+        return normal * margin - delta;
+    return (distance > 1e-7f ? delta * (1.f / distance) : normal) * std::max(0.f, margin - distance);
+}
+
+Vec3f inferred_clearance_offset(const SourceAnalysis &a, Vec3f point, float margin, Vec3f outward) {
+    const auto radial_offset = [margin](Vec3f delta, Vec3f r, Vec3f fallback) {
+        const auto scaled_length = [r](Vec3f v) { return length({v.x / r.x, v.y / r.y, v.z / r.z}); };
+        const auto current = scaled_length(delta);
+        const auto target = 1.f + margin / std::min({r.x, r.y, r.z});
+        if (current > 1e-6f)
+            return delta * std::max(0.f, target / current - 1.f);
+        const auto direction = length(fallback) > 1e-6f ? fallback : Vec3f{0.f, 0.f, 1.f};
+        return direction * (target / scaled_length(direction)) - delta;
+    };
+    const auto &fit = a.cranial;
+    const auto skull = radial_offset(point - fit.head_center, fit.head_radii, outward);
+    const auto p = point + skull;
+    if (!fit.neck || p.z - margin > fit.neck->z_top || p.z + margin < fit.neck->z_bottom)
+        return skull;
+    const auto &neck = *fit.neck;
+    const auto r = inferred_neck_radii(neck, p.z, margin);
+    auto lateral = Vec3f{outward.x, outward.y, 0.f};
+    if (length(lateral) <= 1e-6f)
+        lateral = {1.f, 0.f, 0.f};
+    return skull + radial_offset({p.x - neck.center_xy.x, p.y - neck.center_xy.y, 0.f},
+                                  {r.x, r.y, std::max(r.x, r.y)}, lateral);
+}
+
+Vec3f authored_clearance_offset(const SourceAnalysis &a, const AuthoredContact &contact, float settle,
+                                float reach, Vec3f outward, Vec3f before) {
+    const auto point = contact.center;
+    const auto margin = contact.radius + settle;
+    Vec3f move{};
+    const auto propose = [&](Vec3f offset) {
+        if (dot(offset, offset) > dot(move, move))
+            move = offset;
+    };
+    if (contact.head) {
+        if (a.explicit_head->closed_oriented) {
+            propose(head_clearance_offset(a, point, margin));
+        } else if (const auto hit = project_open_head(a, point, reach)) {
+            // An open bust has no global inside. Prefer the known outward
+            // side of a reliable face, otherwise the incoming curve's side.
+            auto normal = hit->normal;
+            if (!open_head_normal_supported(a, *hit) && dot(before - hit->position, normal) < 0.f)
+                normal = normal * -1.f;
+            propose(sheet_clearance_offset(point, hit->position, normal, margin));
+        }
+    }
+    if (contact.scalp) {
+        const auto hit = project_explicit_scalp(a.scalp, point, reach,
+            {invalid_id, {}, -1.f, std::numeric_limits<float>::infinity(), false});
+        if (hit)
+            propose(sheet_clearance_offset(point, hit->position, hit->normal, margin));
+    }
+    if (contact.inferred)
+        propose(inferred_clearance_offset(a, point, margin, outward));
+    return move;
+}
+
+struct AuthoredClearance {
+    TubeClearance result;
+    bool invalid_pin{}, head_launch{};
+};
+
+AuthoredClearance clear_authored_tube(const SourceAnalysis &a, const DraftCurve &curve,
+                                      std::span<DraftPoint> path, std::vector<Vec3f> &offsets,
+                                      std::vector<unsigned> &votes, unsigned &kept) {
+    const float mm = a.frame.canonical_mm(1.f), scene_mm = a.frame.scene_mm(1.f);
+    LaunchChecks checks;
+    checks.padding = .055f * mm;
+    const auto gauge = path.front().radius + checks.padding;
+    const auto pin_tolerance = std::min(.06f * scene_mm, .25f * gauge);
+    checks.root = path.front().sample.position;
+    float head_patch_reach = 0.f;
+    if (a.scalp.is_explicit) {
+        const auto face = curve.pin.triangle;
+        const auto w = curve.pin.barycentric;
+        const auto &scalp = a.scalp;
+        if (face < 0 || std::size_t(face) >= scalp.face_binding.size() || !(w.x >= 0.f && w.y >= 0.f && w.z >= 0.f) ||
+            std::abs(w.x + w.y + w.z - 1.f) > 1e-6f)
+            return {TubeClearance::blocked_pin, true};
+        checks.island = scalp.face_binding[face].island;
+        checks.root = scalp_pin_position(scalp, curve.pin);
+        const auto normal = face_normal(scalp.mesh, face);
+        const auto verified = project_explicit_scalp(scalp, checks.root, .12f * mm,
+            {checks.island, normal, .65f, pin_tolerance});
+        if (!verified || verified->distance > .01f * mm)
+            return {TubeClearance::blocked_pin, true};
+        path.front().sample.position = checks.root;
+        path.front().sample.outward = normal;
+        const auto chord = length(path[1].sample.position - checks.root);
+        checks.length = std::max(4.f * gauge, std::clamp(chord + gauge, 5.f * scene_mm, 7.f * scene_mm));
+        checks.scalp = make_launch_patch(scalp.mesh, scalp.bvh, {{face, w}, checks.root, normal, 0.f},
+                                         checks.root, checks.length + gauge, pin_tolerance, &scalp);
+        if (!explicit_head_clear(a, checks.root, gauge)) {
+            const auto &head = *a.explicit_head;
+            // Asset fitting error is measured in scene units. Keep the scalp
+            // pin check at its smaller numerical tolerance.
+            const auto seating = head.closed_oriented ? std::max(2.2f * scene_mm, 2.5f * gauge) : pin_tolerance;
+            const auto local = local_head_contact(a, curve.pin, seating + gauge, .70f);
+            if (!local || (local->distance > seating && local->distance > gauge) ||
+                local_sheet_side(checks.root, local->position, local->normal) < -seating)
+                return {TubeClearance::blocked_pin};
+            head_patch_reach = std::min(checks.length + gauge,
+                std::max(2.5f * scene_mm + gauge, local->distance + 2.f * gauge));
+            checks.head = make_launch_patch(head.mesh, head.bvh, *local, checks.root, head_patch_reach, seating);
+        }
+    } else if (!explicit_head_clear(a, checks.root, gauge)) {
+        return {TubeClearance::blocked_pin};
+    }
+
+    const auto root_clear = [&](const CanonicalMesh &mesh, const TriangleBvh &bvh, const LaunchPatch &patch) {
+        return !any_face_near(bvh, checks.root, gauge, [&](FaceId face) {
+            return !std::binary_search(patch.faces.begin(), patch.faces.end(), face) &&
+                   face_touches_ball(mesh, face, checks.root, gauge);
+        });
+    };
+    if ((checks.scalp.active() && !root_clear(a.scalp.mesh, a.scalp.bvh, checks.scalp)) ||
+        (checks.head.active() && !root_clear(a.explicit_head->mesh, a.explicit_head->bvh, checks.head)))
+        return {TubeClearance::blocked_pin};
+
+    const auto launch_normal = checks.scalp.active()
+        ? unit(checks.scalp.seat.normal + (checks.head.active() ? checks.head.seat.normal : Vec3f{}))
+        : path.front().sample.outward;
+    const auto lift_launch = [&](const AuthoredContact &contact, unsigned pass) {
+        const auto first = path[1].sample.position;
+        const auto target = 1.45f * gauge + std::min(.75f, .2f * pass) * scene_mm;
+        float shift = 0.f;
+        const auto lift = [&](const LaunchPatch &patch) {
+            const auto side = local_sheet_side(first, patch.seat.position, patch.seat.normal);
+            shift = std::max(shift, (target - side) / dot(launch_normal, patch.seat.normal));
+        };
+        if (contact.scalp_launch_pending)
+            lift(checks.scalp);
+        if (contact.head_launch_pending)
+            lift(checks.head);
+        return launch_normal * shift;
+    };
+
+    // Collect one contact per affected span. The prefix must be certified in
+    // order until both launches are over. After that, shaft spans are independent.
+    constexpr unsigned max_passes = 6;
+    const auto settle = std::max(3.f * checks.padding, .22f * scene_mm);
+    const auto step_limit = std::max(3.f * scene_mm, 2.f * gauge);
+    bool adjusted = false;
+    for (unsigned pass = 0; pass <= max_passes; ++pass) {
+        LaunchState state;
+        bool clear = true, any_move = false, expanded = false;
+        for (unsigned i = 0; i + 3 < path.size(); ++i) {
+            AuthoredContact contact;
+            const auto span = spline_span(path, i);
+            if (certify_authored_span(a, checks, state, span, 11, 0.f, 1.f, &contact))
+                continue;
+            clear = false;
+            if (pass == max_passes)
+                break;
+            const bool launch_pending = contact.scalp_launch_pending || contact.head_launch_pending;
+            const auto launch_move = launch_pending ? lift_launch(contact, pass) : Vec3f{};
+            const bool lifting = dot(launch_move, launch_move) > 0.f;
+            if (contact.head_launch_pending && contact.head && head_patch_reach < checks.length + gauge &&
+                length(contact.center - checks.root) + contact.radius > head_patch_reach) {
+                const auto &head = *a.explicit_head;
+                head_patch_reach = checks.length + gauge;
+                checks.head = make_launch_patch(head.mesh, head.bvh, checks.head.seat, checks.root,
+                                                head_patch_reach, checks.head.seating_tolerance);
+                expanded = true;
+                if (!lifting)
+                    break;
+            }
+            const auto outward = path[i + 1].sample.outward;
+            auto move = lifting ? launch_move : authored_clearance_offset(a, contact, settle,
+                std::max(2.5f * scene_mm, contact.radius + settle), outward, span.front().center);
+            if (!lifting && i == 0) {
+                const auto u = 1.f - contact.station;
+                move = move * (1.f / std::max(.16f, 1.f - u * u * u));
+            }
+            const auto distance = length(move);
+            if (distance > 0.f) {
+                move = move * std::min(1.f, step_limit / distance);
+                if (!any_move) {
+                    offsets.assign(path.size(), {});
+                    votes.assign(path.size(), 0);
+                    any_move = true;
+                }
+                if (lifting) {
+                    // Lift the first free control and feather that correction
+                    // into the next two. Keep the pin and its radius immutable.
+                    constexpr std::array feather{1.f, .65f, .30f};
+                    for (unsigned j = 1; j <= feather.size(); ++j) {
+                        offsets[j] = offsets[j] + move * feather[j - 1];
+                        ++votes[j];
+                    }
+                } else {
+                    for (unsigned j = std::max(1u, i); j <= i + 3; ++j) {
+                        offsets[j] = offsets[j] + move;
+                        ++votes[j];
+                    }
+                }
+            }
+            if (launch_pending)
+                break;
+        }
+        if (clear) {
+            const bool scalp_pending = checks.scalp.active() && !state.scalp_departed;
+            const bool head_pending = checks.head.active() && !state.head_departed;
+            if (!scalp_pending && !head_pending)
+                return {adjusted ? TubeClearance::adjusted : TubeClearance::clear, false, checks.head.active()};
+            if (pass == max_passes)
+                break;
+            // A short fiber can satisfy the launch conditions to its tip and
+            // still fail to emerge. Use the tip as the departure witness.
+            const auto &tip = path.back();
+            const AuthoredContact contact{tip.sample.position, 1.f, tip.radius + checks.padding,
+                                          scalp_pending, head_pending};
+            const auto move = authored_clearance_offset(a, contact, settle,
+                std::max(2.5f * scene_mm, contact.radius + settle), launch_normal, checks.root);
+            const auto distance = length(move);
+            if (distance > 0.f) {
+                const auto shift = move * std::min(1.f, step_limit / distance);
+                for (unsigned j = 1; j < path.size(); ++j)
+                    path[j].sample.position = path[j].sample.position + shift * (float(j) / float(path.size() - 1));
+                adjusted = true;
+                continue;
+            }
+        }
+        if (!any_move) {
+            if (expanded)
+                continue;
+            break;
+        }
+        for (unsigned j = 1; j < path.size(); ++j)
+            if (votes[j])
+                offsets[j] = offsets[j] * (1.f / votes[j]);
+        for (unsigned j = 1; j < path.size(); ++j) {
+            const auto after = std::min<unsigned>(j + 1, unsigned(path.size() - 1));
+            const auto move = votes[j] ? offsets[j] : (offsets[j - 1] + offsets[after]) * .35f;
+            path[j].sample.position = path[j].sample.position + move;
+        }
+        adjusted = true;
+    }
+
+    // Truncation changes the endpoint knot spans. Certify the new spline.
+    const auto tip_radius = path.back().radius;
+    const auto minimum_keep = std::max(4u, curve.authored_shell_entry + 2);
+    for (auto size = unsigned(path.size()) - 1; size >= minimum_keep; --size) {
+        auto prefix = path.first(size);
+        prefix.back().radius = std::min(prefix.back().radius, tip_radius);
+        LaunchState state;
+        bool clear = true;
+        for (unsigned i = 0; i + 3 < size; ++i) {
+            if (!certify_authored_span(a, checks, state, spline_span(prefix, i), 11, 0.f, 1.f, nullptr)) {
+                clear = false;
+                break;
+            }
+        }
+        if (clear && (!checks.scalp.active() || state.scalp_departed) && (!checks.head.active() || state.head_departed)) {
+            kept = size;
+            prefix.back().stream_u = 1.f;
+            return {TubeClearance::trimmed, false, checks.head.active()};
+        }
+    }
+    return {TubeClearance::no_clear_prefix};
+}
 } // namespace
 
 void append_refinement_stats(std::ostream &json, const SourceAnalysis &a) {
     json << ",\"rejected_render_curves\":" << refine_diagnostics.rejected_render;
-    if (!a.explicit_head)
+    if (a.scalp.is_explicit)
+        json << ",\"explicit_scalp_surviving_pins\":" << refine_diagnostics.surviving_scalp_roots
+             << ",\"explicit_scalp_invalid_pins\":" << refine_diagnostics.invalid_scalp_pins
+             << ",\"explicit_scalp_head_contact_launches\":" << refine_diagnostics.contact_launches;
+    if (!a.explicit_head && !a.scalp.is_explicit)
         return;
     json << ",\"rooted_refinement_ms\":" << refine_diagnostics.refine_ms
          << ",\"head_spline_clearance_ms\":" << refine_diagnostics.clearance_ms
@@ -5075,6 +5797,10 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     };
     const auto mm = a.frame.canonical_mm(1.f);
     const auto path_of = [&](const DraftCurve &c) { return std::span<const DraftPoint>(d.points).subspan(c.points.first, c.points.count); };
+    const auto keep_authored_path = [&](const DraftCurve &c) {
+        return c.authored_shell_entry || (a.scalp.is_explicit && c.layer == MTG_LAYER_UNDERCOAT &&
+            (c.kind == CurveKind::macro_guide || c.kind == CurveKind::conformal_undercoat));
+    };
     const CrownContinuations downstream(a, f, d, true);
     const auto start = std::chrono::steady_clock::now();
     const auto count = d.curves.size();
@@ -5085,6 +5811,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     // A separate bin per part bank prevents matching opposing launch arches.
     for (unsigned i = 0; i < d.guide_curve_count; ++i) {
         const auto &c = d.curves[i];
+        if (keep_authored_path(c))
+            continue;
         const auto path = path_of(c);
         for (unsigned j = c.scalp_gather_end; j + 1 < path.size() && j < c.scalp_gather_end + 12; ++j) {
             const auto &p = path[j].sample;
@@ -5157,7 +5885,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             const auto offset = out.points.size();
             const auto &c = d.curves[i];
             auto path = path_of(c);
-            if (c.kind == CurveKind::conformal_undercoat || c.thin_tier) {
+            if (c.kind == CurveKind::conformal_undercoat || c.thin_tier || keep_authored_path(c)) {
                 out.points.insert(out.points.end(), path.begin(), path.end());
                 out.joins[i - first] = c.scalp_gather_end;
                 out.spans[i - first] = {std::uint32_t(offset), std::uint32_t(path.size())};
@@ -5235,9 +5963,12 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         return points;
     };
     const auto parents = count - d.guide_curve_count;
-    std::size_t points = parallel_fit(std::min(24.f, 14.f + float(parents) / 9500.f) * mm);
-    if (points > point_budget && parents * 2 < point_budget)
-        points = parallel_fit(25.f * mm);
+    float fit_spacing = std::min(24.f, 14.f + float(parents) / 9500.f) * mm;
+    std::size_t points = parallel_fit(fit_spacing);
+    if (points > point_budget && parents * 2 < point_budget) {
+        fit_spacing = 25.f * mm;
+        points = parallel_fit(fit_spacing);
+    }
     const auto fitted_path = [&](std::size_t i) {
         const auto &batch = batches[i / batch_size];
         const auto span = batch.spans[i % batch_size];
@@ -5266,7 +5997,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         const auto field_key = [&](Vec3f p) { return cell_at(p, comb_pitch, a.parting.distance(p) >= 0.f); };
         for (std::size_t i = 0; i < count; ++i) {
             const auto &curve = d.curves[i];
-            if (curve.stem_routed || curve.braid_bundle >= 0 || length(curve.plume_width_axis) > .5f)
+            if (keep_authored_path(curve) || curve.stem_routed || curve.braid_bundle >= 0 ||
+                length(curve.plume_width_axis) > .5f)
                 continue;
             const auto path = fitted_path(i);
             const auto join = fitted_join(i);
@@ -5298,7 +6030,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             CurveRefiner refiner(a, g);
             for (unsigned row = 0; row < batch.spans.size(); ++row) {
                 const auto &curve = d.curves[first + row];
-                if (curve.stem_routed || curve.braid_bundle >= 0 || length(curve.plume_width_axis) > .5f)
+                if (keep_authored_path(curve) || curve.stem_routed || curve.braid_bundle >= 0 ||
+                    length(curve.plume_width_axis) > .5f)
                     continue;
                 const auto indices = batch.spans[row];
                 auto path = std::span(batch.points).subspan(indices.first, indices.count);
@@ -5478,7 +6211,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     std::unordered_map<SiblingKey, std::vector<unsigned>, SiblingHash> siblings;
     for (unsigned i = 0; i < d.curves.size(); ++i) {
         const auto &c = d.curves[i];
-        if (residual[i] <= 1.02f && !c.stem_routed)
+        if (residual[i] <= 1.02f && !c.stem_routed && !keep_authored_path(c))
             siblings[{c.lock_id, c.source_component}].push_back(i);
     }
     struct Refit { std::vector<DraftPoint> path; unsigned join{}; };
@@ -5488,7 +6221,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         CurveRefiner refine(a, g);
         for (auto i = first; i < last; ++i) {
             const auto &c = d.curves[i];
-            if (residual[i] <= 1.f || c.kind == CurveKind::conformal_undercoat || c.thin_tier)
+            if (residual[i] <= 1.f || c.kind == CurveKind::conformal_undercoat || c.thin_tier || keep_authored_path(c))
                 continue;
             const auto path = fitted_path(i);
             const auto join = fitted_join(i);
@@ -5505,7 +6238,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             float elastic = extra.path.empty() ? curve_residual(path, join, mm, false) :
                                                 curve_residual(extra.path, extra.join, mm, false);
             const auto attempt = [&](unsigned donor) {
-                if (donor == i || residual[donor] >= best || d.curves[donor].braid_bundle != c.braid_bundle)
+                if (donor == i || residual[donor] >= best || d.curves[donor].authored_shell_entry ||
+                    d.curves[donor].braid_bundle != c.braid_bundle)
                     return;
                 const auto sample = fitted_path(donor);
                 const auto donor_join = fitted_join(donor);
@@ -6327,7 +7061,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             auto span = extras[i].path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extras[i].path);
             const unsigned cur_join = extras[i].path.empty() ? fitted_join(i) : extras[i].join;
             const auto &curve = d.curves[i];
-            if (curve.kind == CurveKind::conformal_undercoat || curve.thin_tier)
+            if (curve.kind == CurveKind::conformal_undercoat || curve.thin_tier || keep_authored_path(curve))
                 continue;
             const bool raised = raised_curve(f, curve);
             if (curve.braid_bundle < 0 && curve.updo_region != MTG_UPDO_COIL) {
@@ -6436,6 +7170,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     parallel_ranges(count, o.thread_count, 96, [&](auto first, auto last) {
         std::vector<DraftPoint> finished, polished;
         for (auto i = first; i < last; ++i) {
+            if (d.curves[i].authored_shell_entry)
+                continue; // Gap geometry has its own sampling and support checks.
             auto &extra = extras[i];
             auto path = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
             unsigned join = extra.path.empty() ? fitted_join(i) : extra.join;
@@ -6453,6 +7189,9 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                     else if (!finish_sampling(a, polished, departure, mm, finished))
                         return false;
                 }
+                // Recovery from the dense rooted rail still has to fit the Auto control budget.
+                if (!a.scalp.is_explicit && finished.size() > max_curve_controls)
+                    return false;
                 extra.path.swap(finished);
                 extra.join = departure;
                 return true;
@@ -6512,7 +7251,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         std::vector<DraftPoint> reseated;
         for (auto i = first; i < last; ++i) {
             const auto &curve = d.curves[i];
-            if (raised_curve(f, curve) || curve.braid_bundle >= 0 || curve.updo_region >= 0)
+            if (keep_authored_path(curve) || raised_curve(f, curve) || curve.braid_bundle >= 0 || curve.updo_region >= 0)
                 continue;
             auto &extra = extras[i];
             const auto path = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
@@ -6541,11 +7280,15 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         auto &curve = d.curves[row];
         const auto path = final_path(row);
         const auto join = final_join(row);
+        if (keep_authored_path(curve)) {
+            ++d.unresolved_sampling_curves;
+            continue;
+        }
         const auto mid = at_stream(path, .55f).sample.position;
         std::vector<std::pair<float, std::size_t>> candidates;
         for (std::size_t id = 0; id < count; ++id) {
             const auto &near = d.curves[id];
-            if (id == row || near.source_component != curve.source_component ||
+            if (id == row || near.authored_shell_entry || near.source_component != curve.source_component ||
                 near.braid_bundle != curve.braid_bundle || near.updo_region != curve.updo_region ||
                 near.stem_routed != curve.stem_routed || (near.kind == CurveKind::conformal_undercoat))
                 continue;
@@ -6575,7 +7318,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         }
         if (recovered)
             continue;
-        if (a.explicit_head && a.explicit_head->closed_oriented) {
+        if (!a.scalp.is_explicit && a.explicit_head && a.explicit_head->closed_oriented) {
             // Keep the follicle at its authored scalp coordinate.
             ++d.unresolved_sampling_curves;
             continue;
@@ -6589,12 +7332,28 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             const Vec3f lateral{direction.y * normal.z - direction.z * normal.y,
                                 direction.z * normal.x - direction.x * normal.z,
                                 direction.x * normal.y - direction.y * normal.x};
-            const auto root_pin = pin_to_scalp(a.scalp, start + unit(lateral) * (.28f * mm));
+            const auto seed = start + unit(lateral) * (.28f * mm);
+            std::optional<ScalpPin> root_pin;
+            if (a.scalp.is_explicit) {
+                if (curve.pin.triangle < 0 || near.pin.triangle < 0)
+                    continue;
+                const auto island = a.scalp.face_binding[curve.pin.triangle].island;
+                if (a.scalp.face_binding[near.pin.triangle].island != island)
+                    continue;
+                const auto hit = project_explicit_scalp(a.scalp, seed, .7f * mm,
+                    {island, face_normal(a.scalp.mesh, near.pin.triangle), .65f, a.frame.scene_mm(.06f)});
+                if (hit)
+                    root_pin = hit->pin;
+            } else {
+                root_pin = pin_to_scalp(a.scalp, seed);
+            }
             if (!root_pin)
                 continue;
             const auto root = scalp_pin_position(a.scalp, *root_pin);
-            const auto radial = unit(root - a.cranial.head_center);
-            if (!ray_cast(a.mesh, a.exterior_bvh, root - radial * (.33f * mm), radial, .63f * a.cranial.skull_radius))
+            const auto radial = a.scalp.is_explicit ? face_normal(a.scalp.mesh, root_pin->triangle)
+                                                    : unit(root - a.cranial.head_center);
+            const auto origin = a.scalp.is_explicit ? root : root - radial * (.33f * mm);
+            if (!ray_cast(a.mesh, a.exterior_bvh, origin, radial, .63f * a.cranial.skull_radius))
                 continue;
             alternate.assign(donor.begin(), donor.end());
             const auto departure = final_join(id);
@@ -6602,7 +7361,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             for (unsigned j = 0; j < alternate.size(); ++j) {
                 auto &point = alternate[j];
                 const float u = point.stream_u;
-                point.sample.position = point.sample.position + (root - start) * (1.f - ease(u / .14f));
+                point.sample.position = a.scalp.is_explicit && j == 0 ? root :
+                    point.sample.position + (root - start) * (1.f - ease(u / .14f));
                 point.radius = at_stream(path, u).radius;
                 if (j && (crosses_cavity(a, alternate[j - 1].sample.position, point.sample.position) ||
                           open_head_edit_blocked(a, point.sample.position))) {
@@ -6618,6 +7378,26 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             extras[row].join = departure;
             recovered = true;
             break;
+        }
+        if (!recovered && !a.scalp.is_explicit && !curve.stem_routed && curve.braid_bundle < 0 &&
+            curve.updo_region < 0 && curve.kind != CurveKind::conformal_undercoat && !curve.thin_tier &&
+            path.back().sample.position.z < head.z - 1.65f * a.cranial.skull_radius) {
+            // Retry the narrower silhouette only after the preserved hook has exhausted
+            // the normal sampling repairs. The existing scalp pin stays on this lane.
+            CurveRefiner refit(a, g);
+            std::vector<DraftPoint> original, feathered;
+            auto departure = refit.run(curve, path_of(curve), fit_spacing, reference[row], original, false);
+            if (feather_terminal(a, curve, original, fitted_path(curve.guide_curve_index), departure, mm,
+                                 has_plait, paired_tails, feathered, false))
+                original.swap(feathered);
+            if (sampling_fault(original, departure, mm).error > 0.f &&
+                finish_sampling(a, original, departure, mm, alternate) && alternate.size() <= max_curve_controls)
+                original.swap(alternate);
+            if (original.size() <= max_curve_controls && sampling_fault(original, departure, mm).error == 0.f) {
+                extras[row].path.swap(original);
+                extras[row].join = departure;
+                recovered = true;
+            }
         }
         d.unresolved_sampling_curves += !recovered;
     }
@@ -6638,7 +7418,8 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     std::unordered_map<CellKey, std::vector<SeamStation>, CellHasher> shafts;
     for (std::size_t i = d.guide_curve_count; i < count; ++i) {
         const auto &curve = d.curves[i];
-        if (curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_COIL || curve.thin_tier || raised_curve(f, curve))
+        if (keep_authored_path(curve) || curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_COIL ||
+            curve.thin_tier || raised_curve(f, curve))
             continue;
         const auto path = final_path(i);
         for (unsigned j = final_join(i) + 1; j + 1 < path.size(); ++j) {
@@ -6794,17 +7575,44 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     }
     d.points.swap(packed);
     refine_diagnostics.refine_ms = refine_elapsed(refine_start);
-    if (a.explicit_head) {
+    if (a.explicit_head || a.scalp.is_explicit) {
         const auto clearance_start = PostpassClock::now();
+        const bool authored_clearance = a.scalp.is_explicit || !a.explicit_head->closed_oriented;
         std::vector<TubeClearance> results(count);
+        std::vector<std::uint8_t> pin_diagnostics(authored_clearance ? count : 0);
         std::vector<unsigned> keeps(count);
         parallel_ranges(count, o.thread_count, 128, [&](auto first, auto last) {
             std::vector<Vec3f> offsets;
             std::vector<unsigned> votes;
             for (auto i = first; i < last; ++i) {
-                const auto range = d.curves[i].points;
-                results[i] = clear_curve_tube(a, o, std::span(d.points).subspan(range.first, range.count),
-                    offsets, votes, keeps[i]);
+                const auto &curve = d.curves[i];
+                const auto path = std::span(d.points).subspan(curve.points.first, curve.points.count);
+                if (authored_clearance) {
+                    const auto result = clear_authored_tube(a, curve, path, offsets, votes, keeps[i]);
+                    results[i] = result.result;
+                    if (curve.authored_shell_entry && (result.result == TubeClearance::adjusted ||
+                                                       result.result == TubeClearance::trimmed)) {
+                        bool valid = authored_root_prefix_supported(a, curve.pin, path.first(curve.authored_shell_entry + 1));
+                        const auto size = keeps[i] ? keeps[i] : path.size();
+                        for (std::size_t j = curve.authored_shell_entry + 1; valid && j < size; ++j) {
+                            const auto &from = path[j - 1].sample;
+                            const auto &to = path[j].sample;
+                            if (j <= curve.scalp_gather_end) {
+                                valid = scalp_approach_supported(a, from.position, to.position) &&
+                                    !crosses_part(a, from.position, to.position);
+                            } else {
+                                const auto component = to.support.face >= 0 ? a.faces[to.support.face].component : invalid_id;
+                                valid = !crosses_cavity(a, from.position, to.position) &&
+                                    source_span_supported(a, from.position, to.position, 4.5f * mm, component);
+                            }
+                        }
+                        if (!valid)
+                            results[i] = TubeClearance::no_clear_prefix;
+                    }
+                    pin_diagnostics[i] = std::uint8_t(result.invalid_pin) | (std::uint8_t(result.head_launch) << 1);
+                } else {
+                    results[i] = clear_curve_tube(a, o, path, offsets, votes, keeps[i]);
+                }
             }
         });
         for (const auto result : results) {
@@ -6815,6 +7623,15 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
         const auto blocked = [](TubeClearance result) {
             return result == TubeClearance::blocked_pin || result == TubeClearance::no_clear_prefix;
         };
+        if (a.scalp.is_explicit) {
+            for (std::size_t i = 0; i < count; ++i) {
+                refine_diagnostics.invalid_scalp_pins += (pin_diagnostics[i] & 1) != 0;
+                if (blocked(results[i]) || blocked(results[d.curves[i].guide_curve_index]))
+                    continue;
+                refine_diagnostics.contact_launches += (pin_diagnostics[i] & 2) != 0;
+                refine_diagnostics.surviving_scalp_roots += d.curves[i].pin.triangle >= 0;
+            }
+        }
         const bool reject = std::any_of(results.begin(), results.end(), blocked);
         if (refine_diagnostics.trimmed || reject) {
             std::vector<CurveId> guide_remap(d.guide_curve_count, invalid_id);
@@ -6844,7 +7661,9 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                 d.curves[curves_written++] = curve;
             }
             if (!guides || curves_written == std::size_t(guides))
-                throw SolveError(MTG_NO_GROOM, "Head barrier leaves no complete pinned groom");
+                throw SolveError(MTG_NO_GROOM, a.scalp.is_explicit ?
+                    "Explicit scalp and collision guards leave insufficient supported roots" :
+                    "Head barrier leaves no complete pinned groom");
             refine_diagnostics.rejected = std::uint32_t(count - curves_written);
             refine_diagnostics.rejected_render = refine_diagnostics.rejected - (d.guide_curve_count - guides);
             d.guide_curve_count = guides;

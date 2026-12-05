@@ -56,10 +56,45 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         poll=_poll_mesh_object,
     )
     head_mesh: PointerProperty(
-        name="角色头模（可选）",
-        description="可选的角色头部/身体碰撞网格；指定后头皮与内腔避让将精确贴合该头模表面",
+        name="头部碰撞网格（可选）",
+        description="用于发丝避让的角色头部或身体网格。使用头模顶点组模式时必填",
         type=bpy.types.Object,
         poll=_poll_mesh_object,
+    )
+    scalp_mode: EnumProperty(
+        name="头皮模式",
+        items=[
+            ("AUTO", "Auto", "从源发块自动推断头皮"),
+            ("SCALP_OBJECT", "Scalp Object", "使用指定头皮网格限制发根并绑定曲线"),
+            ("HEAD_VERTEX_GROUP", "Head Vertex Group", "将发根限制在头部碰撞网格的指定顶点组内"),
+        ],
+        default="AUTO",
+    )
+    scalp_mesh: PointerProperty(
+        name="头皮网格",
+        description="用于发根和曲线绑定的独立网格，需要 UV 图层",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+    prefab_scalp_preset: EnumProperty(
+        name="Prefab Scalp",
+        description="Prefab scalp proportions used when fitting the editable binding surface",
+        items=[
+            ("AUTO", "Auto", "Blend anatomical proportions from the detected cranium"),
+            ("REALISTIC", "Realistic", "Natural skull proportions and hairline"),
+            ("ANIME", "Anime", "Rounder cranium and higher forehead arch"),
+        ],
+        default="AUTO",
+    )
+    scalp_vertex_group: StringProperty(
+        name="头皮顶点组",
+        description="三角面的三个顶点权重均至少为 0.5 时，该三角面可用于发根",
+        default="",
+    )
+    scalp_flip_normals: BoolProperty(
+        name="翻转头皮法线",
+        description="反转解算器确定的头皮朝外方向",
+        default=False,
     )
     front_axis: EnumProperty(
         name="正脸朝向",
