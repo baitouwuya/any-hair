@@ -19,6 +19,9 @@
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
 #include <xmmintrin.h>
 #define MTG_HAS_SSE2 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define MTG_HAS_NEON 1
 #endif
 
 namespace mtg {
@@ -148,6 +151,15 @@ inline float box_distance2(const Aabb &b, Vec3f p) noexcept {
     alignas(16) float out[4];
     _mm_store_ps(out, sq);
     return out[0] + out[1] + out[2];
+#elif defined(MTG_HAS_NEON)
+    const float vp_arr[4] = {p.x, p.y, p.z, 0.f};
+    const float vmin_arr[4] = {b.min.x, b.min.y, b.min.z, 0.f};
+    const float vmax_arr[4] = {b.max.x, b.max.y, b.max.z, 0.f};
+    const float32x4_t vp = vld1q_f32(vp_arr);
+    const float32x4_t clamped = vminq_f32(vmaxq_f32(vp, vld1q_f32(vmin_arr)), vld1q_f32(vmax_arr));
+    const float32x4_t diff = vsubq_f32(vp, clamped);
+    const float32x4_t sq = vmulq_f32(diff, diff);
+    return vgetq_lane_f32(sq, 0) + vgetq_lane_f32(sq, 1) + vgetq_lane_f32(sq, 2);
 #else
     const Vec3f v{std::max({b.min.x - p.x, p.x - b.max.x, 0.f}),
                   std::max({b.min.y - p.y, p.y - b.max.y, 0.f}),
@@ -548,6 +560,13 @@ inline void push_sorted4(std::array<Entry4, 128> &stack, int &top, Entry4 *hits,
         stack[top++] = hits[i];
 }
 
+#ifdef MTG_HAS_NEON
+inline int neon_movemask_u32(uint32x4_t m) noexcept {
+    static constexpr uint32_t kBits[4] = {1u, 2u, 4u, 8u};
+    return static_cast<int>(vaddvq_u32(vandq_u32(m, vld1q_u32(kBits))));
+}
+#endif
+
 inline int box4_distance2(const Bvh4Node &n, Vec3f p, float limit, float out_d2[4]) noexcept {
 #ifdef MTG_HAS_SSE2
     const __m128 px = _mm_set1_ps(p.x), py = _mm_set1_ps(p.y), pz = _mm_set1_ps(p.z);
@@ -558,6 +577,15 @@ inline int box4_distance2(const Bvh4Node &n, Vec3f p, float limit, float out_d2[
     const __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz));
     _mm_storeu_ps(out_d2, d2);
     return _mm_movemask_ps(_mm_cmple_ps(d2, _mm_set1_ps(limit)));
+#elif defined(MTG_HAS_NEON)
+    const float32x4_t px = vdupq_n_f32(p.x), py = vdupq_n_f32(p.y), pz = vdupq_n_f32(p.z);
+    const float32x4_t zero = vdupq_n_f32(0.f);
+    const float32x4_t dx = vmaxq_f32(vmaxq_f32(vsubq_f32(vld1q_f32(n.min_x), px), vsubq_f32(px, vld1q_f32(n.max_x))), zero);
+    const float32x4_t dy = vmaxq_f32(vmaxq_f32(vsubq_f32(vld1q_f32(n.min_y), py), vsubq_f32(py, vld1q_f32(n.max_y))), zero);
+    const float32x4_t dz = vmaxq_f32(vmaxq_f32(vsubq_f32(vld1q_f32(n.min_z), pz), vsubq_f32(pz, vld1q_f32(n.max_z))), zero);
+    const float32x4_t d2 = vaddq_f32(vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)), vmulq_f32(dz, dz));
+    vst1q_f32(out_d2, d2);
+    return neon_movemask_u32(vcleq_f32(d2, vdupq_n_f32(limit)));
 #else
     int mask = 0;
     for (int k = 0; k < 4; ++k) {
@@ -590,6 +618,23 @@ inline int ray_box4_entry(const Bvh4Node &n, Vec3f origin, Vec3f dir, Vec3f inv_
                                        _mm_min_ps(_mm_max_ps(ty0, ty1), _mm_max_ps(tz0, tz1)));
         _mm_storeu_ps(out_t, tmin);
         return _mm_movemask_ps(_mm_cmple_ps(tmin, tmax));
+    }
+#elif defined(MTG_HAS_NEON)
+    if (dir.x != 0.f && dir.y != 0.f && dir.z != 0.f) {
+        const float32x4_t ox = vdupq_n_f32(origin.x), oy = vdupq_n_f32(origin.y), oz = vdupq_n_f32(origin.z);
+        const float32x4_t ix = vdupq_n_f32(inv_dir.x), iy = vdupq_n_f32(inv_dir.y), iz = vdupq_n_f32(inv_dir.z);
+        const float32x4_t tx0 = vmulq_f32(vsubq_f32(vld1q_f32(n.min_x), ox), ix);
+        const float32x4_t tx1 = vmulq_f32(vsubq_f32(vld1q_f32(n.max_x), ox), ix);
+        const float32x4_t ty0 = vmulq_f32(vsubq_f32(vld1q_f32(n.min_y), oy), iy);
+        const float32x4_t ty1 = vmulq_f32(vsubq_f32(vld1q_f32(n.max_y), oy), iy);
+        const float32x4_t tz0 = vmulq_f32(vsubq_f32(vld1q_f32(n.min_z), oz), iz);
+        const float32x4_t tz1 = vmulq_f32(vsubq_f32(vld1q_f32(n.max_z), oz), iz);
+        const float32x4_t tmin = vmaxq_f32(vmaxq_f32(vdupq_n_f32(0.f), vminq_f32(tx0, tx1)),
+                                           vmaxq_f32(vminq_f32(ty0, ty1), vminq_f32(tz0, tz1)));
+        const float32x4_t tmax = vminq_f32(vminq_f32(vdupq_n_f32(limit), vmaxq_f32(tx0, tx1)),
+                                           vminq_f32(vmaxq_f32(ty0, ty1), vmaxq_f32(tz0, tz1)));
+        vst1q_f32(out_t, tmin);
+        return neon_movemask_u32(vcleq_f32(tmin, tmax));
     }
 #endif
     int mask = 0;
@@ -953,6 +998,22 @@ inline float ray_box_entry(Vec3f origin, Vec3f dir, Vec3f inv_dir, const Aabb &b
         _mm_store_ps(hi_arr, tmax);
         const float lo = std::max({0.f, lo_arr[0], lo_arr[1], lo_arr[2]});
         const float hi = std::min({limit, hi_arr[0], hi_arr[1], hi_arr[2]});
+        return lo <= hi ? lo : inf;
+    }
+#elif defined(MTG_HAS_NEON)
+    if (dir.x != 0.f && dir.y != 0.f && dir.z != 0.f) {
+        const float vo_arr[4] = {origin.x, origin.y, origin.z, 0.f};
+        const float vi_arr[4] = {inv_dir.x, inv_dir.y, inv_dir.z, 0.f};
+        const float vmin_arr[4] = {b.min.x, b.min.y, b.min.z, 0.f};
+        const float vmax_arr[4] = {b.max.x, b.max.y, b.max.z, 0.f};
+        const float32x4_t vo = vld1q_f32(vo_arr);
+        const float32x4_t vi = vld1q_f32(vi_arr);
+        const float32x4_t t0 = vmulq_f32(vsubq_f32(vld1q_f32(vmin_arr), vo), vi);
+        const float32x4_t t1 = vmulq_f32(vsubq_f32(vld1q_f32(vmax_arr), vo), vi);
+        const float32x4_t tmin = vminq_f32(t0, t1);
+        const float32x4_t tmax = vmaxq_f32(t0, t1);
+        const float lo = std::max({0.f, vgetq_lane_f32(tmin, 0), vgetq_lane_f32(tmin, 1), vgetq_lane_f32(tmin, 2)});
+        const float hi = std::min({limit, vgetq_lane_f32(tmax, 0), vgetq_lane_f32(tmax, 1), vgetq_lane_f32(tmax, 2)});
         return lo <= hi ? lo : inf;
     }
 #endif
