@@ -1,6 +1,6 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
 import { exportXGenBundleZip } from './xgenExport';
-import { applyDomTranslations, formatTriCount, getLang, onLangChange, setLang, t, type I18nKey, type Lang } from './i18n';
+import { applyDomTranslations, formatSolveError, formatTriCount, getLang, onLangChange, setLang, t, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
@@ -279,6 +279,7 @@ async function bootstrap() {
 
   statusPill.addEventListener('click', () => {
     if ((statusPill.classList.contains('error') || statusPill.classList.contains('warn')) && !statusPill.dataset.stickyError) {
+      lastRawSolveError = null;
       setStatus(null);
     }
   });
@@ -311,6 +312,7 @@ async function bootstrap() {
   let currentGroom: GroomBuffers | null = null;
   let pendingPresetChildren: number | null = null;
   let solving = false;
+  let lastRawSolveError: string | null = null;
   let autoFrontRetried = false;
   let lastSolveFrontAxis = 0;
   let autoFrontNoticeAxis: number | null = null;
@@ -493,7 +495,9 @@ async function bootstrap() {
         runSolve(true);
         return;
       }
-      failSolve(getLang() === 'en' ? `Solve failed: ${errText}` : `求解失败: ${errText}`, false);
+      console.warn('[AnyHair Solver]', errText);
+      lastRawSolveError = errText;
+      failSolve(formatSolveError(errText, Boolean(headMesh)), false);
     }
   };
 
@@ -704,11 +708,13 @@ async function bootstrap() {
     if (!isAutoFrontRetry) {
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
+      lastRawSolveError = null;
     }
     const params = readSolveParams();
     lastSolveFrontAxis = params.frontAxis;
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
     solving = true;
+    lastRawSolveError = null;
     solveStartMs = performance.now();
     solveCurrentPct = 0;
     solveStageIdx = 1;
@@ -775,6 +781,7 @@ async function bootstrap() {
       solverSettingsPending = false;
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
+      lastRawSolveError = null;
       $<HTMLSelectElement>('sel-front').value = '0';
       setDockSolveLabel(null);
       btnExportAbc.disabled = true;
@@ -1186,6 +1193,8 @@ async function bootstrap() {
     if (activeWarnKind && !statusPill.classList.contains('hidden')) {
       const wk = meshWarnKey(activeWarnKind);
       if (wk) setStatus(t(wk), 'warn');
+    } else if (lastRawSolveError && statusPill.classList.contains('error') && !statusPill.classList.contains('hidden')) {
+      setStatus(formatSolveError(lastRawSolveError, Boolean(headMesh)), true);
     }
     renderSampleGrid();
   });

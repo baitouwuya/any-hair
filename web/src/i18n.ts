@@ -397,3 +397,79 @@ export function formatTriCount(count: number, decimals: 0 | 1 = 1): string {
   const v = (count / 1000).toFixed(decimals);
   return currentLang === 'zh' ? `${v}k 面` : `${v}k tris`;
 }
+
+export function formatSolveError(rawError: string, hasHeadMesh: boolean): string {
+  const msg = rawError.trim();
+  const isEn = currentLang === 'en';
+  const dismiss = isEn ? ' (Click to dismiss)' : '（点击关闭）';
+
+  if (/No complete scalp-to-tip streams with cavity clearance/i.test(msg)) {
+    if (isEn) {
+      const headHint = hasHeadMesh
+        ? ' 4) Clear the optional Head Mesh if it overlaps the hair.'
+        : '';
+      return (
+        'No valid scalp-to-tip hair paths found (strands crossed the skull cavity or open boundaries).\n' +
+        'Check: 1) Upright pose (click ↻90° in Import if sideways); 2) Correct Front axis; ' +
+        '3) Solid closed hair block (split hair & Voxel Remesh in Blender if hair cards/thin sheets/full body).' +
+        headHint +
+        dismiss
+      );
+    }
+    const headHint = hasHeadMesh
+      ? '；④ 若已导入可选头模，请先清除头模重试'
+      : '';
+    return (
+      '未能生成有效发丝路径（候选发丝穿过颅骨空腔或破面边界）。\n' +
+      '请检查：① 模型是否直立（躺倒请点导入区的 ↻90°）；② 正脸方向是否正确；' +
+      '③ 是否为封闭实体发块（发片/薄片或含身体模型请先在 Blender 分离头发并做 Voxel Remesh）' +
+      headHint +
+      '。' +
+      dismiss
+    );
+  }
+
+  if (/Head barrier leaves no complete pinned groom/i.test(msg)) {
+    return isEn
+      ? `Head collision mesh overlaps the hair volume too heavily, blocking all strands.\nAlign the head mesh with the hair, or clear the optional Head Mesh and retry.${dismiss}`
+      : `碰撞头模与发块重叠过大，所有发丝均被头模阻挡。\n请检查头模尺寸与位置是否对齐，或清除「可选头模」后单独解算。${dismiss}`;
+  }
+
+  if (/No supported lanes on the hair exterior|No exterior source triangles|no exterior hair triangles/i.test(msg)) {
+    return isEn
+      ? `No valid exterior hair surface or flow lanes detected.\nPlease upload a solid, outward-facing closed hair block (not thin hair cards or open sheets).${dismiss}`
+      : `未能识别有效的外表面发丝流场。\n请确认上传的是封闭实体发块（非发片/单面薄片/破面），且法线朝外、比例正常。${dismiss}`;
+  }
+
+  if (/Facial aperture is ambiguous|select the world front axis/i.test(msg)) {
+    return isEn
+      ? `Could not auto-detect the facial front axis.\nSelect Front (+X / -X / +Y / -Y) manually in Solve Hair, or click ↻90° if the mesh is sideways.${dismiss}`
+      : `无法自动判断正脸朝向。\n请在底部「发丝解算」中手动选择正脸方向（+X / -X / +Y / -Y），或先点击 ↻90° 扶正模型后重试。${dismiss}`;
+  }
+
+  if (/proximal crown has zero width|No nondegenerate source triangles|source mesh has no triangles/i.test(msg)) {
+    return isEn
+      ? `Source mesh is degenerate or has no valid triangles to fit the scalp.\nCheck the mesh geometry and re-export.${dismiss}`
+      : `模型几何退化或缺少有效三角面，无法拟合发顶与头皮。\n请检查网格完整性后重新导出上传。${dismiss}`;
+  }
+
+  if (/Explicit head has no usable collision triangles/i.test(msg)) {
+    return isEn
+      ? `The optional Head Mesh has no usable collision triangles. Replace or clear it and retry.${dismiss}`
+      : `导入的「可选头模」缺少有效碰撞三角面，请更换头模或清除后重试。${dismiss}`;
+  }
+
+  if (/out of memory|OOM|memory access out of bounds|RangeError|abort\(/i.test(msg)) {
+    return isEn
+      ? `Browser memory limit reached during solving.\nLower Strand Count / thread count, or use the native Blender add-on for unrestricted local solving.${dismiss}`
+      : `浏览器内存不足导致解算中断。\n建议降低「发丝数量」或线程数，或改用原生 Blender 插件完成本地解算。${dismiss}`;
+  }
+
+  if (/exceeds Blender's point domain|Trace sample limit exceeded/i.test(msg)) {
+    return isEn
+      ? `Strand point count exceeded the solver limit. Lower Strand Count or Points per Curve and retry.${dismiss}`
+      : `发丝总点数超出单次解算上限，请适当降低「发丝数量」或「单根点数」后重试。${dismiss}`;
+  }
+
+  return isEn ? `Solve failed: ${msg}${dismiss}` : `求解失败：${msg}${dismiss}`;
+}
