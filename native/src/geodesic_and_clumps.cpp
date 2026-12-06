@@ -1241,11 +1241,10 @@ std::vector<PathSample> walk_raised_sections(const SourceAnalysis &a, std::span<
 } // namespace
 
 TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
-                              const SolveOptions &o) {
+                              const SolveOptions &o, std::optional<std::uint32_t> legacy_render_budget) {
     const bool dense = a.faces.size() >= 500000;
-    const auto budget = o.render_budget();
     const std::uint32_t cap = o.flow_precision == MTG_FLOW_COARSE ? 3600u : dense ? 14800u : 9400u;
-    const auto count = std::min(cap, std::max(1u, budget / 5u));
+    const auto count = legacy_render_budget ? std::min(cap, std::max(1u, *legacy_render_budget / 5u)) : cap;
     const float radius = a.cranial.skull_radius;
     std::vector<Vec3f> field(f.flow.size());
     parallel_ranges(field.size(), o.thread_count, 4096, [&](auto first, auto last) {
@@ -1507,29 +1506,20 @@ Vec3f transport_section(Vec3f vector, Vec3f from, Vec3f to) {
     return unit(vector + cross(axis, vector) + cross(axis, cross(axis, vector)) * (1.f / (1.f + cosine)));
 }
 
+Vec3f StreamFrame::coordinates(Vec3f v) const { return {dot(v, normal), dot(v, binormal), dot(v, tangent)}; }
+Vec3f StreamFrame::offset(Vec3f v) const { return normal * v.x + binormal * v.y + tangent * v.z; }
+
+Vec3f PlumeSection::offset(float width_u, float depth_u) const {
+    const float station = width_u * float(slices - 1);
+    const auto i = std::min(std::size_t(station), slices - 2);
+    const float u = station - float(i);
+    const float low = std::lerp(depth[i].x, depth[i + 1].x, u);
+    const float high = std::lerp(depth[i].y, depth[i + 1].y, u);
+    return axis * std::lerp(left, right, width_u) + cross(tangent, axis) * std::lerp(low, high, depth_u);
+}
+
 namespace {
-struct StreamFrame {
-    Vec3f normal, binormal, tangent;
-
-    Vec3f coordinates(Vec3f v) const { return {dot(v, normal), dot(v, binormal), dot(v, tangent)}; }
-    Vec3f offset(Vec3f v) const { return normal * v.x + binormal * v.y + tangent * v.z; }
-};
-
-
-struct Lane {
-    FeatureId feature;
-    ComponentId component;
-    std::vector<PathSample> points;
-    std::vector<float> depth;
-    LockId lock{-1};
-    bool posterior{};
-    std::int32_t raised_region{invalid_id};
-};
-
-struct StreamSection {
-    StreamFrame frame;
-    Vec3f outward, lateral; // Measured cross-section directions in the transported frame.
-};
+using Lane = StructuralLane;
 
 std::vector<StreamSection> stream_sections(const Lane &lane) {
     std::vector<StreamSection> sections;
@@ -1562,30 +1552,9 @@ SectionEdges cut_plume_section(const SourceAnalysis &a, const GeodesicField &g, 
     return raised_section(a, local, p.position, tangent).edges;
 }
 
-struct PlumeSection {
-    static constexpr std::size_t slices = plume_depth_slices;
-    std::array<Vec2f, slices> depth;
-    float left{}, right{};
-    Vec3f axis, tangent;
-
-    Vec3f offset(float width_u, float depth_u) const {
-        const float station = width_u * float(slices - 1);
-        const auto i = std::min(std::size_t(station), slices - 2);
-        const float u = station - float(i);
-        const float low = std::lerp(depth[i].x, depth[i + 1].x, u);
-        const float high = std::lerp(depth[i].y, depth[i + 1].y, u);
-        return axis * std::lerp(left, right, width_u) + cross(tangent, axis) * std::lerp(low, high, depth_u);
-    }
-};
-
-struct PlumeEnvelope {
-    std::vector<PlumeSection> stations;
-    float widest{};
-    float taper_from{1.f};
-};
-
 PlumeEnvelope measure_plume(const SourceAnalysis &a, const GeodesicField &g, const Lane &lane,
-                            std::span<const StreamSection> frames, std::span<const FaceId> faces) {
+                            std::span<const StreamSection> frames, std::span<const FaceId> faces,
+                            bool retain_measured_cuts) {
     PlumeEnvelope plume;
     const auto n = lane.points.size();
     if (n < 3)
@@ -1627,6 +1596,8 @@ PlumeEnvelope measure_plume(const SourceAnalysis &a, const GeodesicField &g, con
     });
     angle = .5f * std::atan2(first_shape->y, first_shape->x);
     plume.stations.resize(n);
+    if (retain_measured_cuts)
+        plume.measured.resize(n);
     std::vector<bool> measured(n);
     for (std::size_t j = 0; j < n; ++j) {
         const auto &frame = frames[j].frame;
@@ -1662,9 +1633,19 @@ PlumeEnvelope measure_plume(const SourceAnalysis &a, const GeodesicField &g, con
             }
         }
         std::array<bool, PlumeSection::slices> has_depth{};
+        std::uint32_t paired_depth_mask{};
+        const float depth_epsilon = a.frame.canonical_mm(.05f);
         for (std::size_t k = 0; k < section.slices; ++k) {
             const float x = std::lerp(section.left, section.right, float(k) / float(section.slices - 1));
             float low = INFINITY, high = -INFINITY;
+            std::array<float, 3> crossings{};
+            std::size_t crossing_count = 0;
+            auto record_crossing = [&](float y) {
+                if (retain_measured_cuts && crossing_count < crossings.size() &&
+                    std::none_of(crossings.begin(), crossings.begin() + crossing_count,
+                                 [&](float previous) { return std::abs(previous - y) <= depth_epsilon; }))
+                    crossings[crossing_count++] = y;
+            };
             for (const auto &e : projected) {
                 const auto &left = e[0].x <= e[1].x ? e[0] : e[1];
                 const auto &right = e[0].x <= e[1].x ? e[1] : e[0];
@@ -1673,16 +1654,29 @@ PlumeEnvelope measure_plume(const SourceAnalysis &a, const GeodesicField &g, con
                 if (right.x - left.x < 1e-8f) {
                     low = std::min({low, left.y, right.y});
                     high = std::max({high, left.y, right.y});
+                    record_crossing(left.y);
+                    record_crossing(right.y);
                 } else {
                     const auto y = std::lerp(left.y, right.y, (x - left.x) / (right.x - left.x));
                     low = std::min(low, y);
                     high = std::max(high, y);
+                    record_crossing(y);
                 }
             }
             if (low <= high) {
                 section.depth[k] = {low, high};
                 has_depth[k] = true;
+                // Three or more distinct intersections can span a gap or a
+                // neighboring lobe. The legacy extrema cannot certify that slice.
+                if (crossing_count == 2)
+                    paired_depth_mask |= std::uint32_t(1) << k;
             }
+        }
+        if (retain_measured_cuts) {
+            auto &evidence = plume.measured[j];
+            evidence.cut = section;
+            evidence.lateral_observed = section.left < section.right;
+            evidence.paired_depth_mask = paired_depth_mask;
         }
         // An open scan can have missing depth witnesses. Interpolate between
         // measured slices instead of pulling the fibers into the rail.
@@ -2144,15 +2138,16 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
         return a.scalp.is_explicit && authored_root_entry_supported(a, pin, entry);
     };
     if (const auto pin = local_scalp_pin(a, front, inset); pin && stem_landing(*pin, front, inset))
-        return {*pin, {scalp_pin_position(a.scalp, *pin), inset}};
+        return {*pin, {scalp_pin_position(a.scalp, *pin), inset}, front.support};
     // A raised lock's side-wall normal need not match the scalp normal.
     // Retry the measured stem seat with the same corridor used by stem detection.
     if (stem && allow_raised_entry && a.scalp.is_explicit) {
         if (const auto pin = region_pin(a, front.position, authored_roof_reach * r);
             pin && authored_root_entry_supported(a, *pin, front))
-            return {*pin, {scalp_pin_position(a.scalp, *pin), inset}};
+            return {*pin, {scalp_pin_position(a.scalp, *pin), inset}, front.support};
     }
     std::vector<Vec3f> core{inset};
+    auto shell_entry = front.support;
     std::optional<ScalpPin> local_landing;
     bool bridged_lining = false;
     auto previous = front.position;
@@ -2169,15 +2164,17 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
             const auto &from = section[left];
             const auto &to = section[right];
             const auto end = route_point(to);
-            auto add = [&](Vec3f p) {
-                if (length(p - core.back()) > .12f * mm)
+            auto add = [&](Vec3f p, SurfaceRef ref) {
+                if (length(p - core.back()) > .12f * mm) {
                     core.push_back(p);
+                    shell_entry = ref;
+                }
             };
             auto supported = [&](Vec3f p, Vec3f q) {
                 return scalp_approach_supported(a, p, q);
             };
             if (supported(core.back(), end)) {
-                add(end);
+                add(end, to.support);
                 return true;
             }
             if (right - left > 1) {
@@ -2188,8 +2185,8 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
             auto shallow_to = to.position - to.outward * (.13f * mm);
             const bool shallow_start = supported(core.back(), shallow_from);
             if (shallow_start && supported(shallow_from, shallow_to)) {
-                add(shallow_from);
-                add(shallow_to);
+                add(shallow_from, from.support);
+                add(shallow_to, to.support);
                 return true;
             }
             const auto &tri = a.mesh.triangles[from.support.face];
@@ -2200,17 +2197,17 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
                 const auto hinge = mix(a.mesh.vertices[tri[(k + 1) % 3]], a.mesh.vertices[tri[(k + 2) % 3]], .5f);
                 const auto q = hinge - unit(from.outward + to.outward) * (.13f * mm);
                 if (shallow_start && supported(shallow_from, q) && supported(q, shallow_to)) {
-                    add(shallow_from);
-                    add(q);
-                    add(shallow_to);
+                    add(shallow_from, from.support);
+                    add(q, from.support);
+                    add(shallow_to, to.support);
                     return true;
                 }
             }
             for (const auto &target : {end, shallow_to}) {
                 const auto bypass = core_bypass(a, core.back(), target, from.outward);
                 if (bypass && supported(core.back(), *bypass) && supported(*bypass, target)) {
-                    add(*bypass);
-                    add(target);
+                    add(*bypass, from.support);
+                    add(target, to.support);
                     return true;
                 }
             }
@@ -2228,8 +2225,11 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
                     if (length(near - core.back()) > .18f * mm && scalp_approach_supported(a, core.back(), near) &&
                         scalp_approach_supported(a, near, x)) {
                         core.push_back(near);
-                        if (length(x - near) > .12f * mm)
+                        shell_entry = section[section.size() - 2].support;
+                        if (length(x - near) > .12f * mm) {
                             core.push_back(x);
+                            shell_entry = p.support;
+                        }
                     } else if (!append(append, 0, section.size() - 1)) {
                         break;
                     }
@@ -2272,7 +2272,7 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
         // assembled above, including its strict checks between shell stations.
         core.push_back(root);
         std::reverse(core.begin(), core.end());
-        return {*pin, std::move(core)};
+        return {*pin, std::move(core), shell_entry};
     }
     if (!scalp_approach_supported(a, root, core.back())) {
         if (stem)
@@ -2356,9 +2356,9 @@ ScalpRoute scalp_route(const SourceAnalysis &a, const GeodesicField &g, PathSamp
     if (!supported(faired)) {
         if (!supported(reduced))
             return {};
-        return {*pin, std::move(reduced)};
+        return {*pin, std::move(reduced), shell_entry};
     }
-    return {*pin, std::move(faired)};
+    return {*pin, std::move(faired), shell_entry};
 }
 
 // Each jet is differentiated with respect to the same physical station, so
@@ -2640,10 +2640,12 @@ void extend_rails(const SourceAnalysis &a, const FlowAndFeatures &f, const Geode
 }
 } // namespace
 
-GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
-                             const TraceSet &traces, const SolveOptions &o, MtgSolveStats &stats, CardWitnesses *card_witnesses) {
-    const auto budget = o.render_budget();
-    std::vector<Lane> lanes(traces.paths.size());
+StructuralLockSet build_structural_locks(const StructuralAnalysis &analysis, const SolveOptions &o,
+                                         std::uint32_t lock_limit, bool retain_measured_cuts) {
+    const auto &[a, f, g, traces] = analysis;
+    StructuralLockSet locks;
+    auto &lanes = locks.lanes;
+    lanes.resize(traces.paths.size());
     parallel_ranges(lanes.size(), o.thread_count, 20, [&](auto first, auto last) {
         for (auto i = first; i < last; ++i) {
             const auto &route = traces.paths[i];
@@ -2656,9 +2658,10 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
     fill_posterior_lobes(a, f, o, lanes, undercoat);
     lanes.insert(lanes.end(), std::make_move_iterator(undercoat.begin()), std::make_move_iterator(undercoat.end()));
     extend_rails(a, f, g, o, lanes);
-    GroomDraft draft;
-    draft.scalp_routes.resize(lanes.size());
-    std::vector<std::uint8_t> stem_lanes(lanes.size());
+    auto &scalp_routes = locks.scalp_routes;
+    auto &stem_lanes = locks.stem_lanes;
+    scalp_routes.resize(lanes.size());
+    stem_lanes.resize(lanes.size());
     parallel_ranges(lanes.size(), o.thread_count, 16, [&](auto first, auto last) {
         for (auto i = first; i < last; ++i) {
             const auto &lane = lanes[i];
@@ -2667,7 +2670,7 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
             stem_lanes[i] = lane.raised_region >= 0 || kind(f, lane.feature) == FeatureKind::ahoge ||
                 std::any_of(lane.points.begin(), lane.points.end(),
                     [&](const PathSample &q) { return lifted_crown(a, q.position); });
-            auto &route = draft.scalp_routes[i];
+            auto &route = scalp_routes[i];
             const bool raised_entry = lane.raised_region >= 0;
             route = scalp_route(a, g, lane.points.front(), stem_lanes[i], false, raised_entry);
             if (route.core.empty())
@@ -2678,12 +2681,12 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
     const auto join_inverse = 1.f / join_reach;
     std::unordered_multimap<Cell, std::size_t, CellHash> rooted;
     for (std::size_t i = 0; i < lanes.size(); ++i)
-        if (!draft.scalp_routes[i].core.empty())
+        if (!scalp_routes[i].core.empty())
             rooted.emplace(cell_at(lanes[i].points.front().position, join_inverse), i);
     parallel_ranges(lanes.size(), o.thread_count, 24, [&](auto first, auto last) {
         for (auto i = first; i < last; ++i) {
             const auto &lane = lanes[i];
-            auto &route = draft.scalp_routes[i];
+            auto &route = scalp_routes[i];
             if (lane.points.empty() || !route.core.empty() || stem_lanes[i])
                 continue;
             const auto &front = lane.points.front();
@@ -2708,7 +2711,7 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
                                         (other.points.front().position.y - a.cranial.head_center.y) < 0.f &&
                                 std::abs(front.position.y - other.points.front().position.y) > .14f * a.cranial.skull_radius)
                                 continue;
-                            const auto there = draft.scalp_routes[k].core.back();
+                            const auto there = scalp_routes[k].core.back();
                             const float distance = length(here - there);
                             const bool ok_seg = inside_segment(a, there, here) ||
                                 (distance <= a.frame.canonical_mm(14) && scalp_approach_supported(a, there, here));
@@ -2719,20 +2722,21 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
                         }
                     }
             if (donor < lanes.size()) {
-                route = draft.scalp_routes[donor];
+                route = scalp_routes[donor];
                 if (best > a.frame.canonical_mm(.12f))
                     route.core.push_back(here);
                 fair_core(a, route.core);
             }
         }
     });
-    std::vector<std::size_t> representative, eligible;
-    std::unordered_multimap<Cell, LockId, CellHash> nearby;
+    auto &representative = locks.representative;
+    auto &eligible = locks.eligible;
+    std::unordered_multimap<Cell, StructuralLockId, CellHash> nearby;
     const float reach = std::min(a.frame.canonical_mm(8), .115f * a.cranial.skull_radius);
     const float inverse = 1.f / reach;
     for (std::size_t i = 0; i < lanes.size(); ++i) {
         auto &lane = lanes[i];
-        if (draft.scalp_routes[i].core.empty())
+        if (scalp_routes[i].core.empty())
             continue;
         const auto c = cell_at(lane.points[lane.points.size() / 2].position, inverse);
         float best = INFINITY;
@@ -2748,23 +2752,56 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
                         const auto score = lock_score(lane, other, reach);
                         if (score < best) {
                             best = score;
-                            lane.lock = id;
+                            lane.structural_lock_id = id;
                         }
                     }
                 }
-        if (lane.lock < 0) {
-            if (representative.size() >= std::min(budget, o.max_macro_locks))
+        if (lane.structural_lock_id < 0) {
+            if (representative.size() >= lock_limit)
                 continue;
-            lane.lock = LockId(representative.size());
+            lane.structural_lock_id = StructuralLockId(representative.size());
             representative.push_back(i);
-            nearby.emplace(c, lane.lock);
+            nearby.emplace(c, lane.structural_lock_id);
         }
         eligible.push_back(i);
     }
-    draft.guide_curve_count = std::uint32_t(representative.size());
-    if (!draft.guide_curve_count)
+    if (representative.empty())
         throw SolveError(MTG_NO_GROOM, a.scalp.is_explicit ? "Explicit scalp has no supported hair lanes"
                                                             : "No supported lanes on the hair exterior");
+
+    std::vector<std::vector<FaceId>> plume_faces(f.raised_stems.size());
+    for (FaceId id = 0; id < FaceId(a.faces.size()); ++id) {
+        const auto region = raised_region(a, f, id);
+        if (active(a, id) && region >= 0 && std::isfinite(g.distance[id]))
+            plume_faces[region].push_back(id);
+    }
+    locks.sections.resize(lanes.size());
+    locks.plumes.resize(lanes.size());
+    parallel_ranges(lanes.size(), o.thread_count, 16, [&](auto first, auto last) {
+        for (auto i = first; i < last; ++i) {
+            locks.sections[i] = stream_sections(lanes[i]);
+            const auto region = lanes[i].raised_region;
+            if (region >= 0)
+                locks.plumes[i] = measure_plume(a, g, lanes[i], locks.sections[i], plume_faces[region], retain_measured_cuts);
+        }
+    });
+    return locks;
+}
+
+GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOptions &o,
+                             StructuralLockSet &locks, MtgSolveStats &stats, CardWitnesses *card_witnesses) {
+    const auto &a = analysis.source;
+    const auto &f = analysis.flow;
+    const auto &lanes = locks.lanes;
+    const auto &stem_lanes = locks.stem_lanes;
+    const auto &sections = locks.sections;
+    const auto &plumes = locks.plumes;
+    const auto &representative = locks.representative;
+    const auto &eligible = locks.eligible;
+    const auto budget = o.render_budget();
+    GroomDraft draft;
+    draft.scalp_routes = std::move(locks.scalp_routes);
+    draft.guide_curve_count = std::uint32_t(representative.size());
     const auto reserve = std::min(budget / 5u, budget - draft.guide_curve_count);
     // Some area samples do not admit a continuous, supported launch. Keep
     // spare candidates on either side of these cuts, then thin after fitting.
@@ -2773,36 +2810,23 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
     const auto count = std::uint64_t(render_count) + draft.guide_curve_count;
     draft.curves.resize(std::size_t(count));
 
-    std::vector<std::vector<FaceId>> plume_faces(f.raised_stems.size());
-    for (FaceId id = 0; id < FaceId(a.faces.size()); ++id) {
-        const auto region = raised_region(a, f, id);
-        if (active(a, id) && region >= 0 && std::isfinite(g.distance[id]))
-            plume_faces[region].push_back(id);
-    }
-    std::vector<std::vector<StreamSection>> sections(lanes.size());
-    std::vector<PlumeEnvelope> plumes(lanes.size());
-    if (card_witnesses)
+    if (card_witnesses) {
         card_witnesses->resize(lanes.size());
-    parallel_ranges(lanes.size(), o.thread_count, 16, [&](auto first, auto last) {
-        for (auto i = first; i < last; ++i) {
-            sections[i] = stream_sections(lanes[i]);
-            const auto region = lanes[i].raised_region;
-            if (region >= 0) {
-                plumes[i] = measure_plume(a, g, lanes[i], sections[i], plume_faces[region]);
-                if (card_witnesses) {
-                    auto &witnesses = (*card_witnesses)[i];
-                    const auto &stations = plumes[i].stations;
-                    witnesses.reserve(stations.size());
-                    for (std::size_t j = 0; j < stations.size(); ++j) {
-                        const auto &section = stations[j];
-                        const auto middle = section.depth[PlumeSection::slices / 2];
-                        witnesses.push_back({lanes[i].points[j], section.axis, section.tangent,
-                                             section.left, section.right, middle.y - middle.x, section.depth, region});
-                    }
+        parallel_ranges(lanes.size(), o.thread_count, 16, [&](auto first, auto last) {
+            for (auto i = first; i < last; ++i) {
+                auto &witnesses = (*card_witnesses)[i];
+                const auto &stations = plumes[i].stations;
+                witnesses.reserve(stations.size());
+                for (std::size_t j = 0; j < stations.size(); ++j) {
+                    const auto &section = stations[j];
+                    const auto middle = section.depth[PlumeSection::slices / 2];
+                    witnesses.push_back({lanes[i].points[j], section.axis, section.tangent,
+                                         section.left, section.right, middle.y - middle.x, section.depth,
+                                         lanes[i].raised_region});
                 }
             }
-        }
-    });
+        });
+    }
     std::vector<double> cumulative;
     double total = 0;
     for (auto index : eligible) {
@@ -2850,7 +2874,7 @@ GroomDraft synthesize_clumps(const SourceAnalysis &a, const FlowAndFeatures &f, 
             auto &c = draft.curves[row];
             c.kind = guide ? CurveKind::macro_guide : lane.posterior ? CurveKind::posterior_undercoat
                                   : lateral ? CurveKind::lateral_fill : CurveKind::fiber;
-            c.guide_curve_index = c.lock_id = lane.lock;
+            c.guide_curve_index = c.lock_id = lane.structural_lock_id;
             c.feature = lane.feature;
             c.source_component = lane.component;
             c.foreground_tier = type == FeatureKind::bang ? MTG_TIER_FRINGE : lateral ? MTG_TIER_CHEEK : MTG_TIER_BODY;

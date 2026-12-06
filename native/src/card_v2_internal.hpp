@@ -1,0 +1,78 @@
+#pragma once
+
+#ifndef __EMSCRIPTEN__
+#include "structural_evidence.hpp"
+
+namespace mtg {
+
+struct CardV2Options {
+    std::uint32_t style, material, seed, triangle_budget;
+    std::uint32_t atlas_width, atlas_height, tile_count, atlas_plane_mask;
+};
+
+struct CardV2Context {
+    // Borrowed through the backend call. MeshView owns no input memory. All
+    // geometry in analysis/locks is canonical. Use its frame for ABI output.
+    const MeshView &mesh;
+    const StructuralAnalysis &analysis;
+    const StructuralLockSet &locks;
+    const SolveOptions &solve;
+    const CardV2Options &options;
+    std::span<const AhCardsV2TileRect> tiles;
+};
+
+struct CardV2Geometry {
+    std::vector<AhCardsV2Vertex> vertices;
+    std::vector<std::uint32_t> indices, quad_indices;
+    std::vector<float> index_uv, quad_index_uv;
+    std::vector<AhCardsV2CardRange> cards;
+    std::uint32_t flags{};
+};
+
+// Each backend owns its shape policy in a separate translation unit. Append
+// world-space geometry within options.triangle_budget. Card ranges partition
+// the buffers in emission order. Every index is global and belongs to its card.
+// A nonempty quad range is a complete alternate topology for that card.
+void build_anime_cards_v2(const CardV2Context&, CardV2Geometry&);
+void build_realistic_cards_v2(const CardV2Context&, CardV2Geometry&);
+
+struct CardV2Storage {
+    CardV2Geometry geometry;
+    std::vector<AhCardsV2TileRect> tiles;
+    std::array<std::vector<std::uint8_t>, 3> pixels;
+    std::vector<AhCardsV2AtlasPlane> planes;
+};
+
+[[nodiscard]] std::vector<AhCardsV2TileRect> make_card_v2_tiles(const CardV2Options&);
+void bake_card_v2_atlas(const CardV2Options&, CardV2Storage&);
+void validate_card_v2_geometry(const CardV2Context&, const CardV2Geometry&);
+
+// Shared helpers for the initial backends. Replacing either backend does not
+// require updating them. Offsets and row positions below are canonical.
+struct CardV2Section {
+    Vec3f pos, normal, lateral;
+    float left, right;
+    std::optional<Vec2f> depth;
+};
+
+struct CardV2Sample {
+    CardV2Section section;
+    LinearRgb color;
+};
+
+struct CardV2Row {
+    std::array<Vec3f, 4> position{};
+    LinearRgb color{};
+};
+
+[[nodiscard]] std::vector<CardV2Sample> sample_card_v2_rail(const CardV2Context&, const StructuralGuideView&,
+    std::size_t row_count, float lateral_limit, std::uint32_t &range_flags);
+[[nodiscard]] AhCardsV2CardRange card_v2_range(const CardV2Context&, const StructuralGuideView&,
+    std::uint32_t layer_role, bool closed);
+// Append quads, their two-triangle equivalents and both corner UV streams.
+// A geometrically collapsed row/face returns false and marks the output.
+bool append_card_v2_grid(const CardV2Context&, std::span<const CardV2Row>, std::uint32_t columns,
+    AhCardsV2CardRange, CardV2Geometry&);
+
+} // namespace mtg
+#endif

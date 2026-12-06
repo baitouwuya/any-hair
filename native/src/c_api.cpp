@@ -1,5 +1,9 @@
 #include "groom_internal.hpp"
 
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#include "card_v2_internal.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -244,7 +248,7 @@ std::optional<ExplicitScalpInput> validate_scalp_input(const MtgScalpInputV1 *sc
     }
     return view;
 }
-SolveOptions validate_options(const MtgSolveConfig *c) {
+SolveOptions validate_options(const MtgSolveConfig *c, bool groom_sampling = true) {
     SolveOptions o;
     if (!c)
         return o;
@@ -252,10 +256,12 @@ SolveOptions validate_options(const MtgSolveConfig *c) {
     if (c->reserved || c->front_axis > MTG_FRONT_NEG_Y || c->parting_mode > MTG_PART_WHORL ||
         c->flow_precision > MTG_FLOW_FINE)
         invalid("Unknown solve option");
-    if (c->points_per_curve && c->points_per_curve < 3)
-        invalid("points_per_curve must be zero or at least three");
-    if (c->max_macro_locks > MTG_MAX_MACRO_LOCKS)
-        limit("Macro lock count exceeds ABI limit");
+    if (groom_sampling) {
+        if (c->points_per_curve && c->points_per_curve < 3)
+            invalid("points_per_curve must be zero or at least three");
+        if (c->max_macro_locks > MTG_MAX_MACRO_LOCKS)
+            limit("Macro lock count exceeds ABI limit");
+    }
     if (!std::isfinite(c->meters_per_world_unit) || c->meters_per_world_unit <= 0 ||
         !std::isfinite(c->root_radius_mm) || c->root_radius_mm <= 0 ||
         !(c->tip_radius_mm > 0 && c->tip_radius_mm <= c->root_radius_mm) ||
@@ -270,14 +276,16 @@ SolveOptions validate_options(const MtgSolveConfig *c) {
     o.parting_mode = c->parting_mode;
     o.flow_precision = c->flow_precision;
     o.seed = c->seed;
-    o.strand_count = c->strand_count;
     o.thread_count = c->thread_count;
-    if (c->points_per_curve)
-        o.points_per_curve = c->points_per_curve;
-    if (c->max_macro_locks)
-        o.max_macro_locks = c->max_macro_locks;
-    if ((std::uint64_t(std::max(c->strand_count, 1u)) + 1) * o.points_per_curve > INT32_MAX)
-        limit("Curve budget exceeds signed point domain");
+    if (groom_sampling) {
+        o.strand_count = c->strand_count;
+        if (c->points_per_curve)
+            o.points_per_curve = c->points_per_curve;
+        if (c->max_macro_locks)
+            o.max_macro_locks = c->max_macro_locks;
+        if ((std::uint64_t(std::max(c->strand_count, 1u)) + 1) * o.points_per_curve > INT32_MAX)
+            limit("Curve budget exceeds signed point domain");
+    }
     o.meters_per_world_unit = c->meters_per_world_unit;
     o.root_radius_mm = c->root_radius_mm;
     o.tip_radius_mm = c->tip_radius_mm;
@@ -827,26 +835,24 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
     json << '}';
     return json.str();
 }
-template <bool Cards, class Finish>
-void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish,
-                 const ExplicitScalpInput *scalp = nullptr) {
-    auto o = validate_options(config);
-    auto mesh = validate_mesh(source);
-    const std::uint64_t renders =
-        o.render_budget();
-    if ((renders + 1) * o.points_per_curve > INT32_MAX)
-        limit("Effective render budget exceeds signed point domain");
+struct StructuralSolve {
+    StructuralAnalysis analysis;
+    StructuralLockSet locks;
+    MtgSolveStats stats{};
+    double dijkstra_ms{}, tracing_ms{};
+};
+
+StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh,
+                                const MtgSolveConfig *config, const SolveOptions &o,
+                                const ExplicitScalpInput *scalp, bool groom_sampling) {
     std::optional<MeshView> head;
     if (config && config->head_mesh)
         head = validate_mesh(config->head_mesh);
-    MtgSolveStats stats{};
+    StructuralSolve result;
+    auto &stats = result.stats;
+    auto &[a, f, field, traces] = result.analysis;
     auto stage = Clock::now();
-    auto a = [&] {
-        if constexpr (Cards)
-            return analyze_source(mesh, head ? &*head : nullptr, o, stats);
-        else
-            return analyze_source(mesh, head ? &*head : nullptr, o, stats, scalp);
-    }();
+    a = analyze_source(mesh, head ? &*head : nullptr, o, stats, scalp);
     if (!(a.frame.canonical_mm(1) > 0) || !std::isfinite(a.frame.canonical_mm(1000)) ||
         !(a.frame.world_length(1) > 0) || !std::isfinite(a.frame.world_length(1)) ||
         !(a.frame.canonical_mm(o.tip_radius_mm) > 0) || !std::isfinite(a.frame.canonical_mm(o.root_radius_mm)))
@@ -856,8 +862,8 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     std::array<std::uint32_t, 6> classes{};
     for (auto &info : a.faces)
         ++classes.at(std::size_t(info.classification));
-    s.input_triangle_count = source->triangle_count;
-    s.input_vertex_count = source->vertex_count;
+    s.input_triangle_count = source.triangle_count;
+    s.input_vertex_count = source.vertex_count;
     s.active_triangle_count = classes[0];
     s.degenerate_triangle_count = classes[1];
     s.cavity_triangle_count = classes[2];
@@ -868,29 +874,46 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
         throw SolveError(MTG_NO_GROOM, "No exterior source triangles");
     stats.analysis_ms = elapsed(stage);
     stage = Clock::now();
-    auto f = build_flow_and_features(mesh, a, o, stats);
+    f = build_flow_and_features(mesh, a, o, stats, !groom_sampling);
     stats.feature_count = std::uint32_t(f.features.size());
     stats.flow_ms = elapsed(stage);
     stage = Clock::now();
-    double dijkstra_ms{}, tracing_ms{};
-    std::size_t path_count{};
-    std::uint32_t refill_count{};
-    auto field = solve_geodesic(a, f, o);
-    dijkstra_ms = elapsed(stage);
+    field = solve_geodesic(a, f, o);
+    result.dijkstra_ms = elapsed(stage);
     rectify_directed_flow(a, f, field, o);
-    CardWitnesses card_witnesses;
-    auto draft = [&] {
-        auto trace = [&] {
-            auto t = Clock::now();
-            auto result = trace_geodesic_paths(a, f, field, o);
-            tracing_ms = elapsed(t);
-            path_count = result.paths.size();
-            refill_count = result.refill_paths;
-            return result;
-        }();
-        return synthesize_clumps(a, f, field, trace, o, stats, Cards ? &card_witnesses : nullptr);
-    }();
+    const auto legacy_budget = groom_sampling ? std::optional{o.render_budget()} : std::nullopt;
+    const auto trace_start = Clock::now();
+    traces = trace_geodesic_paths(a, f, field, o, legacy_budget);
+    result.tracing_ms = elapsed(trace_start);
+    const auto lock_limit = legacy_budget ? std::min(*legacy_budget, o.max_macro_locks) : MTG_MAX_MACRO_LOCKS;
+    result.locks = build_structural_locks(result.analysis, o, lock_limit, !groom_sampling);
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+    if (!groom_sampling)
+        retain_structural_evidence(result.analysis, o, result.locks);
+#endif
     stats.trace_emit_ms = elapsed(stage);
+    return result;
+}
+
+template <bool Cards, class Finish>
+void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish,
+                  const ExplicitScalpInput *scalp = nullptr) {
+    const auto o = validate_options(config);
+    const auto mesh = validate_mesh(source);
+    const std::uint64_t renders = o.render_budget();
+    if ((renders + 1) * o.points_per_curve > INT32_MAX)
+        limit("Effective render budget exceeds signed point domain");
+    auto structure = build_structure(*source, mesh, config, o, scalp, true);
+    auto &[a, f, field, traces] = structure.analysis;
+    const auto path_count = traces.paths.size();
+    const auto refill_count = traces.refill_paths;
+    traces = {};
+    auto &stats = structure.stats;
+    CardWitnesses card_witnesses;
+    auto stage = Clock::now();
+    auto draft = synthesize_clumps(structure.analysis, o, structure.locks, stats, Cards ? &card_witnesses : nullptr);
+    structure.locks = {};
+    stats.trace_emit_ms += elapsed(stage);
     stage = Clock::now();
     open_ahoge_tips(a, f, o, draft, stats);
     snap_bang_rim(a, f, o, draft);
@@ -899,8 +922,8 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     const auto crown_flow_ms = refine_rooted_curves(a, f, field, o, draft);
     field = {};
     stats.postpass_ms = elapsed(stage);
-    finish(mesh, a, f, o, draft, card_witnesses, stats, dijkstra_ms, tracing_ms, crown_flow_ms,
-           path_count, refill_count);
+    finish(mesh, a, f, o, draft, card_witnesses, stats, structure.dijkstra_ms, structure.tracing_ms,
+           crown_flow_ms, path_count, refill_count);
 }
 void solve(const MtgInputMesh *source, const MtgSolveConfig *config, const MtgScalpInputV1 *scalp,
            MtgOutputGroom *out) {
@@ -997,6 +1020,122 @@ void solve_cards(const MtgInputMesh *source, const MtgSolveConfig *config,
 }
 #endif
 
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+CardV2Options validate_card_v2_options(const AhCardsV2Config *config) {
+    if (config) {
+        if (!aligned(config))
+            invalid("Unaligned Cards v2 config");
+        if (config->struct_size != sizeof(*config) || config->abi_version != AH_CARDS_ABI_VERSION_2)
+            throw SolveError(MTG_ABI_MISMATCH, "Cards v2 config size/version mismatch");
+        if (config->reserved || (config->flags & ~AH_CARD_V2_SKIP_ATLAS) ||
+            (config->atlas_plane_mask & ~AH_CARD_V2_BAKE_ALL))
+            invalid("Unknown Cards v2 flags, plane mask or nonzero reserved field");
+    }
+    const auto defaults = AhCardsV2Config{};
+    const auto &c = config ? *config : defaults;
+    const auto style = c.style_mode ? c.style_mode : std::uint32_t(AH_CARD_STYLE_ANIME_VROID_TUBE);
+    if (style != AH_CARD_STYLE_ANIME_VROID_TUBE && style != AH_CARD_STYLE_REALISTIC_MH_STRIP)
+        invalid("Unknown Cards v2 style");
+    const bool anime = style == AH_CARD_STYLE_ANIME_VROID_TUBE;
+    const auto material = c.material_mode ? c.material_mode :
+                          std::uint32_t(anime ? AH_CARD_MATERIAL_OPAQUE_GRADIENT : AH_CARD_MATERIAL_ALPHA_ATLAS);
+    if (material != AH_CARD_MATERIAL_OPAQUE_GRADIENT && material != AH_CARD_MATERIAL_ALPHA_ATLAS)
+        invalid("Unknown Cards v2 material");
+    const auto triangles = c.triangle_budget ? c.triangle_budget :
+                           anime ? AH_CARDS_V2_ANIME_TRIANGLES : AH_CARDS_V2_REALISTIC_TRIANGLES;
+    if (triangles < AH_CARDS_V2_MIN_TRIANGLES || triangles > AH_CARDS_V2_MAX_TRIANGLES)
+        invalid("Cards v2 triangle budget must be in [5000, 80000]");
+    const auto width = c.atlas_width ? c.atlas_width : AH_CARDS_V2_DEFAULT_ATLAS_SIZE;
+    const auto height = c.atlas_height ? c.atlas_height : AH_CARDS_V2_DEFAULT_ATLAS_SIZE;
+    for (auto extent : {width, height})
+        if (extent < 256 || extent > 4096 || !std::has_single_bit(extent))
+            invalid("Each Cards v2 atlas dimension must be a power of two in [256, 4096]");
+    const auto tiles = c.tile_count ? c.tile_count : anime ? 4u : 8u;
+    if (tiles > AH_CARDS_V2_MAX_TILES)
+        invalid("Cards v2 supports at most 32 tiles");
+    const auto planes = (c.flags & AH_CARD_V2_SKIP_ATLAS) ? 0u :
+                        c.atlas_plane_mask ? c.atlas_plane_mask : std::uint32_t(AH_CARD_V2_BAKE_ALL);
+    return {style, material, config ? c.seed : 519201u, triangles, width, height, tiles, planes};
+}
+
+template<class T> const T *view_data(const std::vector<T> &values) noexcept {
+    return values.empty() ? nullptr : values.data();
+}
+
+void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
+                    const AhCardsV2Config *card_config, AhCardsV2Output *out) {
+    if (!out || !aligned(out))
+        invalid("Missing or unaligned Cards v2 output");
+    if (out->struct_size != sizeof(*out) || out->abi_version != AH_CARDS_ABI_VERSION_2)
+        throw SolveError(MTG_ABI_MISMATCH, "Cards v2 output size/version mismatch");
+    const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(AhCardsV2Output, vertex_count));
+    if (std::ranges::any_of(payload, [](std::byte x) { return x != std::byte{}; }))
+        invalid("Destination must be an empty Cards v2 result");
+    const auto cards = validate_card_v2_options(card_config);
+    const auto stage02_start = Clock::now();
+    const auto scalp = validate_scalp_input(card_config ? card_config->scalp : nullptr);
+    const auto o = validate_options(config, false);
+    const auto mesh = validate_mesh(source);
+    const auto structure = build_structure(*source, mesh, config, o, scalp ? &*scalp : nullptr, false);
+    const auto stage02_ms = elapsed(stage02_start);
+
+    const auto backend_start = Clock::now();
+    auto storage = std::make_unique<CardV2Storage>();
+    storage->tiles = make_card_v2_tiles(cards);
+    const CardV2Context ctx{mesh, structure.analysis, structure.locks, o, cards, storage->tiles};
+    auto &geometry = storage->geometry;
+    if (cards.style == AH_CARD_STYLE_ANIME_VROID_TUBE)
+        build_anime_cards_v2(ctx, geometry);
+    else
+        build_realistic_cards_v2(ctx, geometry);
+    validate_card_v2_geometry(ctx, geometry);
+    const auto backend_ms = elapsed(backend_start);
+    if ((geometry.indices.size() / 3) * 5 < std::size_t(cards.triangle_budget) * 4)
+        geometry.flags |= AH_CARD_V2_OUTPUT_REDUCED_DENSITY;
+
+    double atlas_ms{};
+    if (cards.atlas_plane_mask) {
+        const auto atlas_start = Clock::now();
+        bake_card_v2_atlas(cards, *storage);
+        atlas_ms = elapsed(atlas_start);
+    }
+
+    const auto &frame = structure.analysis.source.frame;
+    AhCardsV2Output result{};
+    result.struct_size = sizeof(result);
+    result.abi_version = AH_CARDS_ABI_VERSION_2;
+    result.vertex_count = std::uint32_t(geometry.vertices.size());
+    result.index_count = std::uint32_t(geometry.indices.size());
+    result.quad_index_count = std::uint32_t(geometry.quad_indices.size());
+    result.card_count = std::uint32_t(geometry.cards.size());
+    result.tile_count = std::uint32_t(storage->tiles.size());
+    result.atlas_plane_count = std::uint32_t(storage->planes.size());
+    result.structural_lock_count = std::uint32_t(structure.locks.representative.size());
+    result.triangle_budget = cards.triangle_budget;
+    result.style_mode = cards.style;
+    result.material_mode = cards.material;
+    result.flags = geometry.flags;
+    result.owner = storage.get();
+    result.vertices = view_data(geometry.vertices);
+    result.indices = view_data(geometry.indices);
+    result.quad_indices = view_data(geometry.quad_indices);
+    result.index_uv = view_data(geometry.index_uv);
+    result.quad_index_uv = view_data(geometry.quad_index_uv);
+    result.cards = view_data(geometry.cards);
+    result.tiles = view_data(storage->tiles);
+    result.atlas_planes = view_data(storage->planes);
+    result.frame = {{frame.origin_world.x, frame.origin_world.y, frame.origin_world.z},
+                    frame.world_units_per_canonical_unit, frame.front_axis, frame.front_confidence};
+    result.meters_per_world_unit = frame.meters_per_world_unit;
+    result.groom_mm_world = frame.world_length(frame.canonical_mm(1));
+    result.stage02_ms = stage02_ms;
+    result.backend_ms = backend_ms;
+    result.atlas_ms = atlas_ms;
+    *out = result;
+    storage.release();
+}
+#endif
+
 thread_local std::array<char, 512> last_error{};
 MtgStatus record_error(std::array<char, 512> &error, MtgStatus status, const char *message) noexcept {
     // Allocation-free even while handling bad_alloc. Keep diagnostics valid UTF-8
@@ -1090,4 +1229,37 @@ extern "C" MTG_API void MTG_CALL ah_free_cards_v1(AhOutputCardsV1 *out) noexcept
     out->struct_size = sizeof(*out);
     out->abi_version = AH_CARDS_ABI_VERSION;
 }
+
+#ifdef MTG_BUILD_CARDS_V2
+extern "C" MTG_API std::uint32_t MTG_CALL ah_cards_abi_version_v2() noexcept {
+    return AH_CARDS_ABI_VERSION_2;
+}
+extern "C" MTG_API std::int32_t MTG_CALL ah_solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
+        const AhCardsV2Config *cards, AhCardsV2Output *out) noexcept {
+    auto &error = mtg::cards_error;
+    try {
+        mtg::solve_cards_v2(source, config, cards, out);
+        error[0] = '\0';
+        return MTG_OK;
+    } catch (const mtg::SolveError &e) {
+        return mtg::record_error(error, e.status(), e.what());
+    } catch (const std::bad_alloc &) {
+        return mtg::record_error(error, MTG_OUT_OF_MEMORY, "Insufficient memory for Cards v2 solve");
+    } catch (const std::length_error &e) {
+        return mtg::record_error(error, MTG_LIMIT_EXCEEDED, e.what());
+    } catch (const std::exception &e) {
+        return mtg::record_error(error, MTG_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return mtg::record_error(error, MTG_INTERNAL_ERROR, "Unknown native Cards v2 exception");
+    }
+}
+extern "C" MTG_API void MTG_CALL ah_free_cards_v2(AhCardsV2Output *out) noexcept {
+    if (!out || !mtg::aligned(out) || out->struct_size != sizeof(*out) || out->abi_version != AH_CARDS_ABI_VERSION_2)
+        return;
+    delete static_cast<mtg::CardV2Storage *>(out->owner);
+    *out = {};
+    out->struct_size = sizeof(*out);
+    out->abi_version = AH_CARDS_ABI_VERSION_2;
+}
+#endif
 #endif

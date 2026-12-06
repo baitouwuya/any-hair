@@ -31,7 +31,8 @@ using HalfEdgeId = std::int32_t;
 using ComponentId = std::int32_t;
 using FeatureId = std::int32_t;
 using CurveId = std::int32_t;
-using LockId = std::int32_t;
+using LockId = std::int32_t; // Groom guide/motion domain.
+using StructuralLockId = std::int32_t; // Stage 2 representative domain.
 using ScalpFaceId = std::int32_t; // Distinct index domain from FaceId.
 inline constexpr std::int32_t invalid_id = MTG_INVALID_ID;
 inline constexpr float no_parent_u = -1.0f;
@@ -434,6 +435,30 @@ struct RouteLink {
     float cost{}; // Positive canonical length cost.
 };
 
+enum class BraidSectionLinkKind : std::uint8_t { manifold_axis, aligned_axis, counter_winding_pair };
+enum BraidLobeEvidence : std::uint8_t { braid_counter_winding = 1u << 0, braid_radial_peak = 1u << 1 };
+
+struct BraidAxisSection {
+    Vec3f center; // Area-weighted center of the observed band.
+    Aabb bounds;
+    FaceId anchor;
+    std::int32_t band;
+    std::uint8_t lobe_evidence;
+};
+
+struct BraidSectionLink {
+    std::uint32_t from, to; // Proximal-first for axial links.
+    BraidSectionLinkKind kind;
+};
+
+struct BraidGraph {
+    // Ordered from higher to lower sections. Links carry observed evidence;
+    // counter-winding pairs are correspondences, not inter-piece joins.
+    std::vector<BraidAxisSection> sections;
+    std::vector<BraidSectionLink> links;
+    std::vector<std::int32_t> section_by_face; // Absent when no braid evidence was retained.
+};
+
 struct FlowAndFeatures {
     std::vector<FaceFlow> flow;             // Native face domain, including excluded rows.
     std::vector<FeatureId> feature_by_face; // Dense feature IDs or -1 for excluded faces.
@@ -448,6 +473,7 @@ struct FlowAndFeatures {
     Vec3f updo_center{};
     float updo_coil_reach{};
     bool has_updo_bun{};
+    BraidGraph braids;
 };
 
 [[nodiscard]] inline std::int32_t raised_region(const SourceAnalysis &a, const FlowAndFeatures &f,
@@ -531,7 +557,7 @@ inline constexpr float authored_roof_reach = .82f;
 // depth and normal breaks cut.
 [[nodiscard]] Vec3f hinge_transport(const SourceAnalysis&, HalfEdgeId from, Vec3f tangent) noexcept;
 [[nodiscard]] FlowAndFeatures build_flow_and_features(const MeshView&, const SourceAnalysis&,
-    const SolveOptions&, MtgSolveStats&);
+    const SolveOptions&, MtgSolveStats&, bool retain_braid_graph);
 // Shared by analysis/flow and final color bake. Sample using the native face
 // and its barycentrics. The caller supplies the fallback for a missing hit.
 [[nodiscard]] LinearRgb sample_base_color(const MeshView&, const SurfaceRef&, LinearRgb fallback) noexcept;
@@ -561,6 +587,13 @@ struct TraceSet {
     std::vector<TracedPath> paths;
     std::vector<PathSample> samples; // Open, proximal first, owned by this set.
     std::uint32_t refill_paths{};
+};
+
+struct StructuralAnalysis {
+    SourceAnalysis source;
+    FlowAndFeatures flow;
+    GeodesicField field;
+    TraceSet traces;
 };
 
 enum class CurveKind : std::uint8_t { macro_guide, fiber, lateral_fill, posterior_undercoat, crown_bridge, conformal_undercoat };
@@ -602,6 +635,7 @@ struct DraftPoint {
 struct ScalpRoute {
     ScalpPin pin;
     std::vector<Vec3f> core; // Proximal to distal. Exact scalp point first.
+    SurfaceRef shell_entry; // Accepted shell anchor nearest the scalp end of the route.
 };
 
 // Cards-only sidecar keyed by the original scalp route (stable through rooting).
@@ -618,6 +652,88 @@ struct CardSectionWitness {
     std::int32_t region{invalid_id};
 };
 using CardWitnesses = std::vector<std::vector<CardSectionWitness>>;
+
+// Resampling can place a station on a chord between faces. Its SurfaceRef
+// remains a native-face anchor, with the corresponding input barycentrics.
+struct StructuralLane {
+    FeatureId feature;
+    ComponentId component;
+    std::vector<PathSample> points;
+    std::vector<float> depth; // Legacy inset heuristic, not a measured interval.
+    StructuralLockId structural_lock_id{invalid_id};
+    bool posterior{};
+    std::int32_t raised_region{invalid_id};
+};
+
+struct StreamFrame {
+    Vec3f normal, binormal, tangent;
+    Vec3f coordinates(Vec3f v) const;
+    Vec3f offset(Vec3f v) const;
+};
+
+struct StreamSection {
+    StreamFrame frame;
+    Vec3f outward, lateral; // Source directions expressed in the transported basis.
+};
+
+struct PlumeSection {
+    static constexpr std::size_t slices = plume_depth_slices;
+    std::array<Vec2f, slices> depth{};
+    float left{}, right{};
+    Vec3f axis, tangent;
+    Vec3f offset(float width_u, float depth_u) const;
+};
+
+// Direct plane cuts before the legacy station interpolation and fairing.
+// A paired-depth bit records two distinct crossings at the given lateral slice.
+struct RaisedSectionEvidence {
+    PlumeSection cut;
+    std::uint32_t paired_depth_mask{};
+    bool lateral_observed{};
+};
+
+struct PlumeEnvelope {
+    std::vector<PlumeSection> stations;
+    std::vector<RaisedSectionEvidence> measured; // Retained by the v2 structural policy.
+    float widest{};
+    float taper_from{1.f};
+};
+
+enum class StructuralTip : std::uint8_t { unobserved, tapered, blunt, multi_tip };
+
+struct StructuralBoundaryKnot {
+    SurfaceRef support;
+    Vec3f position;
+    float lateral{}, along{}; // Signed coordinates in the terminal station frame.
+};
+
+struct StructuralHem {
+    std::vector<StructuralBoundaryKnot> knots;
+    std::vector<IndexRange> runs; // Never interpolate across a gap between runs.
+    StructuralTip tip{StructuralTip::unobserved};
+};
+
+struct StructuralUpdoConnection {
+    SurfaceRef a, b;
+    FeatureId feature_a, feature_b;
+    // Negative for a real welded hinge. Otherwise indexes the accepted RouteLink.
+    std::int32_t route_link{invalid_id};
+};
+
+struct StructuralLockSet {
+    std::vector<StructuralLane> lanes;
+    // All four arrays use the lane domain, including unbound rows.
+    std::vector<ScalpRoute> scalp_routes;
+    std::vector<std::uint8_t> stem_lanes;
+    std::vector<std::vector<StreamSection>> sections;
+    std::vector<PlumeEnvelope> plumes;
+    // A structural_lock_id indexes representative. eligible preserves lane order
+    // and can include multiple routes belonging to that same lock.
+    std::vector<std::size_t> representative;
+    std::vector<std::size_t> eligible;
+    std::vector<StructuralHem> hems; // Representative domain, populated by Cards v2.
+    std::vector<StructuralUpdoConnection> updo_connections;
+};
 
 struct GroomDraft {
     // Guide rows form the prefix. Render spans form a compact
@@ -657,14 +773,16 @@ struct ExteriorLaneRange {
 [[nodiscard]] GeodesicField solve_geodesic(const SourceAnalysis&, const FlowAndFeatures&,
     const SolveOptions&);
 void rectify_directed_flow(const SourceAnalysis&, FlowAndFeatures&, const GeodesicField&, const SolveOptions&);
+// Legacy callers pass their render-budget sampling policy. Cards v2 uses
+// the same tracing algorithm with the geometry/precision cap as its count.
 [[nodiscard]] TraceSet trace_geodesic_paths(const SourceAnalysis&, const FlowAndFeatures&,
-    const GeodesicField&, const SolveOptions&);
-// Cluster over full paths with co-flow, normals and compatible cross-sections.
-// Preserve lobes and root-to-tip continuity. Emit one scalp-pinned representative
-// per lock plus stratified render curves. Budget lateral/cheek and posterior
-// fill here, including a reserve for crown-bridge curves added in postpass.
-[[nodiscard]] GroomDraft synthesize_clumps(const SourceAnalysis&, const FlowAndFeatures&,
-    const GeodesicField&, const TraceSet&, const SolveOptions&, MtgSolveStats&, CardWitnesses* = nullptr);
+     const GeodesicField&, const SolveOptions&, std::optional<std::uint32_t> legacy_render_budget);
+[[nodiscard]] StructuralLockSet build_structural_locks(const StructuralAnalysis&, const SolveOptions&,
+     std::uint32_t lock_limit, bool retain_measured_cuts);
+// Legacy continuation. Structural IDs seed the original guide prefix. The
+// rooting/postpasses own the Groom-specific guide and motion domains.
+[[nodiscard]] GroomDraft synthesize_clumps(const StructuralAnalysis&, const SolveOptions&,
+     StructuralLockSet&, MtgSolveStats&, CardWitnesses* = nullptr);
 // After exterior edits, repair unsafe spans and add a scalp-bound control prefix.
 void root_groom(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicField&, const SolveOptions&, GroomDraft&);
 
