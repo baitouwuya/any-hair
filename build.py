@@ -34,7 +34,7 @@ SOURCES = (
     'c_api',
 )
 sys.path.insert(0, str(ADDON.parent))
-from any_hair.core.native_bridge import library_filename, load_cards_library, load_library
+from any_hair.core.native_bridge import library_filename, load_cards_library, load_cards_v2_library, load_library
 
 
 def host_platform():
@@ -156,6 +156,7 @@ def main():
         return
     if args.verify_cards:
         load_cards_library(args.verify_cards.resolve())
+        load_cards_v2_library(args.verify_cards.resolve())
         return
     tag = host_platform()
     dist = ROOT / 'dist'

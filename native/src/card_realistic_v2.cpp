@@ -6,8 +6,9 @@
 #include <limits>
 #include <map>
 #include <numbers>
-#include <numeric>
+#include <queue>
 #include <tuple>
+#include <unordered_set>
 
 namespace mtg {
 namespace {
@@ -94,33 +95,35 @@ struct Fiber {
 std::vector<Fiber> fibers_for(const TileSpec &t, U32 key) {
     const bool dense = t.bundle == Bundle::dense, body = t.bundle == Bundle::body,
                stray = t.bundle == Bundle::stray;
-    const int high = dense ? 110 : body ? 48 : stray ? 5 : 16;
-    const int low = dense ? 65 : body ? 20 : stray ? 2 : 8;
+    const int high = dense ? 104 : body ? 48 : stray ? 5 : 19;
+    const int low = dense ? 72 : body ? 28 : stray ? 2 : 10;
     const int count = int(std::lround(std::lerp(float(high), float(low), t.rank)));
-    const int groups = 2 + int(hash32(key) % 3u);
+    const int groups = std::min(count, 2 + int(hash32(key) % 3u));
     std::vector<Fiber> result;
+    result.reserve(std::size_t(count));
     for (int i = 0; i < count; ++i) {
         const U32 k = hash32(key + U32(i));
         const float lane = (float(i) + .22f + .56f * noise(k)) / float(count);
         const int group = std::min(groups - 1, int(lane * float(groups)));
         const float bank = (float(group) + .5f) / float(groups);
         const U32 g = hash32(key ^ U32(group + 200));
-        const float x = .10f + .8f * (body ? std::lerp(bank, lane, .48f) : lane);
+        const float x = dense ? .043f + .914f * lane : .095f + .81f * std::lerp(bank, lane, stray ? .78f : .53f);
         const float edge = std::abs(2.f * lane - 1.f);
-        result.push_back({x, tau * noise(k + 1),
-                          (stray   ? .065f
-                           : dense ? .009f
-                                   : .026f) *
-                              (.4f + noise(k + 2)),
-                          .58f + noise(k + 3), tau * noise(g), dense ? .012f : .029f,
-                          (bank - .5f) * (body ? .14f : .045f), .002f + .021f * noise(k + 4),
-                          .99f - .09f * edge * edge - .15f * noise(k + 5) - .035f * noise(g + 1),
-                          (dense   ? 1.65f / float(count)
-                           : body  ? .012f
-                           : stray ? .006f
-                                   : .009f) *
-                              (.79f + .42f * noise(k + 6)),
-                          (float(i) + .5f) / float(count), .78f + .19f * noise(k + 7), noise(k + 8)});
+        const float wave = dense ? .008f : body ? .050f : stray ? .078f : .065f;
+        const float fork = (bank - .5f) * (dense ? .025f : .14f) +
+                           (noise(k + 9) - .5f) * (dense ? .025f : .15f);
+        const float amplitude = wave * (.32f + .68f * noise(k + 2));
+        const float group_wave = dense ? .009f : .045f + .018f * noise(g + 2);
+        const float room = std::min(x, 1.f - x) - .025f;
+        const float fit = std::min(1.f, room / (amplitude + group_wave + std::abs(fork)));
+        result.push_back({x, tau * noise(k + 1), amplitude * fit,
+                          .64f + .72f * noise(k + 3), tau * noise(g), group_wave * fit, fork * fit,
+                          .002f + (dense ? .012f : .036f) * noise(k + 4),
+                          .997f - (dense ? .033f : .07f) * edge * edge -
+                              (dense ? .078f : .18f) * noise(g + 1) - .042f * noise(k + 5),
+                          (dense ? 1.5f / float(count) : body ? .014f : stray ? .008f : .011f) *
+                              (.72f + .56f * noise(k + 6)),
+                          (float(i) + .5f) / float(count), .832f + .163f * noise(k + 7), noise(k + 8)});
     }
     return result;
 }
@@ -135,45 +138,46 @@ void write_pixel(CardV2Storage &s, std::size_t off, int plane, Rgba value) {
         std::copy(value.begin(), value.end(), s.pixels[plane].data() + off);
 }
 
-// Propagate the nearest wavefront payload inside this tile. Flow includes its angle in A;
-// albedo alpha and attribute occupancy stay exactly as rasterized. No cross-tile reads.
-void dilate(CardV2Storage &s, const TileSpec &t, int stride, std::vector<std::uint8_t> &occupied) {
+// Dilate across each strand row, then extend the nearest painted row beyond
+// roots and tips. Tile gutters get pigment without changing either alpha plane.
+void dilate(CardV2Storage &s, const TileSpec &t, int stride, const std::vector<std::uint8_t> &occupied) {
     const int w = t.x1 - t.x0, h = t.y1 - t.y0;
-    const auto offset = [&](int i) { return std::size_t((t.y0 + i / w) * stride + t.x0 + i % w) * 4; };
-    std::vector<int> current, next;
-    const auto neighbors = [&](int i, auto visit) {
-        if (i % w)
-            visit(i - 1);
-        if (i % w + 1 < w)
-            visit(i + 1);
-        if (i >= w)
-            visit(i - w);
-        if (i + w < w * h)
-            visit(i + w);
+    const auto offset = [&](int x, int y) { return (std::size_t(t.y0 + y) * stride + t.x0 + x) * 4; };
+    const auto copy = [&](int x, int y, int from_x, int from_y) {
+        const auto src = offset(from_x, from_y), dst = offset(x, y);
+        for (int p = 0; p < 3; ++p)
+            if (!s.pixels[p].empty()) {
+                auto *data = s.pixels[p].data();
+                std::copy_n(data + src, p == 1 ? 4 : 3, data + dst);
+            }
     };
-    for (int i = 0; i < w * h; ++i)
-        if (occupied[i]) {
-            bool edge = false;
-            neighbors(i, [&](int j) { edge |= !occupied[j]; });
-            if (edge)
-                current.push_back(i);
+    std::vector<int> painted_rows;
+    for (int y = 0; y < h; ++y) {
+        const auto *mask = occupied.data() + std::size_t(y) * w;
+        int right = int(std::find(mask, mask + w, 1) - mask);
+        if (right == w)
+            continue;
+        painted_rows.push_back(y);
+        int left = -w;
+        for (int x = 0; x < w; ++x) {
+            if (x == right) {
+                left = x;
+                right = int(std::find(mask + x + 1, mask + w, 1) - mask);
+            } else {
+                const int nearest = right == w || (left >= 0 && x - left <= right - x) ? left : right;
+                copy(x, y, nearest, y);
+            }
         }
-    for (int step = 0; step < 10 && !current.empty(); ++step) {
-        next.clear();
-        for (int i : current)
-            neighbors(i, [&](int j) {
-                if (occupied[j])
-                    return;
-                occupied[j] = 1;
-                const auto src = offset(i), dst = offset(j);
-                for (int p = 0; p < 3; ++p)
-                    if (!s.pixels[p].empty()) {
-                        auto *data = s.pixels[p].data();
-                        std::copy_n(data + src, p == 1 ? 4 : 3, data + dst);
-                    }
-                next.push_back(j);
-            });
-        current.swap(next);
+    }
+    if (painted_rows.empty())
+        return;
+    std::size_t nearest = 0;
+    for (int y = 0; y < h; ++y) {
+        while (nearest + 1 < painted_rows.size() && y - painted_rows[nearest] > painted_rows[nearest + 1] - y)
+            ++nearest;
+        if (y != painted_rows[nearest])
+            for (int x = 0; x < w; ++x)
+                copy(x, y, x, painted_rows[nearest]);
     }
 }
 
@@ -187,15 +191,17 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
     for (int y = 0; y < h; ++y) {
         const float v = sat(float(y - t.gy) / float(vh)); // Low V is the root in append_card_v2_grid.
         std::fill(row.begin(), row.end(), Pixel{});
+        const float core_center = .5f + .005f * std::sin(tau * v + float(i));
         for (const auto &f : fibers) {
             const float fade = smooth((v - f.start) * 55.f) * smooth((f.end - v) * 45.f);
             if (!fade)
                 continue;
-            const float a = tau * f.frequency * v + f.phase, b = tau * v + f.group_phase;
+            const float a = tau * f.frequency * v + f.phase, b = tau * (.92f * v - .08f) + f.group_phase;
+            const float tip = sat((v - .58f) / .42f);
             const float center = float(t.gx) + float(uw) * (f.x + f.group_wave * std::sin(b) +
-                                                            f.amplitude * std::sin(a) + f.fork * v * v);
-            const float du =
-                tau * (f.frequency * f.amplitude * std::cos(a) + f.group_wave * std::cos(b)) + 2.f * f.fork * v;
+                                                            f.amplitude * std::sin(a) + f.fork * tip * tip);
+            const float du = tau * (f.frequency * f.amplitude * std::cos(a) + .92f * f.group_wave * std::cos(b)) +
+                             2.f * f.fork * tip / .42f;
             const float radius = f.radius * float(uw) * std::lerp(1.f, .47f, v) * std::lerp(.35f, 1.f, fade);
             const int lo = std::max(t.gx, int(std::ceil(center - radius - .5f)));
             const int hi = std::min(w - 1 - t.gx, int(std::floor(center + radius + .5f)));
@@ -221,15 +227,15 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
                 // A continuous underlayer gives lining a reproducible optical core even
                 // when many fine fibers project onto a single low-resolution texel.
                 const float u = float(x - t.gx) / float(uw);
-                const float edge = std::min(u, 1.f - u);
-                const float core =
-                    .97f * smooth((edge - .12f) / .10f) * smooth(v / .034f) * smooth((.83f - v) / .15f);
+                const float edge = std::abs(u - core_center);
+                const float hem = .974f + .015f * std::cos(tau * (2.f * u + .18f * float(i))) - .040f * edge;
+                const float core = (.982f + .018f * p.coverage) * smooth((.485f - edge) / .060f) *
+                                   smooth(v / .016f) * smooth((hem - v) / .058f);
                 coverage = std::max(coverage, core);
             }
             const auto alpha = unorm(coverage);
-            const float light = p.fiber ? p.fiber->shade * (1.f - .09f * std::abs(p.lateral)) : .86f;
-            const float linear = light * (.58f + .22f * v + .09f * std::sin(3.14159f * v));
-            const auto tone = unorm(1.055f * std::pow(linear, 1.f / 2.4f) - .055f);
+            const float light = p.fiber ? p.fiber->shade - .036f * std::abs(p.lateral) : .91f;
+            const auto tone = unorm(std::clamp(light + .018f * (v - .5f), .80f, 1.f));
             const auto off = std::size_t((y + t.y0) * int(o.atlas_width) + t.x0 + x) * 4;
             write_pixel(s, off, 0, {tone, tone, tone, opaque ? std::uint8_t(255) : alpha});
             const auto n = unit(Vec3f{.45f * p.lateral, -.45f * p.lateral * p.slope, 1.f});
@@ -240,7 +246,9 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
                         {unorm(p.fiber ? p.fiber->id : 0.f), unorm(v),
                          unorm(p.fiber ? .15f + .72f * p.fiber->depth + .12f * (1.f - std::abs(p.lateral)) : .5f),
                          alpha});
-            occupied[y * w + x] = alpha != 0;
+            // Only rasterized fibers provide pigment for dilation, including
+            // where the synthetic dense core supplies the opacity.
+            occupied[y * w + x] = unorm(p.coverage) != 0;
         }
     }
     dilate(s, t, int(o.atlas_width), occupied);
@@ -284,7 +292,7 @@ struct Candidate {
     float priority;
     U32 tie;
 };
-std::vector<Candidate> coverage_order(const CardV2Context &ctx, Tier tier) {
+std::vector<Candidate> accent_order(const CardV2Context &ctx, Tier tier) {
     using Group = std::tuple<ComponentId, int, int, int, int>;
     std::map<Group, std::vector<Candidate>> groups;
     for (auto lane : ctx.locks.eligible) {
@@ -327,40 +335,324 @@ std::vector<Candidate> coverage_order(const CardV2Context &ctx, Tier tier) {
     return order;
 }
 
+struct LayerShape {
+    float min_width, max_width, lift_min, lift_max;
+};
+constexpr std::array<LayerShape, 4> layer_shapes{{
+    {20.f, 40.f, -.44f, .15f}, {12.f, 26.f, 1.f, 1.78f},
+    {10.f, 18.f, 1.35f, 2.35f}, {12.f, 22.f, 2.55f, 3.95f}}};
+constexpr float site_pitch_mm = 3.5f;
+
+struct SiteHash {
+    std::size_t operator()(const std::array<int, 5> &cell) const noexcept {
+        U32 h = 0;
+        for (const auto value : cell)
+            h = hash32(h ^ U32(value));
+        return h;
+    }
+};
+
+SurfaceCloud coverage_sites(const SourceAnalysis &src, float mm) {
+    // One actual exterior witness per spatial cell, component and facing. This
+    // avoids making scan triangulation density the objective of the set cover.
+    const float pitch = site_pitch_mm * mm;
+    std::unordered_set<std::array<int, 5>, SiteHash> cells;
+    std::vector<SurfaceSample> samples;
+    for (const auto &sample : src.exterior_cloud.samples) {
+        const auto &face = src.faces[sample.ref.face];
+        const auto p = sample.position;
+        const auto n = sample.normal;
+        const auto a = Vec3f{std::abs(n.x), std::abs(n.y), std::abs(n.z)};
+        const int axis = a.x >= a.y && a.x >= a.z ? (n.x < 0.f ? 0 : 1)
+                         : a.y >= a.z           ? (n.y < 0.f ? 2 : 3)
+                                                : (n.z < 0.f ? 4 : 5);
+        const std::array<int, 5> cell{int(std::floor(p.x / pitch)), int(std::floor(p.y / pitch)),
+                                      int(std::floor(p.z / pitch)), face.component, axis};
+        if (face.classification == FaceClass::exterior && cells.insert(cell).second)
+            samples.push_back(sample);
+    }
+    return build_surface_cloud(std::move(samples));
+}
+
+template <typename Visitor>
+void visit_sites(const SurfaceCloud &cloud, Vec3f p, float radius2, std::int32_t index, const Visitor &visit) {
+    if (index < 0)
+        return;
+    const auto &node = cloud.nodes[index];
+    const auto &site = cloud.samples[node.sample];
+    const auto d = site.position - p;
+    const float split = node.axis == 0 ? d.x : node.axis == 1 ? d.y : d.z;
+    const float distance2 = dot(d, d);
+    if (distance2 <= radius2)
+        visit(node.sample, site, d, distance2);
+    visit_sites(cloud, p, radius2, split > 0.f ? node.left : node.right, visit);
+    if (split * split <= radius2)
+        visit_sites(cloud, p, radius2, split > 0.f ? node.right : node.left, visit);
+}
+
+template <typename Visitor>
+void visit_sites(const SurfaceCloud &cloud, Vec3f p, float radius, const Visitor &visit) {
+    if (!cloud.nodes.empty())
+        visit_sites(cloud, p, radius * radius, 0, visit);
+}
+
+struct FootprintRow {
+    Vec3f center, lateral, outward;
+    float half_width;
+};
+
+struct Coverage {
+    const SourceAnalysis &source;
+    float mm;
+    SurfaceCloud cloud;
+    // Separate remaining weights for lining and body so body still seeks
+    // shingle overlap on the lining while prioritizing any holes it left.
+    std::vector<float> base, body;
+    std::vector<U32> visited;
+    U32 stamp{};
+
+    Coverage(const SourceAnalysis &src, float scale)
+        : source(src), mm(scale), cloud(coverage_sites(src, scale)), base(cloud.samples.size(), 1.f),
+          body(base), visited(base.size()) {}
+
+    template <typename Visitor>
+    void sweep(std::span<const FootprintRow> rows, ComponentId component, const Visitor &visit) {
+        ++stamp;
+        for (std::size_t i = 1; i < rows.size(); ++i) {
+            const auto &a = rows[i - 1], &b = rows[i];
+            const auto segment = b.center - a.center;
+            const float length2 = dot(segment, segment);
+            if (length2 <= 0.f)
+                continue;
+            const float width = std::max(a.half_width, b.half_width);
+            const auto tangent = segment * (1.f / std::sqrt(length2));
+            const float depth = 3.8f * mm + .18f * width;
+            const float radius = std::sqrt(.25f * length2 + width * width + depth * depth);
+            visit_sites(cloud, (a.center + b.center) * .5f, radius,
+                        [&](U32 index, const SurfaceSample &site, Vec3f, float) {
+                if (visited[index] == stamp || source.faces[site.ref.face].component != component)
+                    return;
+                const auto q = site.position - a.center;
+                const float t = dot(q, segment) / length2;
+                if (t < 0.f || t > 1.f)
+                    return;
+                const auto n = unit(a.outward * (1.f - t) + b.outward * t);
+                if (dot(n, site.normal) < .50f)
+                    return;
+                const auto cross_rail = a.lateral * (1.f - t) + b.lateral * t;
+                const auto lateral = unit(cross_rail - tangent * dot(cross_rail, tangent));
+                const auto d = q - segment * t;
+                const float across = std::abs(dot(d, lateral));
+                if (dot(lateral, lateral) < .95f || across > std::lerp(a.half_width, b.half_width, t) ||
+                    std::abs(dot(d, cross(lateral, tangent))) > 3.8f * mm + .18f * across)
+                    return;
+                visited[index] = stamp;
+                visit(index);
+            });
+        }
+    }
+
+    float gain(std::span<const U32> footprint, Tier tier) const {
+        float sum = 0.f;
+        for (const auto i : footprint)
+            sum += tier == Tier::foundation ? base[i] : body[i] * (.58f + .42f * base[i]);
+        return sum;
+    }
+
+    // Estimate the local cross-rail Voronoi pitch from the closest compatible
+    // sites on opposite banks of the station. Use their separation to overlap
+    // the edge cells even on sparsely sampled exterior patches.
+    float pitch(Vec3f p, Vec3f n, Vec3f lateral, ComponentId component) const {
+        const float reach = 8.f * mm;
+        std::array<float, 2> best{reach * reach, reach * reach};
+        std::array<float, 2> offsets{0.f, 0.f};
+        visit_sites(cloud, p, reach, [&](U32, const SurfaceSample &site, Vec3f d, float d2) {
+            if (source.faces[site.ref.face].component != component || dot(site.normal, n) < .56f ||
+                std::abs(dot(d, n)) > 2.8f * mm)
+                return;
+            const float x = dot(d, lateral);
+            const std::size_t side = x < 0.f ? 0 : 1;
+            if (std::abs(x) >= .75f * mm && d2 < best[side]) {
+                best[side] = d2;
+                offsets[side] = std::abs(x);
+            }
+        });
+        return offsets[0] > 0.f && offsets[1] > 0.f
+                   ? std::clamp(offsets[0] + offsets[1], 2.f * mm, reach)
+                   : site_pitch_mm * mm;
+    }
+};
+
+struct CoverageCandidate {
+    std::size_t lane;
+    float preference;
+    U32 key;
+    std::array<std::vector<U32>, 2> footprint;
+};
+
+float optical_half_width(Tier tier, float v, float width) {
+    // Approximate the density and longitudinal fade of the opaque core or
+    // body clumps. End pixels of a soft hem are not full coverage witnesses.
+    const float fraction = tier == Tier::foundation ? .425f : .35f;
+    return width * fraction * std::lerp(1.f, .48f, smooth((v - .88f) / .12f));
+}
+
+std::vector<CoverageCandidate> coverage_candidates(const CardV2Context &ctx, Coverage &coverage) {
+    std::vector<CoverageCandidate> result;
+    result.reserve(ctx.locks.eligible.size());
+    std::vector<float> arc;
+    std::vector<FootprintRow> rows;
+    std::vector<float> widths;
+    const float mm = coverage.mm;
+    for (const auto lane : ctx.locks.eligible) {
+        const auto g = structural_guide(ctx.analysis, ctx.locks, lane);
+        arc.resize(g.points.size());
+        arc[0] = 0.f;
+        for (std::size_t i = 1; i < arc.size(); ++i)
+            arc[i] = arc[i - 1] + length(g.points[i].position - g.points[i - 1].position);
+        if (!(arc.back() > 0.f))
+            continue;
+        const U32 key = hash32(U32(lane) ^ ctx.options.seed);
+        auto &entry = result.emplace_back(CoverageCandidate{lane, 1.f + .22f * smooth(arc.back() / (155.f * mm)),
+                                                            key, {}});
+        const auto count = std::min(g.points.size(), std::size_t(std::clamp(1.f + arc.back() / (8.f * mm), 4.f, 52.f)));
+        rows.resize(count);
+        widths.resize(count);
+        std::size_t j = 1;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float target = arc.back() * float(i) / float(count - 1);
+            while (j + 1 < arc.size() && arc[j] < target)
+                ++j;
+            const float blend = arc[j] > arc[j - 1] ? sat((target - arc[j - 1]) / (arc[j] - arc[j - 1])) : 1.f;
+            const auto a = structural_station(ctx.analysis, g, j - 1);
+            const auto b = structural_station(ctx.analysis, g, j);
+            auto &row = rows[i];
+            row.center = a.pos * (1.f - blend) + b.pos * blend;
+            row.lateral = unit(a.lateral_axis * (1.f - blend) + b.lateral_axis * blend);
+            row.outward = unit(a.sheet_normal * (1.f - blend) + b.sheet_normal * blend);
+            widths[i] = coverage.pitch(row.center, row.outward, row.lateral, g.component);
+        }
+        for (std::size_t pass = 0; pass < entry.footprint.size(); ++pass) {
+            const auto &shape = layer_shapes[pass];
+            for (std::size_t i = 0; i < count; ++i) {
+                const float v = float(i) / float(count - 1);
+                const float hem = std::lerp(1.f, .73f, smooth((v - .65f) / .35f));
+                const float width = std::clamp(shape.min_width * mm + 2.f * widths[i],
+                                               shape.min_width * mm, shape.max_width * mm);
+                rows[i].half_width = optical_half_width(Tier(pass), v, width * hem);
+            }
+            coverage.sweep(rows, g.component, [&](U32 index) { entry.footprint[pass].push_back(index); });
+        }
+    }
+    return result;
+}
+
+struct CoverageRank {
+    float score;
+    U32 tie;
+    std::size_t candidate;
+
+    bool operator<(const CoverageRank &r) const {
+        return std::tie(score, tie, candidate) < std::tie(r.score, r.tie, r.candidate);
+    }
+};
+using CoverageQueue = std::priority_queue<CoverageRank>;
+
+float coverage_score(const Coverage &coverage, const CoverageCandidate &candidate, Tier tier) {
+    // Length breaks close coverage races and keeps full rails competitive.
+    return (coverage.gain(candidate.footprint[std::size_t(tier)], tier) + .015f) * candidate.preference;
+}
+
+const CoverageCandidate *take_coverage_candidate(const Coverage &coverage, Tier tier,
+                                                  const std::vector<CoverageCandidate> &candidates,
+                                                  CoverageQueue &queue) {
+    while (!queue.empty()) {
+        auto rank = queue.top();
+        queue.pop();
+        const auto &candidate = candidates[rank.candidate];
+        rank.score = coverage_score(coverage, candidate, tier);
+        // All site weights only decrease. A stale score is an upper bound,
+        // so only recompute candidates that can still win the next pick.
+        if (queue.empty() || !(rank < queue.top()))
+            return &candidate;
+        queue.push(rank);
+    }
+    return nullptr;
+}
+
+float luminance(LinearRgb c) { return .2126f * c[0] + .7152f * c[1] + .0722f * c[2]; }
+
+LinearRgb exterior_pigment(const CardV2Context &ctx, const Coverage &coverage, const PathSample &source,
+                           ComponentId component) {
+    struct Swatch {
+        float distance2;
+        SurfaceRef ref;
+    };
+    std::array<Swatch, 9> nearest{};
+    std::size_t count = 0;
+    const float radius = 6.f * coverage.mm;
+    const auto &src = coverage.source;
+    const SurfaceFilter filter{source.outward, .57f, component};
+    const auto hit = nearest_exterior_seeded(src, source.position, 2.5f * coverage.mm, filter, source.support.face);
+    if (hit)
+        nearest[count++] = {0.f, hit->ref};
+    visit_sites(coverage.cloud, source.position, radius, [&](U32, const SurfaceSample &site, Vec3f d, float d2) {
+        if (src.faces[site.ref.face].component != component || dot(site.normal, source.outward) < .57f ||
+            std::abs(dot(d, source.outward)) > 2.3f * coverage.mm || (hit && site.ref.face == hit->ref.face))
+            return;
+        std::size_t i = count;
+        while (i > 0 && d2 < nearest[i - 1].distance2)
+            --i;
+        if (i == nearest.size())
+            return;
+        count = std::min(count + 1, nearest.size());
+        std::move_backward(nearest.begin() + i, nearest.begin() + count - 1, nearest.begin() + count);
+        nearest[i] = {d2, site.ref};
+    });
+    if (!count)
+        return ctx.solve.fallback_color;
+    std::array<LinearRgb, 9> colors{};
+    for (std::size_t i = 0; i < count; ++i)
+        colors[i] = sample_base_color(ctx.mesh, nearest[i].ref, ctx.solve.fallback_color);
+    std::ranges::sort(std::span(colors).first(count), {}, luminance);
+    // Estimate in luminance order, then blend actual RGB swatches to keep hue.
+    // This rejects low outliers without applying a global lift to dark hair.
+    const auto &a = colors[(count - 1) * 2 / 3], &b = colors[(count - 1) * 5 / 6];
+    return {std::lerp(a[0], b[0], .55f), std::lerp(a[1], b[1], .55f), std::lerp(a[2], b[2], .55f)};
+}
+
 struct Rail {
     std::vector<CardV2Sample> samples;
-    std::vector<float> arc;
+    std::vector<PathSample> witnesses;
+    std::vector<float> arc, pitch;
     StructuralHem local_hem;
     U32 flags{};
-    float turn{}, width{};
+    float turn{};
 };
-Rail prepare_rail(const CardV2Context &ctx, const StructuralGuideView &g, float mm) {
+Rail prepare_rail(const CardV2Context &ctx, const StructuralGuideView &g, const Coverage &coverage) {
     Rail rail;
-    rail.samples = sample_card_v2_rail(ctx, g, 32, 8.f * mm, rail.flags);
+    const float mm = coverage.mm;
+    rail.samples = sample_card_v2_rail(ctx, g, 32, 24.f * mm, rail.flags);
     if (!g.hem)
         rail.local_hem = probe_structural_hem(ctx.analysis, g);
     auto &samples = rail.samples;
     rail.arc.resize(samples.size());
-    std::vector<float> widths;
+    rail.pitch.reserve(samples.size());
+    rail.witnesses.reserve(samples.size());
     std::vector<LinearRgb> pigment;
+    pigment.reserve(samples.size());
     Vec3f previous{};
     for (std::size_t i = 0; i < samples.size(); ++i) {
-        auto &s = samples[i];
+        const auto &s = samples[i];
         const auto &source = g.points[i * (g.points.size() - 1) / (samples.size() - 1)];
-        const SurfaceFilter filter{source.outward, .40f, g.component};
-        if (const auto hit =
-                nearest_exterior_seeded(ctx.analysis.source, s.section.pos, 2.f * mm, filter, source.support.face))
-            s.color = sample_base_color(ctx.mesh, hit->ref, ctx.solve.fallback_color);
-        else if (source.support.face < 0 ||
-                 ctx.analysis.source.faces.at(source.support.face).classification != FaceClass::exterior)
-            s.color = ctx.solve.fallback_color;
-        pigment.push_back(s.color);
-        widths.push_back(s.section.right - s.section.left);
+        rail.witnesses.push_back(source);
+        rail.pitch.push_back(coverage.pitch(s.section.pos, source.outward, s.section.lateral, g.component));
+        pigment.push_back(exterior_pigment(ctx, coverage, source, g.component));
         if (i) {
             const auto delta = s.section.pos - samples[i - 1].section.pos;
             const float distance = length(delta);
             rail.arc[i] = rail.arc[i - 1] + distance;
-            if (distance > 0) {
+            if (distance > 0.f) {
                 const auto dir = delta * (1.f / distance);
                 if (length(previous) > .5f)
                     rail.turn += std::acos(std::clamp(dot(dir, previous), -1.f, 1.f));
@@ -368,23 +660,26 @@ Rail prepare_rail(const CardV2Context &ctx, const StructuralGuideView &g, float 
             }
         }
     }
-    // Local robust estimator removes a single dark/bright sample without bleaching black hair.
-    for (std::size_t i = 0; i < samples.size(); ++i)
-        for (std::size_t c = 0; c < 3; ++c) {
-            const float a = pigment[i ? i - 1 : i][c], b = pigment[i][c],
-                        d = pigment[std::min(i + 1, samples.size() - 1)][c];
-            samples[i].color[c] =
-                std::max(0.f, .7f * std::clamp(b, std::min(a, d), std::max(a, d)) + .15f * (a + d));
-        }
-    std::ranges::sort(widths);
-    rail.width = widths[widths.size() / 2];
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const auto first = i > 2 ? i - 2 : 0;
+        const auto last = std::min(i + 3, samples.size());
+        std::array<LinearRgb, 5> window{};
+        std::copy(pigment.begin() + first, pigment.begin() + last, window.begin());
+        auto local = std::span(window).first(last - first);
+        std::ranges::sort(local, {}, luminance);
+        const auto &bright = local[local.size() * 3 / 4];
+        const float blend = luminance(pigment[i]) < .68f * luminance(bright) ? 1.f : .48f;
+        for (std::size_t c = 0; c < bright.size(); ++c)
+            samples[i].color[c] = std::lerp(pigment[i][c], bright[c], blend);
+    }
     return rail;
 }
 
 struct Section {
-    Vec3f pos, normal, lateral;
+    Vec3f pos, normal, lateral, outward;
+    FaceId seed;
     LinearRgb color;
-    float left, right, front;
+    float left, right, front, pitch;
 };
 Section at_arc(const Rail &rail, float v) {
     const auto &arc = rail.arc;
@@ -394,15 +689,19 @@ Section at_arc(const Rail &rail, float v) {
     const float f = arc[j] > arc[j - 1] ? sat((dist - arc[j - 1]) / (arc[j] - arc[j - 1])) : 1.f;
     const auto &a = rail.samples[j - 1], &b = rail.samples[j];
     const auto &s = a.section, &t = b.section;
+    const auto &wa = rail.witnesses[j - 1], &wb = rail.witnesses[j];
     const auto n = unit(s.normal * (1.f - f) + t.normal * f);
     const auto l = s.lateral * (1.f - f) + t.lateral * f;
     Section result{s.pos * (1.f - f) + t.pos * f,
                    n,
                    unit(l - n * dot(l, n)),
+                   unit(wa.outward * (1.f - f) + wb.outward * f),
+                   (f < .5f ? wa : wb).support.face,
                    {},
                    std::lerp(s.left, t.left, f),
                    std::lerp(s.right, t.right, f),
-                   std::lerp(s.depth ? s.depth->y : 0.f, t.depth ? t.depth->y : 0.f, f)};
+                   std::lerp(s.depth ? s.depth->y : 0.f, t.depth ? t.depth->y : 0.f, f),
+                   std::lerp(rail.pitch[j - 1], rail.pitch[j], f)};
     for (int c = 0; c < 3; ++c)
         result.color[c] = std::lerp(a.color[c], b.color[c], f);
     return result;
@@ -472,96 +771,149 @@ float hem_offset(const StructuralHem &hem, float lateral, float limit) {
     return std::clamp(along, -limit, limit);
 }
 
+float designed_width(const Section &s, const LayerShape &shape, float mm) {
+    const float supported_extra = std::max(0.f, s.right - s.left - shape.min_width * mm);
+    return std::min(shape.max_width * mm, shape.min_width * mm + 2.f * s.pitch + .22f * supported_extra);
+}
+
+float edge_sag(const SourceAnalysis &src, ComponentId component, const Section &s, Vec3f center, float dx,
+               float mm) {
+    const auto tangent_point = center + s.lateral * dx;
+    const auto hit = nearest_exterior_seeded(src, tangent_point, std::min(7.f * mm, .5f * std::abs(dx)),
+                                             SurfaceFilter{s.outward, .52f, component}, s.seed);
+    if (hit) {
+        const auto delta = hit->position - tangent_point;
+        const float depth = dot(delta, s.normal);
+        if (length(delta - s.normal * depth) <= 2.8f * mm && !crosses_cavity(src, center, hit->position))
+            return std::clamp(depth, -std::min(4.5f * mm, .26f * std::abs(dx)), .8f * mm);
+    }
+    return -std::min(.070f * std::abs(dx), .85f * mm);
+}
+
 bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralGuideView &g, const Rail &rail,
-                Tier tier, U32 role, int bank, int banks, U32 key, U32 allowance, float mm) {
+                Tier tier, U32 role, U32 key, U32 allowance, Coverage &coverage) {
     const bool base = tier == Tier::foundation, body = tier == Tier::body, fly = tier == Tier::stray;
-    const bool curled = g.feature == FeatureKind::decorative_curl || g.feature == FeatureKind::drill;
-    const U32 columns =
-        allowance >= 24 && (base || (body && curled)) && rail.width / float(banks) > 4.5f * mm ? 3u : 2u;
+    const bool curved = g.feature == FeatureKind::decorative_curl || g.feature == FeatureKind::drill ||
+                        g.feature == FeatureKind::braid_lobe || g.raised_region >= 0 || rail.turn > 2.4f;
+    const U32 columns = base || (body && curved && allowance >= 44) ? 3u : 2u;
     const U32 cost = 2 * (columns - 1);
-    const U32 desired =
-        U32(std::clamp(std::lround(7.f + rail.arc.back() / (10.f * mm) + 3.f * rail.turn), 7L, 18L));
+    const float mm = coverage.mm;
+    const U32 desired = U32(std::clamp(std::lround(9.f + rail.arc.back() / (9.f * mm) + 3.f * rail.turn), 9L, 36L));
     const U32 count = std::min(desired, 1 + allowance / cost);
-    if (count < 7)
+    if (count < 7u)
         return false;
     auto range = card_v2_range(ctx, g, role, false);
     range.flags |= rail.flags;
     range.tile_index = choose_tile(ctx, role, tier, key);
-    const bool tapered = range.tip_archetype == AH_CARD_V2_TIP_TAPERED;
+    const auto &shape = layer_shapes[std::size_t(tier)];
     const bool blunt = range.tip_archetype == AH_CARD_V2_TIP_BLUNT || range.tip_archetype == AH_CARD_V2_TIP_MULTI;
-    const float ratio = blunt                                  ? .70f + .15f * noise(key)
-                        : (fly || (tapered && !base && !body)) ? .28f + .20f * noise(key)
-                                                               : .48f + .24f * noise(key);
-    const float fraction = base ? .99f : body ? std::min(1.f, 1.20f / float(banks)) : fly ? .14f : .42f;
-    const float bank_u = base   ? .5f
-                         : body ? (float(bank) + .5f) / float(banks)
-                         : fly  ? (noise(key + 1) < .5f ? .13f : .87f)
-                                : .25f + .5f * noise(key + 1);
+    const float ratio = blunt        ? std::lerp(.72f, .88f, noise(key))
+                        : base || body ? std::lerp(.60f, .82f, noise(key))
+                        : fly || range.tip_archetype == AH_CARD_V2_TIP_TAPERED ? std::lerp(.32f, .50f, noise(key))
+                                                                           : std::lerp(.55f, .72f, noise(key));
     const float phase = tau * noise(key + 2);
-    const float lift = role == AH_CARD_LAYER_LINING ? -.28f
-                       : base                       ? -.10f
-                       : body                       ? .32f + .15f * float(bank)
-                       : fly                        ? 1.65f
-                                                    : .98f;
-    const float margin = mm * ctx.solve.head_clearance_mm;
-    const float start = base ? 0.f : (body ? .032f : .068f) * noise(key + 3);
-    const auto mid = at_arc(rail, (1.f + start) * .5f);
-    const float mid_width = (mid.right - mid.left) * fraction;
+    const float lift = base ? (role == AH_CARD_LAYER_LINING ? std::lerp(shape.lift_min, -.16f, noise(key + 4))
+                                                          : std::lerp(-.06f, shape.lift_max, noise(key + 4)))
+                            : std::lerp(shape.lift_min, shape.lift_max, noise(key + 4));
+    const float start = base ? 0.f : (body ? .035f : .065f) * noise(key + 3);
+    const float mid_width = designed_width(at_arc(rail, (1.f + start) * .5f), shape, mm);
     const float last_step = (1.f - start) * rail.arc.back() / float(count - 1);
+    const auto &src = coverage.source;
+    const float margin = mm * ctx.solve.head_clearance_mm;
     std::vector<CardV2Row> rows(count);
-    std::vector<Vec3f> normals(count);
-    for (U32 i = 0; i < count; ++i) {
-        const float v = float(i) / float(count - 1);
-        const auto s = at_arc(rail, std::lerp(start, 1.f, v));
-        const float span = s.right - s.left;
-        const float end = smooth((v - .53f) / .47f);
-        const float width = std::min(span, std::lerp(span * fraction, mid_width * ratio, end));
-        const float wave = std::sin(phase + tau * .72f * v);
-        const float drift = base ? 0.f : (fly ? .078f : .025f) * wave * smooth(v);
-        const float center = std::clamp(s.left + span * (bank_u + drift), s.left + width * .5f,
-                                        std::max(s.left + width * .5f, s.right - width * .5f));
-        const float roll = (base ? .035f : .10f) * wave;
-        const float camber = std::min(.09f * width, .70f * mm);
-        const auto tang = unit(cross(s.normal, s.lateral));
-        normals[i] = s.normal;
-        const float proud = mm * (lift + (fly ? .72f : base ? .02f : .15f) * wave * smooth(v));
-        auto &row = rows[i];
-        row.color = s.color;
-        for (U32 c = 0; c < columns; ++c) {
-            const float u = float(c) / float(columns - 1), dx = (u - .5f) * width;
-            const float axial = i + 1 == count ? hem_offset(*g.hem, center + dx, .32f * last_step) : 0.f;
-            row.position[c] = s.pos + s.lateral * (center + dx) +
-                              s.normal * (s.front + proud + roll * dx + 4.f * u * (1.f - u) * camber) +
-                              tang * axial;
-        }
-    }
-    // Move entire rows together to avoid collapsing an arch against the head. Check both
-    // emitted triangles against the barrier and the transported outward orientation.
-    const auto &src = ctx.analysis.source;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        std::vector<bool> blocked(count);
-        bool clear = true;
-        for (U32 i = 0; i + 1 < count; ++i)
-            for (U32 c = 0; c + 1 < columns; ++c) {
-                const auto a = rows[i].position[c], b = rows[i].position[c + 1], d = rows[i + 1].position[c],
-                           e = rows[i + 1].position[c + 1];
-                const auto normal = normals[i] + normals[i + 1];
-                if (!(dot(cross(b - a, e - a), normal) > 0 && dot(cross(e - a, d - a), normal) > 0)) {
-                    out.flags |= AH_CARD_V2_OUTPUT_REJECTED_RAILS;
-                    return false;
-                }
-                if (src.explicit_head &&
-                    (!clear_face(src, a, b, e, margin, 7) || !clear_face(src, a, e, d, margin, 7))) {
-                    blocked[i] = blocked[i + 1] = true;
-                    clear = false;
-                }
+    std::vector<Section> sections;
+    sections.reserve(count);
+    std::vector<FootprintRow> footprint(base || body ? count : 0);
+    for (U32 i = 0; i < count; ++i)
+        sections.push_back(at_arc(rail, std::lerp(start, 1.f, float(i) / float(count - 1))));
+
+    // Narrow only at rows with a fold or a head conflict, feathering the
+    // narrowing into their immediate neighbors to preserve smooth edges.
+    std::vector<float> fit(count, 1.f);
+    std::vector<std::uint8_t> refit(count);
+    std::vector<std::uint8_t> blocked(count);
+    for (int shape_attempt = 0; shape_attempt < 6; ++shape_attempt) {
+        for (U32 i = 0; i < count; ++i) {
+            const float v = float(i) / float(count - 1);
+            const auto &s = sections[i];
+            const float wave = std::sin(phase + tau * .77f * v);
+            const float end = smooth((v - .60f) / .40f);
+            const float local = .5f * designed_width(s, shape, mm) +
+                                .25f * (designed_width(sections[i == 0 ? 0 : i - 1], shape, mm) +
+                                        designed_width(sections[std::min(i + 1, count - 1)], shape, mm));
+            const float width = fit[i] * std::lerp(local, mid_width * ratio, end);
+            const float evidence_center = std::clamp(.20f * (s.left + s.right), -2.5f * mm, 2.5f * mm);
+            const float stagger = base ? 0.f : (body ? .10f : .14f) * width * wave * smooth(v / .30f);
+            const float center = evidence_center + stagger;
+            const float roll = (base ? .016f : body ? .04f : .065f) * wave;
+            const float proud = mm * (lift + (base ? .058f : body ? .18f : fly ? .49f : .28f) * wave * smooth(v));
+            const auto tangent = unit(cross(s.normal, s.lateral));
+            const auto centerline = s.pos + s.lateral * center + s.normal * s.front;
+            auto &row = rows[i];
+            row.color = s.color;
+            for (U32 c = 0; c < columns; ++c) {
+                const float u = float(c) / float(columns - 1), dx = (u - .5f) * width;
+                const float axial = i + 1 == count ? hem_offset(*g.hem, center + dx, .25f * last_step) : 0.f;
+                const float sag = columns == 3 && c != 1 ? edge_sag(src, g.component, s, centerline, dx, mm) : 0.f;
+                row.position[c] = centerline + s.lateral * dx + s.normal * (proud + roll * dx + sag) + tangent * axial;
             }
-        if (clear)
-            return append_card_v2_grid(ctx, rows, columns, range, out);
-        for (U32 i = 0; i < count; ++i)
-            if (blocked[i])
-                for (U32 c = 0; c < columns; ++c)
-                    rows[i].position[c] = rows[i].position[c] + normals[i] * (mm * float(1 + attempt));
+            if (!footprint.empty())
+                footprint[i] = {centerline, s.lateral, s.outward, optical_half_width(tier, v, width)};
+        }
+
+        std::ranges::fill(refit, std::uint8_t{0});
+        for (int attempt = 0; attempt < (src.explicit_head ? 3 : 1); ++attempt) {
+            std::ranges::fill(blocked, std::uint8_t{0});
+            bool clear = true, folded = false;
+            for (U32 i = 0; i + 1 < count; ++i)
+                for (U32 c = 0; c + 1 < columns; ++c) {
+                    const auto a = rows[i].position[c], b = rows[i].position[c + 1], d = rows[i + 1].position[c],
+                               e = rows[i + 1].position[c + 1];
+                    const auto n = sections[i].normal + sections[i + 1].normal;
+                    if (!(dot(cross(b - a, e - a), n) > 0 && dot(cross(e - a, d - a), n) > 0)) {
+                        refit[i] = refit[i + 1] = 1;
+                        folded = true;
+                        break;
+                    }
+                    if (src.explicit_head &&
+                        (!clear_face(src, a, b, e, margin, 7) || !clear_face(src, a, e, d, margin, 7))) {
+                        blocked[i] = blocked[i + 1] = true;
+                        clear = false;
+                    }
+                }
+            if (folded)
+                break;
+            if (clear) {
+                if (!append_card_v2_grid(ctx, rows, columns, range, out))
+                    return false;
+                if (!footprint.empty()) {
+                    for (U32 i = 0; i < count; ++i) {
+                        const auto &row = rows[i];
+                        footprint[i].center = columns == 3 ? row.position[1] : (row.position[0] + row.position[1]) * .5f;
+                    }
+                    coverage.sweep(footprint, g.component, [&](U32 index) {
+                        auto &remaining = base ? coverage.base[index] : coverage.body[index];
+                        remaining *= base ? .10f : .22f;
+                    });
+                }
+                return true;
+            }
+            for (U32 i = 0; i < count; ++i)
+                if (blocked[i]) {
+                    if (attempt == 2) {
+                        refit[i] = 1;
+                    } else {
+                        for (U32 c = 0; c < columns; ++c)
+                            rows[i].position[c] = rows[i].position[c] + sections[i].normal * (mm * float(attempt + 1));
+                    }
+                }
+        }
+        for (U32 i = 0; i < count; ++i) {
+            if (refit[i])
+                fit[i] = std::max(.32f, fit[i] * .76f);
+            else if (fit[i] > .53f && ((i > 0 && refit[i - 1]) || (i + 1 < count && refit[i + 1])))
+                fit[i] = std::max(.53f, fit[i] * .91f);
+        }
     }
     out.flags |= AH_CARD_V2_OUTPUT_REJECTED_RAILS;
     return false;
@@ -569,53 +921,96 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
 } // namespace
 
 void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
+    if (ctx.locks.eligible.empty())
+        return;
     const float mm = ctx.analysis.source.frame.canonical_mm(1);
-    const U32 budget = ctx.options.triangle_budget;
-    const U32 target = budget <= 15000   ? budget / 42
-                       : budget <= 40000 ? 357 + (budget - 15000) * 393 / 25000
-                                         : budget * 750 / 40000;
-    const U32 foundation = target * 32 / 100, body = target * 40 / 100, stray = target * 14 / 100;
-    const std::array<U32, 4> quotas{foundation, body, target - foundation - body - stray, stray};
+    const U32 goal = ctx.options.triangle_budget * 95 / 100;
+    Coverage coverage(ctx.analysis.source, mm);
+    const auto candidates = coverage_candidates(ctx, coverage);
+    std::array<CoverageQueue, 2> queues;
+    for (std::size_t i = 0; i < candidates.size(); ++i)
+        for (std::size_t pass = 0; pass < queues.size(); ++pass)
+            queues[pass].push({coverage_score(coverage, candidates[i], Tier(pass)), candidates[i].key, i});
+    const std::array accents{accent_order(ctx, Tier::hero), accent_order(ctx, Tier::stray)};
+    std::array<std::size_t, 2> accent_cursor{};
     std::map<std::size_t, Rail> cache;
-    for (U32 pass = 0; pass < quotas.size(); ++pass) {
+    constexpr std::array<U32, 4> card_share{32, 40, 15, 13};
+    constexpr std::array<U32, 4> triangle_share{42, 37, 11, 10};
+    constexpr std::array<U32, 4> min_cost{24, 12, 12, 12};
+    std::array<U32, 4> emitted{};
+    const auto used = [&] { return U32(out.indices.size() / 3); };
+    const auto try_next = [&](std::size_t pass, U32 allowance) {
         const auto tier = Tier(pass);
-        const auto order = coverage_order(ctx, tier);
-        const U32 later = target - std::accumulate(quotas.begin(), quotas.begin() + pass + 1, 0u);
-        // On unusually small support sets, keep the sparse layer proportional to actual cards.
-        const U32 quota =
-            tier == Tier::stray ? std::min(quotas[pass], U32((out.cards.size() * 14 + 43) / 86)) : quotas[pass];
-        U32 emitted = 0;
-        for (const auto &candidate : order) {
-            if (emitted == quota)
-                break;
-            auto g = structural_guide(ctx.analysis, ctx.locks, candidate.lane);
-            auto [it, fresh] = cache.try_emplace(candidate.lane);
+        while (true) {
+            std::size_t lane;
+            U32 key;
+            if (pass < queues.size()) {
+                const auto *candidate = take_coverage_candidate(coverage, tier, candidates, queues[pass]);
+                if (!candidate)
+                    return false;
+                lane = candidate->lane;
+                key = hash32(candidate->key ^ U32(pass));
+            } else {
+                const auto &order = accents[pass - queues.size()];
+                auto &cursor = accent_cursor[pass - queues.size()];
+                if (cursor == order.size())
+                    return false;
+                lane = order[cursor].lane;
+                key = order[cursor++].tie;
+            }
+            auto guide = structural_guide(ctx.analysis, ctx.locks, lane);
+            auto [it, fresh] = cache.try_emplace(lane);
             if (fresh)
-                it->second = prepare_rail(ctx, g, mm);
+                it->second = prepare_rail(ctx, guide, coverage);
             const auto &rail = it->second;
-            if (!(rail.arc.back() > 0 && rail.width > 0)) {
+            if (!(rail.arc.back() > 0.f)) {
                 out.flags |= AH_CARD_V2_OUTPUT_REJECTED_RAILS;
                 continue;
             }
-            if (!g.hem)
-                g.hem = &rail.local_hem;
-            int banks = tier == Tier::body ? std::clamp(int(std::ceil(rail.width / (3.5f * mm))), 1, 4) : 1;
-            banks = std::min(banks, int(quota - emitted));
-            for (int bank = 0; bank < banks; ++bank) {
-                const auto used = U32(out.indices.size() / 3);
-                const U32 reserve =
-                    12 * (later + quota - emitted - 1); // Minimum 7 rows x 2 columns per future strip.
-                if (used > budget || budget - used < reserve + 12)
-                    break;
-                const U32 role = tier == Tier::foundation
-                                     ? (emitted % 3 == 0 ? AH_CARD_LAYER_LINING : AH_CARD_LAYER_BASE)
-                                 : tier == Tier::body ? AH_CARD_LAYER_BODY
-                                                      : AH_CARD_LAYER_BREAKUP;
-                if (emit_strip(ctx, out, g, rail, tier, role, bank, banks, hash32(candidate.tie + U32(bank)),
-                               budget - used - reserve, mm))
-                    ++emitted;
+            if (!guide.hem)
+                guide.hem = &rail.local_hem;
+            const U32 role = pass == 0 ? (emitted[pass] % 3 == 0 ? AH_CARD_LAYER_LINING : AH_CARD_LAYER_BASE)
+                            : pass == 1 ? AH_CARD_LAYER_BODY : AH_CARD_LAYER_BREAKUP;
+            if (emit_strip(ctx, out, guide, rail, tier, role, key, allowance, coverage)) {
+                ++emitted[pass];
+                return true;
             }
         }
+    };
+
+    const U32 target_cards = goal / 44;
+    U32 triangle_percent = 0;
+    for (std::size_t pass = 0; pass < emitted.size(); ++pass) {
+        triangle_percent += triangle_share[pass];
+        const U32 quota = std::max(1u, target_cards * card_share[pass] / 100);
+        const U32 ceiling = goal * triangle_percent / 100;
+        while (emitted[pass] < quota && used() + min_cost[pass] <= ceiling) {
+            const U32 left = quota - emitted[pass];
+            const U32 remaining = ceiling - used();
+            // Give long and curved rails room while preserving a minimum even
+            // for the last strip in this pass.
+            const U32 reserve = std::min(left - 1, remaining / min_cost[pass] - 1) * min_cost[pass];
+            const U32 allowance = std::min(remaining - reserve, std::max(min_cost[pass], remaining / left + 10));
+            if (!try_next(pass, allowance))
+                break;
+        }
+    }
+
+    // Reclaim unused triangle allotments when local lengths/curvature or a
+    // shortage of admissible rails made a pass cheaper than estimated.
+    std::array<bool, 4> exhausted{};
+    while (used() < goal) {
+        const U32 remaining = goal - used();
+        std::size_t best = emitted.size();
+        for (std::size_t pass = 0; pass < emitted.size(); ++pass)
+            if (!exhausted[pass] && remaining >= min_cost[pass] &&
+                (best == emitted.size() || emitted[pass] * card_share[best] < emitted[best] * card_share[pass]))
+                best = pass;
+        if (best == emitted.size())
+            break;
+        constexpr std::array<U32, 4> fill_allowance{66, 46, 38, 36};
+        if (!try_next(best, std::min(remaining, fill_allowance[best])))
+            exhausted[best] = true;
     }
 }
 } // namespace mtg

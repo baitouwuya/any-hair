@@ -363,21 +363,21 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     )
     card_style: EnumProperty(
         name="发片风格分支",
-        description="选择动漫独立发束后端（VRM/MMD）或写实 Groom 发丝后端",
+        description="基于 C++ Stage 0-2 共享结构核心直出：VRoid 动漫闭合 3D 发束管（不透明）或 MetaHuman 写实多层发片（16-20 格梯度图集）",
         items=[
-            ("ANIME", "动漫发片 (VRM / MMD)", "独立源网格发束后端：不依赖 Groom 发丝，生成整洁立体、支持平口/多尖/单尖发梢的二次元发片，适合 VRM / MMD 物理骨骼"),
-            ("REALISTIC", "写实发片 (Groom)", "Groom 发丝引导多层发片后端：细密多缕发丝与通透碎发，支持平口/多尖/单尖自适应发梢，适合写实与实时引擎"),
+            ("ANIME", "动漫发束 (VRoid / VRM / MMD)", "原生 Stage 0-2 动漫后端：生成 75-100 条闭合 4 面菱形 3D 发束管 + 全不透明渐变贴图，零 Alpha 排序穿帮，天然适配 VRM MToon / SpringBone"),
+            ("REALISTIC", "写实发片 (MetaHuman / UE)", "原生 Stage 0-2 写实后端：2-3 列高片数四层发片 + 宽平/多叉发尾 + 16-20 格含 2-5 根飞丝密度梯度图集，无需等待 Groom 发丝合成"),
         ],
         default="REALISTIC",
     )
     card_triangle_budget: IntProperty(
         name="发片三角面预算",
-        description="目标发片网格三角面总数（典型档位：轻量 5k / 标准 15k / 高精 35k）",
+        description="目标发片/发束网格三角面总数（范围 5k–80k；推荐动漫 16k / 写实 25k–40k）",
         default=15000,
-        min=1500,
-        max=120000,
+        min=5000,
+        max=80000,
         soft_min=5000,
-        soft_max=35000,
+        soft_max=40000,
         step=1000,
     )
     card_profile: EnumProperty(
@@ -397,11 +397,12 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     )
     card_atlas_resolution: EnumProperty(
         name="内置图集分辨率",
-        description="内置程序化多族发片贴图集（BaseColor+Alpha / Normal / Data）的边长像素",
+        description="内置程序化贴图集（BaseColor+Alpha / Normal / Data）的分辨率",
         items=[
-            ("512", "512 × 512", "快速预览与轻量导出"),
+            ("512", "512 (轻量 / VRoid 512×1024)", "快速预览与轻量导出"),
             ("1024", "1024 × 1024", "标准清晰度"),
             ("2048", "2048 × 2048", "高精近景贴图（推荐）"),
+            ("4096", "4096 × 4096", "MetaHuman 级 4K 20 格梯度图集"),
         ],
         default=str(CardConfig.atlas_resolution),
     )

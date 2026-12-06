@@ -615,6 +615,311 @@ def solve_cards(source, solve_config=None, card_config=None, *, library_path=Non
         lib.ah_free_cards_v1(C.byref(out))
 
 
+AH_CARDS_ABI_VERSION_2 = 2
+AH_CARD_STYLE_ANIME_VROID_TUBE = 1
+AH_CARD_STYLE_REALISTIC_MH_STRIP = 2
+AH_CARD_MATERIAL_OPAQUE_GRADIENT = 1
+AH_CARD_MATERIAL_ALPHA_ATLAS = 2
+AH_CARD_V2_SKIP_ATLAS = 1 << 4
+AH_CARD_V2_BAKE_ALBEDO_ALPHA = 1 << 0
+AH_CARD_V2_BAKE_NORMAL_FLOW = 1 << 1
+AH_CARD_V2_BAKE_ATTR_ID_DEPTH = 1 << 2
+AH_CARD_V2_BAKE_ALL = (1 << 3) - 1
+AH_CARD_V2_ALBEDO_ALPHA_SRGB = 0x201
+AH_CARD_V2_NORMAL_FLOW_LINEAR = 0x202
+AH_CARD_V2_ATTR_ID_DEPTH_LINEAR = 0x203
+AH_CARDS_V2_MIN_TRIANGLES = 5000
+AH_CARDS_V2_MAX_TRIANGLES = 80000
+AH_CARDS_V2_ANIME_TRIANGLES = 16000
+AH_CARDS_V2_REALISTIC_TRIANGLES = 32000
+AH_CARDS_V2_MAX_TILES = 32
+
+
+class AhCardsV2Config(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('abi_version', U32), ('style_mode', U32), ('material_mode', U32),
+        ('seed', U32), ('triangle_budget', U32), ('atlas_width', U32), ('atlas_height', U32),
+        ('tile_count', U32), ('atlas_plane_mask', U32), ('flags', U32), ('reserved', U32),
+        ('scalp', C.POINTER(MtgScalpInputV1)),
+    ]
+
+
+class AhCardsV2TileRect(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('u0', F32), ('v0', F32), ('u1', F32), ('v1', F32),
+        ('density_class', U32), ('role_flags', U32),
+    ]
+
+
+class AhCardsV2Vertex(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('position', F32 * 3), ('normal', F32 * 3), ('linear_rgba', F32 * 4),
+    ]
+
+
+class AhCardsV2CardRange(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('first_vertex', U32), ('vertex_count', U32), ('first_index', U32), ('index_count', U32),
+        ('first_quad_index', U32), ('quad_index_count', U32), ('structural_lock_id', U32),
+        ('component_id', I32), ('feature_role', U32), ('layer_role', U32),
+        ('tip_archetype', U32), ('tile_index', U32), ('is_closed_tube', U32), ('flags', U32),
+    ]
+
+
+class AhCardsV2AtlasPlane(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('semantic', U32), ('format', U32), ('width', U32), ('height', U32),
+        ('byte_stride', U32), ('row_order', U32), ('byte_count', U64), ('pixels', C.POINTER(C.c_uint8)),
+    ]
+
+
+class AhCardsV2Output(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('abi_version', U32), ('vertex_count', U32), ('index_count', U32),
+        ('quad_index_count', U32), ('card_count', U32), ('tile_count', U32), ('atlas_plane_count', U32),
+        ('structural_lock_count', U32), ('triangle_budget', U32), ('style_mode', U32), ('material_mode', U32),
+        ('flags', U32), ('reserved', U32), ('owner', C.c_void_p),
+        ('vertices', C.POINTER(AhCardsV2Vertex)), ('indices', C.POINTER(U32)),
+        ('quad_indices', C.POINTER(U32)), ('index_uv', PF), ('quad_index_uv', PF),
+        ('cards', C.POINTER(AhCardsV2CardRange)), ('tiles', C.POINTER(AhCardsV2TileRect)),
+        ('atlas_planes', C.POINTER(AhCardsV2AtlasPlane)), ('frame', MtgCanonicalFrame),
+        ('meters_per_world_unit', F64), ('groom_mm_world', F64),
+        ('stage02_ms', F64), ('backend_ms', F64), ('atlas_ms', F64),
+    ]
+
+
+CARD_V2_ABI_LAYOUT = {
+    AhCardsV2Config: (56, 8, dict(struct_size=0, abi_version=4, style_mode=8, material_mode=12,
+                                  seed=16, triangle_budget=20, atlas_width=24, atlas_height=28,
+                                  tile_count=32, atlas_plane_mask=36, flags=40, reserved=44, scalp=48)),
+    AhCardsV2TileRect: (24, 4, dict(u0=0, v0=4, u1=8, v1=12, density_class=16, role_flags=20)),
+    AhCardsV2Vertex: (40, 4, dict(position=0, normal=12, linear_rgba=24)),
+    AhCardsV2CardRange: (56, 4, dict(first_vertex=0, vertex_count=4, first_index=8, index_count=12,
+                                     first_quad_index=16, quad_index_count=20, structural_lock_id=24,
+                                     component_id=28, feature_role=32, layer_role=36, tip_archetype=40,
+                                     tile_index=44, is_closed_tube=48, flags=52)),
+    AhCardsV2AtlasPlane: (40, 8, dict(semantic=0, format=4, width=8, height=12, byte_stride=16,
+                                      row_order=20, byte_count=24, pixels=32)),
+    AhCardsV2Output: (208, 8, dict(struct_size=0, abi_version=4, vertex_count=8, index_count=12,
+                                   quad_index_count=16, card_count=20, tile_count=24, atlas_plane_count=28,
+                                   structural_lock_count=32, triangle_budget=36, style_mode=40,
+                                   material_mode=44, flags=48, reserved=52, owner=56, vertices=64,
+                                   indices=72, quad_indices=80, index_uv=88, quad_index_uv=96,
+                                   cards=104, tiles=112, atlas_planes=120, frame=128,
+                                   meters_per_world_unit=168, groom_mm_world=176,
+                                   stage02_ms=184, backend_ms=192, atlas_ms=200)),
+}
+
+
+def verify_card_v2_layout():
+    for cls, (size, alignment, offsets) in CARD_V2_ABI_LAYOUT.items():
+        actual = {key: getattr(cls, key).offset for key, _ in cls._fields_}
+        if (C.sizeof(cls), C.alignment(cls), actual) != (size, alignment, offsets):
+            raise RuntimeError(f'Cards ABI v2 layout mismatch: {cls.__name__}')
+    return AH_CARDS_ABI_VERSION_2
+
+
+verify_card_v2_layout()
+
+
+@lru_cache(maxsize=None)
+def load_cards_v2_library(path=None):
+    lib = load_cards_library(path)
+    for name, result, args in (
+        ('ah_cards_abi_version_v2', U32, []),
+        ('ah_free_cards_v2', None, [C.POINTER(AhCardsV2Output)]),
+        ('ah_solve_cards_v2', I32, [C.POINTER(MtgInputMesh), C.POINTER(MtgSolveConfig),
+                                    C.POINTER(AhCardsV2Config), C.POINTER(AhCardsV2Output)]),
+    ):
+        try:
+            func = getattr(lib, name)
+        except AttributeError as exc:
+            raise RuntimeError(f'{lib._name} is missing the cards ABI v2 export {name}') from exc
+        func.argtypes, func.restype = args, result
+    version = lib.ah_cards_abi_version_v2()
+    if version != AH_CARDS_ABI_VERSION_2:
+        raise RuntimeError(f'{lib._name} exports cards ABI v2={version}, expected {AH_CARDS_ABI_VERSION_2}')
+    return lib
+
+
+def make_card_v2_config(*, style_mode=AH_CARD_STYLE_ANIME_VROID_TUBE, material_mode=0, seed=519201,
+                        triangle_budget=0, atlas_width=0, atlas_height=0, tile_count=0,
+                        atlas_plane_mask=0, flags=0, scalp=None):
+    values = (style_mode, material_mode, seed, triangle_budget, atlas_width, atlas_height,
+              tile_count, atlas_plane_mask, flags)
+    if any(not 0 <= int(value) <= 0xffffffff for value in values):
+        raise ValueError('Cards v2 config values must fit uint32')
+    return AhCardsV2Config(C.sizeof(AhCardsV2Config), AH_CARDS_ABI_VERSION_2,
+                           *(int(v) for v in values), 0, scalp)
+
+
+def solve_cards_v2(source, solve_config=None, card_config=None, *, library_path=None):
+    """Solve Stage 0-2 + Cards v2 backend directly without child-strand synthesis."""
+    import numpy as np
+
+    lib = load_cards_v2_library(library_path)
+    mesh = source.data if isinstance(source, MeshSnapshot) else source
+    out = AhCardsV2Output(C.sizeof(AhCardsV2Output), AH_CARDS_ABI_VERSION_2)
+    try:
+        status = lib.ah_solve_cards_v2(
+            C.byref(mesh),
+            C.byref(solve_config) if solve_config is not None else None,
+            C.byref(card_config) if card_config is not None else None,
+            C.byref(out),
+        )
+        if status:
+            error = (lib.ah_cards_last_error() or b'').decode('utf-8', 'replace')
+            raise RuntimeError(f'ah_solve_cards_v2 returned {status}: {error}')
+        if not (out.owner and out.vertices and out.indices and out.cards and out.tiles and
+                out.card_count and out.vertex_count and out.index_count and out.index_count % 3 == 0 and
+                out.tile_count and out.index_uv):
+            raise RuntimeError('Cards ABI v2 success returned incomplete buffers')
+        packed = _view(C.cast(out.vertices, PF), out.vertex_count, 10)
+        range_dtype = np.dtype([
+            ('first_vertex', np.uint32), ('vertex_count', np.uint32),
+            ('first_index', np.uint32), ('index_count', np.uint32),
+            ('first_quad_index', np.uint32), ('quad_index_count', np.uint32),
+            ('structural_lock_id', np.uint32), ('component_id', np.int32),
+            ('feature_role', np.uint32), ('layer_role', np.uint32),
+            ('tip_archetype', np.uint32), ('tile_index', np.uint32),
+            ('is_closed_tube', np.uint32), ('flags', np.uint32),
+        ])
+        ranges = np.frombuffer(
+            C.string_at(out.cards, out.card_count * C.sizeof(AhCardsV2CardRange)),
+            dtype=range_dtype,
+        ).copy()
+        tile_dtype = np.dtype([
+            ('u0', np.float32), ('v0', np.float32), ('u1', np.float32), ('v1', np.float32),
+            ('density_class', np.uint32), ('role_flags', np.uint32),
+        ])
+        tiles = np.frombuffer(
+            C.string_at(out.tiles, out.tile_count * C.sizeof(AhCardsV2TileRect)),
+            dtype=tile_dtype,
+        ).copy()
+        planes = {}
+        for i in range(out.atlas_plane_count):
+            plane = out.atlas_planes[i]
+            if (plane.semantic not in (AH_CARD_V2_ALBEDO_ALPHA_SRGB, AH_CARD_V2_NORMAL_FLOW_LINEAR,
+                                       AH_CARD_V2_ATTR_ID_DEPTH_LINEAR) or
+                    plane.semantic in planes or plane.format != 1 or plane.row_order != 0 or
+                    not plane.pixels or not plane.width or not plane.height or
+                    plane.byte_stride < plane.width * 4 or plane.byte_count != plane.byte_stride * plane.height):
+                raise RuntimeError('Cards ABI v2 returned an invalid RGBA8 plane')
+            rows = _view(plane.pixels, plane.height, plane.byte_stride)
+            planes[plane.semantic] = dict(
+                width=plane.width, height=plane.height, byte_stride=plane.byte_stride,
+                row_order=plane.row_order, format=plane.format,
+                pixels=rows[:, :plane.width * 4].reshape(plane.height, plane.width, 4).copy(),
+            )
+        quads = (_view(out.quad_indices, out.quad_index_count // 4, 4).copy()
+                 if out.quad_index_count and out.quad_indices else np.zeros((0, 4), dtype=np.uint32))
+        quad_uv = (_view(out.quad_index_uv, out.quad_index_count, 2).copy()
+                   if out.quad_index_count and out.quad_index_uv else np.zeros((0, 2), dtype=np.float32))
+        tri_uv = _view(out.index_uv, out.index_count, 2).copy()
+        solver_name = ('native_stage02_anime_vroid_tube_v2'
+                       if out.style_mode == AH_CARD_STYLE_ANIME_VROID_TUBE
+                       else 'native_stage02_realistic_mh_strip_v2')
+        meta = dict(
+            abi_version=out.abi_version,
+            solver=solver_name,
+            style_mode=out.style_mode,
+            material_mode=out.material_mode,
+            flags=out.flags,
+            tile_count=out.tile_count,
+            structural_lock_count=out.structural_lock_count,
+            triangle_budget=out.triangle_budget,
+            source_triangle_count=0,
+            native_curve_count=0,
+            stage02_ms=float(out.stage02_ms),
+            backend_ms=float(out.backend_ms),
+            atlas_ms=float(out.atlas_ms),
+            frame=dict(
+                origin_world=tuple(out.frame.origin_world),
+                front_axis=out.frame.front_axis,
+                front_confidence=out.frame.front_confidence,
+                world_units_per_canonical_unit=out.frame.world_units_per_canonical_unit,
+            ),
+            meters_per_world_unit=out.meters_per_world_unit,
+            groom_mm_world=out.groom_mm_world,
+        )
+        return dict(
+            vertices=packed[:, :3].copy(),
+            normals=packed[:, 3:6].copy(),
+            colors=packed[:, 6:10].copy(),
+            indices=_view(out.indices, out.index_count // 3, 3).copy(),
+            quads=quads,
+            index_uv=tri_uv,
+            quad_index_uv=quad_uv,
+            card_ranges=ranges,
+            tiles=tiles,
+            atlas_planes=planes,
+            metadata=meta,
+        )
+    finally:
+        lib.ah_free_cards_v2(C.byref(out))
+
+
+def solve_cards_v2_blender(context, source_object, head_object, options, *,
+                           style_mode=AH_CARD_STYLE_ANIME_VROID_TUBE, material_mode=0,
+                           seed=519201, triangle_budget=0, atlas_width=0, atlas_height=0,
+                           tile_count=0, atlas_plane_mask=0, flags=0,
+                           scalp_obj=None, scalp_vertex_group=None, scalp_flip_normals=False,
+                           library_path=None):
+    """Snapshot Blender source/head/scalp and run native Stage 0-2 Cards v2 directly."""
+    depsgraph = context.evaluated_depsgraph_get()
+    source = MeshSnapshot(depsgraph, source_object)
+    scalp = None
+    scalp_input = None
+    if scalp_vertex_group is not None:
+        if scalp_obj is not None or head_object is None or not scalp_vertex_group:
+            raise ValueError('Select a scalp object or a non-empty scalp vertex group on the head mesh')
+        scalp_obj = head_object
+    if scalp_obj is not None:
+        scalp = MeshSnapshot(depsgraph, scalp_obj, explicit_scalp=True, scalp_vertex_group=scalp_vertex_group)
+        mask = scalp.face_mask
+        scalp_input = MtgScalpInputV1(
+            struct_size=C.sizeof(MtgScalpInputV1), version=MTG_SCALP_INPUT_V1_VERSION,
+            mesh=C.pointer(scalp.data), face_mask_count=mask.size if mask is not None else 0,
+            flags=MTG_SCALP_FLAG_FLIP_NORMALS if scalp_flip_normals else 0,
+            face_mask=scalp.pointer(mask, C.POINTER(C.c_uint8)) if mask is not None else None)
+    head = None
+    head_mesh = None
+    if head_object is not None:
+        if scalp is not None and scalp_obj == head_object:
+            head_mesh = MtgInputMesh.from_buffer_copy(scalp.data)
+            head_mesh.triangle_uv = None
+        else:
+            head = MeshSnapshot(depsgraph, head_object, geometry_only=True)
+            head_mesh = head.data
+    solve_cfg = MtgSolveConfig(
+        struct_size=C.sizeof(MtgSolveConfig), abi_version=MTG_ABI_VERSION,
+        front_axis=FRONTS.index(options.front_axis),
+        parting_mode=('AUTO', 'CENTER', 'LEFT_SIDE', 'RIGHT_SIDE', 'WHORL').index(options.parting_mode),
+        seed=options.seed, strand_count=0, points_per_curve=0, max_macro_locks=0,
+        thread_count=options.thread_count,
+        flow_precision=('AUTO', 'COARSE', 'STANDARD', 'ULTRA_FINE').index(options.flow_precision),
+        meters_per_world_unit=context.scene.unit_settings.scale_length,
+        root_radius_mm=options.root_radius_mm, tip_radius_mm=options.tip_radius_mm,
+        volume_loft=options.volume_loft, scalp_inset_ratio=options.scalp_inset_ratio,
+        head_clearance_mm=options.head_clearance_mm, depth_step_mm=options.depth_step_mm,
+        fallback_color_linear_rgb=(F32 * 3)(*options.root_color),
+        head_mesh=C.pointer(head_mesh) if head_mesh is not None else None,
+    )
+    card_cfg = make_card_v2_config(
+        style_mode=style_mode, material_mode=material_mode, seed=seed,
+        triangle_budget=triangle_budget, atlas_width=atlas_width, atlas_height=atlas_height,
+        tile_count=tile_count, atlas_plane_mask=atlas_plane_mask, flags=flags,
+        scalp=C.pointer(scalp_input) if scalp_input is not None else None,
+    )
+    return solve_cards_v2(source, solve_cfg, card_cfg, library_path=library_path)
+
+
 def _read(collection, field, width, dtype):
     import numpy as np
     result = np.empty((len(collection), width), dtype=dtype)
