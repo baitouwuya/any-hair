@@ -29,13 +29,6 @@ struct CardV2Geometry {
     std::uint32_t flags{};
 };
 
-// Each backend owns its shape policy in a separate translation unit. Append
-// world-space geometry within options.triangle_budget. Card ranges partition
-// the buffers in emission order. Every index is global and belongs to its card.
-// A nonempty quad range is a complete alternate topology for that card.
-void build_anime_cards_v2(const CardV2Context&, CardV2Geometry&);
-void build_realistic_cards_v2(const CardV2Context&, CardV2Geometry&);
-
 struct CardV2Storage {
     CardV2Geometry geometry;
     std::vector<AhCardsV2TileRect> tiles;
@@ -43,8 +36,23 @@ struct CardV2Storage {
     std::vector<AhCardsV2AtlasPlane> planes;
 };
 
+// Each backend owns its shape, tile-layout, and atlas-baking policy in its own
+// translation unit. Append world-space geometry within options.triangle_budget.
+// Card ranges partition the buffers in emission order. Every index is global
+// and belongs to its card. A nonempty quad range is a complete alternate
+// topology for that card.
+[[nodiscard]] std::vector<AhCardsV2TileRect> make_anime_tiles_v2(const CardV2Options&);
+void build_anime_cards_v2(const CardV2Context&, CardV2Geometry&);
+void bake_anime_atlas_v2(const CardV2Options&, CardV2Storage&);
+
+[[nodiscard]] std::vector<AhCardsV2TileRect> make_realistic_tiles_v2(const CardV2Options&);
+void build_realistic_cards_v2(const CardV2Context&, CardV2Geometry&);
+void bake_realistic_atlas_v2(const CardV2Options&, CardV2Storage&);
+
 [[nodiscard]] std::vector<AhCardsV2TileRect> make_card_v2_tiles(const CardV2Options&);
+[[nodiscard]] std::vector<AhCardsV2TileRect> make_default_card_v2_tiles(const CardV2Options&);
 void bake_card_v2_atlas(const CardV2Options&, CardV2Storage&);
+void bake_default_card_v2_atlas(const CardV2Options&, CardV2Storage&);
 void validate_card_v2_geometry(const CardV2Context&, const CardV2Geometry&);
 
 // Shared helpers for the initial backends. Replacing either backend does not

@@ -6,6 +6,14 @@
 namespace mtg {
 using namespace structural_math;
 
+std::vector<AhCardsV2TileRect> make_anime_tiles_v2(const CardV2Options &o) {
+    return make_default_card_v2_tiles(o);
+}
+
+void bake_anime_atlas_v2(const CardV2Options &o, CardV2Storage &storage) {
+    bake_default_card_v2_atlas(o, storage);
+}
+
 void build_anime_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
     constexpr std::size_t rows_per_lock = 9;
     constexpr std::uint32_t triangles_per_lock = 8 * (rows_per_lock - 1) + 4;

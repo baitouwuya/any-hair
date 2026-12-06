@@ -1045,12 +1045,14 @@ CardV2Options validate_card_v2_options(const AhCardsV2Config *config) {
                            anime ? AH_CARDS_V2_ANIME_TRIANGLES : AH_CARDS_V2_REALISTIC_TRIANGLES;
     if (triangles < AH_CARDS_V2_MIN_TRIANGLES || triangles > AH_CARDS_V2_MAX_TRIANGLES)
         invalid("Cards v2 triangle budget must be in [5000, 80000]");
-    const auto width = c.atlas_width ? c.atlas_width : AH_CARDS_V2_DEFAULT_ATLAS_SIZE;
-    const auto height = c.atlas_height ? c.atlas_height : AH_CARDS_V2_DEFAULT_ATLAS_SIZE;
+    const auto width = c.atlas_width ? c.atlas_width :
+                       (anime && material == AH_CARD_MATERIAL_OPAQUE_GRADIENT ? 512u : 2048u);
+    const auto height = c.atlas_height ? c.atlas_height :
+                        (anime && material == AH_CARD_MATERIAL_OPAQUE_GRADIENT ? 1024u : 2048u);
     for (auto extent : {width, height})
         if (extent < 256 || extent > 4096 || !std::has_single_bit(extent))
             invalid("Each Cards v2 atlas dimension must be a power of two in [256, 4096]");
-    const auto tiles = c.tile_count ? c.tile_count : anime ? 4u : 8u;
+    const auto tiles = c.tile_count ? c.tile_count : (anime ? 1u : 16u);
     if (tiles > AH_CARDS_V2_MAX_TILES)
         invalid("Cards v2 supports at most 32 tiles");
     const auto planes = (c.flags & AH_CARD_V2_SKIP_ATLAS) ? 0u :

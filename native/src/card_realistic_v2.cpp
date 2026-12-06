@@ -6,6 +6,14 @@
 namespace mtg {
 using namespace structural_math;
 
+std::vector<AhCardsV2TileRect> make_realistic_tiles_v2(const CardV2Options &o) {
+    return make_default_card_v2_tiles(o);
+}
+
+void bake_realistic_atlas_v2(const CardV2Options &o, CardV2Storage &storage) {
+    bake_default_card_v2_atlas(o, storage);
+}
+
 void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
     constexpr std::size_t rows_per_lock = 9;
     // Two quads across the base, one across the outer layer.

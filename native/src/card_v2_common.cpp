@@ -80,7 +80,7 @@ constexpr std::array<unsigned, 6> quad_triangles{0, 1, 2, 0, 2, 3};
 
 } // namespace
 
-std::vector<AhCardsV2TileRect> make_card_v2_tiles(const CardV2Options &o) {
+[[nodiscard]] std::vector<AhCardsV2TileRect> make_default_card_v2_tiles(const CardV2Options &o) {
     std::vector<AhCardsV2TileRect> tiles;
     tiles.reserve(o.tile_count);
     for (std::uint32_t i = 0; i < o.tile_count; ++i) {
@@ -96,6 +96,12 @@ std::vector<AhCardsV2TileRect> make_card_v2_tiles(const CardV2Options &o) {
                          (float(p.y1 - p.gutter_y) - .5f) / float(o.atlas_height), density, roles});
     }
     return tiles;
+}
+
+std::vector<AhCardsV2TileRect> make_card_v2_tiles(const CardV2Options &o) {
+    if (o.style == AH_CARD_STYLE_ANIME_VROID_TUBE)
+        return make_anime_tiles_v2(o);
+    return make_realistic_tiles_v2(o);
 }
 
 AhCardsV2CardRange card_v2_range(const CardV2Context &ctx, const StructuralGuideView &guide,
@@ -313,7 +319,7 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         broken();
 }
 
-void bake_card_v2_atlas(const CardV2Options &o, CardV2Storage &storage) {
+void bake_default_card_v2_atlas(const CardV2Options &o, CardV2Storage &storage) {
     const auto count = std::uint64_t(o.atlas_width) * o.atlas_height * 4;
     constexpr std::array<std::uint32_t, 3> semantics{AH_CARD_V2_ALBEDO_ALPHA_SRGB,
         AH_CARD_V2_NORMAL_FLOW_LINEAR, AH_CARD_V2_ATTR_ID_DEPTH_LINEAR};
@@ -381,6 +387,13 @@ void bake_card_v2_atlas(const CardV2Options &o, CardV2Storage &storage) {
             }
         }
     }
+}
+
+void bake_card_v2_atlas(const CardV2Options &o, CardV2Storage &storage) {
+    if (o.style == AH_CARD_STYLE_ANIME_VROID_TUBE)
+        bake_anime_atlas_v2(o, storage);
+    else
+        bake_realistic_atlas_v2(o, storage);
 }
 
 } // namespace mtg

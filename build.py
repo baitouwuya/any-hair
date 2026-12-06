@@ -21,7 +21,18 @@ except ModuleNotFoundError:
 VERSION = '1.0.0'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'any_hair'
-SOURCES = ('spatial_and_manifold', 'flow_and_features', 'geodesic_and_clumps', 'precision_postpass', 'card_geometry', 'c_api')
+SOURCES = (
+    'spatial_and_manifold',
+    'flow_and_features',
+    'geodesic_and_clumps',
+    'precision_postpass',
+    'structural_evidence',
+    'card_geometry',
+    'card_v2_common',
+    'card_anime_v2',
+    'card_realistic_v2',
+    'c_api',
+)
 sys.path.insert(0, str(ADDON.parent))
 from any_hair.core.native_bridge import library_filename, load_cards_library, load_library
 
@@ -74,7 +85,7 @@ def build(work, binary, tbb=None):
                data.decode('utf-16le').splitlines() if '=' in line and not line.startswith('='))}
         tbb_flags = ['/DMTG_USE_TBB', '/I' + str(tbb[0]), str(tbb[1])] if tbb else []
         subprocess.run([shutil.which('cl.exe', path=env['PATH']) or 'cl.exe',
-                        '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/LD', '/DMTG_BUILD_DLL',
+                        '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/LD', '/DMTG_BUILD_DLL', '/DMTG_BUILD_CARDS_V2',
                         '/DNDEBUG', '/I' + include, *tbb_flags, *sources, '/link', '/OUT:' + str(binary)],
                        cwd=work, env=env, check=True)
     else:
@@ -89,7 +100,7 @@ def build(work, binary, tbb=None):
                 f'-mmacosx-version-min={min_macos}',
                 f'-Wl,-install_name,@loader_path/{binary.name}',
             ]
-        subprocess.run([cxx, '-std=c++20', '-O2', '-DNDEBUG', '-DMTG_BUILD_DLL', '-fPIC', '-pthread',
+        subprocess.run([cxx, '-std=c++20', '-O2', '-DNDEBUG', '-DMTG_BUILD_DLL', '-DMTG_BUILD_CARDS_V2', '-fPIC', '-pthread',
                         '-fvisibility=hidden', *platform_flags, '-I' + include, *sources, '-o', binary],
                        cwd=work, check=True)
         if sys.platform == 'darwin':
