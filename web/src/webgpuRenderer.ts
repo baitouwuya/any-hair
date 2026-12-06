@@ -2,6 +2,7 @@ import { Matrix4, Quaternion, Vector3 } from 'three';
 import { getLang } from './i18n';
 import backdropWgsl from './shaders/backdrop.wgsl?raw';
 import finishWgsl from './shaders/finish.wgsl?raw';
+import hairAoWgsl from './shaders/hairAo.wgsl?raw';
 import hairWgsl from './shaders/hair.wgsl?raw';
 import meshWgsl from './shaders/mesh.wgsl?raw';
 import shadowWgsl from './shaders/shadow.wgsl?raw';
@@ -10,6 +11,9 @@ import type { FinishParams, GroomBuffers, LoadedMesh, ShaderParams, XpbdParams }
 
 const MAX_CHILDREN = 5;
 const SHADOW_MAP_SIZE = 2048;
+const AO_GRID_SIZE = 64;
+const AO_VOXEL_COUNT = AO_GRID_SIZE * AO_GRID_SIZE * AO_GRID_SIZE;
+const AO_UNIFORM_BYTES = 64;
 const GUIDE_KNOTS = 16;
 const GUIDE_GROUP_SIZE = 32;
 const SIM_STEP = 1 / 720; // V046.1: 24 substeps per 30 Hz source frame
@@ -208,6 +212,7 @@ interface GroomGpu {
   blurBindGroupAtoB: GPUBindGroup;
   blurBindGroupBtoA: GPUBindGroup;
   evalBindGroup: GPUBindGroup;
+  aoBindGroup: GPUBindGroup;
   hairShadowBindGroup: GPUBindGroup;
   hairRenderBindGroup: GPUBindGroup;
   scalp: MeshGpu;
@@ -258,6 +263,26 @@ export class WebGPUGroomRenderer {
   private shadowTextureView!: GPUTextureView;
   private shadowDirty = true;
 
+  private aoClearPipeline!: GPUComputePipeline;
+  private aoSplatPipeline!: GPUComputePipeline;
+  private aoBlurXPipeline!: GPUComputePipeline;
+  private aoBlurYPipeline!: GPUComputePipeline;
+  private aoBlurZPipeline!: GPUComputePipeline;
+  private aoBakePipeline!: GPUComputePipeline;
+  private aoBgl!: GPUBindGroupLayout;
+  private aoUniformBuf!: GPUBuffer;
+  private aoAtomicBuf!: GPUBuffer;
+  private aoFloatBufA!: GPUBuffer;
+  private aoFloatBufB!: GPUBuffer;
+  private aoTex3D!: GPUTexture;
+  private aoTex3DView!: GPUTextureView;
+  private aoSampler!: GPUSampler;
+  private aoDirty = true;
+  private aoUboRaw = new ArrayBuffer(AO_UNIFORM_BYTES);
+  private aoBoundsMin: [number, number, number] = [-0.5, -0.5, -0.5];
+  private aoBoundsInvSpan: [number, number, number] = [1, 1, 1];
+  private aoVoxelSize = 1 / AO_GRID_SIZE;
+
   private meshSolidPipeline!: GPURenderPipeline;
   private meshTexturedPipeline!: GPURenderPipeline;
   private meshTexturedBgl!: GPUBindGroupLayout;
@@ -289,7 +314,7 @@ export class WebGPUGroomRenderer {
   private lightProjMat = new Float32Array(16);
   private lightViewMat = new Float32Array(16);
   private lightVpMat = new Float32Array(16);
-  private hairUboArr = new Float32Array(72);
+  private hairUboArr = new Float32Array(80);
   private shadowUboArr = new Float32Array(24);
   private meshUboArr = new Float32Array(36);
   private finishUboRaw0 = new ArrayBuffer(FINISH_UNIFORM_BYTES);
@@ -348,6 +373,7 @@ export class WebGPUGroomRenderer {
     lightAngleDeg: 35,
     roughness: 0.28,
     shadowStrength: 1.0,
+    selfAoStrength: 0.85,
     enableAo: true,
     enableCavity: true,
     showHair: true,
@@ -594,6 +620,7 @@ export class WebGPUGroomRenderer {
   private async createPipelines(): Promise<void> {
     const backdropModule = this.device.createShaderModule({ label: 'backdrop.wgsl', code: backdropWgsl });
     const finishModule = this.device.createShaderModule({ label: 'finish.wgsl', code: finishWgsl });
+    const hairAoModule = this.device.createShaderModule({ label: 'hairAo.wgsl', code: hairAoWgsl });
     const hairModule = this.device.createShaderModule({ label: 'hair.wgsl', code: hairWgsl });
     const meshModule = this.device.createShaderModule({ label: 'mesh.wgsl', code: meshWgsl });
     const shadowModule = this.device.createShaderModule({ label: 'shadow.wgsl', code: shadowWgsl });
@@ -601,6 +628,7 @@ export class WebGPUGroomRenderer {
     await Promise.all([
       this.checkShader('backdrop.wgsl', backdropModule),
       this.checkShader('finish.wgsl', finishModule),
+      this.checkShader('hairAo.wgsl', hairAoModule),
       this.checkShader('hair.wgsl', hairModule),
       this.checkShader('mesh.wgsl', meshModule),
       this.checkShader('shadow.wgsl', shadowModule),
@@ -730,13 +758,78 @@ export class WebGPUGroomRenderer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    // Cinematic Marschner + Beer-Lambert Shadow Hair Ribbon pipeline
+    // Real-Time 3D Volumetric Hair Self-AO (64^3 voxel density + separable blur + 18-dir raymarch)
+    this.aoUniformBuf = this.device.createBuffer({
+      size: AO_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const aoVoxelBytes = AO_VOXEL_COUNT * 4;
+    this.aoAtomicBuf = this.device.createBuffer({ size: aoVoxelBytes, usage: GPUBufferUsage.STORAGE });
+    this.aoFloatBufA = this.device.createBuffer({ size: aoVoxelBytes, usage: GPUBufferUsage.STORAGE });
+    this.aoFloatBufB = this.device.createBuffer({ size: aoVoxelBytes, usage: GPUBufferUsage.STORAGE });
+    this.aoTex3D = this.device.createTexture({
+      size: [AO_GRID_SIZE, AO_GRID_SIZE, AO_GRID_SIZE],
+      dimension: '3d',
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    this.aoTex3DView = this.aoTex3D.createView({ dimension: '3d' });
+    this.aoSampler = this.device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      addressModeW: 'clamp-to-edge',
+    });
+    this.aoBgl = this.device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', minBindingSize: AO_UNIFORM_BYTES } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+        },
+      ],
+    });
+    const aoLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.aoBgl] });
+    this.aoClearPipeline = this.device.createComputePipeline({
+      layout: aoLayout,
+      compute: { module: hairAoModule, entryPoint: 'clear_voxels' },
+    });
+    this.aoSplatPipeline = this.device.createComputePipeline({
+      layout: aoLayout,
+      compute: { module: hairAoModule, entryPoint: 'splat_strands' },
+    });
+    this.aoBlurXPipeline = this.device.createComputePipeline({
+      layout: aoLayout,
+      compute: { module: hairAoModule, entryPoint: 'blur_x' },
+    });
+    this.aoBlurYPipeline = this.device.createComputePipeline({
+      layout: aoLayout,
+      compute: { module: hairAoModule, entryPoint: 'blur_y' },
+    });
+    this.aoBlurZPipeline = this.device.createComputePipeline({
+      layout: aoLayout,
+      compute: { module: hairAoModule, entryPoint: 'blur_z' },
+    });
+    this.aoBakePipeline = this.device.createComputePipeline({
+      layout: aoLayout,
+      compute: { module: hairAoModule, entryPoint: 'bake_ao' },
+    });
+
+    // Cinematic Marschner + Beer-Lambert Shadow + 3D Volumetric Self-AO Hair Ribbon pipeline
     const hairBgl = this.device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       ],
     });
     this.hairPipeline = this.device.createRenderPipeline({
@@ -754,7 +847,7 @@ export class WebGPUGroomRenderer {
       multisample: { count: 4 },
     });
     this.hairUniformBuf = this.device.createBuffer({
-      size: 288, // 2 * mat4 (128) + 10 * vec4 (160)
+      size: 320, // 2 * mat4 (128) + 12 * vec4 (192)
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -1077,6 +1170,18 @@ export class WebGPUGroomRenderer {
     const blurBindGroupBtoA = mkComputeBg(this.finishUniformBuf1, workBufB, workBufA);
     const evalBindGroup = mkComputeBg(this.finishUniformBuf0, workBufA, workBufB);
 
+    const aoBindGroup = this.device.createBindGroup({
+      layout: this.aoBgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.aoUniformBuf } },
+        { binding: 1, resource: { buffer: evalPtsBuf } },
+        { binding: 2, resource: { buffer: this.aoAtomicBuf } },
+        { binding: 3, resource: { buffer: this.aoFloatBufA } },
+        { binding: 4, resource: { buffer: this.aoFloatBufB } },
+        { binding: 5, resource: this.aoTex3DView },
+      ],
+    });
+
     const hairShadowBindGroup = this.device.createBindGroup({
       layout: this.hairShadowPipeline.getBindGroupLayout(0),
       entries: [
@@ -1093,6 +1198,8 @@ export class WebGPUGroomRenderer {
         { binding: 1, resource: { buffer: evalPtsBuf } },
         { binding: 2, resource: { buffer: shadePtsBuf } },
         { binding: 3, resource: this.shadowTextureView },
+        { binding: 4, resource: this.aoTex3DView },
+        { binding: 5, resource: this.aoSampler },
       ],
     });
 
@@ -1140,6 +1247,7 @@ export class WebGPUGroomRenderer {
       blurBindGroupAtoB,
       blurBindGroupBtoA,
       evalBindGroup,
+      aoBindGroup,
       hairShadowBindGroup,
       hairRenderBindGroup,
       scalp,
@@ -1167,6 +1275,7 @@ export class WebGPUGroomRenderer {
     this.resetMotion();
     this.dispatchXpbdResetAndFinish(true);
     this.shadowDirty = true;
+    this.aoDirty = true;
     this.emitCamera();
     this.markActive(1800);
   }
@@ -1214,6 +1323,7 @@ export class WebGPUGroomRenderer {
     if (this.groomGpu) {
       this.dispatchXpbdResetAndFinish(false);
       this.shadowDirty = true;
+      this.aoDirty = true;
     }
     this.markActive();
   }
@@ -1231,6 +1341,7 @@ export class WebGPUGroomRenderer {
     if (needEval && this.groomGpu) {
       this.dispatchFinishCompute(needParentBlur);
       this.shadowDirty = true;
+      this.aoDirty = true;
     }
     this.markActive(1200);
   }
@@ -1238,6 +1349,9 @@ export class WebGPUGroomRenderer {
   updateShader(params: ShaderParams): void {
     if (params.lightAngleDeg !== this.shaderParams.lightAngleDeg || params.showScalp !== this.shaderParams.showScalp) {
       this.shadowDirty = true;
+    }
+    if (params.showScalp !== this.shaderParams.showScalp) {
+      this.aoDirty = true;
     }
     this.shaderParams = { ...params };
     this.markActive(1200);
@@ -1291,13 +1405,68 @@ export class WebGPUGroomRenderer {
     this.device.queue.writeBuffer(this.xpbdUniformBuf, 0, this.xpbdUboRaw);
   }
 
-  private encodeCompute(enc: GPUCommandEncoder, pipeline: GPUComputePipeline, bindGroup: GPUBindGroup, groups: number): void {
-    if (groups === 0) return;
+  private encodeCompute(
+    enc: GPUCommandEncoder,
+    pipeline: GPUComputePipeline,
+    bindGroup: GPUBindGroup,
+    gx: number,
+    gy = 1,
+    gz = 1,
+  ): void {
+    if (gx === 0 || gy === 0 || gz === 0) return;
     const pass = enc.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(groups);
+    pass.dispatchWorkgroups(gx, gy, gz);
     pass.end();
+  }
+
+  private encodeHairAo(enc: GPUCommandEncoder, g: GroomGpu): void {
+    const children = Math.max(1, Math.min(g.maxChildrenSupported, Math.round(this.finishParams.children)));
+    const totalEvalPts = g.pointCount * children;
+    const half = g.boundsRadius * 1.18;
+    const span = Math.max(half * 2.0, 1e-4);
+    const invSpan = 1.0 / span;
+    const cx = g.boundsCenter[0] + this.headMove.x;
+    const cy = g.boundsCenter[1] + this.headMove.y;
+    const cz = g.boundsCenter[2] + this.headMove.z;
+    this.aoBoundsMin[0] = cx - half;
+    this.aoBoundsMin[1] = cy - half;
+    this.aoBoundsMin[2] = cz - half;
+    this.aoBoundsInvSpan[0] = invSpan;
+    this.aoBoundsInvSpan[1] = invSpan;
+    this.aoBoundsInvSpan[2] = invSpan;
+    this.aoVoxelSize = span / AO_GRID_SIZE;
+
+    const u32 = new Uint32Array(this.aoUboRaw);
+    const f32 = new Float32Array(this.aoUboRaw);
+    u32[0] = totalEvalPts;
+    u32[1] = AO_GRID_SIZE;
+    u32[2] = this.shaderParams.showScalp ? 1 : 0;
+    u32[3] = 0;
+    f32[4] = this.aoBoundsMin[0];
+    f32[5] = this.aoBoundsMin[1];
+    f32[6] = this.aoBoundsMin[2];
+    f32[7] = 1.0 / Math.max(g.coreThreshold * 240.0, 1e-6); // invRefRadius (unit-scale invariant)
+    f32[8] = invSpan;
+    f32[9] = invSpan;
+    f32[10] = invSpan;
+    f32[11] = 1356.25 / Math.max(totalEvalPts, 32000); // strand-count invariant density normalization
+    f32[12] = g.headCenter[0] + this.headMove.x;
+    f32[13] = g.headCenter[1] + this.headMove.y;
+    f32[14] = g.headCenter[2] + this.headMove.z;
+    f32[15] = g.headRadius;
+    this.device.queue.writeBuffer(this.aoUniformBuf, 0, this.aoUboRaw);
+
+    const clearGroups = Math.ceil(AO_VOXEL_COUNT / 256);
+    const splatGroups = Math.min(32768, Math.ceil(totalEvalPts / 256));
+    const gridGroups = AO_GRID_SIZE / 4; // 16x16x16 workgroups of 4x4x4
+    this.encodeCompute(enc, this.aoClearPipeline, g.aoBindGroup, clearGroups);
+    this.encodeCompute(enc, this.aoSplatPipeline, g.aoBindGroup, splatGroups);
+    this.encodeCompute(enc, this.aoBlurXPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
+    this.encodeCompute(enc, this.aoBlurYPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
+    this.encodeCompute(enc, this.aoBlurZPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
+    this.encodeCompute(enc, this.aoBakePipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
   }
 
   private encodeFinish(enc: GPUCommandEncoder, g: GroomGpu, includeParentBlur: boolean): void {
@@ -1427,9 +1596,10 @@ export class WebGPUGroomRenderer {
       this.guidePoseReady = true;
     }
     this.encodeFinish(enc, g, false);
-    // Cache the expensive dense shadow raster between 25 Hz refreshes during live physics.
+    // Cache the expensive dense shadow raster & 3D Self-AO volume between 25 Hz refreshes during live physics.
     if (settlingFinished || now - this.lastSimShadowMs >= 40) {
       this.shadowDirty = true;
+      this.aoDirty = true;
       this.lastSimShadowMs = now;
     }
   }
@@ -1650,6 +1820,11 @@ export class WebGPUGroomRenderer {
         spass.end();
       }
 
+      if (this.aoDirty) {
+        this.aoDirty = false;
+        this.encodeHairAo(enc, g);
+      }
+
       const u = this.hairUboArr;
       u.set(this.vpMat, 0);
       u.set(this.lightVpMat, 16);
@@ -1668,6 +1843,8 @@ export class WebGPUGroomRenderer {
       const midSrc = this.shaderParams.mode === 3 ? this.shaderParams.midColor : g.referenceColor;
       u[64] = midSrc[0]; u[65] = midSrc[1]; u[66] = midSrc[2]; u[67] = this.shaderParams.enableCavity ? 1 : 0;
       u[68] = this.shaderParams.tipColor[0]; u[69] = this.shaderParams.tipColor[1]; u[70] = this.shaderParams.tipColor[2]; u[71] = 1.0 / Math.tan(this.fovY * 0.5);
+      u[72] = this.aoBoundsMin[0]; u[73] = this.aoBoundsMin[1]; u[74] = this.aoBoundsMin[2]; u[75] = this.shaderParams.selfAoStrength;
+      u[76] = this.aoBoundsInvSpan[0]; u[77] = this.aoBoundsInvSpan[1]; u[78] = this.aoBoundsInvSpan[2]; u[79] = this.aoVoxelSize;
       this.device.queue.writeBuffer(this.hairUniformBuf, 0, u);
 
       // Match groom_setup.py ensure_matte_scalp root-shadow color formula

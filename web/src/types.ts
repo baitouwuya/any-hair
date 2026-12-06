@@ -66,6 +66,7 @@ export interface ShaderParams {
   lightAngleDeg: number;
   roughness: number;      // 0.15..0.60 (default 0.28 matching GroomConfig)
   shadowStrength: number; // 0.0..1.5 (default 1.0)
+  selfAoStrength: number; // 0.0..1.5 (default 0.85)
   enableAo: boolean;
   enableCavity: boolean;
   showHair: boolean;

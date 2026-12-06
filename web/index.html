@@ -298,6 +298,10 @@
                   <label><span data-i18n="shader.shadow">体积自阴影 Shadow</span> <span id="val-shadow">1.00</span></label>
                   <input id="inp-shadow" type="range" min="0.0" max="1.5" step="0.05" value="1.00" />
                 </div>
+                <div class="field compact" style="margin-top:6px;">
+                  <label><span data-i18n="shader.selfAo">发丝自遮蔽 Self-AO</span> <span id="val-self-ao">0.85</span></label>
+                  <input id="inp-self-ao" type="range" min="0.0" max="1.5" step="0.05" value="0.85" />
+                </div>
                 <div class="toggle-grid" style="margin-top:6px;">
                   <label class="chk"><input id="chk-ao" type="checkbox" checked /> Inner AO</label>
                   <label class="chk"><input id="chk-cavity" type="checkbox" checked /> <span data-i18n="shader.cavity">Cavity 压暗</span></label>
@@ -592,6 +596,23 @@
     <!-- Drop overlay -->
     <div id="drop-overlay" class="drop-overlay hidden">
       <div class="drop-box" data-i18n="drop.hint">松开以加载发块模型 (.glb / .gltf / .obj)</div>
+    </div>
+
+    <!-- Versioned Welcome / Release Notes Modal -->
+    <div id="release-modal" class="release-modal hidden" role="dialog" aria-modal="true" aria-labelledby="release-title">
+      <div class="release-card">
+        <div class="release-head">
+          <span id="release-kicker" class="release-kicker">AnyHair · v1.0.0</span>
+          <button id="release-close" type="button" class="release-close" aria-label="关闭弹窗">×</button>
+        </div>
+        <h2 id="release-title" class="release-title">欢迎使用 AnyHair WebGPU Studio</h2>
+        <p id="release-subtitle" class="release-subtitle"></p>
+        <ul id="release-list" class="release-list"></ul>
+        <div id="release-notice" class="release-notice"></div>
+        <div class="release-foot">
+          <button id="release-cta" type="button" class="btn btn-accent release-cta">开始体验</button>
+        </div>
+      </div>
     </div>
   </div>
   <script type="module" src="/src/main.ts"></script>

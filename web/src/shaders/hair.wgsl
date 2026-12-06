@@ -22,12 +22,16 @@ struct RenderUniforms {
   rootColor: vec4<f32>,     // rgb = linear root color, w = enableAo (0/1)
   midColor: vec4<f32>,      // rgb = linear mid color, w = enableCavity (0/1)
   tipColor: vec4<f32>,      // rgb = linear tip color, w = projScale (1 / tan(fov/2))
+  aoBoundsMin: vec4<f32>,     // xyz = 3D AO voxel grid min, w = selfAoStrength (0..1.5)
+  aoBoundsInvSpan: vec4<f32>, // xyz = 1 / AO grid span, w = AO voxel world size
 };
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
 @group(0) @binding(1) var<storage, read> evalPts: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> shadePts: array<ShadePoint>;
 @group(0) @binding(3) var shadowMap: texture_depth_2d;
+@group(0) @binding(4) var aoTex3D: texture_3d<f32>;
+@group(0) @binding(5) var aoSampler: sampler;
 
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
@@ -464,6 +468,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let directVis = shadow.x;
   let scatterVis = shadow.y;
 
+  // Real-time 3D Volumetric Hair Self-AO (lock crevices + scalp contact + upper-hemisphere sky occlusion)
+  let selfAoStrength = max(u.aoBoundsMin.w, 0.0);
+  var omniVis = 1.0;
+  var skyVis = 1.0;
+  if (selfAoStrength > 0.001) {
+    let aoSamplePos = in.worldPos + surfN * (u.aoBoundsInvSpan.w * 0.30);
+    let aoUvw = clamp((aoSamplePos - u.aoBoundsMin.xyz) * u.aoBoundsInvSpan.xyz, vec3<f32>(0.01), vec3<f32>(0.99));
+    let aoTex = textureSampleLevel(aoTex3D, aoSampler, aoUvw, 0.0);
+    let rootContact = mix(0.58, 1.0, smootherstep(0.0, 0.15, in.strandInfo.w));
+    omniVis = pow(clamp(aoTex.g * rootContact, 0.03, 1.0), selfAoStrength * 1.35);
+    skyVis = pow(clamp(aoTex.b, 0.04, 1.0), selfAoStrength * 1.15);
+  }
+
   let keyL = u.lightDir.xyz;
   let fillL = u.fillLightDir.xyz;
   let rimL = u.rimLightDir.xyz;
@@ -478,20 +495,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let fillCol = vec3<f32>(0.24, 0.28, 0.36);
   let rimCol = vec3<f32>(1.02, 0.98, 0.94);
 
+  // Colored multi-bounce absorption tint: crevices deepen in rich hair hue instead of muddy grey
+  let albPeak = max(albedo.r, max(albedo.g, albedo.b));
+  let normHue = albedo / max(albPeak, 0.02);
+  let richTint = mix(vec3<f32>(1.0), pow(max(normHue, vec3<f32>(0.02)), vec3<f32>(0.65)), 0.78);
+  let aoChromaOmni = mix(richTint, vec3<f32>(1.0), omniVis);
+  let aoChromaSky = mix(richTint, vec3<f32>(1.0), skyVis);
+
   // Colored Dual-Scattering bounce inside shadowed hair volume (rich velvety hue instead of flat plastic/grey)
   let deepScatterAlbedo = pow(max(albedo, vec3<f32>(0.004)), vec3<f32>(1.38));
-  let multiScatter = deepScatterAlbedo * keyCol * (scatterVis * 0.34 * (0.36 + 0.64 * (1.0 - directVis)));
+  let multiScatter = deepScatterAlbedo * keyCol * (scatterVis * 0.34 * (0.36 + 0.64 * (1.0 - directVis)))
+                   * aoChromaOmni * mix(0.28, 1.0, omniVis);
 
-  // Soft studio hemisphere ambient (kept restrained so key-to-shadow depth stays rich)
+  // Soft studio hemisphere ambient (strongly modulated by 3D volumetric sky & crevice Self-AO)
   let hemi = 0.5 + 0.5 * surfN.z;
   let skyAmb = mix(vec3<f32>(0.045, 0.048, 0.060), vec3<f32>(0.105, 0.118, 0.145), hemi);
-  let ambient = mix(deepScatterAlbedo, albedo, 0.35) * skyAmb;
+  let ambient = mix(deepScatterAlbedo, albedo, 0.35) * skyAmb
+              * aoChromaSky * mix(0.14, 1.0, skyVis * (0.45 + 0.55 * omniVis));
 
-  // Combine direct (Beer-Lambert shadowed) + multiple scattering + fill + backlit TT rim halo
-  let keyDirect = (keyH.diffuse * 0.88 + keyH.directSpec * 0.92) * keyCol * directVis
-                + keyH.transmission * keyCol * scatterVis * 0.52;
-  let fillTerm = (fillH.diffuse * 0.74 + fillH.directSpec * 0.22 + fillH.transmission * 0.28) * fillCol * (0.50 + 0.50 * scatterVis);
-  let rimTerm = (rimH.transmission * 0.85 + rimH.directSpec * 0.42) * rimCol * (0.30 + 0.70 * scatterVis);
+  // Combine direct (Beer-Lambert shadowed + micro-crevice Self-AO) + multiple scattering + fill + backlit TT rim halo
+  let keySpecAo = mix(0.22, 1.0, omniVis);
+  let keyDiffAo = mix(0.42, 1.0, omniVis);
+  let keyDirect = (keyH.diffuse * 0.88 * keyDiffAo + keyH.directSpec * 0.92 * keySpecAo) * keyCol * directVis
+                + keyH.transmission * keyCol * scatterVis * 0.52 * mix(0.38, 1.0, omniVis);
+  let fillTerm = (fillH.diffuse * 0.74 + fillH.directSpec * 0.22 * keySpecAo + fillH.transmission * 0.28)
+               * fillCol * (0.50 + 0.50 * scatterVis) * aoChromaOmni * mix(0.14, 1.0, omniVis);
+  let rimTerm = (rimH.transmission * 0.85 + rimH.directSpec * 0.42 * keySpecAo)
+              * rimCol * (0.30 + 0.70 * scatterVis) * mix(0.22, 1.0, omniVis);
 
   var color = (keyDirect + multiScatter + fillTerm + rimTerm + ambient) * shadeMask;
   color = agxToneMap(color);

@@ -3,6 +3,7 @@ import { exportXGenBundleZip } from './xgenExport';
 import { applyDomTranslations, formatTriCount, getLang, onLangChange, setLang, t, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
+import { initReleaseModal } from './releaseNotes';
 import type { FinishParams, GroomBuffers, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
 import { WebGPUGroomRenderer } from './webgpuRenderer';
 
@@ -27,6 +28,7 @@ async function bootstrap() {
       if (next === 'zh' || next === 'en') setLang(next);
     });
   });
+  initReleaseModal();
 
   const app = $('app');
   const canvas = $<HTMLCanvasElement>('gpu-canvas');
@@ -597,6 +599,7 @@ async function bootstrap() {
     lightAngleDeg: Number($<HTMLInputElement>('inp-light').value),
     roughness: Number($<HTMLInputElement>('inp-roughness').value),
     shadowStrength: Number($<HTMLInputElement>('inp-shadow').value),
+    selfAoStrength: Number($<HTMLInputElement>('inp-self-ao').value),
     enableAo: $<HTMLInputElement>('chk-ao').checked,
     enableCavity: $<HTMLInputElement>('chk-cavity').checked,
     showHair: $<HTMLInputElement>('chk-show-hair').checked,
@@ -1070,12 +1073,13 @@ async function bootstrap() {
     $('val-light').textContent = `${sp.lightAngleDeg}°`;
     $('val-roughness').textContent = sp.roughness.toFixed(2);
     $('val-shadow').textContent = sp.shadowStrength.toFixed(2);
+    $('val-self-ao').textContent = sp.selfAoStrength.toFixed(2);
     $('sum-shader').textContent = `${shaderShortLabel(sp.mode)} · ${sp.lightAngleDeg}° · R ${sp.roughness.toFixed(2)}`;
     $('custom-colors').classList.toggle('hidden', sp.mode !== 3);
     renderer.updateShader(sp);
   };
   [
-    'sel-shader', 'col-root', 'col-mid', 'col-tip', 'inp-light', 'inp-roughness', 'inp-shadow',
+    'sel-shader', 'col-root', 'col-mid', 'col-tip', 'inp-light', 'inp-roughness', 'inp-shadow', 'inp-self-ao',
     'chk-ao', 'chk-cavity', 'chk-show-hair', 'chk-show-scalp', 'chk-show-source', 'chk-show-guides',
   ].forEach((id) => {
     $(id).addEventListener('input', syncShader);
