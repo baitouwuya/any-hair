@@ -793,7 +793,15 @@ export async function loadMeshFromArrayBuffer(
   filename: string,
   repairUserMesh = true,
 ): Promise<LoadedMesh> {
+  if (!buffer || buffer.byteLength === 0) {
+    throw new Error('EMPTY_FILE');
+  }
   const lower = filename.toLowerCase();
+  if (!lower.endsWith('.obj') && !lower.endsWith('.glb') && !lower.endsWith('.gltf')) {
+    const dot = filename.lastIndexOf('.');
+    const ext = dot >= 0 ? filename.slice(dot).toLowerCase() : 'unknown';
+    throw new Error(`UNSUPPORTED_FORMAT:${ext}`);
+  }
   if (lower.endsWith('.obj')) {
     const text = new TextDecoder().decode(buffer);
     const loader = new OBJLoader();
