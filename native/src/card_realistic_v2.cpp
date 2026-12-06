@@ -88,44 +88,72 @@ TileSpec tile_spec(const CardV2Options &o, U32 i) {
     return t;
 }
 
+constexpr float atlas_root_fade = .07f;
+constexpr float dense_feather_start = .72f;
+
 struct Fiber {
     float x, phase, amplitude, frequency, group_phase, group_wave, fork;
     float start, end, radius, id, shade, depth;
 };
-std::vector<Fiber> fibers_for(const TileSpec &t, U32 key) {
+
+struct Clump {
+    float end, skew;
+};
+
+float clump_profile(float local, const Clump &clump) {
+    return smooth(1.f - 2.f * std::abs(local - clump.skew));
+}
+
+std::vector<Fiber> fibers_for(const TileSpec &t, U32 key, std::span<const Clump> clumps, int count) {
     const bool dense = t.bundle == Bundle::dense, body = t.bundle == Bundle::body,
                stray = t.bundle == Bundle::stray;
-    const int high = dense ? 104 : body ? 48 : stray ? 5 : 19;
-    const int low = dense ? 72 : body ? 28 : stray ? 2 : 10;
-    const int count = int(std::lround(std::lerp(float(high), float(low), t.rank)));
-    const int groups = std::min(count, 2 + int(hash32(key) % 3u));
+    const int groups = int(clumps.size());
     std::vector<Fiber> result;
     result.reserve(std::size_t(count));
     for (int i = 0; i < count; ++i) {
         const U32 k = hash32(key + U32(i));
         const float lane = (float(i) + .22f + .56f * noise(k)) / float(count);
-        const int group = std::min(groups - 1, int(lane * float(groups)));
+        const float slot = lane * float(groups);
+        const int group = std::min(groups - 1, int(slot));
         const float bank = (float(group) + .5f) / float(groups);
         const U32 g = hash32(key ^ U32(group + 200));
         const float x = dense ? .043f + .914f * lane : .095f + .81f * std::lerp(bank, lane, stray ? .78f : .53f);
         const float edge = std::abs(2.f * lane - 1.f);
-        const float wave = dense ? .008f : body ? .050f : stray ? .078f : .065f;
-        const float fork = (bank - .5f) * (dense ? .025f : .14f) +
-                           (noise(k + 9) - .5f) * (dense ? .025f : .15f);
+        const float wave = dense ? .010f : body ? .050f : stray ? .089f : .065f;
+        const float fork = (bank - .5f) * (dense ? .07f : .14f) +
+                           (noise(k + 9) - .5f) * (dense ? .065f : .15f);
         const float amplitude = wave * (.32f + .68f * noise(k + 2));
-        const float group_wave = dense ? .009f : .045f + .018f * noise(g + 2);
-        const float room = std::min(x, 1.f - x) - .025f;
+        const float group_wave = dense ? .012f : .045f + .018f * noise(g + 2);
+        const float room = std::min(x, 1.f - x) - (stray ? .05f : .025f);
         const float fit = std::min(1.f, room / (amplitude + group_wave + std::abs(fork)));
+        const auto &clump = clumps[std::size_t(group)];
+        const float crest = clump_profile(slot - float(group) - .5f, clump);
+        const float end = dense ? std::min(.998f, clump.end - .085f * (1.f - crest) + .082f * noise(k + 5))
+                          : stray ? .987f - .028f * edge * edge - .09f * noise(k + 5)
+                                  : .997f - .07f * edge * edge - .18f * noise(g + 1) - .042f * noise(k + 5);
+        const float radius_jitter = noise(k + 6);
+        // Flyaway radii are in reference 2K pixels. The other bundles scale
+        // with the usable tile width to preserve the density of their clumps.
+        const float radius = stray ? std::lerp(1.25f, 2.25f, radius_jitter)
+                                   : (dense ? 1.02f / float(count) : body ? .014f : .011f) *
+                                     (.72f + .56f * radius_jitter);
+        // Interleave the two halves of the ID range. Adjacent fibers get
+        // visibly different IDs while each fiber keeps a stable, unique ID.
+        const int id = i / 2 + (i % 2) * ((count + 1) / 2);
         result.push_back({x, tau * noise(k + 1), amplitude * fit,
                           .64f + .72f * noise(k + 3), tau * noise(g), group_wave * fit, fork * fit,
-                          .002f + (dense ? .012f : .036f) * noise(k + 4),
-                          .997f - (dense ? .033f : .07f) * edge * edge -
-                              (dense ? .078f : .18f) * noise(g + 1) - .042f * noise(k + 5),
-                          (dense ? 1.5f / float(count) : body ? .014f : stray ? .008f : .011f) *
-                              (.72f + .56f * noise(k + 6)),
-                          (float(i) + .5f) / float(count), .832f + .163f * noise(k + 7), noise(k + 8)});
+                          .002f + (dense ? .009f : .024f) * noise(k + 4), end, radius,
+                          (float(id) + .5f) / float(count), std::lerp(-.088f, .052f, noise(k + 7)), noise(k + 8)});
     }
     return result;
+}
+
+// Integral from the center of a strip with a solid core and a linear edge.
+// Its difference at the texel edges keeps the core stable at subpixel offsets.
+float feather_integral(float x, float radius, float feather) {
+    const float d = std::abs(x);
+    const float edge = std::clamp(d - radius, 0.f, feather);
+    return std::copysign(std::min(d, radius) + edge * (1.f - .5f * edge / feather), x);
 }
 
 using Rgba = std::array<std::uint8_t, 4>;
@@ -183,69 +211,102 @@ void dilate(CardV2Storage &s, const TileSpec &t, int stride, const std::vector<s
 
 void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
     const auto t = tile_spec(o, i);
-    const auto fibers = fibers_for(t, hash32(o.seed ^ (i * 0x9e3779b9u)));
+    const bool dense = t.bundle == Bundle::dense, body = t.bundle == Bundle::body, stray = t.bundle == Bundle::stray;
+    const U32 key = hash32(o.seed ^ (i * 0x9e3779b9u));
+    const int high = dense ? 104 : body ? 48 : stray ? 5 : 19;
+    const int low = dense ? 72 : body ? 28 : stray ? 2 : 10;
+    const int count = int(std::lround(std::lerp(float(high), float(low), t.rank)));
+    const int groups = std::min(count, (dense ? 3 : 2) + int(hash32(key) % 3u));
+    std::array<Clump, 5> clumps{};
+    for (int c = 0; c < groups; ++c) {
+        const U32 k = hash32(key ^ U32(c + 200));
+        const float stagger = (float(c) + noise(k + 1)) / float(groups);
+        clumps[std::size_t(c)] = {std::lerp(.89f, .958f, (i & 1u) ? 1.f - stagger : stagger),
+                                  std::lerp(-.10f, .10f, noise(k + 3))};
+    }
+    const auto fibers = fibers_for(t, key, std::span(clumps).first(std::size_t(groups)), count);
     const int w = t.x1 - t.x0, h = t.y1 - t.y0, uw = w - 2 * t.gx - 1, vh = h - 2 * t.gy - 1;
     const bool opaque = o.material == AH_CARD_MATERIAL_OPAQUE_GRADIENT;
+    const float reference_texel = float(o.atlas_width) / 2048.f;
+    const float slope_scale = (float(uw) / float(o.atlas_width)) / (float(vh) / float(o.atlas_height));
     std::vector<std::uint8_t> occupied(std::size_t(w) * h);
     std::vector<Pixel> row(w);
     for (int y = 0; y < h; ++y) {
         const float v = sat(float(y - t.gy) / float(vh)); // Low V is the root in append_card_v2_grid.
         std::fill(row.begin(), row.end(), Pixel{});
-        const float core_center = .5f + .005f * std::sin(tau * v + float(i));
+        const float root = smooth(v / atlas_root_fade);
+        const float core_center = .5f + .011f * std::sin(tau * v + float(i));
+        const float body_tone = .80f + .18f * smooth(v / .35f) - .12f * smooth((v - .62f) / .38f);
+        const float fork_start = dense ? .66f : .58f;
+        const float fork_t = sat((v - fork_start) / (1.f - fork_start));
         for (const auto &f : fibers) {
-            const float fade = smooth((v - f.start) * 55.f) * smooth((f.end - v) * 45.f);
+            const float fade = smooth((v - f.start) / .026f) * smooth((f.end - v) / (dense ? .039f : .043f));
             if (!fade)
                 continue;
             const float a = tau * f.frequency * v + f.phase, b = tau * (.92f * v - .08f) + f.group_phase;
-            const float tip = sat((v - .58f) / .42f);
             const float center = float(t.gx) + float(uw) * (f.x + f.group_wave * std::sin(b) +
-                                                            f.amplitude * std::sin(a) + f.fork * tip * tip);
+                                                            f.amplitude * std::sin(a) + f.fork * fork_t * fork_t);
             const float du = tau * (f.frequency * f.amplitude * std::cos(a) + .92f * f.group_wave * std::cos(b)) +
-                             2.f * f.fork * tip / .42f;
-            const float radius = f.radius * float(uw) * std::lerp(1.f, .47f, v) * std::lerp(.35f, 1.f, fade);
-            const int lo = std::max(t.gx, int(std::ceil(center - radius - .5f)));
-            const int hi = std::min(w - 1 - t.gx, int(std::floor(center + radius + .5f)));
+                             2.f * f.fork * fork_t / (1.f - fork_start);
+            const float feather = stray ? reference_texel : 0.f;
+            const float tip = dense ? smooth((v - dense_feather_start) / (f.end - dense_feather_start))
+                              : stray ? smooth((v - (f.end - .15f)) / .15f) : v;
+            const float radius = stray ? std::max(.44f, f.radius * reference_texel) * std::lerp(1.f, .30f, tip)
+                                       : f.radius * float(uw) * std::lerp(1.f, dense ? .21f : .47f, tip) *
+                                         std::lerp(.35f, 1.f, fade);
+            const int lo = std::max(t.gx, int(std::ceil(center - radius - feather - .5f)));
+            const int hi = std::min(w - 1 - t.gx, int(std::floor(center + radius + feather + .5f)));
             for (int x = lo; x <= hi; ++x) {
                 const float d = float(x) - center;
-                // Integrate the intersection with the texel, including subpixel-width fibers.
-                const float alpha = fade * sat(std::min(d + .5f, radius) - std::max(d - .5f, -radius));
+                const float area = stray ? feather_integral(d + .5f, radius, feather) -
+                                           feather_integral(d - .5f, radius, feather)
+                                         : std::min(d + .5f, radius) - std::max(d - .5f, -radius);
+                const float alpha = (stray ? .97f : 1.f) * fade * sat(area);
                 auto &p = row[x];
                 p.coverage += (1.f - p.coverage) * alpha;
-                const float weight = alpha * (.6f + .4f * f.depth);
+                const float weight = alpha * (.48f + .52f * f.depth);
                 if (weight > p.weight) {
                     p.weight = weight;
                     p.fiber = &f;
-                    p.lateral = std::clamp(d / radius, -1.f, 1.f);
-                    p.slope = du * (float(uw) / float(o.atlas_width)) / (float(vh) / float(o.atlas_height));
+                    p.lateral = std::clamp(d / (radius + .65f * feather), -1.f, 1.f);
+                    p.slope = du * slope_scale;
                 }
             }
         }
         for (int x = 0; x < w; ++x) {
             const auto &p = row[x];
             float coverage = p.coverage;
-            if (t.bundle == Bundle::dense && x >= t.gx && x < w - t.gx) {
-                // A continuous underlayer gives lining a reproducible optical core even
-                // when many fine fibers project onto a single low-resolution texel.
+            float groove = 0.f;
+            if (dense && x >= t.gx && x < w - t.gx) {
                 const float u = float(x - t.gx) / float(uw);
                 const float edge = std::abs(u - core_center);
-                const float hem = .974f + .015f * std::cos(tau * (2.f * u + .18f * float(i))) - .040f * edge;
-                const float core = (.982f + .018f * p.coverage) * smooth((.485f - edge) / .060f) *
-                                   smooth(v / .016f) * smooth((hem - v) / .058f);
+                const float slot = sat(.5f + (u - core_center) / .914f) * float(groups);
+                const int group = std::min(groups - 1, int(slot));
+                const auto &clump = clumps[std::size_t(group)];
+                const float local = slot - float(group) - .5f;
+                const float hem = clump.end - .115f * (1.f - clump_profile(local, clump));
+                const float tip_fade = smooth((hem - v) / (hem - dense_feather_start));
+                // Overlap the thin fibers on a sealed core through mid-length.
+                // Each clump opens a gap at its shoulders before its crest ends.
+                const float core = (.982f + .018f * p.coverage) * smooth((.485f - edge) / .060f) * tip_fade;
                 coverage = std::max(coverage, core);
+                groove = .044f * smooth((std::abs(local) - .34f) / .16f);
             }
-            const auto alpha = unorm(coverage);
-            const float light = p.fiber ? p.fiber->shade - .036f * std::abs(p.lateral) : .91f;
-            const auto tone = unorm(std::clamp(light + .018f * (v - .5f), .80f, 1.f));
+            const auto alpha = unorm(root * coverage);
+            const float round = 1.f - p.lateral * p.lateral;
+            const float light = p.fiber ? p.fiber->shade - .066f * (1.f - round) : 0.f;
+            const auto tone = unorm(std::clamp(body_tone + light - groove, .68f, 1.f));
             const auto off = std::size_t((y + t.y0) * int(o.atlas_width) + t.x0 + x) * 4;
             write_pixel(s, off, 0, {tone, tone, tone, opaque ? std::uint8_t(255) : alpha});
-            const auto n = unit(Vec3f{.45f * p.lateral, -.45f * p.lateral * p.slope, 1.f});
+            const float bevel = p.fiber ? p.lateral * (.79f + .14f * p.fiber->depth) : 0.f;
+            const auto across = unit(Vec3f{1.f, -p.slope, 0.f});
+            const auto n = across * bevel + Vec3f{0.f, 0.f, std::sqrt(1.f - bevel * bevel)};
             write_pixel(s, off, 1,
                         {unorm(.5f + .5f * n.x), unorm(.5f + .5f * n.y), unorm(.5f + .5f * n.z),
                          unorm(std::atan2(1.f, p.slope) / tau)});
             write_pixel(s, off, 2,
                         {unorm(p.fiber ? p.fiber->id : 0.f), unorm(v),
-                         unorm(p.fiber ? .15f + .72f * p.fiber->depth + .12f * (1.f - std::abs(p.lateral)) : .5f),
-                         alpha});
+                         unorm(p.fiber ? .035f + .79f * p.fiber->depth + .17f * std::sqrt(round) : .5f), alpha});
             // Only rasterized fibers provide pigment for dilation, including
             // where the synthetic dense core supplies the opacity.
             occupied[y * w + x] = unorm(p.coverage) != 0;
@@ -490,11 +551,18 @@ struct CoverageCandidate {
     std::array<std::vector<U32>, 2> footprint;
 };
 
+constexpr float strip_taper_start = .61f;
+
+float strip_taper(float v) { return smooth((v - strip_taper_start) / (1.f - strip_taper_start)); }
+
 float optical_half_width(Tier tier, float v, float width) {
-    // Approximate the density and longitudinal fade of the opaque core or
-    // body clumps. End pixels of a soft hem are not full coverage witnesses.
-    const float fraction = tier == Tier::foundation ? .425f : .35f;
-    return width * fraction * std::lerp(1.f, .48f, smooth((v - .88f) / .12f));
+    // The blended roots and feathered tips contribute less to optical coverage.
+    const bool base = tier == Tier::foundation;
+    const float fraction = base ? .425f : .35f;
+    const float root = smooth(v / atlas_root_fade);
+    const float feather_start = base ? dense_feather_start : .79f;
+    const float tip = 1.f - smooth((v - feather_start) / (1.f - feather_start));
+    return width * fraction * root * tip;
 }
 
 std::vector<CoverageCandidate> coverage_candidates(const CardV2Context &ctx, Coverage &coverage) {
@@ -536,7 +604,7 @@ std::vector<CoverageCandidate> coverage_candidates(const CardV2Context &ctx, Cov
             const auto &shape = layer_shapes[pass];
             for (std::size_t i = 0; i < count; ++i) {
                 const float v = float(i) / float(count - 1);
-                const float hem = std::lerp(1.f, .73f, smooth((v - .65f) / .35f));
+                const float hem = std::lerp(1.f, pass == 0 ? .65f : .52f, strip_taper(v));
                 const float width = std::clamp(shape.min_width * mm + 2.f * widths[i],
                                                shape.min_width * mm, shape.max_width * mm);
                 rows[i].half_width = optical_half_width(Tier(pass), v, width * hem);
@@ -806,18 +874,23 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
     range.flags |= rail.flags;
     range.tile_index = choose_tile(ctx, role, tier, key);
     const auto &shape = layer_shapes[std::size_t(tier)];
-    const bool blunt = range.tip_archetype == AH_CARD_V2_TIP_BLUNT || range.tip_archetype == AH_CARD_V2_TIP_MULTI;
-    const float ratio = blunt        ? std::lerp(.72f, .88f, noise(key))
-                        : base || body ? std::lerp(.60f, .82f, noise(key))
-                        : fly || range.tip_archetype == AH_CARD_V2_TIP_TAPERED ? std::lerp(.32f, .50f, noise(key))
-                                                                           : std::lerp(.55f, .72f, noise(key));
+    const bool tapered = fly || range.tip_archetype == AH_CARD_V2_TIP_TAPERED ||
+                         g.feature == FeatureKind::thin_wisp || g.feature == FeatureKind::ahoge;
+    const float ratio = base ? std::lerp(.55f, .75f, noise(key))
+                             : tapered ? std::lerp(.26f, .42f, noise(key)) : std::lerp(.42f, .62f, noise(key));
     const float phase = tau * noise(key + 2);
     const float lift = base ? (role == AH_CARD_LAYER_LINING ? std::lerp(shape.lift_min, -.16f, noise(key + 4))
                                                           : std::lerp(-.06f, shape.lift_max, noise(key + 4)))
                             : std::lerp(shape.lift_min, shape.lift_max, noise(key + 4));
     const float start = base ? 0.f : (body ? .035f : .065f) * noise(key + 3);
     const float mid_width = designed_width(at_arc(rail, (1.f + start) * .5f), shape, mm);
-    const float last_step = (1.f - start) * rail.arc.back() / float(count - 1);
+    constexpr float tuck_zone = .12f;
+    constexpr std::array<float, 4> root_bias{1.20f, 1.52f, 1.79f, 2.f};
+    const float root_inset = root_bias[std::size_t(tier)] + .20f * noise(key + 5);
+    const float first_step = std::min(tuck_zone, 1.f / float(count - 1));
+    // Keep a station at or before the end of the root tuck on low-row cards.
+    const auto row_v = [&](U32 i) { return i == 0 ? 0.f : std::lerp(first_step, 1.f, float(i - 1) / float(count - 2)); };
+    const float last_step = (1.f - row_v(count - 2)) * (1.f - start) * rail.arc.back();
     const auto &src = coverage.source;
     const float margin = mm * ctx.solve.head_clearance_mm;
     std::vector<CardV2Row> rows(count);
@@ -825,7 +898,7 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
     sections.reserve(count);
     std::vector<FootprintRow> footprint(base || body ? count : 0);
     for (U32 i = 0; i < count; ++i)
-        sections.push_back(at_arc(rail, std::lerp(start, 1.f, float(i) / float(count - 1))));
+        sections.push_back(at_arc(rail, std::lerp(start, 1.f, row_v(i))));
 
     // Narrow only at rows with a fold or a head conflict, feathering the
     // narrowing into their immediate neighbors to preserve smooth edges.
@@ -834,10 +907,10 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
     std::vector<std::uint8_t> blocked(count);
     for (int shape_attempt = 0; shape_attempt < 6; ++shape_attempt) {
         for (U32 i = 0; i < count; ++i) {
-            const float v = float(i) / float(count - 1);
+            const float v = row_v(i);
             const auto &s = sections[i];
             const float wave = std::sin(phase + tau * .77f * v);
-            const float end = smooth((v - .60f) / .40f);
+            const float end = strip_taper(v);
             const float local = .5f * designed_width(s, shape, mm) +
                                 .25f * (designed_width(sections[i == 0 ? 0 : i - 1], shape, mm) +
                                         designed_width(sections[std::min(i + 1, count - 1)], shape, mm));
@@ -845,8 +918,10 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
             const float evidence_center = std::clamp(.20f * (s.left + s.right), -2.5f * mm, 2.5f * mm);
             const float stagger = base ? 0.f : (body ? .10f : .14f) * width * wave * smooth(v / .30f);
             const float center = evidence_center + stagger;
-            const float roll = (base ? .016f : body ? .04f : .065f) * wave;
-            const float proud = mm * (lift + (base ? .058f : body ? .18f : fly ? .49f : .28f) * wave * smooth(v));
+            const float emergence = smooth(v / tuck_zone);
+            const float roll = (base ? .016f : body ? .04f : .065f) * wave * emergence;
+            const float lift_wave = (base ? .058f : body ? .18f : fly ? .49f : .28f) * wave * smooth(v);
+            const float proud = mm * std::lerp(-root_inset, lift + lift_wave, emergence);
             const auto tangent = unit(cross(s.normal, s.lateral));
             const auto centerline = s.pos + s.lateral * center + s.normal * s.front;
             auto &row = rows[i];

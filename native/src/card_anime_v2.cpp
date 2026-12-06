@@ -133,14 +133,14 @@ void paint_anime_tile(const CardV2Options &o, CardV2Storage &storage, U32 tile_i
         const float v = saturate(float(std::clamp(y, iy, ay) - iy) / float(interior_height));
         const float root = smooth_step(v / .16f);
         const float tip = smooth_step((v - .78f) / .22f);
-        const float shaded = std::lerp(.63f, .885f + .032f * smooth_step((v - .34f) / .38f), root) - .081f * tip;
+        const float shaded = std::lerp(.76f, .90f, root) - .08f * tip;
         for (U32 x = tile.x0; x < tile.x1; ++x) {
             const bool interior = x >= ix && x <= ax && y >= iy && y <= ay;
             if (!opaque && !interior)
                 continue;
             const float u = saturate(float(std::clamp(x, ix, ax) - ix) / float(interior_width));
-            const float brush = .018f * std::sin(tau * (11.f * u + .07f * v) + phase) +
-                                .009f * std::sin(tau * (29.f * u - .13f * v) - phase * .37f);
+            const float brush = .030f * std::sin(tau * (10.f * u + .09f * v) + phase) +
+                                .016f * std::sin(tau * (23.f * u - .16f * v) - phase * .37f);
             const float strand_position = u * float(fibers) + .11f * std::sin(tau * (.72f * v) + phase);
             const auto strand_id = std::int32_t(std::floor(strand_position));
             const float across = 2.f * (strand_position - float(strand_id)) - 1.f;
@@ -155,13 +155,15 @@ void paint_anime_tile(const CardV2Options &o, CardV2Storage &storage, U32 tile_i
             const float band_center = .344f + .014f * std::sin(tau * (2.f * u) + phase);
             const float band_v = (v - band_center) / .063f;
             const float highlight = std::exp(-.5f * band_v * band_v);
-            const float sheen = .091f * highlight * (.89f + .11f * std::cos(tau * strand_position));
-            const float tone_linear = opaque ? std::min(.993f, shaded + sheen + .42f * brush)
+            const float sheen = .096f * highlight * (.95f + .05f * std::cos(tau * strand_position));
+            const float tone_linear = opaque ? shaded + sheen + (1.f - .77f * highlight) * brush
                                              : shaded + sheen + brush - .032f * std::abs(across);
             const auto tone = srgb_byte(tone_linear);
+            const float warmth = opaque ? (.008f * (1.f - root) + .010f * tip) : 0.f;
             const auto coverage = opaque ? std::uint8_t(255) : byte(strand_alpha);
             const auto offset = std::size_t(y) * o.atlas_width * 4u + std::size_t(x) * 4u;
-            write_pixel(storage, offset, 0, {tone, tone, tone, coverage});
+            write_pixel(storage, offset, 0, {srgb_byte(tone_linear + warmth), tone,
+                                            srgb_byte(tone_linear - warmth), coverage});
             write_pixel(storage, offset, 1,
                         {byte(.5f + .5f * normal.x), byte(.5f + .5f * normal.y),
                          byte(.5f + .5f * normal.z), byte(std::atan2(1.f, derivative / float(fibers)) / tau)});
@@ -184,7 +186,9 @@ WidthRange width_range(FeatureKind feature, LockTier tier) {
         return {6.f, 14.f};
     if (feature == FeatureKind::bang || feature == FeatureKind::cheek_petal)
         return {8.f, 24.f};
-    return tier == LockTier::base ? WidthRange{22.f, 46.f} : WidthRange{12.f, 30.f};
+    if (feature == FeatureKind::braid_lobe)
+        return tier == LockTier::base ? WidthRange{20.f, 38.f} : WidthRange{14.f, 26.f};
+    return tier == LockTier::base ? WidthRange{28.f, 56.f} : WidthRange{12.f, 30.f};
 }
 
 struct Cell {
@@ -249,11 +253,55 @@ struct Footprint {
     U32 sample;
     std::array<float, 2> strength;
 };
+enum class CoverageZone { crown, fringe, cheek, back, side, crest, left_tail, right_tail, distal };
+
+struct CoverageRegion {
+    bool cranial;
+    ComponentId component;
+    CoverageZone zone;
+    bool operator<(const CoverageRegion &other) const {
+        return std::tie(cranial, component, zone) < std::tie(other.cranial, other.component, other.zone);
+    }
+};
+
+bool within_dome(const CranialFit &head, Vec3f p) {
+    const auto d = p - head.head_center;
+    const float r = head.skull_radius;
+    const Vec3f normalized{d.x / std::max(head.head_radii.x, .80f * r),
+                           d.y / std::max(head.head_radii.y, .80f * r),
+                           d.z / std::max(head.head_radii.z, .90f * r)};
+    return normalized.z > -.79f && dot(normalized, normalized) < 1.38f * 1.38f;
+}
+
+CoverageRegion coverage_region(const CranialFit &head, const StructuralGuideView &guide,
+                               float dome_fraction, Vec3f dome_center, Vec3f distal_center, bool on_braid) {
+    const float r = head.skull_radius;
+    const auto feature = guide.feature;
+    const auto root = guide.points.front().position - head.head_center;
+    const auto tip = guide.points.back().position - head.head_center;
+    const bool fringe = feature == FeatureKind::bang || feature == FeatureKind::cheek_petal;
+    const bool raised = feature == FeatureKind::ahoge && std::hypot(root.x, root.y) < r && root.z > .45f * r;
+    const bool long_drop = tip.z < -1.20f * r;
+    const bool cranial = !on_braid && (raised || (fringe && dome_fraction > .30f) ||
+        (dome_fraction > (long_drop ? .70f : .47f)));
+    if (!cranial) {
+        const float side = distal_center.y - head.head_center.y;
+        const auto zone = side < -.34f * r ? CoverageZone::left_tail
+                        : side > .34f * r ? CoverageZone::right_tail : CoverageZone::distal;
+        return {false, guide.component, zone};
+    }
+    const auto d = dome_center - head.head_center;
+    const auto zone = raised ? CoverageZone::crest : feature == FeatureKind::bang ? CoverageZone::fringe
+                    : feature == FeatureKind::cheek_petal ? CoverageZone::cheek
+                    : d.z > .62f * r ? CoverageZone::crown : d.x < -.30f * r || guide.posterior ? CoverageZone::back
+                    : d.x > .40f * r ? CoverageZone::fringe : CoverageZone::side;
+    return {true, guide.component, zone};
+}
+
 struct AnimeLaneCandidate {
     std::size_t lane;
-    ComponentId component;
     FeatureId feature_id;
-    FeatureKind feature;
+    CoverageRegion region;
     std::vector<Footprint> footprint;
     std::array<float, 2> priority;
     float arc;
@@ -286,11 +334,12 @@ std::vector<AnimeLaneCandidate> collect_anime_candidates(const CardV2Context &ct
         if (guide.structural_lock_id < 0 || std::size_t(guide.structural_lock_id) >= ctx.locks.representative.size())
             continue;
         const auto points = guide.points;
-        const float radius = mm * std::min(24.f, .53f * width_range(guide.feature, LockTier::base).high + 2.f);
+        const float radius = mm * (.51f * width_range(guide.feature, LockTier::base).high + 1.5f);
         const float hero_radius = mm * (.48f * width_range(guide.feature, LockTier::hero).high + 1.5f);
         const float hero_radius_scale = (radius * radius) / (hero_radius * hero_radius);
         const SurfaceRef entry = guide.scalp_route.shell_entry;
-        float arc = 0.f, stable_arc = 0.f;
+        float arc = 0.f, stable_arc = 0.f, dome_arc = 0.f, distal_arc = 0.f, braid_arc = 0.f;
+        Vec3f dome_center{}, distal_center{};
         unsigned braid_progress = 0;
         std::int32_t previous_braid = invalid_id;
         for (std::size_t i = 1; i < points.size(); ++i) {
@@ -300,6 +349,14 @@ std::vector<AnimeLaneCandidate> collect_anime_candidates(const CardV2Context &ct
             if (!(distance > 0.f && std::isfinite(distance)))
                 continue;
             arc += distance;
+            const auto midpoint = a.position + span * .5f;
+            if (within_dome(source.cranial, midpoint)) {
+                dome_arc += distance;
+                dome_center = dome_center + midpoint * distance;
+            } else {
+                distal_arc += distance;
+                distal_center = distal_center + midpoint * distance;
+            }
             // Nonlocal join chords do not claim the empty space between their endpoints.
             const auto ca = a.support.face < 0 ? guide.component : source.faces[std::size_t(a.support.face)].component;
             const auto cb = b.support.face < 0 ? guide.component : source.faces[std::size_t(b.support.face)].component;
@@ -309,6 +366,8 @@ std::vector<AnimeLaneCandidate> collect_anime_candidates(const CardV2Context &ct
             stable_arc += distance * std::lerp(.5f, 1.f, saturate(normal_agreement));
             if (b.support.face >= 0 && !braids.section_by_face.empty()) {
                 const auto section = braids.section_by_face[std::size_t(b.support.face)];
+                if (section >= 0)
+                    braid_arc += distance;
                 if (section >= 0 && std::size_t(section) < axial_links.size() && section != previous_braid) {
                     if (previous_braid >= 0) {
                         const auto &next = axial_links[std::size_t(previous_braid)];
@@ -365,7 +424,8 @@ std::vector<AnimeLaneCandidate> collect_anime_candidates(const CardV2Context &ct
             strengths[id] = {};
         }
         touched.clear();
-        if (!(arc > 2.f * mm) || footprint.empty())
+        const bool fringe = guide.feature == FeatureKind::bang || guide.feature == FeatureKind::cheek_petal;
+        if (!(arc > (fringe ? 1.f : 2.f) * mm) || footprint.empty())
             continue;
         auto &longest_arc = longest[guide.component];
         longest_arc = std::max(longest_arc, arc);
@@ -385,27 +445,36 @@ std::vector<AnimeLaneCandidate> collect_anime_candidates(const CardV2Context &ct
                                      .035f * float(std::min(braid_progress, 5u)));
         const float rank = continuity * (1.f + .036f * float(representative) + .05f * float(exterior_root));
         const U32 tie = hash32(U32(lane) ^ ctx.options.seed);
-        candidates.push_back({lane, guide.component, guide.feature_id, guide.feature,
+        const auto region = coverage_region(source.cranial, guide, dome_arc / arc,
+            dome_arc > 0.f ? dome_center * (1.f / dome_arc) : root,
+            distal_arc > 0.f ? distal_center * (1.f / distal_arc) : points.back().position,
+            guide.feature == FeatureKind::braid_lobe || braid_arc > .50f * arc);
+        candidates.push_back({lane, guide.feature_id, region,
                               std::move(footprint), {rank * (fine ? .6f : (crown || guide.posterior ? 1.11f : 1.f)),
                                                     rank * (1.f + feature_bonus)}, arc, tie});
     }
     for (auto &candidate : candidates) {
         // Footprint area already rewards longer paths. Add a bounded preference
         // for complete rails, with a separate length scale for small accents.
-        const float component_length = std::min(longest.at(candidate.component), 260.f * mm);
+        const float component_length = std::min(longest.at(candidate.region.component), 260.f * mm);
         const float feature_length = std::min(feature_lengths[std::size_t(candidate.feature_id)], 260.f * mm);
-        candidate.priority[0] *= std::lerp(.46f, 1.f, smooth_step(candidate.arc / component_length));
+        const float reference = candidate.region.cranial ? std::min(feature_length, 105.f * mm) : component_length;
+        candidate.priority[0] *= std::lerp(.58f, 1.f, smooth_step(candidate.arc / reference));
         candidate.priority[1] *= std::lerp(.40f, 1.f, smooth_step(candidate.arc / feature_length));
     }
     return candidates;
 }
+
+constexpr std::size_t minimum_rings = 14;
+constexpr std::size_t maximum_rings = 16;
+constexpr std::size_t tube_triangles(std::size_t rings) { return 8u * (rings - 1u) + 4u; }
 
 struct AnimeStation {
     Vec3f pos, tangent, normal, lateral;
     LinearRgb pigment;
     float left, right; // Signed limits in the unrolled section frame.
     std::optional<Vec2f> depth;
-    float spacing;
+    float spacing, front;
 };
 struct AnimeRail {
     std::vector<AnimeStation> stations;
@@ -418,21 +487,26 @@ struct AnimeRail {
 // Continue around the transverse curvature when the planar probe runs off the
 // shell. Each step must land on the same facing sheet, near the section plane.
 float follow_section(const SourceAnalysis &source, const StructuralStation &station, const SurfaceHit &front,
-                     const SurfaceFilter &filter, float sign, float limit, float mm) {
+                     const SurfaceFilter &filter, float sign, float limit, float mm, bool broad) {
     auto previous = front;
     float reached = 0.f, rise = 0.f;
     for (float distance = 2.7f * mm; distance <= limit; distance += 2.7f * mm) {
         const auto query = station.pos + station.lateral_axis * (sign * distance) +
                            station.outward_normal * (dot(previous.position - station.pos, station.outward_normal) + rise);
-        const auto hit = nearest_exterior_seeded(source, query, 3.2f * mm, filter, previous.ref.face);
+        const auto hit = nearest_exterior_seeded(source, query, (broad ? 4.6f : 3.2f) * mm, filter, previous.ref.face);
         if (!hit)
             break;
         const auto offset = hit->position - station.pos;
         const float lateral = sign * dot(offset, station.lateral_axis);
         const auto step = hit->position - previous.position;
-        if (!(lateral > reached + .65f * mm) || std::abs(dot(offset, station.tangent)) > 4.3f * mm ||
-            length(step) > 5.9f * mm || crosses_cavity(source, previous.position, hit->position))
+        if (std::abs(dot(offset, station.tangent)) > (broad ? 5.3f : 4.3f) * mm ||
+            length(step) > (broad ? 7.3f : 5.9f) * mm || crosses_cavity(source, previous.position, hit->position))
             break;
+        if (!(lateral > reached + .65f * mm)) {
+            if (broad && distance - reached < 5.6f * mm)
+                continue;
+            break;
+        }
         rise = std::clamp(dot(step, station.outward_normal), -2.5f * mm, 2.5f * mm);
         reached = std::min(distance, lateral);
         previous = *hit;
@@ -486,7 +560,7 @@ float luminance(LinearRgb color) { return .2126f * color[0] + .7152f * color[1] 
 
 AnimeRail prepare_anime_rail(const CardV2Context &ctx, const StructuralGuideView &guide, std::size_t lane,
                             LockTier tier, std::span<const NeighborRail> neighbors, std::size_t max_rows,
-                            float mm) {
+                            float mm, bool cranial) {
     AnimeRail rail;
     const auto &source = ctx.analysis.source;
     const auto points = guide.points;
@@ -505,27 +579,62 @@ AnimeRail prepare_anime_rail(const CardV2Context &ctx, const StructuralGuideView
         previous_direction = direction;
     }
     rail.length = arc.back();
-    if (!(rail.length > 2.f * mm && std::isfinite(rail.length)))
+    const bool fringe = guide.feature == FeatureKind::bang || guide.feature == FeatureKind::cheek_petal;
+    const float min_length = fringe ? 1.f : 2.f;
+    if (!(rail.length > min_length * mm && std::isfinite(rail.length)))
         return rail;
-    const auto desired = std::size_t(std::clamp(std::lround(14.f + rail.length / (44.f * mm) + 1.10f * std::min(turn, 8.f)), 14L, 22L));
+    const auto desired = std::size_t(std::clamp(std::lround(14.f + rail.length / (105.f * mm) +
+                                                       .33f * std::min(turn, 6.f)), 14L, 16L));
     const auto count = std::min(max_rows, desired);
+    if (count < minimum_rings)
+        return rail;
+    const bool braid = guide.feature == FeatureKind::braid_lobe;
     const auto widths = width_range(guide.feature, tier);
-    const float limit = mm * std::clamp(.76f * widths.high + 6.f, 18.f, 36.f);
-    rail.stations.reserve(count);
+    const float limit = mm * std::clamp(.76f * widths.high + 6.f, 18.f, 39.f);
+    struct StationSeed {
+        Vec3f position, tangent, lateral;
+        std::size_t witness;
+    };
+    std::vector<StationSeed> seeds;
+    seeds.reserve(count);
     for (std::size_t ring = 0; ring < count; ++ring) {
         const float target = rail.length * (float(ring) / float(count - 1u));
         const auto it = std::upper_bound(arc.begin() + 1, arc.end() - 1, target);
         const auto j = std::size_t(it - arc.begin());
         const float span = arc[j] - arc[j - 1u];
         const float f = span > 0.f ? saturate((target - arc[j - 1u]) / span) : 1.f;
-        const std::size_t witness = ring + 1u == count ? points.size() - 1u : f < .5f ? j - 1u : j;
-        auto st = structural_station(ctx.analysis, guide, witness);
-        const auto origin = points[j - 1u].position + (points[j].position - points[j - 1u].position) * f;
-        const auto frame_a = guide.frames[j - 1u].frame;
-        const auto frame_b = guide.frames[j].frame;
+        const auto witness = ring + 1u == count ? points.size() - 1u : f < .5f ? j - 1u : j;
         const auto blend = [&](Vec3f a, Vec3f b) { return a + (b - a) * f; };
-        const auto tangent = unit(blend(frame_a.tangent, frame_b.tangent));
-        const auto projected = blend(frame_a.binormal, frame_b.binormal);
+        const auto &frame_a = guide.frames[j - 1u].frame;
+        const auto &frame_b = guide.frames[j].frame;
+        seeds.push_back({blend(points[j - 1u].position, points[j].position),
+                         unit(blend(frame_a.tangent, frame_b.tangent)),
+                         blend(frame_a.binormal, frame_b.binormal), witness});
+    }
+    std::vector<Vec3f> centers, next;
+    centers.reserve(count);
+    for (const auto &seed : seeds)
+        centers.push_back(seed.position);
+    next = centers;
+    const float fair_limit = std::min((braid ? 3.8f : cranial ? 2.6f : 4.5f) * mm,
+                                     .25f * rail.length / float(count - 1u));
+    for (unsigned pass = 0; pass < 5u; ++pass) {
+        for (std::size_t i = 1; i + 1u < count; ++i) {
+            const auto laplacian = (centers[i - 1u] + centers[i + 1u]) * .5f - centers[i];
+            const auto delta = centers[i] + laplacian * .56f - seeds[i].position;
+            next[i] = seeds[i].position + delta * std::min(1.f, fair_limit / std::max(1e-15f, length(delta)));
+        }
+        centers.swap(next);
+    }
+    rail.stations.reserve(count);
+    for (std::size_t ring = 0; ring < count; ++ring) {
+        const auto &seed = seeds[ring];
+        const auto origin = centers[ring];
+        auto st = structural_station(ctx.analysis, guide, seed.witness);
+        const auto chord = centers[std::min(ring + 1u, count - 1u)] - centers[ring == 0u ? ring : ring - 1u];
+        const auto source_tangent = length(seed.tangent) > .5f ? seed.tangent : st.tangent;
+        const auto tangent = length(chord) > 1e-5f * mm ? unit(chord) : source_tangent;
+        const auto projected = transport_section(seed.lateral, source_tangent, tangent);
         const auto lateral = unit(projected - tangent * dot(projected, tangent));
         const auto normal = cross(lateral, tangent);
         if (!(length(normal) > .5f))
@@ -536,7 +645,7 @@ AnimeRail prepare_anime_rail(const CardV2Context &ctx, const StructuralGuideView
         const SurfaceFilter filter{st.sheet_normal, .34f, local_guide.component};
         const auto front = nearest_exterior_seeded(source, origin, 3.5f * mm, filter, st.support.face);
         const auto native_station = st;
-        st.pos = front ? origin + normal * dot(front->position - origin, normal) : origin;
+        st.pos = origin;
         st.outward_normal = normal;
         st.lateral_axis = lateral;
         st.tangent = tangent;
@@ -544,14 +653,22 @@ AnimeRail prepare_anime_rail(const CardV2Context &ctx, const StructuralGuideView
             st.support = front->ref;
             st.sheet_normal = front->normal;
         }
-        const auto proof = probe_structural_section(ctx.analysis, local_guide, st, limit, 27.f * mm);
+        auto probe = st;
+        if (front)
+            probe.pos = st.pos + normal * dot(front->position - st.pos, normal);
+        const auto proof = probe_structural_section(ctx.analysis, local_guide, probe, limit, 30.f * mm);
         auto depth = proof.depth;
+        if (depth) {
+            const float shift = dot(probe.pos - st.pos, normal);
+            depth = Vec2f{depth->x + shift, depth->y + shift};
+        }
         float left = proof.lateral ? proof.lateral->x : 0.f;
         float right = proof.lateral ? proof.lateral->y : 0.f;
         if (front) {
-            const SurfaceFilter side_filter{front->normal, .34f, local_guide.component};
-            left = std::min(left, -follow_section(source, st, *front, side_filter, -1.f, limit, mm));
-            right = std::max(right, follow_section(source, st, *front, side_filter, 1.f, limit, mm));
+            const SurfaceFilter side_filter{front->normal, braid ? .17f : .32f, local_guide.component};
+            const bool broad = tier == LockTier::base || braid;
+            left = std::min(left, -follow_section(source, st, *front, side_filter, -1.f, limit, mm, broad));
+            right = std::max(right, follow_section(source, st, *front, side_filter, 1.f, limit, mm, broad));
         }
         if (const auto *raised = native_station.raised_cut; raised && raised->lateral_observed &&
             length(origin - native_station.pos) < 3.f * mm && std::abs(dot(raised->cut.axis, lateral)) > .78f) {
@@ -585,7 +702,8 @@ AnimeRail prepare_anime_rail(const CardV2Context &ctx, const StructuralGuideView
         float spacing = lateral_spacing(ctx, guide, st, neighbors, lane, tier, mm);
         if (!std::isfinite(spacing))
             spacing = std::lerp(widths.low, widths.high, .76f) * mm / 1.55f;
-        rail.stations.push_back({st.pos, tangent, normal, lateral, color, left, right, depth, spacing});
+        const float front_height = depth ? depth->y : front ? dot(front->position - st.pos, normal) : 0.f;
+        rail.stations.push_back({st.pos, tangent, normal, lateral, color, left, right, depth, spacing, front_height});
     }
     const auto &braids = ctx.analysis.flow.braids;
     const auto terminal = structural_station(ctx.analysis, guide, points.size() - 1u).braid_section;
@@ -653,10 +771,8 @@ bool clear_anime_face(const SourceAnalysis &source, Vec3f a, Vec3f b, Vec3f c,
                       float margin, int depth) {
     const auto center = (a + b + c) * (1.f / 3.f);
     const float extent = std::max({length(a - center), length(b - center), length(c - center)});
-    if (solid_gap(source, center) < margin)
-        return false;
     if (!source.explicit_head)
-        return true;
+        return solid_gap(source, center) >= margin;
     const auto status = test_explicit_head_band(source, center, margin + extent, margin);
     if (status == HeadBandStatus::clear)
         return true;
@@ -683,11 +799,11 @@ bool clear_anime_face(const SourceAnalysis &source, Vec3f a, Vec3f b, Vec3f c,
 
 bool front_face(Vec3f a, Vec3f b, Vec3f c, Vec3f expected) {
     const auto normal = cross(b - a, c - a);
-    return length(normal) > 1e-12f && dot(normal, expected) > 1e-12f;
+    return dot(normal, expected) > 1e-6f * length(normal) * length(expected);
 }
 
 bool inspect_anime_rows(const CardV2Context &ctx, const std::vector<CardV2Row> &rows,
-                        const std::vector<Vec3f> &tangents, float margin,
+                        const std::vector<Vec3f> &tangents, std::span<const float> margins,
                         float root_margin, std::vector<bool> &blocked) {
     const auto &source = ctx.analysis.source;
     bool clear = true;
@@ -704,12 +820,11 @@ bool inspect_anime_rows(const CardV2Context &ctx, const std::vector<CardV2Row> &
             const auto c = rows[i + 1u].position[next];
             const auto d = rows[i + 1u].position[column];
             const auto outward = (a + b + c + d) * .25f - axis_mid;
-            if (!(length(outward) > 1e-8f) ||
-                !front_face(a, b, c, outward) || !front_face(a, c, d, outward))
+            if (!front_face(a, b, c, outward) || !front_face(a, c, d, outward))
                 return false;
             if (i == 0 && !source.explicit_head)
                 continue;
-            const float face_margin = i == 0 ? root_margin : margin;
+            const float face_margin = i == 0 ? root_margin : std::min(margins[i], margins[i + 1u]);
             if (!clear_anime_face(source, a, b, c, face_margin, 7) ||
                 !clear_anime_face(source, a, c, d, face_margin, 7)) {
                 blocked[i] = true;
@@ -731,8 +846,8 @@ bool inspect_anime_rows(const CardV2Context &ctx, const std::vector<CardV2Row> &
         blocked.front() = true;
         clear = false;
     }
-    if (!clear_anime_face(source, tip[0], tip[1], tip[2], margin, 6) ||
-        !clear_anime_face(source, tip[0], tip[2], tip[3], margin, 6)) {
+    if (!clear_anime_face(source, tip[0], tip[1], tip[2], margins.back(), 7) ||
+        !clear_anime_face(source, tip[0], tip[2], tip[3], margins.back(), 7)) {
         blocked.back() = true;
         clear = false;
     }
@@ -745,9 +860,6 @@ U32 anime_layer_role(FeatureKind feature, LockTier tier) {
     return feature == FeatureKind::sheet || feature == FeatureKind::posterior || feature == FeatureKind::updo_coil
         ? AH_CARD_LAYER_BODY : AH_CARD_LAYER_BREAKUP;
 }
-
-constexpr std::size_t minimum_rings = 14;
-constexpr std::size_t tube_triangles(std::size_t rings) { return 8u * (rings - 1u) + 4u; }
 
 bool emit_anime_lock(const CardV2Context &ctx, CardV2Geometry &out, StructuralGuideView guide,
                      const AnimeRail &rail, LockTier tier, U32 key, float mm, float &coverage_scale) {
@@ -763,39 +875,86 @@ bool emit_anime_lock(const CardV2Context &ctx, CardV2Geometry &out, StructuralGu
                         guide.feature == FeatureKind::sheet) &&
         (guide.hem->tip == StructuralTip::blunt || guide.hem->tip == StructuralTip::multi_tip);
     const auto limits = width_range(guide.feature, tier);
+    const bool braid = guide.feature == FeatureKind::braid_lobe;
+    const auto &source = ctx.analysis.source;
     const float micro = .20f * mm;
-    std::vector<float> body_width(count), lift(count), clearance_scale(count, 1.f);
-    std::vector<Vec3f> tangents(count);
-    std::vector<CardV2Row> rows(count);
-    const float spacing_scale = base ? 1.62f : 1.43f;
     const float step = rail.length / float(count - 1u);
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto lo = i > 2u ? i - 2u : 0u, hi = std::min(i + 2u, count - 1u);
-        float weighted_sum = 0.f, weight_sum = 0.f;
-        for (auto j = lo; j <= hi; ++j) {
-            const float w = 3.f - std::abs(float(j) - float(i));
-            float requested = std::clamp(spacing_scale * rail.stations[j].spacing, limits.low * mm, limits.high * mm);
-            const float measured = rail.stations[j].right - rail.stations[j].left;
-            requested = std::min(requested, 1.16f * measured);
-            weight_sum += w;
-            weighted_sum += w * requested;
-        }
-        body_width[i] = weighted_sum / weight_sum;
-    }
-    // Spread a hard local silhouette cap over the neighboring rings instead
-    // of letting a narrow section create a single sharp notch.
-    const auto limit_slope = [&](std::size_t from, std::size_t to) {
-        body_width[to] = std::min(body_width[to], body_width[from] + 1.45f * step);
-    };
-    for (std::size_t i = 1; i + 1u < count; ++i)
-        limit_slope(i - 1u, i);
-    for (std::size_t i = count - 2u; i > 0u; --i)
-        limit_slope(i, i - 1u);
-    const auto &root = rail.stations.front();
-    const float root_seat = std::clamp(dot(root.pos - guide.scalp_route.core.front(), root.normal), 0.f, .85f * mm);
+    const float spacing_scale = base ? 1.83f : 1.43f;
     const float phase = tau * noise(key);
     const float margin = mm * std::max(0.f, ctx.solve.head_clearance_mm);
     const float root_margin = std::min(margin, .25f * mm);
+    std::vector<float> width(count), width_cap(count), across(count), front(count), margins(count, margin);
+    std::vector<float> lift(count), clearance_scale(count, 1.f), thickness_scale(count, 1.f);
+    std::vector<Vec3f> tangents(count);
+    std::vector<CardV2Row> rows(count);
+    std::vector<float> body_measured, body_spacing;
+    for (std::size_t i = count / 5u; i < 3u * count / 4u; ++i) {
+        const auto &s = rail.stations[i];
+        body_measured.push_back(s.right - s.left);
+        body_spacing.push_back(s.spacing);
+    }
+    std::sort(body_measured.begin(), body_measured.end());
+    std::sort(body_spacing.begin(), body_spacing.end());
+    const float measured70 = body_measured[(body_measured.size() - 1u) * 7u / 10u];
+    const float spacing50 = body_spacing[body_spacing.size() / 2u];
+    const float body_width = std::min(measured70, std::clamp(spacing_scale * spacing50, limits.low * mm, limits.high * mm));
+    const float taper_start = braid ? .79f : base ? .74f : .68f;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto &s = rail.stations[i];
+        const float v = float(i) / float(count - 1u);
+        const float root_fair = std::lerp(base ? .92f : .70f, 1.f, smooth_step(v / .18f));
+        const float mid_fair = 1.f + (braid ? .12f : .058f) * std::sin(std::numbers::pi_v<float> * v);
+        const float tip = smooth_step((v - taper_start) / (1.f - taper_start));
+        const float local_body = std::lerp(body_width, std::clamp(spacing_scale * s.spacing, .80f * body_width,
+              std::min(1.14f * body_width, limits.high * mm)), .26f);
+        const float shape = local_body * root_fair * mid_fair;
+        const float tip_width = rail.continuous_braid_tip ? .87f * body_width : chisel ? .46f * body_width : .40f * mm;
+        const auto &a = rail.stations[i == 0 ? i : i - 1u];
+        const auto &b = rail.stations[std::min(i + 1u, count - 1u)];
+        width_cap[i] = std::min(limits.high * mm, s.right - s.left);
+        const float turning = length(b.tangent - a.tangent);
+        if (turning > .08f)
+            width_cap[i] = std::min(width_cap[i], 1.65f * length(b.pos - a.pos) / turning);
+        width_cap[i] = std::max(micro, width_cap[i]);
+        width[i] = std::clamp(std::lerp(shape, tip_width, tip), micro, width_cap[i]);
+        across[i] = .23f * (s.left + s.right);
+        front[i] = s.front;
+        if (!source.explicit_head) {
+            // The inferred ellipsoid can overestimate brow and temple size.
+            // Limit this approximation by the measured source shell locally.
+            const float shell_gap = solid_gap(source, s.pos + s.normal * s.front);
+            margins[i] = std::max(-.85f * mm, std::min(margin, shell_gap - (base ? 1.35f : .65f) * mm));
+        }
+    }
+    auto width_next = width;
+    auto across_next = across;
+    auto front_next = front;
+    for (unsigned pass = 0; pass < 5u; ++pass) {
+        for (std::size_t i = 1; i + 1u < count; ++i) {
+            const auto &s = rail.stations[i];
+            width_next[i] = std::clamp(std::lerp(width[i], .5f * (width[i - 1u] + width[i + 1u]), .63f), micro, width_cap[i]);
+            across_next[i] = std::clamp(std::lerp(across[i], .5f * (across[i - 1u] + across[i + 1u]), .60f), s.left, s.right);
+            front_next[i] = std::clamp(std::lerp(front[i], .5f * (front[i - 1u] + front[i + 1u]), .62f),
+                                      s.front - 1.6f * mm, s.front + 1.6f * mm);
+        }
+        width.swap(width_next);
+        across.swap(across_next);
+        front.swap(front_next);
+    }
+    // Fair every local width cap into the approach to it. Leave the terminal
+    // micro-cap to the dedicated taper so it cannot thin the lock's midbody.
+    const auto slope_limit = [&](std::size_t from, std::size_t to) {
+        width[to] = std::min(width[to], width[from] + .065f * body_width + .95f * step);
+    };
+    for (std::size_t i = 1; i + 1u < count; ++i)
+        slope_limit(i - 1u, i);
+    for (std::size_t i = count - 2u; i > 0u; --i)
+        slope_limit(i, i - 1u);
+    for (std::size_t i = 1; i < count; ++i)
+        if (float(i) >= taper_start * float(count - 1u) && !rail.continuous_braid_tip)
+            width[i] = std::min(width[i], width[i - 1u]);
+    const auto &root = rail.stations.front();
+    const float root_seat = std::clamp(dot(root.pos - guide.scalp_route.core.front(), root.normal), 0.f, .72f * mm);
     // A failed wide bend gets a narrower cross-section. Clearance repairs are
     // bounded and spread across adjacent rings so they cannot create spikes.
     float winding_scale = 1.f;
@@ -807,48 +966,35 @@ bool emit_anime_lock(const CardV2Context &ctx, CardV2Geometry &out, StructuralGu
             const auto &s = rail.stations[i];
             const float shrink = winding_scale * clearance_scale[i];
             const float v = float(i) / float(count - 1u);
-            const float end = smooth_step((v - .68f) / .32f);
-            const float root_taper = std::lerp(base ? .78f : .57f, 1.f, smooth_step(v / .18f));
-            const float shape = body_width[i] * root_taper * (1.f + .05f * std::sin(std::numbers::pi_v<float> * v));
-            const float end_width = rail.continuous_braid_tip ? .66f * shape : chisel ? .42f * shape : .37f * mm;
-            float desired = std::lerp(shape, end_width, end) * shrink;
-            // Prevent the inside corner of a wide tube from outrunning a tight bend.
-            const auto &a = rail.stations[i == 0 ? i : i - 1u];
-            const auto &b = rail.stations[i + 1u == count ? i : i + 1u];
-            const float turning = length(b.tangent - a.tangent);
-            if (turning > .08f)
-                desired = std::min(desired, 1.58f * length(b.pos - a.pos) / turning);
-            const float twist = (.074f * (v - .5f) + .025f * std::sin(tau * .66f * v + phase)) * shrink;
-            // The scanner's transverse tolerance exceeds the micro-cap floor.
-            // Round a sub-floor measured cut up by at most half that floor.
+            const float end = smooth_step((v - taper_start) / (1.f - taper_start));
+            const float twist = (.063f * (v - .5f) + .019f * std::sin(tau * .66f * v + phase)) * shrink;
             const float missing_width = std::max(0.f, micro - (s.right - s.left));
             const float left_edge = s.left - .5f * missing_width;
             const float right_edge = s.right + .5f * missing_width;
-            const float width = std::min(right_edge - left_edge, std::max(micro, desired));
-            if (!(width >= micro * .999f && std::isfinite(width))) {
+            const float ring_width = std::min(right_edge - left_edge, std::max(micro, width[i] * shrink));
+            if (!(ring_width >= micro * .999f && std::isfinite(ring_width))) {
                 valid = false;
                 break;
             }
             if (v >= .22f && v <= .67f) {
-                middle_width += width;
+                middle_width += ring_width;
                 ++middle_count;
             }
-            const float half = .5f * width;
-            // Shift towards the center of a one-sided witness without drifting
-            // across an entire sheet away from the selected guide.
-            const float center_lateral = std::clamp(.22f * (left_edge + right_edge) * shrink,
-                                                     left_edge + half, std::max(left_edge + half, right_edge - half));
+            const float half = .5f * ring_width;
+            const float center_lateral = std::clamp(across[i] * shrink, left_edge + half,
+                                                     std::max(left_edge + half, right_edge - half));
             const float back = s.depth ? s.depth->x : -std::numeric_limits<float>::infinity();
-            const float front = s.depth ? s.depth->y : 0.f;
             const float seating = root_seat * (1.f - smooth_step(v / .16f));
-            const float ridge_lift = base ? .28f * mm : mm * std::lerp(1.05f, 2.65f, std::sin(std::numbers::pi_v<float> * v));
-            const float crest = std::max(front + ridge_lift + lift[i] - seating, back + micro);
-            // Limit roll before fitting depth. This leaves room for both bevels
-            // above the observed wall and keeps the four cap corners convex.
+            const float arch = std::sin(std::numbers::pi_v<float> * v);
+            const float ridge_lift = mm * (base ? -.72f + .18f * arch : 1.02f + .76f * arch);
+            const float crest = std::max(front[i] + ridge_lift + lift[i] - seating, back + micro);
             const float roll_limit = std::asin(saturate(.30f * (crest - back) / half));
             const auto lateral = rotate_about_axis(s.lateral, s.tangent, std::clamp(twist, -roll_limit, roll_limit));
             const auto normal = cross(lateral, s.tangent);
-            const float full_depth = std::min(std::max(micro, .365f * width), (crest - back) / dot(normal, s.normal));
+            const float normal_projection = dot(normal, s.normal);
+            const float wall_room = (crest - back) / normal_projection;
+            const float thickness = (braid ? .38f : .365f) * ring_width * thickness_scale[i];
+            const float full_depth = std::min(std::max(micro, thickness), wall_room);
             const float axial = i + 1u == count ? anime_hem_offset(*guide.hem, center_lateral, .29f * step) : 0.f;
             const auto ridge = s.pos + s.lateral * center_lateral + s.normal * crest + s.tangent * axial;
             const auto bevel = ridge - normal * (full_depth * std::lerp(.58f, .66f, end));
@@ -860,7 +1006,7 @@ bool emit_anime_lock(const CardV2Context &ctx, CardV2Geometry &out, StructuralGu
         if (!valid)
             continue;
         std::vector<bool> blocked(count);
-        if (inspect_anime_rows(ctx, rows, tangents, margin, root_margin, blocked)) {
+        if (inspect_anime_rows(ctx, rows, tangents, margins, root_margin, blocked)) {
             if (append_card_v2_grid(ctx, rows, 4, range, out)) {
                 const float average = middle_count ? middle_width / float(middle_count) : limits.low * mm;
                 coverage_scale = std::clamp(average / (.80f * limits.high * mm), .18f, 1.f);
@@ -880,10 +1026,11 @@ bool emit_anime_lock(const CardV2Context &ctx, CardV2Geometry &out, StructuralGu
                 if (blocked[j])
                     influence = std::max(influence, 1.f - std::abs(float(i) - float(j)) / 3.f);
             lift[i] = std::min((base ? 2.25f : 2.8f) * mm, lift[i] + .62f * mm * influence);
-            // Preserve volume elsewhere on the lock when only a few rings
-            // need clearance at the head or near a tight attachment.
-            if (attempt > 1u)
-                clearance_scale[i] = std::max(.38f, clearance_scale[i] - .15f * influence);
+            // Preserve the overlap first by taking depth out of the inner
+            // wall. Reduce width only if the wide bevel still hits the barrier.
+            thickness_scale[i] = std::max(.42f, thickness_scale[i] - (base ? .19f : .12f) * influence);
+            if (attempt > 2u)
+                clearance_scale[i] = std::max(.38f, clearance_scale[i] - .14f * influence);
         }
     }
     return false;
@@ -913,10 +1060,10 @@ public:
         return area * candidate.priority[tier_];
     }
 
-    void initialize(const std::vector<bool> &unavailable) {
+    void initialize(const std::vector<bool> &unavailable, std::span<const std::size_t> pool) {
         std::vector<Entry> queue;
-        queue.reserve(candidates_.size());
-        for (std::size_t i = 0; i < candidates_.size(); ++i)
+        queue.reserve(pool.size());
+        for (const auto i : pool)
             if (!unavailable[i])
                 queue.push_back({score(i), candidates_[i].tie, i, epoch_});
         queue_ = decltype(queue_)(std::less<Entry>{}, std::move(queue));
@@ -950,8 +1097,135 @@ private:
     std::priority_queue<Entry> queue_;
 };
 
-bool accent_feature(FeatureKind feature) {
-    return feature != FeatureKind::sheet && feature != FeatureKind::posterior;
+struct RegionGroup {
+    CoverageRegion region;
+    std::vector<std::size_t> lanes;
+    float area;
+};
+
+std::vector<RegionGroup> coverage_groups(std::span<const AnimeLaneCandidate> candidates,
+                                         const CoverageSurface &surface, const CranialFit &head) {
+    std::map<CoverageRegion, std::vector<std::size_t>> regions;
+    for (std::size_t i = 0; i < candidates.size(); ++i)
+        regions[candidates[i].region].push_back(i);
+    std::vector<float> maximum(surface.samples.size());
+    std::vector<U32> touched;
+    std::vector<RegionGroup> groups;
+    for (auto &[region, lanes] : regions) {
+        for (const auto index : lanes)
+            for (const auto &point : candidates[index].footprint) {
+                if (maximum[point.sample] == 0.f)
+                    touched.push_back(point.sample);
+                maximum[point.sample] = std::max(maximum[point.sample], point.strength[0]);
+            }
+        float area = 0.f;
+        for (const auto id : touched) {
+            const auto &sample = surface.samples[id];
+            const bool in_region = sample.component == region.component && within_dome(head, sample.position) == region.cranial;
+            area += sample.area * maximum[id] * (in_region ? 1.f : .20f);
+            maximum[id] = 0.f;
+        }
+        touched.clear();
+        groups.push_back({region, std::move(lanes), area});
+    }
+    return groups;
+}
+
+std::vector<std::size_t> region_quotas(std::span<const RegionGroup> groups, const std::vector<bool> &unavailable,
+                                       std::size_t desired, LockTier tier) {
+    constexpr std::size_t head = 0, extensions = 1;
+    std::array<float, 2> area{};
+    std::array<std::size_t, 2> available{}, significant{};
+    std::vector<std::size_t> capacity(groups.size()), quotas(groups.size());
+    std::array<std::map<ComponentId, std::size_t>, 2> components;
+    const auto pool_of = [&](std::size_t i) { return groups[i].region.cranial ? head : extensions; };
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto &group = groups[i];
+        const auto pool = pool_of(i);
+        capacity[i] = std::size_t(std::count_if(group.lanes.begin(), group.lanes.end(),
+                                               [&](std::size_t index) { return !unavailable[index]; }));
+        if (!capacity[i])
+            continue;
+        available[pool] += capacity[i];
+        area[pool] += group.area;
+        auto [best, fresh] = components[pool].try_emplace(group.region.component, i);
+        const auto &current = groups[best->second];
+        if (!fresh && group.area > current.area)
+            best->second = i;
+    }
+    desired = std::min(desired, available[head] + available[extensions]);
+    for (std::size_t pool = 0; pool < 2u; ++pool)
+        for (const auto &[component, index] : components[pool]) {
+            (void)component;
+            if (groups[index].area >= 85.f || groups[index].region.zone == CoverageZone::crest)
+                ++significant[pool];
+        }
+    std::size_t cranial_slots = std::min(desired, available[head]);
+    if (available[head] && available[extensions]) {
+        // Reserve the crown and face independently of tail area. Also keep at
+        // least one available slot for each significant distal component when possible.
+        const std::size_t protected_slots = std::min(available[head], (53u * desired + 99u) / 100u);
+        const std::size_t distal_floor = std::min(significant[extensions], desired - protected_slots);
+        const float cranial_area = std::sqrt(area[head]), distal_area = std::sqrt(area[extensions]);
+        const auto proportional = std::size_t(std::lround(float(desired) * cranial_area /
+                                                         std::max(1e-6f, cranial_area + distal_area)));
+        cranial_slots = std::min({available[head], desired - distal_floor, std::max(proportional, protected_slots)});
+        cranial_slots = std::max(cranial_slots, desired - std::min(desired, available[extensions]));
+    }
+    const std::array<std::size_t, 2> slots{cranial_slots, desired - cranial_slots};
+    for (std::size_t pool = 0; pool < slots.size(); ++pool) {
+        std::vector<std::pair<float, std::size_t>> seeds;
+        for (const auto &[component, index] : components[pool]) {
+            (void)component;
+            if (groups[index].area >= 85.f || groups[index].region.zone == CoverageZone::crest)
+                seeds.emplace_back(groups[index].area, index);
+        }
+        std::sort(seeds.rbegin(), seeds.rend());
+        std::size_t assigned = std::min(slots[pool], seeds.size());
+        for (std::size_t i = 0; i < assigned; ++i)
+            ++quotas[seeds[i].second];
+        if (pool == head) {
+            for (const auto zone : {CoverageZone::crown, CoverageZone::fringe, CoverageZone::back,
+                                    CoverageZone::cheek, CoverageZone::crest}) {
+                if (assigned >= slots[pool])
+                    break;
+                std::size_t strongest = groups.size();
+                bool covered = false;
+                for (std::size_t i = 0; i < groups.size(); ++i) {
+                    if (pool_of(i) != head || groups[i].region.zone != zone || !capacity[i])
+                        continue;
+                    covered |= quotas[i] > 0u;
+                    if (strongest == groups.size() || groups[i].area > groups[strongest].area)
+                        strongest = i;
+                }
+                if (!covered && strongest != groups.size()) {
+                    ++quotas[strongest];
+                    ++assigned;
+                }
+            }
+        }
+        for (; assigned < slots[pool]; ++assigned) {
+            float best = -1.f;
+            std::size_t next = groups.size();
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                if (pool_of(i) != pool || quotas[i] >= capacity[i])
+                    continue;
+                const auto zone = groups[i].region.zone;
+                const bool face = zone == CoverageZone::fringe || zone == CoverageZone::cheek;
+                const bool dome = zone == CoverageZone::crown || zone == CoverageZone::back;
+                const float emphasis = face && tier == LockTier::hero ? 1.35f : dome && tier == LockTier::base ? 1.30f : 1.f;
+                const float weight = emphasis * std::sqrt(groups[i].area) / (float(quotas[i]) + .70f);
+                if (weight > best) {
+                    best = weight;
+                    next = i;
+                }
+            }
+            if (next == groups.size())
+                break;
+            ++quotas[next];
+        }
+    }
+    return quotas;
 }
 
 } // namespace
@@ -1008,90 +1282,54 @@ void build_anime_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
     const float mm = ctx.analysis.source.frame.canonical_mm(1.f);
     if (!(mm > 0.f && std::isfinite(mm)))
         return;
-    const auto surface = coverage_surface(ctx.analysis.source, mm);
+    const auto &source = ctx.analysis.source;
+    const auto surface = coverage_surface(source, mm);
     const auto candidates = collect_anime_candidates(ctx, surface, mm);
     const std::size_t budget = ctx.options.triangle_budget;
     const auto used = [&] { return out.indices.size() / 3u; };
     if (candidates.empty() || used() >= budget)
         return;
-    const auto target = std::min(candidates.size(), (budget - used()) / 167u);
-    if (!target)
-        return;
-    const auto base_count = (42u * target + 50u) / 100u;
-    const auto hero_count = target - base_count;
+    // A target of 114 locks at the default budget leaves room for adaptive 14 to 16 ring fits.
+    const auto target = std::min(candidates.size(), (budget - used()) / 140u);
+    const auto base_target = (47u * target + 50u) / 100u;
     constexpr auto minimum_cost = tube_triangles(minimum_rings);
-    std::map<ComponentId, std::vector<std::size_t>> components;
-    std::map<std::pair<ComponentId, FeatureId>, std::vector<std::size_t>> accents;
-    for (std::size_t i = 0; i < candidates.size(); ++i) {
-        const auto &candidate = candidates[i];
-        components[candidate.component].push_back(i);
-        if (accent_feature(candidate.feature))
-            accents[{candidate.component, candidate.feature_id}].push_back(i);
+    const auto groups = coverage_groups(candidates, surface, source.cranial);
+    std::array<std::vector<std::size_t>, 2> regional_lanes;
+    for (const auto &group : groups) {
+        auto &pool = regional_lanes[group.region.cranial ? 0u : 1u];
+        pool.insert(pool.end(), group.lanes.begin(), group.lanes.end());
     }
     std::vector<bool> emitted(candidates.size());
     std::vector<std::pair<std::size_t, float>> base_rails;
     const auto run_tier = [&](LockTier tier, std::size_t desired, std::size_t later) {
-        if (!desired)
-            return std::size_t(0);
         const bool base = tier == LockTier::base;
         auto unavailable = emitted;
+        const auto quotas = region_quotas(groups, unavailable, desired, tier);
         CoveragePicker planner(candidates, surface, tier);
         CoveragePicker repair(candidates, surface, tier);
         if (!base)
             for (const auto &[index, coverage] : base_rails) {
-                planner.cover(index, .38f * coverage, LockTier::base);
-                repair.cover(index, .38f * coverage, LockTier::base);
+                planner.cover(index, .32f * coverage, LockTier::base);
+                repair.cover(index, .32f * coverage, LockTier::base);
             }
-        std::vector<std::size_t> planned;
+        std::vector<std::vector<std::size_t>> planned(groups.size());
         std::vector<NeighborRail> neighbors;
-        const auto add = [&](std::size_t index) {
-            unavailable[index] = true;
-            planned.push_back(index);
-            planner.cover(index, base ? .91f : .89f, tier);
-            neighbors.push_back({candidates[index].lane, tier});
-        };
-        const auto seed_groups = [&](const auto &groups, std::size_t capacity, auto skip) {
-            std::vector<std::pair<float, std::size_t>> seeds;
-            for (const auto &[key, indices] : groups) {
-                if (skip(key))
-                    continue;
-                float best = -1.f;
-                std::size_t next = 0;
-                for (const auto index : indices) {
-                    if (unavailable[index])
-                        continue;
-                    const float score = planner.score(index);
-                    if (score > best || (score == best && candidates[index].tie < candidates[next].tie)) {
-                        next = index;
-                        best = score;
-                    }
-                }
-                if (best > 0.f)
-                    seeds.emplace_back(best, next);
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            if (!quotas[i])
+                continue;
+            planner.initialize(unavailable, groups[i].lanes);
+            while (planned[i].size() < quotas[i]) {
+                const auto index = planner.take(unavailable);
+                if (!index)
+                    break;
+                unavailable[*index] = true;
+                planned[i].push_back(*index);
+                neighbors.push_back({candidates[*index].lane, tier});
+                planner.cover(*index, base ? .82f : .87f, tier);
             }
-            std::sort(seeds.rbegin(), seeds.rend());
-            for (std::size_t i = 0; i < std::min(seeds.size(), capacity) && planned.size() < desired; ++i)
-                add(seeds[i].second);
-        };
-        seed_groups(components, desired, [&](ComponentId component) {
-            return !base && std::ranges::any_of(base_rails, [&](const auto &entry) {
-                return candidates[entry.first].component == component;
-            });
-        });
-        if (!base)
-            seed_groups(accents, (2u * desired + 2u) / 3u, [&](const auto &key) {
-                return std::ranges::any_of(planned, [&](std::size_t index) {
-                    return std::pair{candidates[index].component, candidates[index].feature_id} == key;
-                });
-            });
-        planner.initialize(unavailable);
-        while (planned.size() < desired) {
-            const auto next = planner.take(unavailable);
-            if (!next)
-                break;
-            add(*next);
         }
-        std::size_t selected = 0;
+        std::size_t selected = 0, cranial_emitted = 0;
+        const auto available_budget = [&] { return used() + minimum_cost * (later + 1u) <= budget; };
         const auto emit = [&](std::size_t index) {
             const std::size_t reserved = minimum_cost * (later + desired - selected - 1u);
             if (used() + reserved + minimum_cost > budget)
@@ -1099,62 +1337,63 @@ void build_anime_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
             const auto &candidate = candidates[index];
             const auto rows = 1u + (budget - used() - reserved - 4u) / 8u;
             const auto guide = structural_guide(ctx.analysis, ctx.locks, candidate.lane);
-            const auto rail = prepare_anime_rail(ctx, guide, candidate.lane, tier, neighbors, rows, mm);
+            const auto rail = prepare_anime_rail(ctx, guide, candidate.lane, tier, neighbors, rows, mm, candidate.region.cranial);
             float coverage = 0.f;
             if (!emit_anime_lock(ctx, out, guide, rail, tier, candidate.tie, mm, coverage)) {
                 out.flags |= AH_CARD_V2_OUTPUT_REJECTED_RAILS;
                 return false;
             }
             ++selected;
+            cranial_emitted += std::size_t(candidate.region.cranial);
             emitted[index] = true;
-            repair.cover(index, coverage * (base ? .91f : .89f), tier);
+            repair.cover(index, coverage * (base ? .82f : .87f), tier);
             if (base)
                 base_rails.emplace_back(index, coverage);
             return true;
         };
-        for (auto index : planned)
-            if (!emit(index))
-                std::erase_if(neighbors, [&](const NeighborRail &neighbor) { return neighbor.lane == candidates[index].lane; });
-
-        // Restore lost component and accent coverage before filling the tier
-        // from the global queue. Failed rails do not consume coverage weight.
-        for (const auto index : planned) {
-            if (selected >= desired)
-                break;
-            if (emitted[index])
-                continue;
-            const auto &candidate = candidates[index];
-            const auto accent = accents.find({candidate.component, candidate.feature_id});
-            const auto &alternatives = !base && accent != accents.end() ? accent->second : components.at(candidate.component);
-            std::vector<std::pair<float, std::size_t>> ranked;
-            for (const auto alternative : alternatives)
-                if (!unavailable[alternative])
-                    ranked.emplace_back(repair.score(alternative), alternative);
-            std::sort(ranked.rbegin(), ranked.rend());
-            for (std::size_t i = 0; i < std::min<std::size_t>(ranked.size(), 3u); ++i) {
-                const auto alternative = ranked[i].second;
-                unavailable[alternative] = true;
-                if (emit(alternative)) {
-                    neighbors.push_back({candidates[alternative].lane, tier});
+        const auto refill = [&](std::span<const std::size_t> pool, std::size_t wanted, std::size_t attempts) {
+            if (!wanted || !available_budget())
+                return;
+            repair.initialize(unavailable, pool);
+            const auto end = std::min(desired, selected + wanted);
+            for (std::size_t attempt = 0; attempt < attempts && selected < end && available_budget(); ++attempt) {
+                const auto index = repair.take(unavailable);
+                if (!index)
                     break;
-                }
+                unavailable[*index] = true;
+                if (emit(*index))
+                    neighbors.push_back({candidates[*index].lane, tier});
             }
+        };
+        // Spend and retry the protected cranial slots before distal leftovers can take them.
+        for (std::size_t pool = 0; pool < 2u; ++pool) {
+            const bool cranial = pool == 0u;
+            std::size_t group_target = 0;
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                if (groups[i].region.cranial != cranial || !quotas[i])
+                    continue;
+                group_target += quotas[i];
+                const auto before = selected;
+                for (const auto index : planned[i])
+                    if (!emit(index))
+                        std::erase_if(neighbors, [&](const NeighborRail &neighbor) {
+                            return neighbor.lane == candidates[index].lane;
+                        });
+                refill(groups[i].lanes, quotas[i] - (selected - before), 8u + 3u * quotas[i]);
+            }
+            const auto actual = cranial ? cranial_emitted : selected - cranial_emitted;
+            const auto missing = group_target - std::min(group_target, actual);
+            refill(regional_lanes[pool], missing, 8u * missing);
         }
         if (selected < desired) {
-            repair.initialize(unavailable);
-            for (std::size_t retry = 0; selected < desired && retry < 2u * desired; ++retry) {
-                const auto next = repair.take(unavailable);
-                if (!next || used() + minimum_cost * (later + 1u) > budget)
-                    break;
-                unavailable[*next] = true;
-                if (emit(*next))
-                    neighbors.push_back({candidates[*next].lane, tier});
-            }
+            const auto missing = desired - selected;
+            refill(regional_lanes[0], missing, 3u * missing);
+            refill(regional_lanes[1], desired - selected, 3u * missing);
         }
         return selected;
     };
-    const auto base_emitted = run_tier(LockTier::base, base_count, hero_count);
-    run_tier(LockTier::hero, target - base_emitted, 0);
+    const auto base_emitted = run_tier(LockTier::base, base_target, target - base_target);
+    run_tier(LockTier::hero, target - base_emitted, 0u);
 }
 
 } // namespace mtg
