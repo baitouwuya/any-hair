@@ -57,7 +57,7 @@ async function loadWasmScript(id, fileName) {
 async function getModule(id) {
   if (!self.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
     throw new Error(
-      `当前页面未启用 SharedArrayBuffer 隔离环境 (origin=${self.location.origin}, isolated=${String(self.crossOriginIsolated)})，请使用 http://127.0.0.1:5173/ 或 http://localhost:5173/ 打开。`,
+      `SharedArrayBuffer isolation unavailable (origin=${self.location.origin}, isolated=${String(self.crossOriginIsolated)})`,
     );
   }
   if (!modulePromise) {

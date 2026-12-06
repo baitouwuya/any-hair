@@ -77,7 +77,7 @@ let modulePromise: Promise<MtgWasmModule> | null = null;
 async function getModule(): Promise<MtgWasmModule> {
   if (!self.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
     throw new Error(
-      '当前页面未启用 SharedArrayBuffer 隔离环境，请使用 http://127.0.0.1:5173/ 或 http://localhost:5173/ 打开并关闭拦截响应头的扩展。',
+      `SharedArrayBuffer isolation unavailable (origin=${self.location.origin}, isolated=${String(self.crossOriginIsolated)})`,
     );
   }
   if (!modulePromise) {

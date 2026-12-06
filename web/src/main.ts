@@ -1,6 +1,6 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
 import { exportXGenBundleZip } from './xgenExport';
-import { applyDomTranslations, formatSolveError, formatTriCount, getLang, onLangChange, setLang, t, type I18nKey, type Lang } from './i18n';
+import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangChange, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
@@ -277,33 +277,38 @@ async function bootstrap() {
     }, 90);
   };
 
+  let lastActiveError: { kind: AppErrorKind; raw: unknown; opts?: AppErrorOptions } | null = null;
+  const showAppError = (kind: AppErrorKind, raw: unknown, opts?: AppErrorOptions, sticky = false) => {
+    console.error(`[AnyHair:${kind}]`, raw);
+    lastActiveError = { kind, raw, opts };
+    if (sticky) {
+      statusPill.dataset.stickyError = '1';
+    } else {
+      delete statusPill.dataset.stickyError;
+    }
+    setStatus(formatAppError(kind, raw, opts), true);
+  };
+
   statusPill.addEventListener('click', () => {
     if ((statusPill.classList.contains('error') || statusPill.classList.contains('warn')) && !statusPill.dataset.stickyError) {
-      lastRawSolveError = null;
+      lastActiveError = null;
       setStatus(null);
     }
   });
 
   const renderer = new WebGPUGroomRenderer(canvas, viewportHit);
-  renderer.onGpuError = (msg) => setStatus(`WebGPU: ${msg}`, true);
+  renderer.onGpuError = (msg) => showAppError('gpu', msg);
   btnDockResetCam?.addEventListener('click', () => renderer.resetView());
   try {
     await renderer.init();
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const isDxil = /dxil\.dll|EnsureDXCLibraries|PlatformFunctionsD3D12|错误 87|error 87/i.test(rawMsg);
-    const showInitError = () => {
-      const msg = isDxil
-        ? (getLang() === 'en'
-          ? 'WebGPU D3D12 initialization failed (dxil.dll error 87).\nPlease update Chrome/Edge & GPU drivers, or open chrome://flags → switch ANGLE/Vulkan backend and relaunch.'
-          : 'WebGPU 显卡驱动初始化失败（Windows D3D12 加载 dxil.dll 错误 87）。\n请更新 Chrome/Edge 与显卡驱动，或在 chrome://flags 中切换 ANGLE/Vulkan 图形后端后重启浏览器。')
-        : rawMsg;
-      statusPill.dataset.stickyError = '1';
-      setStatus(msg, true);
-    };
     document.getElementById('landing-stage')?.classList.add('webgpu-unavailable');
-    showInitError();
-    onLangChange(showInitError);
+    showAppError('gpu', err, undefined, true);
+    onLangChange(() => {
+      if (lastActiveError) {
+        setStatus(formatAppError(lastActiveError.kind, lastActiveError.raw, lastActiveError.opts), true);
+      }
+    });
     return;
   }
 
@@ -312,7 +317,6 @@ async function bootstrap() {
   let currentGroom: GroomBuffers | null = null;
   let pendingPresetChildren: number | null = null;
   let solving = false;
-  let lastRawSolveError: string | null = null;
   let autoFrontRetried = false;
   let lastSolveFrontAxis = 0;
   let autoFrontNoticeAxis: number | null = null;
@@ -358,14 +362,14 @@ async function bootstrap() {
     }, delayMs);
   };
 
-  const failSolve = (message: string, recreateWorker = false) => {
+  const failSolve = (rawError: unknown, recreateWorker = false) => {
     clearWorkerAckTimer();
     stopProgressTimers();
     solving = false;
     btnSolve.disabled = !sourceMesh;
     if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
     setDockSolveLabel(null);
-    setStatus(message, true);
+    showAppError('solve', rawError, { hasHeadMesh: Boolean(headMesh) });
     if (recreateWorker) {
       releaseSolverWorker();
     } else {
@@ -449,10 +453,15 @@ async function bootstrap() {
           ? `×${fpSync.children} · Den ${Math.round(fpSync.density * 100)}% · Clump ${fpSync.clump.toFixed(2)}`
           : `×${fpSync.children} · 密度 ${Math.round(fpSync.density * 100)}% · 聚束 ${fpSync.clump.toFixed(2)}`;
       }
-      renderer.updateFinish(readFinishParams());
-      renderer.updateShader(readShaderParams());
-      renderer.updateXpbd(readXpbdParams());
-      renderer.setGroom(currentGroom);
+      try {
+        renderer.updateFinish(readFinishParams());
+        renderer.updateShader(readShaderParams());
+        renderer.updateXpbd(readXpbdParams());
+        renderer.setGroom(currentGroom);
+      } catch (err) {
+        showAppError('gpu', err);
+        return;
+      }
       btnExportAbc.disabled = false;
       btnExportGuides.disabled = false;
       btnExportScalp.disabled = false;
@@ -495,9 +504,7 @@ async function bootstrap() {
         runSolve(true);
         return;
       }
-      console.warn('[AnyHair Solver]', errText);
-      lastRawSolveError = errText;
-      failSolve(formatSolveError(errText, Boolean(headMesh)), false);
+      failSolve(errText, false);
     }
   };
 
@@ -513,20 +520,14 @@ async function bootstrap() {
       workerBootError = detail;
       console.error('[SolverWorker error]', ev);
       if (solving) {
-        failSolve(
-          getLang() === 'en' ? `Solver init failed: ${detail}` : `求解器初始化失败: ${detail}`,
-          true,
-        );
+        failSolve(detail, true);
       }
     };
     w.onmessageerror = (ev: MessageEvent) => {
-      workerBootError = getLang() === 'en' ? 'Worker message deserialization failed' : '求解器消息反序列化失败';
+      workerBootError = 'Worker message deserialization failed';
       console.error('[SolverWorker messageerror]', ev);
       if (solving) {
-        failSolve(
-          getLang() === 'en' ? 'Solver message transfer failed, please retry' : '求解器消息传递失败，请重试',
-          true,
-        );
+        failSolve('Solver message transfer failed', true);
       }
     };
     return w;
@@ -699,22 +700,18 @@ async function bootstrap() {
   const runSolve = (isAutoFrontRetry = false) => {
     if (!sourceMesh || solving) return;
     if (workerBootError) {
-      failSolve(
-        getLang() === 'en' ? `Solver thread failed: ${workerBootError}` : `求解器线程启动失败: ${workerBootError}`,
-        true,
-      );
+      failSolve(workerBootError, true);
       return;
     }
     if (!isAutoFrontRetry) {
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
-      lastRawSolveError = null;
     }
     const params = readSolveParams();
     lastSolveFrontAxis = params.frontAxis;
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
     solving = true;
-    lastRawSolveError = null;
+    lastActiveError = null;
     solveStartMs = performance.now();
     solveCurrentPct = 0;
     solveStageIdx = 1;
@@ -736,12 +733,7 @@ async function bootstrap() {
         const diag = workerBootError
           ? ` (${workerBootError})`
           : ` (booted=${workerBooted}, isolated=${self.crossOriginIsolated})`;
-        failSolve(
-          getLang() === 'en'
-            ? `Solver thread unresponsive${diag}; restarted, please retry`
-            : `求解器线程无响应${diag}，已自动重建，请重试`,
-          true,
-        );
+        failSolve(`Solver thread unresponsive${diag}`, true);
       }
     }, 10000);
     try {
@@ -753,16 +745,12 @@ async function bootstrap() {
         params,
       });
     } catch (err) {
-      failSolve(
-        getLang() === 'en'
-          ? `Failed to dispatch solve job: ${err instanceof Error ? err.message : String(err)}`
-          : `发送求解任务失败: ${err instanceof Error ? err.message : String(err)}`,
-        true,
-      );
+      failSolve(err, true);
     }
   };
 
-  const loadSource = async (loader: Promise<LoadedMesh>, autoSolve = false) => {
+  const loadSource = async (loader: Promise<LoadedMesh>, autoSolve = false, filename?: string) => {
+    lastActiveError = null;
     try {
       if (solving) {
         ++reqId;
@@ -781,7 +769,7 @@ async function bootstrap() {
       solverSettingsPending = false;
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
-      lastRawSolveError = null;
+      lastActiveError = null;
       $<HTMLSelectElement>('sel-front').value = '0';
       setDockSolveLabel(null);
       btnExportAbc.disabled = true;
@@ -820,12 +808,7 @@ async function bootstrap() {
         setStatus(null);
       }
     } catch (err) {
-      setStatus(
-        getLang() === 'en'
-          ? `Load failed: ${err instanceof Error ? err.message : String(err)}`
-          : `加载失败: ${err instanceof Error ? err.message : String(err)}`,
-        true,
-      );
+      showAppError('load', err, { filename });
     }
   };
 
@@ -838,25 +821,23 @@ async function bootstrap() {
     if (app.dataset.stage === 'landing') {
       await landing.triggerFileTransition(f);
     } else {
-      await loadSource(f.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, f.name)), false);
+      await loadSource(f.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, f.name)), false, f.name);
     }
   });
 
   $<HTMLInputElement>('file-head').addEventListener('change', async (e) => {
-    const f = (e.target as HTMLInputElement).files?.[0];
+    const input = e.target as HTMLInputElement;
+    const f = input.files?.[0];
     if (!f) return;
+    input.value = '';
     try {
       setStatus(getLang() === 'en' ? 'Parsing head collision mesh...' : '解析头模网格...');
       headMesh = await loadMeshFromArrayBuffer(await f.arrayBuffer(), f.name);
       updateMeshMeta();
+      lastActiveError = null;
       setStatus(null);
     } catch (err) {
-      setStatus(
-        getLang() === 'en'
-          ? `Head mesh load failed: ${err instanceof Error ? err.message : String(err)}`
-          : `头模加载失败: ${err instanceof Error ? err.message : String(err)}`,
-        true,
-      );
+      showAppError('head', err, { filename: f.name });
     }
   });
 
@@ -867,23 +848,28 @@ async function bootstrap() {
 
   btnRotateUp?.addEventListener('click', () => {
     if (!sourceMesh || solving) return;
-    sourceMesh = rotateMeshUpAxis(sourceMesh);
-    currentGroom = null;
-    solverSettingsPending = false;
-    autoFrontRetried = false;
-    autoFrontNoticeAxis = null;
-    $<HTMLSelectElement>('sel-front').value = '0';
-    btnExportAbc.disabled = true;
-    btnExportGuides.disabled = true;
-    btnExportScalp.disabled = true;
-    btnExportXgenGuides.disabled = true;
-    btnExportXgenInteractive.disabled = true;
-    btnHeadShake.disabled = true;
-    if (btnDockShake) btnDockShake.disabled = true;
-    btnXpbdReset.disabled = true;
-    syncExportSummary();
-    renderer.setSourceMesh(sourceMesh);
-    updateHud();
+    try {
+      sourceMesh = rotateMeshUpAxis(sourceMesh);
+      currentGroom = null;
+      solverSettingsPending = false;
+      autoFrontRetried = false;
+      autoFrontNoticeAxis = null;
+      lastActiveError = null;
+      $<HTMLSelectElement>('sel-front').value = '0';
+      btnExportAbc.disabled = true;
+      btnExportGuides.disabled = true;
+      btnExportScalp.disabled = true;
+      btnExportXgenGuides.disabled = true;
+      btnExportXgenInteractive.disabled = true;
+      btnHeadShake.disabled = true;
+      if (btnDockShake) btnDockShake.disabled = true;
+      btnXpbdReset.disabled = true;
+      syncExportSummary();
+      renderer.setSourceMesh(sourceMesh);
+      updateHud();
+    } catch (err) {
+      showAppError('gpu', err);
+    }
   });
 
   // Dynamic P2.0 & H3.5 Sample Catalog + 3-Column Visual Thumbnail Grid (no names, top-left P2.0/H3.5 badge)
@@ -952,7 +938,7 @@ async function bootstrap() {
         void prefetchMeshUrl(sample.model);
       },
       onSelectLocalFile: (file) =>
-        loadSource(file.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, file.name)), false),
+        loadSource(file.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, file.name)), false, file.name),
       onRequestFileDialog: () => fileSourceInput.click(),
       onStageChange: (stage) => renderer.setPaused(stage === 'landing'),
     },
@@ -989,7 +975,7 @@ async function bootstrap() {
     if (app.dataset.stage === 'landing') {
       await landing.triggerFileTransition(f);
     } else {
-      await loadSource(f.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, f.name)), false);
+      await loadSource(f.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, f.name)), false, f.name);
     }
   });
 
@@ -1120,36 +1106,50 @@ async function bootstrap() {
     renderer.resetXpbd();
   });
 
-  // Export buttons
-  btnExportAbc.addEventListener('click', () => {
+  // Export buttons (guarded against browser Blob/ArrayBuffer OOM)
+  const runExport = (fn: () => void) => {
     if (!currentGroom) return;
+    try {
+      fn();
+    } catch (err) {
+      showAppError('export', err);
+    }
+  };
+  btnExportAbc.addEventListener('click', () => runExport(() => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
-    const blob = exportGroomAlembic(currentGroom, false);
+    const blob = exportGroomAlembic(currentGroom!, false);
     triggerDownload(blob, `${base}_ue_groom.abc`);
-  });
-  btnExportGuides.addEventListener('click', () => {
-    if (!currentGroom) return;
+  }));
+  btnExportGuides.addEventListener('click', () => runExport(() => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
-    const blob = exportGroomAlembic(currentGroom, true);
+    const blob = exportGroomAlembic(currentGroom!, true);
     triggerDownload(blob, `${base}_guides.abc`);
-  });
-  btnExportScalp.addEventListener('click', () => {
-    if (!currentGroom) return;
+  }));
+  btnExportScalp.addEventListener('click', () => runExport(() => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
-    const blob = exportScalpObj(currentGroom);
+    const blob = exportScalpObj(currentGroom!);
     triggerDownload(blob, `${base}_scalp.obj`);
-  });
-  btnExportXgenGuides.addEventListener('click', () => {
-    if (!currentGroom) return;
+  }));
+  btnExportXgenGuides.addEventListener('click', () => runExport(() => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
-    const { blob, filename } = exportXGenBundleZip(currentGroom, base, 'XGEN_GUIDES');
+    const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_GUIDES');
     triggerDownload(blob, filename);
-  });
-  btnExportXgenInteractive.addEventListener('click', () => {
-    if (!currentGroom) return;
+  }));
+  btnExportXgenInteractive.addEventListener('click', () => runExport(() => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
-    const { blob, filename } = exportXGenBundleZip(currentGroom, base, 'XGEN_INTERACTIVE');
+    const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_INTERACTIVE');
     triggerDownload(blob, filename);
+  }));
+
+  window.addEventListener('unhandledrejection', (ev) => {
+    const reason = ev.reason;
+    const raw = reason instanceof Error ? reason.message : String(reason ?? '');
+    if (!raw || /ResizeObserver|AbortError/i.test(raw)) return;
+    if (/WebGPU|GPU|device lost/i.test(raw)) {
+      showAppError('gpu', reason);
+    } else if (/WebAssembly|WASM|SharedArrayBuffer|out of memory|OOM|RangeError/i.test(raw)) {
+      showAppError('solve', reason);
+    }
   });
 
   // Load the full P2.0 & H3.5 test-set catalog and launch the interactive Liquid-Glass Start Screen!
@@ -1193,8 +1193,8 @@ async function bootstrap() {
     if (activeWarnKind && !statusPill.classList.contains('hidden')) {
       const wk = meshWarnKey(activeWarnKind);
       if (wk) setStatus(t(wk), 'warn');
-    } else if (lastRawSolveError && statusPill.classList.contains('error') && !statusPill.classList.contains('hidden')) {
-      setStatus(formatSolveError(lastRawSolveError, Boolean(headMesh)), true);
+    } else if (lastActiveError && statusPill.classList.contains('error') && !statusPill.classList.contains('hidden')) {
+      setStatus(formatAppError(lastActiveError.kind, lastActiveError.raw, lastActiveError.opts), true);
     }
     renderSampleGrid();
   });

@@ -398,14 +398,120 @@ export function formatTriCount(count: number, decimals: 0 | 1 = 1): string {
   return currentLang === 'zh' ? `${v}k 面` : `${v}k tris`;
 }
 
-export function formatSolveError(rawError: string, hasHeadMesh: boolean): string {
-  const msg = rawError.trim();
+export type AppErrorKind = 'solve' | 'load' | 'head' | 'gpu' | 'export';
+
+export interface AppErrorOptions {
+  hasHeadMesh?: boolean;
+  filename?: string;
+}
+
+function errorToText(rawError: unknown): string {
+  if (rawError instanceof Error) return rawError.message || rawError.name;
+  return String(rawError ?? '').trim();
+}
+
+export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppErrorOptions = {}): string {
+  const msg = errorToText(rawError);
   const isEn = currentLang === 'en';
   const dismiss = isEn ? ' (Click to dismiss)' : '（点击关闭）';
 
+  if (kind === 'gpu') {
+    if (/WebGPU is not supported|不支持 WebGPU/i.test(msg)) {
+      return isEn
+        ? 'WebGPU is not supported in this browser.\nPlease use the latest Chrome or Edge with hardware acceleration enabled, or use the native Blender add-on.'
+        : '当前浏览器不支持 WebGPU。\n请使用最新版 Chrome / Edge 并开启硬件加速，或直接使用原生 Blender 插件。';
+    }
+    if (/dxil\.dll|EnsureDXCLibraries|PlatformFunctionsD3D12|错误 87|error 87/i.test(msg)) {
+      return isEn
+        ? 'WebGPU D3D12 initialization failed (dxil.dll error 87).\nUpdate Chrome/Edge & GPU drivers, or open chrome://flags → switch ANGLE / Vulkan backend and relaunch.'
+        : 'WebGPU 显卡驱动初始化失败（Windows D3D12 加载 dxil.dll 错误 87）。\n请更新 Chrome/Edge 与显卡驱动，或在 chrome://flags 中切换 ANGLE / Vulkan 后端后重启浏览器。';
+    }
+    if (/GPUAdapter|no.*adapter|Failed to obtain|无法获取 GPU/i.test(msg)) {
+      return isEn
+        ? 'Unable to acquire a WebGPU graphics adapter.\nCheck GPU drivers, ensure hardware acceleration is enabled in browser settings, and reload.'
+        : '无法获取可用的 WebGPU 显卡适配器。\n请检查显卡驱动是否正常、浏览器设置中是否已开启硬件加速，然后刷新页面重试。';
+    }
+    if (/device lost|WebGPU device lost/i.test(msg)) {
+      return isEn
+        ? `WebGPU graphics device was lost (VRAM exhaustion or driver reset).\nRefresh the page, lower Strand Count / Children, or use the native Blender add-on.${dismiss}`
+        : `WebGPU 显卡设备已断开（显存不足或显卡驱动重置）。\n请刷新页面并适当降低发丝数量/子发数，或改用原生 Blender 插件。${dismiss}`;
+    }
+    if (/out of memory|OOM|maxBufferSize|maxStorageBufferBindingSize|allocation|exceeds.*limit|buffer.*size/i.test(msg)) {
+      return isEn
+        ? `GPU memory or buffer limit exceeded on this device.\nLower Strand Count, Points per Curve, or Children, or use the native Blender add-on.${dismiss}`
+        : `超出当前显卡的显存或单缓冲区上限。\n请降低「发丝数量」「单根点数」或「子发数」后重试，或改用原生 Blender 插件。${dismiss}`;
+    }
+    return isEn
+      ? `WebGPU rendering error: ${msg || 'Unknown GPU error'}.\nTry refreshing the page or lowering hair density.${dismiss}`
+      : `WebGPU 渲染异常：${msg || '未知显卡错误'}。\n建议刷新页面或适当降低发丝密度后重试。${dismiss}`;
+  }
+
+  if (kind === 'load' || kind === 'head') {
+    const labelZh = kind === 'head' ? '头模' : '发模';
+    const labelEn = kind === 'head' ? 'Head mesh' : 'Hair mesh';
+    const extMatch = msg.match(/^UNSUPPORTED_FORMAT:(.+)$/i);
+    if (extMatch) {
+      const ext = extMatch[1];
+      return isEn
+        ? `Unsupported file format (${ext}). Only .glb, .gltf, and .obj meshes are supported.\nPlease export your model as .glb or .obj from Blender first.${dismiss}`
+        : `暂不支持 ${ext} 格式，目前仅支持 .glb / .gltf / .obj 网格文件。\n请先在 Blender 中导出为 .glb 或 .obj 后再上传。${dismiss}`;
+    }
+    if (/^EMPTY_FILE$/i.test(msg)) {
+      return isEn
+        ? `${labelEn} file is empty (0 bytes). Please check the file and try again.${dismiss}`
+        : `${labelZh}文件为空（0 字节），请检查文件是否完整后重新上传。${dismiss}`;
+    }
+    if (/No valid triangle mesh|未找到有效三角网格/i.test(msg)) {
+      return isEn
+        ? `No valid triangle mesh found in the ${labelEn.toLowerCase()} (it may contain only curves, point clouds, or empty nodes).\nVerify the export includes polygon mesh geometry.${dismiss}`
+        : `${labelZh}中未找到有效三角网格（可能仅包含曲线、点云或空对象）。\n请确认导出时已勾选包含头发网格对象。${dismiss}`;
+    }
+    if (/Failed to download mesh|下载模型失败|Failed to fetch|NetworkError|Load failed/i.test(msg)) {
+      const isGltf = Boolean(opts.filename && /\.gltf$/i.test(opts.filename));
+      if (isGltf) {
+        return isEn
+          ? `Failed to load external resources referenced by this .gltf file (.bin / textures cannot be read from a single local upload).\nPlease export as a self-contained single .glb file instead.${dismiss}`
+          : `无法读取该 .gltf 引用的外部 .bin 或贴图文件（浏览器单文件上传不支持外部依赖）。\n建议在 Blender 中导出为单文件自包含的 .glb 格式再上传。${dismiss}`;
+      }
+      return isEn
+        ? `Failed to download ${labelEn.toLowerCase()} file. Please check your network connection and retry.${dismiss}`
+        : `${labelZh}文件下载失败，请检查网络连接后重试。${dismiss}`;
+    }
+    if (/DRACO|Meshopt|KTX2|Unknown extension|unsupported.*extension/i.test(msg)) {
+      return isEn
+        ? `This file uses an unsupported compression or glTF extension.\nRe-export as a standard uncompressed .glb or .obj from Blender and retry.${dismiss}`
+        : `模型使用了浏览器暂不支持的压缩或扩展格式。\n建议在 Blender 中重新导出为标准未压缩 .glb 或 .obj 后重试。${dismiss}`;
+    }
+    if (/out of memory|Array buffer allocation failed|RangeError/i.test(msg)) {
+      return isEn
+        ? `${labelEn} is too large for browser memory.\nDecimate the mesh in Blender first, or solve locally with the native Blender add-on.${dismiss}`
+        : `${labelZh}文件过大导致浏览器内存不足。\n建议先在 Blender 适当减面再上传，或直接使用原生 Blender 插件解算。${dismiss}`;
+    }
+    if (/Invalid glTF|Unexpected token|JSON|Malformed|Invalid typed array|byteLength/i.test(msg)) {
+      return isEn
+        ? `Failed to parse ${labelEn.toLowerCase()} (file may be corrupted, non-standard, or missing external .bin).\nPlease re-export as a clean .glb or .obj file.${dismiss}`
+        : `${labelZh}解析失败（文件可能损坏、格式不规范，或 .gltf 缺少外部 .bin）。\n建议重新导出标准 .glb 或 .obj 后上传。${dismiss}`;
+    }
+    return isEn
+      ? `${labelEn} load failed: ${msg || 'Unknown error'}.${dismiss}`
+      : `${labelZh}加载失败：${msg || '未知错误'}。${dismiss}`;
+  }
+
+  if (kind === 'export') {
+    if (/out of memory|allocation failed|RangeError|Invalid array length/i.test(msg)) {
+      return isEn
+        ? `Browser ran out of memory while packaging the export file.\nTry exporting "Guides .abc" instead, lower Strand Count, or export via the native Blender add-on.${dismiss}`
+        : `导出打包时浏览器内存不足。\n建议先尝试「仅导发 .abc」、适当降低发丝数量，或改用原生 Blender 插件导出。${dismiss}`;
+    }
+    return isEn
+      ? `Export failed: ${msg || 'Unknown error'}. Please try again.${dismiss}`
+      : `导出失败：${msg || '未知错误'}，请重试。${dismiss}`;
+  }
+
+  // kind === 'solve'
   if (/No complete scalp-to-tip streams with cavity clearance/i.test(msg)) {
     if (isEn) {
-      const headHint = hasHeadMesh
+      const headHint = opts.hasHeadMesh
         ? ' 4) Clear the optional Head Mesh if it overlaps the hair.'
         : '';
       return (
@@ -416,7 +522,7 @@ export function formatSolveError(rawError: string, hasHeadMesh: boolean): string
         dismiss
       );
     }
-    const headHint = hasHeadMesh
+    const headHint = opts.hasHeadMesh
       ? '；④ 若已导入可选头模，请先清除头模重试'
       : '';
     return (
@@ -433,6 +539,12 @@ export function formatSolveError(rawError: string, hasHeadMesh: boolean): string
     return isEn
       ? `Head collision mesh overlaps the hair volume too heavily, blocking all strands.\nAlign the head mesh with the hair, or clear the optional Head Mesh and retry.${dismiss}`
       : `碰撞头模与发块重叠过大，所有发丝均被头模阻挡。\n请检查头模尺寸与位置是否对齐，或清除「可选头模」后单独解算。${dismiss}`;
+  }
+
+  if (/Explicit scalp/i.test(msg)) {
+    return isEn
+      ? `The scalp region could not support valid hair roots (${msg}).\nCheck mesh topology or try solving with default auto-scalp.${dismiss}`
+      : `头皮区域未能生成足够的有效发根。\n请检查模型拓扑与朝向，或使用原生 Blender 插件手动指定头皮区域。${dismiss}`;
   }
 
   if (/No supported lanes on the hair exterior|No exterior source triangles|no exterior hair triangles/i.test(msg)) {
@@ -459,9 +571,33 @@ export function formatSolveError(rawError: string, hasHeadMesh: boolean): string
       : `导入的「可选头模」缺少有效碰撞三角面，请更换头模或清除后重试。${dismiss}`;
   }
 
-  if (/out of memory|OOM|memory access out of bounds|RangeError|abort\(/i.test(msg)) {
+  if (/SharedArrayBuffer|crossOriginIsolated|隔离环境/i.test(msg)) {
     return isEn
-      ? `Browser memory limit reached during solving.\nLower Strand Count / thread count, or use the native Blender add-on for unrestricted local solving.${dismiss}`
+      ? `Browser multi-threaded isolation (SharedArrayBuffer) is not active.\nRefresh the page once (first load enables COOP/COEP), disable header-blocking extensions, or use latest Chrome / Edge.${dismiss}`
+      : `浏览器尚未启用多线程安全隔离环境（SharedArrayBuffer）。\n请刷新页面重试（首次访问需等待隔离生效），或关闭拦截响应头的浏览器扩展并换用最新版 Chrome / Edge。${dismiss}`;
+  }
+
+  if (/初始化超时|timed out|unresponsive|无响应/i.test(msg)) {
+    return isEn
+      ? `WASM solver worker timed out or stopped responding.\nClose extra tabs on this site, hard-refresh (Ctrl+Shift+R), or switch to a lower thread count.${dismiss}`
+      : `WASM 多线程求解器初始化超时或无响应。\n请关闭多余同源标签页后按 Ctrl+Shift+R 强制刷新，或调低线程数重试。${dismiss}`;
+  }
+
+  if (/packing mismatch|ABI|version mismatch/i.test(msg)) {
+    return isEn
+      ? `Stale cached solver script detected. Please hard-refresh the page (Ctrl+Shift+R) and try again.${dismiss}`
+      : `检测到浏览器缓存了旧版求解脚本，请按 Ctrl+Shift+R 强制刷新页面后重试。${dismiss}`;
+  }
+
+  if (/Worker script error|message transfer|deserialization|CompileError|LinkError|WebAssembly|Failed to fetch|Failed to load/i.test(msg)) {
+    return isEn
+      ? `Failed to initialize the WASM solver engine (network or browser restriction).\nRefresh the page, disable ad/script blockers, or use the native Blender add-on.${dismiss}`
+      : `WASM 求解引擎加载或通信失败（可能受网络波动或浏览器扩展拦截影响）。\n请刷新页面或关闭拦截脚本的扩展后重试，也可改用原生 Blender 插件。${dismiss}`;
+  }
+
+  if (/out of memory|OOM|memory access out of bounds|RangeError|abort\(|allocation failed/i.test(msg)) {
+    return isEn
+      ? `Browser ran out of memory during solving.\nLower Strand Count / thread count, or use the native Blender add-on for unrestricted local solving.${dismiss}`
       : `浏览器内存不足导致解算中断。\n建议降低「发丝数量」或线程数，或改用原生 Blender 插件完成本地解算。${dismiss}`;
   }
 
@@ -471,5 +607,11 @@ export function formatSolveError(rawError: string, hasHeadMesh: boolean): string
       : `发丝总点数超出单次解算上限，请适当降低「发丝数量」或「单根点数」后重试。${dismiss}`;
   }
 
-  return isEn ? `Solve failed: ${msg}${dismiss}` : `求解失败：${msg}${dismiss}`;
+  return isEn
+    ? `Solve failed: ${msg || 'Unknown error'}.\nCheck mesh orientation/topology or try the native Blender add-on.${dismiss}`
+    : `求解失败：${msg || '未知错误'}。\n请检查模型朝向与封闭性，或改用原生 Blender 插件解算。${dismiss}`;
+}
+
+export function formatSolveError(rawError: string, hasHeadMesh: boolean): string {
+  return formatAppError('solve', rawError, { hasHeadMesh });
 }
