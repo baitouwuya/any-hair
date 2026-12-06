@@ -11,6 +11,7 @@ from bpy.props import (
     StringProperty,
 )
 
+from .core.card_setup import CardConfig
 from .core.types import (
     AUTO_BUDGET_DEFAULT,
     GroomConfig,
@@ -45,7 +46,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         description="选择将源发块转换为原生 Hair Curves 发丝曲线，或游戏/实时可用的 Hair Cards 发片网格",
         items=[
             ("CURVES", "发丝曲线 (Curves)", "生成原生可雕刻 Blender Hair Curves 与 UE Groom 导向曲线"),
-            ("CARDS", "发片头发 (Cards)", "生成多层立体拱形/V折发片网格、UV、程序化/外部贴图集与 glTF 导出"),
+            ("CARDS", "发片头发 (Cards · Beta)", "Beta 功能：生成多层立体拱形/V折发片网格、UV、程序化/外部贴图集与 glTF 导出"),
         ],
         default="CURVES",
     )
@@ -360,6 +361,15 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="发片输出集合名称",
         default="AnyHair · 发片头发",
     )
+    card_style: EnumProperty(
+        name="发片风格分支",
+        description="选择动漫独立发束后端（VRM/MMD）或写实 Groom 发丝后端",
+        items=[
+            ("ANIME", "动漫发片 (VRM / MMD)", "独立源网格发束后端：不依赖 Groom 发丝，生成整洁立体、支持平口/多尖/单尖发梢的二次元发片，适合 VRM / MMD 物理骨骼"),
+            ("REALISTIC", "写实发片 (Groom)", "Groom 发丝引导多层发片后端：细密多缕发丝与通透碎发，支持平口/多尖/单尖自适应发梢，适合写实与实时引擎"),
+        ],
+        default="REALISTIC",
+    )
     card_triangle_budget: IntProperty(
         name="发片三角面预算",
         description="目标发片网格三角面总数（典型档位：轻量 5k / 标准 15k / 高精 35k）",
@@ -390,14 +400,14 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         description="内置程序化多族发片贴图集（BaseColor+Alpha / Normal / Data）的边长像素",
         items=[
             ("512", "512 × 512", "快速预览与轻量导出"),
-            ("1024", "1024 × 1024", "标准清晰度（推荐）"),
-            ("2048", "2048 × 2048", "高精近景贴图"),
+            ("1024", "1024 × 1024", "标准清晰度"),
+            ("2048", "2048 × 2048", "高精近景贴图（推荐）"),
         ],
-        default="1024",
+        default=str(CardConfig.atlas_resolution),
     )
     card_external_atlas: StringProperty(
         name="外部发片图集（可选）",
-        description="留空则由 C++ 核心自动生成内置 6 族发片贴图集；指定 RGBA 图片路径则改用外部图集",
+        description="留空则自动生成内置 6 族发片贴图集；指定 RGBA 图片路径则改用外部图集",
         subtype="FILE_PATH",
         default="",
     )
@@ -405,7 +415,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="透明裁剪模式",
         description="发片透明通道渲染与导出方式",
         items=[
-            ("MASK", "镂空裁剪 (MASK)", "写深度的确定性 Alpha Cutoff，EEVEE / Cycles / glTF 2.0 行为一致"),
+            ("MASK", "镂空裁剪 (MASK)", "Blender 中使用柔化的内置发丝边缘，glTF 2.0 使用确定性的 Alpha Cutoff"),
             ("DITHERED", "柔边抖动 (Dithered)", "直接使用软 Alpha（EEVEE Dithered / Cycles 柔和边缘）"),
         ],
         default="MASK",
@@ -459,9 +469,8 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     depth_step_mm: FloatProperty(name="Curl depth step (mm)", default=2.5, min=0.01)
 
     def to_card_config(self):
-        from .core.card_setup import CardConfig
-
         return CardConfig(
+            style=self.card_style,
             triangle_budget=int(self.card_triangle_budget),
             profile=self.card_profile,
             include_undercoat_cap=bool(self.card_include_undercoat_cap),

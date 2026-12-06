@@ -90,7 +90,7 @@ class VIEW3D_PT_any_hair_cards(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "AnyHair"
-    bl_label = "发片参数、图集与 glTF 导出"
+    bl_label = "发片参数、图集与 glTF 导出 (Beta)"
     bl_parent_id = "VIEW3D_PT_any_hair_main"
 
     def draw(self, context: bpy.types.Context) -> None:
@@ -98,13 +98,18 @@ class VIEW3D_PT_any_hair_cards(bpy.types.Panel):
         s = context.scene.any_hair
         cards = resolve_active_cards(context)
 
+        if s.output_mode == "CARDS":
+            beta = layout.row()
+            beta.label(text="Beta 测试功能：发片模式正在持续优化，支持 glTF 导出", icon="INFO")
+
         row = layout.row(align=True)
         row.label(text="面数预设:")
-        for code, title in (("LOW", "5k"), ("MEDIUM", "15k"), ("HIGH", "35k")):
+        for code, title in (("LOW", "5k"), ("MEDIUM", "15k"), ("HIGH", "35k"), ("ULTRA", "75k")):
             op = row.operator("any_hair.apply_card_preset", text=title)
             op.preset = code
 
         col = layout.column(align=True)
+        col.prop(s, "card_style")
         col.prop(s, "card_triangle_budget")
         col.prop(s, "card_profile")
         col.prop(s, "card_include_undercoat_cap")

@@ -553,6 +553,9 @@ class ANY_HAIR_OT_apply_card_preset(bpy.types.Operator):
         elif self.preset == "HIGH":
             s.card_triangle_budget = 35000
             s.card_profile = "ARCH"
+        elif self.preset == "ULTRA":
+            s.card_triangle_budget = 75000
+            s.card_profile = "ARCH"
         else:
             s.card_triangle_budget = 15000
             s.card_profile = "ARCH"
@@ -561,7 +564,7 @@ class ANY_HAIR_OT_apply_card_preset(bpy.types.Operator):
 
 class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
     bl_idname = "any_hair.generate_cards"
-    bl_label = "一键生成发片头发 (Hair Cards)"
+    bl_label = "一键生成发片头发 (Beta)"
     bl_description = "将源发块网格转换为多层立体拱形/V折发片网格、UV 与内置/外部发片贴图集"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -607,7 +610,7 @@ class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
         dt = time.perf_counter() - t0
         l0, l1, l2, _ = result.layer_counts
         summary = (
-            f"{result.card_count:,} cards ({l0}/{l1}/{l2}) | "
+            f"Hair Cards (Beta) | {result.card_count:,} cards ({l0}/{l1}/{l2}) | "
             f"{result.triangle_count:,} tris | {result.atlas_size[0]}px | {dt:.2f} s"
         )
         settings.last_summary = summary

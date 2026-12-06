@@ -712,6 +712,7 @@ struct StripRow {
     std::array<Vec3f, max_columns> position;
     std::array<SurfaceHit, max_columns> support;
     Vec3f outward;
+    Vec3f tangent;
     float arc{};
 };
 
@@ -869,17 +870,26 @@ bool build_strip(const FitContext &ctx, const Candidate &candidate, std::span<co
     const auto columns = ctx.columns;
     const float total = sections.back().node->arc - sections.front().node->arc;
     const bool shingle = candidate.layer < AH_CARD_LAYER_BREAKUP && !(candidate.flags & AH_CARD_RANGE_STRUCTURAL);
-    constexpr std::array tip_width{.58f, .34f, .14f};
+    const auto &curve = candidate.curve != no_route ? ctx.draft.curves[candidate.curve] : DraftCurve{};
+    // v5 keeps canopy and fringe cards as overlapping curtains. Strong taper is
+    // reserved for long trailing, braided, or breakup courses where it reads as
+    // a real terminal silhouette instead of a sawtooth gap.
+    const bool long_trailing = candidate.layer == AH_CARD_LAYER_BREAKUP ||
+        (candidate.curve != no_route && (curve.braid_bundle >= 0 || curve.kind == CurveKind::crown_bridge ||
+                                         curve.updo_region == MTG_UPDO_COIL));
+    const float tip_taper = long_trailing ? .54f : .18f;
+    const float taper_start = long_trailing ? .80f : .84f;
     std::array<StripRow, max_rows> strip{};
     for (std::size_t j = 0; j < sections.size(); ++j) {
         const auto &s = sections[j];
         auto &row = strip[j];
         row.outward = s.outward;
+        row.tangent = s.tangent;
         row.arc = s.node->arc;
         const float v = (row.arc - sections.front().node->arc) / total;
         const float root_width = shingle ? (candidate.layer == AH_CARD_LAYER_BASE ? .94f : .80f) : .54f;
-        const float taper = std::lerp(root_width, 1.f, ramp(v / .23f)) *
-                            std::lerp(1.f, tip_width[candidate.layer], ramp((v - .54f) / .46f));
+        const float taper = std::lerp(root_width, 1.f, ramp(v / .18f)) *
+                            (1.f - tip_taper * ramp((v - taper_start) / (1.f - taper_start)));
         bool accepted = false;
         // Trim a constrained shoulder at this station instead of narrowing the whole course.
         for (const float shoulder : {1.f, .82f, .64f, .46f}) {
@@ -896,7 +906,11 @@ bool build_strip(const FitContext &ctx, const Candidate &candidate, std::span<co
                     const float measured = dot(projected->position - s.node->hit.position, s.outward);
                     depth = std::lerp(depth, std::clamp(measured, -1.55f * s.arch * scale, .32f * s.arch * scale), .54f);
                 }
-                const auto p = s.node->center + s.lateral * side + s.outward * depth;
+                const float shear_scale = long_trailing ? 1.f : .28f;
+                const float length_shear = shear_scale * (.043f + .024f * float((candidate.random_key + j * 3 + k * 7) % 9) / 8.f) *
+                    std::abs(x) * ramp((v - .64f) / .36f);
+                const auto p = s.node->center + s.lateral * side + s.outward * depth +
+                    s.tangent * (length_shear * total * (x < 0.f ? -1.f : 1.f));
                 if (solid_gap(ctx.a, p) < ctx.clearance || crosses_part(ctx.a, s.node->hit.position, p) ||
                     !supported_scalp_column(ctx, candidate, p, s.node->hit)) {
                     accepted = false;
@@ -1120,6 +1134,10 @@ std::vector<FittedCourse> fit_scalp_lining(const FitContext &ctx) {
         return out;
     const float lod = float(ctx.cards.triangle_budget - 5000) / 30000.f;
     const float pitch = std::lerp(21.f, 16.f, lod);
+    // Staggered banks overlap by roughly 70% along the crown seam. The
+    // overlap keeps the parting continuous while the recessed fit still trims
+    // unsupported or inward-facing patches.
+    const float bank_step = .40f * pitch;
     if (std::getenv("AH_CARDS_DEBUG")) {
         const auto &a = ctx.a;
         auto z = a.cranial.head_center.z;
@@ -1141,7 +1159,8 @@ std::vector<FittedCourse> fit_scalp_lining(const FitContext &ctx) {
     const Candidate lining{no_route, no_route, 0u, AH_CARD_LAYER_LINING, 0u, AH_CARD_RANGE_UNDERCOAT, true};
     for (int bank : {-1, 1}) {
         unsigned course = 0;
-        for (float u = -106.f; u <= 91.f; u += pitch, ++course) {
+        const float stagger = bank > 0 ? .5f * bank_step : 0.f;
+        for (float u = -106.f + stagger; u <= 91.f; u += bank_step, ++course) {
             for (float v = -3.5f; v < 80.f; v += 22.f) {
                 const float v1 = std::min(84.f, v + 28.f);
                 fit_lining_tile(ctx, lining, {u - .65f * pitch, u + .65f * pitch, v, v1}, bank, course, 3, out);
@@ -1382,7 +1401,7 @@ struct RankedCandidate {
 // foremost strand's shading and attributes. A tile owns its padding and is
 // independent of all other tiles, including during dilation.
 struct Strand {
-    float offset, target, width, root, tip, amplitude, phase, wave, shade, depth;
+    float offset, target, width, root, tip, amplitude, phase, wave, micro, shade, depth;
     std::uint8_t id;
 };
 struct Subsample {
@@ -1394,9 +1413,14 @@ std::uint8_t byte(float x) { return static_cast<std::uint8_t>(std::lround(std::c
 float srgb(float x) { return x <= .0031308f ? 12.92f*x : 1.055f*std::pow(x, 1.f/2.4f)-.055f; }
 
 std::vector<Strand> make_strands(unsigned tile, std::uint32_t seed) {
-    constexpr std::array counts{328u, 278u, 236u, 190u, 136u, 92u};
-    constexpr std::array clumps{12u, 9u, 7u, 6u, 5u, 3u};
+    // v5 keeps every tile strand-authored. There is no rectangular backing
+    // layer, so the count and width are balanced to leave deliberate airy gaps.
+    constexpr std::array counts{500u, 520u, 440u, 480u, 340u, 300u};
+    constexpr std::array clumps{12u, 10u, 8u, 7u, 5u, 3u};
     const auto count = counts[tile];
+    const bool inner = tile < 2;
+    const bool hero = tile == 2 || tile == 3;
+    const bool flyaway_tile = tile == 5;
     std::vector<Strand> strands;
     strands.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
@@ -1405,13 +1429,40 @@ std::vector<Strand> make_strands(unsigned tile, std::uint32_t seed) {
         const float u = (float(i) + .12f + .75f * r(0)) / float(count);
         const float middle = (std::floor(u * clumps[tile]) + .5f) / float(clumps[tile]);
         const float center = std::lerp(u, middle, .18f + .45f * r(1));
-        const bool flyaway = tile >= 4 && r(10) < .23f;
-        strands.push_back({u, .5f + (center - .5f) * (flyaway ? .96f : .74f - .052f * float(tile)),
-            (.53f + 1.16f*r(2)) * (tile < 2 ? .0039f : tile < 4 ? .0035f : .0030f),
-            .097f*r(3)*r(3), 1.f - (.06f + .025f*float(tile))*r(4)*r(4),
-            (.002f + .008f*r(5)) * (flyaway ? 2.35f : 1.f), 2.f*std::numbers::pi_v<float>*r(6),
-            2.f*std::numbers::pi_v<float>*(.33f + .8f*r(7)), .28f + .59f*r(8), r(9),
+        const float edge = std::abs(center - .5f) * 2.f;
+        const bool flyaway = flyaway_tile || (tile == 4 && r(10) < .23f);
+        const float target = .5f + (center - .5f) * (flyaway ? .96f : .74f - .052f * float(tile));
+
+        float root = .02f + .22f * r(3);
+        if (flyaway_tile)
+            root = std::lerp(-.02f, .03f, r(3));
+        else if (hero)
+            root = -.01f + .055f * r(3) + .045f * std::pow(edge, 1.7f);
+        else if (inner)
+            root = -.01f + .045f * r(3) + .045f * std::pow(edge, 1.7f);
+
+        float tip = .62f + .38f * r(4) - .10f * edge;
+        if (flyaway_tile)
+            tip = .86f + .15f * r(4) - .06f * std::pow(edge, 1.8f);
+        else if (hero)
+            tip = .86f + .155f * r(4) - .065f * std::pow(edge, 1.8f) - .11f * r(4) * r(4);
+        tip = std::clamp(tip, flyaway_tile || hero ? .66f : .48f, 1.f);
+        if (tip <= root + .28f)
+            tip = std::min(1.f, root + .32f);
+
+        const float base_width = hero || inner ? .0018f + .0024f * r(2) : .0010f + .0015f * r(2);
+        const float width = base_width * (inner ? 1.f : hero ? .90f : tile == 4 ? .86f : .74f);
+        const float du = (hero ? -.036f : -.072f) + (hero ? .072f : .144f) * r(7);
+        const float bend = (hero ? .006f : .010f) + (hero ? .011f : .016f) * r(8);
+        const float micro = .0012f + .0022f * r(11);
+        const float gather = flyaway_tile ? .02f : hero ? (tile == 2 ? .06f : .04f) : .06f;
+        const float shade = (inner ? .74f : hero ? .70f : .66f) + .28f * r(8);
+        strands.push_back({u, target, width, root, tip, bend * (flyaway ? 2.35f : 1.f),
+            2.f * std::numbers::pi_v<float> * r(6),
+            2.f * std::numbers::pi_v<float> * (.33f + .8f * r(7)), micro, shade, .22f + .78f * r(9),
             static_cast<std::uint8_t>(1 + hash(key ^ 0x95a713d9u) % 255)});
+        strands.back().target = std::lerp(target, .5f + (center - .5f) * (flyaway ? .96f : .74f - .052f * float(tile)),
+                                           .12f * gather);
     }
     std::stable_sort(strands.begin(), strands.end(), [](const Strand &a, const Strand &b) { return a.depth < b.depth; });
     return strands;
@@ -1478,12 +1529,15 @@ void rasterize_tile(CardStorage &out, const CardSolveOptions &o, unsigned tile) 
                 if (v < s.root || v > s.tip)
                     continue;
                 const float along = (v - s.root) / (s.tip - s.root);
+                const float tip_pull = ramp((along - .66f) / .34f);
                 const float gather = ramp(.8f * along);
                 const float phase = s.phase + s.wave * v;
-                const float center = std::lerp(s.offset, s.target, gather) + s.amplitude * std::sin(phase) * std::sin(v * 3.14159265f);
-                const float width_taper = (.64f + .36f * ramp(along / .16f)) *
-                                          std::lerp(1.f, .09f, ramp((along - .61f) / .39f));
-                const float radius = s.width * width_taper;
+                const float center = std::lerp(s.offset, s.target, gather * (1.f - .78f * tip_pull) + tip_pull * .5f) +
+                    s.amplitude * std::sin(phase) * std::sin(v * 3.14159265f) + s.micro * std::sin(20.f * v + phase);
+                const float root_fade = .40f + .60f * ramp(along / .045f);
+                const float lush_taper = .14f + .86f * std::pow(ramp((s.tip - v) / .22f), .70f);
+                const float width_taper = root_fade * lush_taper;
+                const float radius = std::max(s.width * width_taper, .25f / float(sub_width));
                 const float opacity = ramp(along / .064f) * ramp((1.f-along) / .18f);
                 const int first = std::clamp(int(std::ceil((center - radius) * sub_width - .5f)), 0, sub_width);
                 const int end = std::clamp(int(std::floor((center + radius) * sub_width - .5f)) + 1, 0, sub_width);
@@ -1496,14 +1550,15 @@ void rasterize_tile(CardStorage &out, const CardSolveOptions &o, unsigned tile) 
                     p.alpha += alpha * (1.f - p.alpha);
                     if (alpha < .10f * p.cover)
                         continue;
-                    const float nx = across * .78f;
+                    const float nx = across * .86f;
                     const float dx_dv = (s.target-s.offset) * (3.84f * along * (1.f - .8f * along)) / (s.tip - s.root) +
                         s.amplitude * (s.wave * std::cos(phase) * std::sin(v*3.14159265f) +
-                                       3.14159265f * std::sin(phase) * std::cos(v*3.14159265f));
+                                       3.14159265f * std::sin(phase) * std::cos(v*3.14159265f)) +
+                        20.f * s.micro * std::cos(20.f * v + phase);
                     p.cover = alpha;
                     p.shade = s.shade * (.78f + .22f * (1.f - across*across)) * (.77f + .23f * ramp(along * 2.2f));
                     p.depth = s.depth;
-                    p.ao = .55f + .38f*s.depth + .07f*(1.f-std::abs(across));
+                    p.ao = .44f + .50f*s.depth + .06f*(1.f-std::abs(across));
                     p.normal = unit({nx, -nx * dx_dv * float(width) / float(height), std::sqrt(1.f-nx*nx)});
                     p.id = s.id;
                 }
@@ -1529,7 +1584,10 @@ void rasterize_tile(CardStorage &out, const CardSolveOptions &o, unsigned tile) 
             out.pixels[0][index+3] = byte(alpha / float(x_samples * y_samples));
             if (cover <= 0.f)
                 continue;
-            const auto rgb = byte(srgb(shade / cover));
+            // Keep the authored strand luminance in a clean ash/chroma-balanced
+            // range before encoding the base plane as sRGB.
+            const float linear_shade = std::clamp(shade / cover, .46f, 1.f);
+            const auto rgb = byte(srgb(linear_shade));
             std::fill_n(out.pixels[0].data() + index, 3, rgb);
             const auto n = unit(normal);
             out.pixels[1][index] = byte(.5f + .5f*n.x);

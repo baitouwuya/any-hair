@@ -9,6 +9,8 @@ import bpy
 import numpy as np
 
 from . import native_bridge
+from .card_anime_solver import fit_anime_cards
+from .card_v5_fitter import fit_v11_cards
 from .groom_setup import _collection, _remove_owned
 from .types import GroomConfig
 
@@ -16,7 +18,7 @@ _OWNED = "any_hair_owned"
 _CARDS = "any_hair_cards"
 _CARDS_SOURCE = "any_hair_cards_source"
 _CARDS_NAME = "AnyHair_Cards"
-_MATERIAL_NAME = "AnyHair | Hair Cards"
+_MATERIAL_NAME = "AnyHair | Hair Cards (Beta) | v11 Clean Silky Leaves"
 _UV_NAME = "UVMap"
 _COLOR_ATTR = "source_color"
 
@@ -29,17 +31,18 @@ CARD_PROFILE_FLAGS = {
 
 @dataclass
 class CardConfig:
+    style: str = "REALISTIC"  # ANIME | REALISTIC
     triangle_budget: int = native_bridge.AH_CARD_DEFAULT_TRIANGLE_BUDGET
     profile: str = "ARCH"
-    include_undercoat_cap: bool = True
-    atlas_resolution: int = native_bridge.AH_CARD_DEFAULT_ATLAS_SIZE
+    include_undercoat_cap: bool = True  # Legacy UI setting for denser base ribbons.
+    atlas_resolution: int = 2048
     external_atlas_path: str = ""
     alpha_mode: str = "MASK"  # MASK | DITHERED
     alpha_cutoff: float = 0.42
     color_mode: str = "SOURCE_TINT"  # SOURCE_TINT | ATLAS_ONLY | CUSTOM_COLOR
     custom_color: tuple[float, float, float] = (0.18, 0.12, 0.09)
-    roughness: float = 0.38
-    normal_strength: float = 0.65
+    roughness: float = 0.42
+    normal_strength: float = 0.46
     seed: int = 519201
     collection_name: str = "AnyHair · 发片头发"
 
@@ -127,6 +130,7 @@ def _image_from_rgba8(
     img[_OWNED] = True
     created.append((bpy.data.images, img))
     img.colorspace_settings.name = colorspace
+    img.alpha_mode = "STRAIGHT" if colorspace == "sRGB" else "CHANNEL_PACKED"
     # Native planes store row 0 at V=0, matching Blender Image.pixels bottom-to-top layout.
     pixels_f32 = (rgba8.astype(np.float32) * (1.0 / 255.0)).ravel()
     img.pixels.foreach_set(pixels_f32)
@@ -158,11 +162,13 @@ def _build_cards_mesh(
     normals = np.ascontiguousarray(solved["normals"], dtype=np.float32)
     uvs = np.ascontiguousarray(solved["uvs"], dtype=np.float32)
     colors = np.ascontiguousarray(solved["colors"], dtype=np.float32)
-    indices = np.ascontiguousarray(solved["indices"], dtype=np.int32)
+    faces = np.ascontiguousarray(solved["quads"], dtype=np.int32)
     card_ranges = solved["card_ranges"]
 
     v_count = len(vertices)
-    tri_count = len(indices)
+    face_count = len(faces)
+    corners = 4
+    face_index_stride = 6  # Two ABI triangles per Blender quad.
 
     mesh = bpy.data.meshes.new(name)
     mesh[_OWNED] = True
@@ -171,13 +177,13 @@ def _build_cards_mesh(
     mesh.vertices.add(v_count)
     mesh.vertices.foreach_set("co", vertices.ravel())
 
-    loop_vids = indices.ravel()
-    mesh.loops.add(3 * tri_count)
+    loop_vids = faces.ravel()
+    mesh.loops.add(len(loop_vids))
     mesh.loops.foreach_set("vertex_index", loop_vids)
 
-    mesh.polygons.add(tri_count)
-    mesh.polygons.foreach_set("loop_start", np.arange(0, 3 * tri_count, 3, dtype=np.int32))
-    mesh.polygons.foreach_set("use_smooth", np.ones(tri_count, dtype=bool))
+    mesh.polygons.add(face_count)
+    mesh.polygons.foreach_set("loop_start", np.arange(0, len(loop_vids), corners, dtype=np.int32))
+    mesh.polygons.foreach_set("use_smooth", np.ones(face_count, dtype=bool))
     mesh.update(calc_edges=True)
 
     uv_layer = mesh.uv_layers.new(name=_UV_NAME)
@@ -185,7 +191,7 @@ def _build_cards_mesh(
     uv_layer.active_render = True
     uv_layer.uv.foreach_set("vector", uvs[loop_vids].ravel())
 
-    # Apply unit custom split normals from the native solver so card seams shade smoothly.
+    # Import the fitted outward normals along each ribbon.
     norms_len = np.linalg.norm(normals, axis=1, keepdims=True)
     safe_normals = np.where(norms_len > 1e-6, normals / np.maximum(norms_len, 1e-6), np.array([0.0, 0.0, 1.0], dtype=np.float32))
     mesh.normals_split_custom_set_from_vertices(safe_normals)
@@ -197,18 +203,25 @@ def _build_cards_mesh(
     mesh.color_attributes.render_color_index = mesh.color_attributes.find(_COLOR_ATTR)
 
     # Face-domain diagnostic metadata (layer & atlas tile index).
-    face_layer = np.zeros(tri_count, dtype=np.int32)
-    face_tile = np.zeros(tri_count, dtype=np.int32)
-    for rec in card_ranges:
-        t0 = int(rec["first_index"]) // 3
-        t1 = t0 + int(rec["index_count"]) // 3
-        if 0 <= t0 < t1 <= tri_count:
-            face_layer[t0:t1] = int(rec["layer"])
-            face_tile[t0:t1] = int(rec["tile_id"])
+    face_layer = np.zeros(face_count, dtype=np.int32)
+    face_tile = np.zeros(face_count, dtype=np.int32)
+    face_card = np.full(face_count, -1, dtype=np.int32)
+    for card_index, rec in enumerate(card_ranges):
+        first = int(rec["first_index"]) // face_index_stride
+        last = first + int(rec["index_count"]) // face_index_stride
+        if 0 <= first < last <= face_count:
+            face_layer[first:last] = int(rec["layer"])
+            face_tile[first:last] = int(rec["tile_id"])
+            face_card[first:last] = card_index
     layer_attr = mesh.attributes.new(name="card_layer", type="INT", domain="FACE")
     layer_attr.data.foreach_set("value", face_layer)
     tile_attr = mesh.attributes.new(name="card_tile", type="INT", domain="FACE")
     tile_attr.data.foreach_set("value", face_tile)
+
+    if np.any(face_card < 0):
+        raise ValueError("Card ranges do not cover all card faces")
+    id_attr = mesh.attributes.new(name="card_id", type="INT", domain="FACE")
+    id_attr.data.foreach_set("value", face_card)
 
     return mesh
 
@@ -222,20 +235,21 @@ def build_or_update_card_material(
     data_image: bpy.types.Image | None = None,
     created: list[tuple[Any, Any]] | None = None,
 ) -> bpy.types.Material:
+    """Build the silky fiber material, reusing the packed atlas on shader updates."""
     existing = cards_obj.data.materials[0] if cards_obj.data.materials else None
     reuse = existing is not None and bool(existing.get(_OWNED, False))
     if reuse:
         mat = existing
-        # Recover previously bound atlas images if updating shader parameters in-place.
         if mat.use_nodes and mat.node_tree is not None:
             for node in mat.node_tree.nodes:
-                if node.type == "TEX_IMAGE" and node.image is not None:
-                    if node.name == "AtlasColor" and color_image is None:
-                        color_image = node.image
-                    elif node.name == "AtlasNormal" and normal_image is None:
-                        normal_image = node.image
-                    elif node.name == "AtlasData" and data_image is None:
-                        data_image = node.image
+                if node.type != "TEX_IMAGE" or node.image is None:
+                    continue
+                if node.name == "AtlasColor" and color_image is None:
+                    color_image = node.image
+                elif node.name == "AtlasNormal" and normal_image is None:
+                    normal_image = node.image
+                elif node.name == "AtlasData" and data_image is None:
+                    data_image = node.image
     else:
         mat = bpy.data.materials.new(name=_MATERIAL_NAME)
         mat[_OWNED] = True
@@ -254,11 +268,8 @@ def build_or_update_card_material(
         mat.use_transparent_shadow = True
     if hasattr(mat, "surface_render_method"):
         mat.surface_render_method = "DITHERED"
-    if hasattr(mat, "blend_method"):
-        try:
-            mat.blend_method = "CLIP" if card_config.alpha_mode == "MASK" else "HASHED"
-        except (TypeError, ValueError):
-            pass
+    else:
+        mat.blend_method = "HASHED"
     if hasattr(mat, "alpha_threshold"):
         mat.alpha_threshold = float(card_config.alpha_cutoff)
 
@@ -267,110 +278,183 @@ def build_or_update_card_material(
     nodes = nt.nodes
     links = nt.links
 
-    out = nodes.new("ShaderNodeOutputMaterial")
-    out.location = (760, 120)
+    def node(node_type: str, name: str, x: float, y: float) -> bpy.types.Node:
+        result = nodes.new(node_type)
+        result.name = name
+        result.label = name
+        result.location = (x, y)
+        return result
 
-    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.location = (440, 120)
-    bsdf.inputs["Roughness"].default_value = float(card_config.roughness)
-    if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.45
-    if "Coat Weight" in bsdf.inputs:
-        bsdf.inputs["Coat Weight"].default_value = 0.14
-    if "Coat Roughness" in bsdf.inputs:
-        bsdf.inputs["Coat Roughness"].default_value = 0.28
-    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    def math_node(operation: str, name: str, x: float, y: float) -> bpy.types.Node:
+        result = node("ShaderNodeMath", name, x, y)
+        result.operation = operation
+        return result
 
-    uv_node = nodes.new("ShaderNodeUVMap")
-    uv_node.uv_map = _UV_NAME
-    uv_node.location = (-780, 120)
+    out = node("ShaderNodeOutputMaterial", "Hair Cards (Beta) Output", 1350, 200)
+    bsdf = node("ShaderNodeBsdfPrincipled", "Dry-Silk | Primary Reflection", 400, 440)
+    roughness = float(card_config.roughness)
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["IOR"].default_value = 1.46
+    bsdf.inputs["Specular IOR Level"].default_value = 0.11
+    bsdf.inputs["Anisotropic"].default_value = 0.74
+    bsdf.inputs["Anisotropic Rotation"].default_value = 0.25
 
-    tex_color = nodes.new("ShaderNodeTexImage")
-    tex_color.name = "AtlasColor"
-    tex_color.label = "Card Atlas Color + Alpha"
-    tex_color.extension = "CLIP"
-    tex_color.location = (-460, 260)
-    if color_image is not None:
-        tex_color.image = color_image
-    links.new(uv_node.outputs["UV"], tex_color.inputs["Vector"])
+    uv = node("ShaderNodeUVMap", "UVMap", -1250, 160)
+    uv.uv_map = _UV_NAME
 
-    # Base color wiring (glTF 2.0 compatible: TexImage * COLOR_0 via Mix MULTIPLY).
-    if card_config.color_mode == "SOURCE_TINT":
-        vcol = nodes.new("ShaderNodeVertexColor")
-        vcol.layer_name = _COLOR_ATTR
-        vcol.location = (-460, 480)
-        mix = nodes.new("ShaderNodeMix")
+    def atlas(name: str, image: bpy.types.Image | None, y: float) -> bpy.types.Node:
+        tex = node("ShaderNodeTexImage", name, -1050, y)
+        tex.image = image
+        tex.extension = "CLIP"
+        links.new(uv.outputs["UV"], tex.inputs["Vector"])
+        return tex
+
+    tex_color = atlas("AtlasColor", color_image, 460)
+    base_color = tex_color.outputs["Color"]
+    if card_config.color_mode in {"SOURCE_TINT", "CUSTOM_COLOR"}:
+        mix = node("ShaderNodeMix", "Atlas × Linear Tint", -560, 460)
         mix.data_type = "RGBA"
         mix.blend_type = "MULTIPLY"
-        mix.clamp_result = True
         mix.inputs["Factor"].default_value = 1.0
-        mix.location = (-100, 320)
-        links.new(tex_color.outputs["Color"], mix.inputs["A"])
-        links.new(vcol.outputs["Color"], mix.inputs["B"])
-        base_out = mix.outputs["Result"]
-    elif card_config.color_mode == "CUSTOM_COLOR":
-        mix = nodes.new("ShaderNodeMix")
-        mix.data_type = "RGBA"
-        mix.blend_type = "MULTIPLY"
-        mix.clamp_result = True
-        mix.inputs["Factor"].default_value = 1.0
-        mix.inputs["B"].default_value = (*card_config.custom_color, 1.0)
-        mix.location = (-100, 320)
-        links.new(tex_color.outputs["Color"], mix.inputs["A"])
-        base_out = mix.outputs["Result"]
-    else:
-        base_out = tex_color.outputs["Color"]
+        links.new(base_color, mix.inputs["A"])
+        if card_config.color_mode == "SOURCE_TINT":
+            tint = node("ShaderNodeVertexColor", "COLOR_0 | Source Tint", -1050, 740)
+            tint.layer_name = _COLOR_ATTR
+            links.new(tint.outputs["Color"], mix.inputs["B"])
+        else:
+            mix.inputs["B"].default_value = (*card_config.custom_color, 1.0)
+        base_color = mix.outputs["Result"]
+    links.new(base_color, bsdf.inputs["Base Color"])
 
-    # Optional subtle AO modulation from built-in data atlas (channel A = AO).
+    glint = node("ShaderNodeBsdfAnisotropic", "Dry-Silk | Secondary Reflection", 390, -80)
+    glint.inputs["Roughness"].default_value = max(roughness - 0.07, 0.24)
+    glint.inputs["Anisotropy"].default_value = 0.78
+    glint.inputs["Rotation"].default_value = 0.28
+    warm = node("ShaderNodeMixRGB", "Warm Fiber Scatter", -100, 330)
+    warm.blend_type = "MULTIPLY"
+    warm.inputs[0].default_value = 1.0
+    warm.inputs[2].default_value = (1.0, 0.961, 0.912, 1.0)
+    links.new(base_color, warm.inputs[1])
+    links.new(warm.outputs[0], glint.inputs["Color"])
+    scatter = node("ShaderNodeBsdfTranslucent", "Thin Fiber Transmission", 400, -410)
+    links.new(warm.outputs[0], scatter.inputs["Color"])
+
+    def blend(name: str, factor: float, a: bpy.types.Node, b: bpy.types.Node,
+              x: float, y: float) -> bpy.types.Node:
+        mix = node("ShaderNodeMixShader", name, x, y)
+        mix.inputs[0].default_value = factor
+        links.new(a.outputs[0], mix.inputs[1])
+        links.new(b.outputs[0], mix.inputs[2])
+        return mix
+
+    reflections = blend("Dry-Silk Reflection Lobes", 0.045, bsdf, glint, 690, 390)
+    fiber = blend("Warm Backscatter", 0.115, reflections, scatter, 910, 310)
     if data_image is not None:
-        tex_data = nodes.new("ShaderNodeTexImage")
-        tex_data.name = "AtlasData"
-        tex_data.label = "Card Atlas Data (ID/Root/Depth/AO)"
-        tex_data.extension = "CLIP"
-        tex_data.location = (-460, -280)
-        tex_data.image = data_image
-        links.new(uv_node.outputs["UV"], tex_data.inputs["Vector"])
-        ao_mix = nodes.new("ShaderNodeMix")
-        ao_mix.data_type = "RGBA"
-        ao_mix.blend_type = "MULTIPLY"
-        ao_mix.clamp_result = True
-        ao_mix.inputs["Factor"].default_value = 0.25
-        ao_mix.location = (160, 280)
-        links.new(base_out, ao_mix.inputs["A"])
-        links.new(tex_data.outputs["Alpha"], ao_mix.inputs["B"])
-        links.new(ao_mix.outputs["Result"], bsdf.inputs["Base Color"])
-    else:
-        links.new(base_out, bsdf.inputs["Base Color"])
+        # Keep the inside of the hairstyle in shade, even with the weaker
+        # self-shadows used to light the exterior fibers.
+        face = node("ShaderNodeNewGeometry", "Surface Facing", 400, -670)
+        shade = node("ShaderNodeMixRGB", "Darker Fiber Underside", -110, 560)
+        shade.blend_type = "MULTIPLY"
+        shade.inputs[2].default_value = (0.32, 0.34, 0.37, 1.0)
+        links.new(face.outputs["Backfacing"], shade.inputs[0])
+        links.new(base_color, shade.inputs[1])
+        links.new(shade.outputs[0], bsdf.inputs["Base Color"])
+        links.new(shade.outputs[0], warm.inputs[1])
+        lift = node("ShaderNodeEmission", "Fiber Shadow Lift", 670, -95)
+        lift.inputs["Strength"].default_value = 0.16
+        links.new(shade.outputs[0], lift.inputs["Color"])
+        lifted = node("ShaderNodeAddShader", "Dry-Silk + Shadow Lift", 1030, 320)
+        links.new(fiber.outputs[0], lifted.inputs[0])
+        links.new(lift.outputs[0], lifted.inputs[1])
+        fiber = lifted
 
-    # Alpha handling: Math(GREATER_THAN) gives deterministic MASK cutout in Cycles, EEVEE & glTF 2.0.
+    tangent = node("ShaderNodeTangent", "Fiber Axis | UVMap", -100, 50)
+    tangent.direction_type = "UV_MAP"
+    tangent.uv_map = _UV_NAME
+    links.new(tangent.outputs[0], bsdf.inputs["Tangent"])
+    links.new(tangent.outputs[0], glint.inputs["Tangent"])
+
+    if normal_image is not None:
+        tex_norm = atlas("AtlasNormal", normal_image, 150)
+        if card_config.normal_strength > 0.0:
+            normal = node("ShaderNodeNormalMap", "Fiber Cross-Section + Signed Flow", -590, 100)
+            normal.space = "TANGENT"
+            normal.uv_map = _UV_NAME
+            normal.inputs["Strength"].default_value = float(card_config.normal_strength)
+            links.new(tex_norm.outputs["Color"], normal.inputs["Color"])
+            links.new(normal.outputs["Normal"], bsdf.inputs["Normal"])
+            links.new(normal.outputs["Normal"], glint.inputs["Normal"])
+
+    if data_image is not None:
+        tex_data = atlas("AtlasData", data_image, -160)
+        tex_data.image.alpha_mode = "CHANNEL_PACKED"
+        data_sep = node("ShaderNodeSeparateColor", "AtlasData | ID / V / Depth", -790, -170)
+        links.new(tex_data.outputs["Color"], data_sep.inputs["Color"])
+
+        def remap(input_socket: bpy.types.NodeSocket, name: str, scale: float, offset: float,
+                  y: float) -> bpy.types.NodeSocket:
+            n = math_node("MULTIPLY_ADD", name, -380, y)
+            n.inputs[1].default_value = scale
+            n.inputs[2].default_value = offset
+            links.new(input_socket, n.inputs[0])
+            return n.outputs[0]
+
+        links.new(remap(data_sep.outputs["Red"], "Individual Fiber Rotation", 0.105, 0.1975, -180),
+                  bsdf.inputs["Anisotropic Rotation"])
+        links.new(remap(data_sep.outputs["Red"], "Secondary Fiber Rotation", 0.13, 0.215, -355),
+                  glint.inputs["Rotation"])
+        links.new(remap(data_sep.outputs["Blue"], "Depth-Dependent Roughness", -0.13, roughness + 0.09, -530),
+                  bsdf.inputs["Roughness"])
+        links.new(remap(tex_data.outputs["Alpha"], "Micro-Occlusion of Specular", 0.092, 0.026, -705),
+                  bsdf.inputs["Specular IOR Level"])
+        links.new(remap(data_sep.outputs["Blue"], "Secondary Reflection by Depth", 0.031, 0.012, -880),
+                  reflections.inputs[0])
+
+    coverage = tex_color.outputs["Alpha"]
+    cutoff = float(card_config.alpha_cutoff)
     if card_config.alpha_mode == "MASK":
-        cut = nodes.new("ShaderNodeMath")
-        cut.operation = "GREATER_THAN"
-        cut.location = (120, 40)
-        cut.inputs[1].default_value = float(card_config.alpha_cutoff)
-        links.new(tex_color.outputs["Alpha"], cut.inputs[0])
-        links.new(cut.outputs["Value"], bsdf.inputs["Alpha"])
-    else:
-        links.new(tex_color.outputs["Alpha"], bsdf.inputs["Alpha"])
+        if data_image is None:
+            # Existing external cutout atlases can rely on an exact threshold.
+            cut = math_node("GREATER_THAN", "External Atlas Cutoff", 660, -230)
+            cut.inputs[1].default_value = cutoff
+            links.new(coverage, cut.inputs[0])
+            coverage = cut.outputs[0]
+        else:
+            # Center a soft coverage transition on the MASK threshold in Blender.
+            # The export path below writes the standard hard glTF cutoff and raw RGBA.
+            feather = node("ShaderNodeMapRange", "Feathered Mask Coverage", 650, -225)
+            feather.interpolation_type = "SMOOTHERSTEP"
+            feather.clamp = True
+            feather.inputs["From Min"].default_value = max(0.0, cutoff - 0.29)
+            feather.inputs["From Max"].default_value = min(1.0, cutoff + 0.19)
+            links.new(coverage, feather.inputs["Value"])
+            coverage = feather.outputs["Result"]
+    transparent = node("ShaderNodeBsdfTransparent", "Between Fibers", 915, 15)
+    silhouette = blend("Strand Coverage", 1.0, transparent, fiber, 1120, 230)
+    links.new(coverage, silhouette.inputs[0])
+    surface = silhouette.outputs[0]
+    if data_image is not None:
+        # Keep camera coverage intact while attenuating self-shadowing in both
+        # render engines. External atlases keep their existing shadow behavior.
+        light_path = node("ShaderNodeLightPath", "Card Shadow Rays", 905, -310)
+        soften = math_node("MULTIPLY", "Fiber Shadow Transmission", 1110, -240)
+        soften.inputs[1].default_value = 0.60
+        links.new(light_path.outputs["Is Shadow Ray"], soften.inputs[0])
+        shadows = blend("Partial Fiber Shadows", 0.0, silhouette, transparent, 1320, 230)
+        links.new(soften.outputs[0], shadows.inputs[0])
+        surface = shadows.outputs[0]
+        out.location.x = 1530
+    links.new(surface, out.inputs["Surface"])
 
-    # Tangent-space normal map when available.
-    if normal_image is not None and card_config.normal_strength > 0.0:
-        tex_norm = nodes.new("ShaderNodeTexImage")
-        tex_norm.name = "AtlasNormal"
-        tex_norm.label = "Card Atlas Tangent Normal"
-        tex_norm.extension = "CLIP"
-        tex_norm.location = (-460, -20)
-        tex_norm.image = normal_image
-        links.new(uv_node.outputs["UV"], tex_norm.inputs["Vector"])
+    for image in (color_image, normal_image, data_image):
+        if image is not None and image.packed_file is None:
+            try:
+                image.pack()
+            except RuntimeError:
+                pass
 
-        nmap = nodes.new("ShaderNodeNormalMap")
-        nmap.space = "TANGENT"
-        nmap.uv_map = _UV_NAME
-        nmap.inputs["Strength"].default_value = float(card_config.normal_strength)
-        nmap.location = (120, -140)
-        links.new(tex_norm.outputs["Color"], nmap.inputs["Color"])
-        links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
-
+    mat["any_hair_shader_version"] = "v11 Clean Silky Leaves"
+    mat["any_hair_atlas_planes"] = "AtlasColor|AtlasNormal|AtlasData"
     cards_obj["any_hair_alpha_mode"] = card_config.alpha_mode
     cards_obj["any_hair_alpha_cutoff"] = float(card_config.alpha_cutoff)
     return mat
@@ -386,35 +470,43 @@ def run_cards_pipeline(
 ) -> CardResult:
     if progress_cb:
         progress_cb(5)
-    depsgraph = context.evaluated_depsgraph_get()
-    source_snap = native_bridge.MeshSnapshot(depsgraph, source_obj)
-    head_snap = (
-        native_bridge.MeshSnapshot(depsgraph, head_obj, geometry_only=True)
-        if head_obj is not None
-        else None
-    )
-    solve_cfg = _build_solve_config(context, groom_config, head_snap)
 
     use_external = bool(card_config.external_atlas_path.strip())
-    flags = CARD_PROFILE_FLAGS.get(card_config.profile, native_bridge.AH_CARD_ARCH)
-    if use_external:
-        flags |= native_bridge.AH_CARD_SKIP_BUILTIN_ATLAS
-    if card_config.include_undercoat_cap:
-        flags |= native_bridge.AH_CARD_INCLUDE_UNDERCOAT_CAP
-
     atlas_size = int(card_config.atlas_resolution)
-    c_card_cfg = native_bridge.make_card_config(
-        seed=int(card_config.seed),
-        triangle_budget=int(card_config.triangle_budget),
-        atlas_width=atlas_size,
-        atlas_height=atlas_size,
-        flags=flags,
-    )
 
     if progress_cb:
-        progress_cb(20)
-    solved = native_bridge.solve_cards(source_snap, solve_cfg, c_card_cfg)
-    del source_snap, head_snap, solve_cfg
+        progress_cb(15)
+    style = str(card_config.style or "REALISTIC").upper()
+    if style == "ANIME":
+        if progress_cb:
+            progress_cb(40)
+        solved = fit_anime_cards(
+            source_obj,
+            head_obj=head_obj,
+            context=context,
+            triangle_budget=int(card_config.triangle_budget),
+            profile=card_config.profile,
+            dense_base=bool(card_config.include_undercoat_cap),
+            front_axis=str(groom_config.front_axis or "AUTO"),
+            atlas_size=atlas_size,
+            bake_atlas=not use_external,
+            seed=int(card_config.seed),
+        )
+    else:
+        with native_bridge.solve(context, source_obj, head_obj, groom_config) as native_groom:
+            if progress_cb:
+                progress_cb(40)
+            solved = fit_v11_cards(
+                native_groom,
+                context=context,
+                source_obj=source_obj,
+                triangle_budget=int(card_config.triangle_budget),
+                profile=card_config.profile,
+                dense_base=bool(card_config.include_undercoat_cap),
+                atlas_size=atlas_size,
+                bake_atlas=not use_external,
+                seed=int(card_config.seed),
+            )
 
     if progress_cb:
         progress_cb(75)
@@ -440,7 +532,11 @@ def run_cards_pipeline(
         cards_obj["any_hair_card_count"] = int(len(ranges))
         cards_obj["any_hair_triangle_count"] = int(len(solved["indices"]))
         cards_obj["any_hair_layer_counts"] = list(layer_counts)
+        cards_obj["any_hair_card_style"] = style
         cards_obj["any_hair_card_profile"] = card_config.profile
+        cards_obj["any_hair_geometry_solver"] = str(solved["metadata"].get("solver", ""))
+        cards_obj["any_hair_source_triangle_count"] = int(solved["metadata"]["source_triangle_count"])
+        cards_obj["any_hair_native_curve_count"] = int(solved["metadata"]["native_curve_count"])
 
         color_img: bpy.types.Image | None = None
         normal_img: bpy.types.Image | None = None
@@ -537,9 +633,51 @@ def export_hair_cards_gltf(
     prev_active = ctx.view_layer.objects.active
     prev_selected = [o for o in ctx.selected_objects]
     prev_hidden = cards_obj.hide_get()
+    material = cards_obj.data.materials[0] if cards_obj.data.materials else None
+    node_tree = material.node_tree if material is not None and material.use_nodes else None
+    bsdf = next((node for node in node_tree.nodes if node.type == "BSDF_PRINCIPLED"), None) if node_tree else None
+    output = node_tree.get_output_node("ALL") if node_tree is not None else None
+    restore_links: list[tuple[bpy.types.NodeSocket, list[bpy.types.NodeSocket]]] = []
+    temporary_nodes: list[bpy.types.Node] = []
+
+    def replace_input(socket: bpy.types.NodeSocket, source: bpy.types.NodeSocket | None = None) -> None:
+        restore_links.append((socket, [link.from_socket for link in socket.links]))
+        for link in list(socket.links):
+            node_tree.links.remove(link)
+        if source is not None:
+            node_tree.links.new(source, socket)
+
     try:
+        if bsdf is not None and output is not None:
+            # The runtime transmission and second lobe cannot be represented by glTF's
+            # metallic/roughness model. Export a single Principled node with the same tint,
+            # normal and UVs, then restore the live graph even if export raises.
+            replace_input(output.inputs["Surface"], bsdf.outputs[0])
+            preview_shade = node_tree.nodes.get("Darker Fiber Underside")
+            if preview_shade is not None and preview_shade.inputs[1].is_linked:
+                replace_input(bsdf.inputs["Base Color"], preview_shade.inputs[1].links[0].from_socket)
+            for name in ("Roughness", "Specular IOR Level", "Anisotropic Rotation", "Sheen Tint"):
+                replace_input(bsdf.inputs[name])
+            # With one Base Color texture input, the exporter copies its full packed
+            # RGBA image. A texture-free alpha expression selects MASK/BLEND without
+            # asking the exporter to gather a second sampler for that same image.
+            texcoord = node_tree.nodes.new("ShaderNodeTexCoord")
+            temporary_nodes.append(texcoord)
+            separate = node_tree.nodes.new("ShaderNodeSeparateXYZ")
+            temporary_nodes.append(separate)
+            node_tree.links.new(texcoord.outputs["Generated"], separate.inputs["Vector"])
+            alpha = separate.outputs["X"]
+            if cards_obj.get("any_hair_alpha_mode", "MASK") == "MASK":
+                clip = node_tree.nodes.new("ShaderNodeMath")
+                temporary_nodes.append(clip)
+                clip.operation = "GREATER_THAN"
+                clip.inputs[1].default_value = float(cards_obj.get("any_hair_alpha_cutoff", 0.5))
+                node_tree.links.new(alpha, clip.inputs[0])
+                alpha = clip.outputs[0]
+            replace_input(bsdf.inputs["Alpha"], alpha)
+
         cards_obj.hide_set(False)
-        for obj in ctx.scene.objects:
+        for obj in ctx.view_layer.objects:
             obj.select_set(False)
         cards_obj.select_set(True)
         ctx.view_layer.objects.active = cards_obj
@@ -555,13 +693,20 @@ def export_hair_cards_gltf(
             export_yup=True,
         )
     finally:
+        for socket, sources in reversed(restore_links):
+            for link in list(socket.links):
+                node_tree.links.remove(link)
+            for source in sources:
+                node_tree.links.new(source, socket)
+        for node in reversed(temporary_nodes):
+            node_tree.nodes.remove(node)
         cards_obj.hide_set(prev_hidden)
-        for obj in ctx.scene.objects:
+        for obj in ctx.view_layer.objects:
             obj.select_set(False)
         for obj in prev_selected:
-            if obj.name in bpy.data.objects:
+            if obj.name in ctx.view_layer.objects:
                 obj.select_set(True)
-        if prev_active is not None and prev_active.name in bpy.data.objects:
+        if prev_active is None or prev_active.name in ctx.view_layer.objects:
             ctx.view_layer.objects.active = prev_active
 
     if not out_path.is_file():
