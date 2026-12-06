@@ -1,23 +1,42 @@
 # AnyHair (`any-hair` / `any_hair`)
 
-**English** | [简体中文](README.zh-CN.md) | **[Live WebGPU Demo →](https://baitouwuya.github.io/any-hair/)**
+**English** | [简体中文](README.zh-CN.md) | **[Live WebGPU Demo →](https://baitouwuya.github.io/any-hair/)** | **[Releases (`v1.0.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.0.0)**
 
 A **zero-barrier live hair toolkit** for **Blender 5.3+** and **WebGPU**: convert AI-generated or sculpted polygon hair meshes ([Tripo](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607) / ZBrush / Blender Sculpt `.glb` / `.fbx` / `.obj`) in one click into native, sculptable, physics-ready **Blender Hair Curves (`CURVES`)** and **Hair Cards** *(in active iteration)*.
 
 > **Try it in your browser (WebGPU Studio):** https://baitouwuya.github.io/any-hair/
 > **Generate AI 3D hair meshes with Tripo Studio:** [Try Tripo 3D (Creator Invite)](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607)
 
-## Key Features
+[![AnyHair WebGPU Studio Homepage](docs/media/webgpu_studio_home.png)](https://baitouwuya.github.io/any-hair/)
 
-- **One-Click Mesh to Volumetric Groom (`CURVES`)**: Converts polygon hair meshes into 4-layer volumetric Blender Hair Curves with zero inner-cavity seam artifacts, an auto-generated UV proxy scalp, and a non-destructive modifier stack.
-- **Hair Cards Generation *(WIP / Iterating)***: Generates multi-layer arched / V-fold hair card meshes with UVs and hair-card atlas materials, plus direct glTF 2.0 (`.glb` / `.gltf`) export.
-- **Automatic Scale, Position & Orientation Adaptation**: Automatically detects front-facing orientation (`Auto` / `-Y` / `+Y` / `+X` / `-X`), supporting both normalized `1.0 m` AI hair assets and `0.24 m` real-world standing character hair meshes.
-- **Inner Cavity Culling & Continuous Cranial Coverage**: Excludes occluded interior shell walls, arches roots smoothly from the proxy scalp to eliminate cross-cranium stray strands, and supports natural center/side parting, whorls, layered bangs & cheek locks, and gathered twin-tail / ponytail throats.
-- **Character Head Clearance & Shrinkwrap Binding**: Optionally specify a `Character Head` mesh for smooth zero-trimming collision avoidance and one-click non-destructive Shrinkwrap scalp binding.
-- **Real-Time Sidebar Controls, Shading & Export**: Adjust `Children`, `Density`, `Radius Scale`, `Clump`, and `Flyaways` live in `3D Viewport > N-Panel > AnyHair`. Includes Source Texture sampling, Espresso Honey Ombre, Sapphire Blue, Golden Champagne, Custom 3-Stop Gradient, and physical Chiang Melanin shaders, one-click `SCULPT_CURVES` grooming, and UE Groom `.abc` export.
-- **AnyHair WebGPU Studio (`web/`)**: Built-in browser-based WebGPU + WebAssembly studio for instant interactive mesh-to-hair previewing and Alembic / binding-scalp export — **[Launch Online Demo](https://baitouwuya.github.io/any-hair/)**.
+## Showcase
 
-## Build & Installation (`v1.0.0`)
+Click either animated preview below to watch the full compressed HD MP4 video (`< 5 MB` each):
+
+| Realistic Character Groom & Motion | 4-Style Volumetric Hair Turntable |
+| :---: | :---: |
+| [![Realistic Character Groom Showcase](docs/media/showcase_character_groom_preview.webp)](docs/media/showcase_character_groom.mp4) | [![4-Style Volumetric Hair Quad Showcase](docs/media/showcase_4style_quad_preview.webp)](docs/media/showcase_4style_quad.mp4) |
+| [Watch Full HD MP4 (4.2 MB, with audio)](docs/media/showcase_character_groom.mp4) | [Watch Full HD MP4 (3.1 MB)](docs/media/showcase_4style_quad.mp4) |
+
+## Key Features (`v1.0.0`)
+
+- **One-Click Mesh to Volumetric Groom (`CURVES`)**: Converts polygon hair meshes (up to 5M triangles) into 4-layer volumetric Blender Hair Curves with zero inner-cavity seam artifacts, an auto-generated UV proxy scalp, and a non-destructive modifier stack.
+- **BVH4 Native & WASM SIMD128 Acceleration**: Powered by a unified C++20 solver (**ABI 101**) with 4-wide BVH4 SSE2/SIMD128 traversal (~2.2× native speedup) and dual `wasm64` (16 GB) / `wasm32` browser builds.
+- **Explicit Scalp Binding & Prefab Auto-Fit**: Automatically fits a proxy scalp or binds directly to a user-provided scalp/head mesh (`Character Head`), with zero-trimming collision avoidance, one-click Shrinkwrap binding, Auto C-curl preservation, and crown ahoge support.
+- **Inner Cavity Culling & Continuous Cranial Coverage**: Excludes occluded interior shell walls, arches roots smoothly from the scalp to eliminate cross-cranium stray strands, and supports natural center/side parting, whorls, layered bangs & cheek locks, braids, and gathered twin-tail / ponytail throats.
+- **Real-Time Sidebar Controls & Multi-Engine Export**: Adjust `Children`, `Density`, `Radius Scale`, `Clump`, and `Flyaways` live in `3D Viewport > N-Panel > AnyHair`. Includes Source Texture sampling, Espresso Honey Ombre, Sapphire Blue, Golden Champagne, Custom 3-Stop Gradient, and physical Chiang Melanin shaders, one-click `SCULPT_CURVES` grooming, **Unreal / Blender Groom `.abc`**, and **Maya XGen** export bundles (`.abc` curves + binding scalp + one-click `.py` loader).
+- **AnyHair WebGPU Studio (`web/`)**: Browser-based WebGPU + WebAssembly studio with 27 built-in samples, real-time **3D volumetric Self-AO**, XPBD head-shake physics preview, ZH/EN bilingual UI, automatic upload repair (seam weld, winding, alpha-bleed & thin-card diagnostics), and Alembic / Maya XGen export — **[Launch Online Demo](https://baitouwuya.github.io/any-hair/)**.
+- **Hair Cards Generation *(Beta / Iterating)***: Generates multi-layer arched / V-fold hair card meshes with UVs and hair-card atlas materials, plus direct glTF 2.0 (`.glb` / `.gltf`) export.
+
+## Download & Installation (`v1.0.0`)
+
+### Option 1: Install Prebuilt Extension (Recommended)
+
+Download the prebuilt archive for your platform from **[GitHub Releases (`v1.0.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.0.0)**, then install it in **Blender 5.3+** via:
+
+`Edit > Preferences > Get Extensions > Install from Disk`
+
+### Option 2: Build from Source
 
 Run from the repository root (Python 3.11+ recommended; macOS system Python 3.9+ is also supported):
 
@@ -30,8 +49,6 @@ Platform-specific Blender extension packages are written to `dist/`:
 - Windows (`x64`): `dist/any_hair-1.0.0-windows-x64.zip`
 - macOS (`arm64` / Apple Silicon, requires Xcode Command Line Tools): `dist/any_hair-1.0.0-macos-arm64.zip`
 - Linux (`x64`): `dist/any_hair-1.0.0-linux-x64.zip`
-
-Install the matching archive in Blender 5.3 via `Preferences > Get Extensions > Install from Disk`.
 
 ### Running WebGPU Studio Locally
 
@@ -52,4 +69,3 @@ Native GPU baking pairs with **[GPU XPBD Cloth](https://github.com/baitouwuya/gp
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
-
