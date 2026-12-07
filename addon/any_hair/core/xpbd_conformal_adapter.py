@@ -955,6 +955,13 @@ def _compose_quaternion(a, b):
                            aw * bv + bw * av + np.cross(av, bv)), axis=-1)
 
 
+def _slerp_quaternion(a, b, t):
+    dot = np.sum(a * b, axis=-1, keepdims=True)
+    b = np.where(dot < 0., -b, b)
+    angle = np.arccos(np.minimum(1., abs(dot))) / np.pi
+    return _unit((1.-t)*np.sinc((1.-t)*angle)*a + t*np.sinc(t*angle)*b)
+
+
 def _temporal_swing(previous, tangent, normal, rotation):
     """Carry a material rotation forward by the minimal tangent swing."""
     old = _rotate_quaternion(rotation, previous)
@@ -983,7 +990,7 @@ class _SectionDistance:
         self.lam = np.zeros(len(indices))
         self.active = np.abs(self.coeff) > 0.
         degree = np.bincount(self.indices[self.active], minlength=len(rest))
-        self.relaxation = 1. / np.maximum(1, np.max(degree[self.indices], axis=(1, 2)))
+        self.relaxation = np.minimum(1., 1.4 / np.maximum(1, np.max(degree[self.indices], axis=(1, 2))))
 
     def delta(self, x):
         return np.sum(self.coeff[..., None] * x[self.indices], axis=(1, 2))
@@ -1043,8 +1050,6 @@ class RealisticCardDynamics:
                 np.any(r['segment'] >= guide['point_count'] - 1) or
                 not np.all((r['fraction'] >= 0.) & (r['fraction'] <= 1.))):
             raise ValueError('Invalid or cross-group Cards v2 station address')
-        self.seg = guide['first_point'].astype(np.intp) + r['segment']
-        self.weight = r['fraction'].astype(np.float64)[:, None]
         self.vertex_row = np.repeat(np.arange(len(r)), r['vertex_count'])
         point_rows = np.repeat(np.arange(len(g)), g['point_count'])
         index = np.arange(len(points))
@@ -1055,73 +1060,26 @@ class RealisticCardDynamics:
         knots = points['scalp_arc_u'].astype(np.float64)
         self.inv_mass = (index > emergence[point_rows]).astype(np.float64)
         throat, cages = card_section_cages(self.rest, g, 1., np.zeros(3), motion['front_axis'])
-        self.cages = {kind: _SectionDistance(self.rest, ids, fraction, (3e-8 if kind == 1 else 6e-8))
+        self.cages = {kind: _SectionDistance(self.rest, ids, fraction, (3e-8 if kind == 1 else 7e-9))
                       for kind, (ids, fraction) in cages.items()}
-        # Vector XPBD attachment at the measured tie retains the exact rest
-        # flare of the collar while the incoming strands stay with the scalp.
+        # The measured tie and incoming strands stay kinematic. Collar
+        # section links hold the flare immediately downstream of the tie.
         ties = (g['group_kind'] == 1) & (throat >= 0)
         self.collar_points = self.starts[ties] + throat[ties]
         throat_prefix = np.full(len(g), -1, dtype=np.intp)
         throat_prefix[ties] = self.collar_points
-        self.inv_mass[index < throat_prefix[point_rows]] = 0.
+        self.inv_mass[index <= throat_prefix[point_rows]] = 0.
         release = np.maximum(emergence, throat_prefix)
+        # Position recovery is local to the mount. Free lengths only see the
+        # rod constraints, collisions, aerodynamic drag and inertial forces.
         release_u = knots[release][point_rows]
         free_u = np.clip((knots - release_u) / np.maximum(1. - release_u, 1e-6), 0., 1.)
-        self.pose_compliance = (9e-6 + 7.0e-4 * free_u**1.8)
-        # Fit the low-frequency bend to solved displacements in a physical
-        # guide coordinate. The affine station coordinate stays well behaved
-        # even across a U-turn or near-coincident longitudinal card edges.
-        self.point_rows = point_rows
-        row_guide = r['guide_id'].astype(np.intp)
-        mount = self.rest[release]
-        axis = self.rest[self.ends - 1] - mount
-        axis_length = np.linalg.norm(axis, axis=1)
-        use_fallback = axis_length < .10
-        axis[use_fallback] = points['tangent'][release[use_fallback]] * .10
-        axis_length = np.maximum(np.linalg.norm(axis, axis=1), .10)
-        axis = _unit(axis)
-        # Plait lobes and tail sections share a longitudinal axis. The rest
-        # per-guide depth from its own mount is still used for pinning.
-        group_id = g['motion_group_id']
-        structured = g['group_kind'] > 0
-        self.bundles = [np.flatnonzero(group_id == key) for key in np.unique(group_id[structured])]
-        for bundle in self.bundles:
-            direction = axis[bundle].sum(axis=0)
-            if np.linalg.norm(direction) > .2:
-                axis[bundle] = _unit(direction)
-        self.row_axis = axis[row_guide]
-        normal = points['normal'][self.seg].astype(np.float64)
-        normal -= self.row_axis * np.sum(normal * self.row_axis, axis=1, keepdims=True)
-        fallback = np.eye(3)[np.abs(self.row_axis).argmin(axis=1)]
-        fallback -= self.row_axis * np.sum(fallback * self.row_axis, axis=1, keepdims=True)
-        self.row_normal = _unit(np.where(np.linalg.norm(normal, axis=1, keepdims=True) < 1e-5, fallback, normal))
-        p_axis = axis[point_rows]
-        s_coord = np.clip(np.sum((self.rest - mount[point_rows]) * p_axis, axis=1) / axis_length[point_rows], 0., 1.)
-        s_coord[index <= release[point_rows]] = 0.
-        # Evaluate the same guide's field at the row's actual rest location.
-        # The second term is a fixed cross-section offset from the bound station.
-        station_center = self._sample(self.rest)
-        row_s = np.sum((station_center - mount[row_guide]) * self.row_axis, axis=1)
-        axial_offset = np.sum((self.row_center - station_center) * self.row_axis, axis=1)
-        # Use the true bound station near the mount. A smooth extension over
-        # the local row offset prevents a wide hem from inheriting the steep
-        # angular gradient of one short guide chord.
-        offset_band = .025
-        row_s += axial_offset - offset_band * np.tanh(axial_offset / offset_band)
-        # Keep the bend smoothly extensible at the tip (avoid a derivative
-        # jump for the overhanging ends of a shaped hem).
-        row_s = np.maximum(0., row_s / axis_length[row_guide])
-        clamped = np.minimum(row_s, 1.)
-        self.row_flex = clamped[:, None]**np.array([2., 3.])
-        self.row_flex += np.maximum(row_s - 1., 0.)[:, None] * np.array([2., 3.])
-        self.row_derivative = clamped[:, None]**np.array([1., 2.]) * np.array([2., 3.]) / axis_length[row_guide, None]
-        self.fit_basis = s_coord[:, None]**np.array([2., 3.])
-        self.flex_fit = np.empty_like(self.fit_basis)
-        for start, end in zip(self.starts, self.ends, strict=True):
-            basis = self.fit_basis[start:end]
-            self.flex_fit[start:end] = (np.linalg.solve(basis.T @ basis + .025 * np.eye(2), basis.T)).T
-        self.row_guide = row_guide
-        self.pose_compliance[self.collar_points] = 8e-9
+        self.mount = np.flatnonzero((self.inv_mass > 0.) & (free_u < .14))
+        self.mount_compliance = 1.5e-4 / np.maximum(1. - free_u[self.mount] / .14, .05)**2
+        # Render rails and raw source guides may use different sampling and
+        # curvature. Transfer bend through a coarser material rod: a set of
+        # finite cross-section rotations with an integrated, inextensible axis.
+        self._bind_material_rods(points, knots, release, free_u, emergence)
         self.head_radii = np.array(motion['head_radii']) / self.radius
         self.neck_center = (motion['neck_center_xy'] - self.center[:2]) / self.radius
         self.neck_top = motion['neck_top_radii_xy'] / self.radius
@@ -1144,22 +1102,94 @@ class RealisticCardDynamics:
         edge = tri[:, 1] - tri[:, 0]
         opposite = tri[:, 2] - tri[:, 0]
         self.rest_tri_n = np.cross(edge, opposite)
-        length = np.linalg.norm(edge, axis=1)
-        self.tri_along = np.einsum('ij,ij->i', edge, opposite) / length**2
-        self.tri_altitude = np.linalg.norm(self.rest_tri_n, axis=1) / length
-        self.tri_guide = self.row_guide[self.vertex_row[self.tris[:, 0]]]
-        self.edge_guide = self.row_guide[self.vertex_row[self.edge_pairs[:, 0]]]
         self.layer_pairs = self._layer_pairs()
+        self.rod_domain = np.arange(len(g))
+        for members in self.bundles:
+            self.rod_domain[members] = members[0]
+        vertex_guide = self.rod_guide[self.vertex_row]
+        self.edge_domain = self.rod_domain[vertex_guide[self.edge_pairs[:, 0]]]
+        self.tri_domain = self.rod_domain[vertex_guide[self.tris[:, 0]]]
+        self.vertex_kind = g['group_kind'][vertex_guide]
+        self.rest_area_squared = np.sum(self.rest_tri_n**2, axis=1)
         self.reset()
 
-    def _sample(self, values):
-        return (1. - self.weight) * values[self.seg] + self.weight * values[self.seg + 1]
+    def _bind_material_rods(self, points, knots, release, free_u, emergence):
+        guides, rows = self.guides, self.rows
+        group = guides['motion_group_id']
+        structured = guides['group_kind'] > 0
+        self.bundles = [np.flatnonzero(group == key) for key in np.unique(group[structured])]
+        mount = self.rest[release].copy()
+        axis = self.rest[self.ends - 1] - mount
+        fallback = np.linalg.norm(axis, axis=1) < .07
+        axis[fallback] = points['tangent'][release[fallback]] * .07
+        axis = _unit(axis)
+        row_guide = rows['guide_id']
+        # A single axial coordinate / cross-section per structured bundle,
+        # independent of the individual plait helix or tail surface lane.
+        for members in self.bundles:
+            axis[members] = _unit(axis[members].sum(axis=0))
+            mount[members] = np.median(mount[members], axis=0)
+        reach = np.maximum(.12, np.einsum('ij,ij->i', self.rest[self.ends-1] - mount, axis))
+        for members in self.bundles:
+            reach[members] = np.median(reach[members])
+        depth = np.einsum('ij,ij->i', self.row_center - mount[row_guide], axis[row_guide])
+        # Wide sections require a longer flex transition (inside bend radius).
+        offset = self.row_center - mount[row_guide] - depth[:, None] * axis[row_guide]
+        transverse = np.zeros(len(guides))
+        np.maximum.at(transverse, row_guide, np.linalg.norm(offset, axis=1) + rows['rest_width'] / (2*self.radius))
+        for members in self.bundles:
+            transverse[members] = transverse[members].max()
+        self.bundle_rows = [np.flatnonzero(np.isin(row_guide, members)) for members in self.bundles]
+        # Nearby loose fibers share air motion and rest-flow evidence. Blend
+        # only within the same native motion group, favoring compatible axes.
+        loose = np.flatnonzero(~structured)
+        self.loose = loose
+        delta = mount[loose, None] - mount[None, loose]
+        separation = np.sum(delta**2, axis=2)
+        separation += .15 * (1. - axis[loose] @ axis[loose].T)
+        separation += .10 * (reach[loose, None] - reach[None, loose])**2
+        separation[group[loose, None] != group[None, loose]] = np.inf
+        neighbors = np.argsort(separation, axis=1, kind='stable')[:, :min(9, len(loose))]
+        self.loose_neighbors = loose[neighbors]
+        self.loose_weights = np.exp(-np.take_along_axis(separation, neighbors, axis=1) / .15)
+        self.rod_start = mount
+        self.rod_axis = axis
+        self.rod_step = np.maximum(reach, 2.0 * transverse) / 10
+        self.rod_coord = np.clip(depth, 0., None) / self.rod_step[row_guide]
+        self.rod_guide = row_guide
+        self.rod_row_offset = self.row_center - mount[row_guide] - np.maximum(depth, 0.)[:, None] * axis[row_guide]
+        near_mount = rows['scalp_arc_u'] - knots[emergence[row_guide]] < .0011
+        card_end = np.r_[rows['card_id'][1:] != rows['card_id'][:-1], True]
+        anchored = np.repeat(near_mount[card_end], np.diff(np.r_[-1, np.flatnonzero(card_end)]))
+        self.anchored_rows = anchored
+        self.rod_coord[anchored] = 0.
+        self.rod_row_offset[anchored] = self.row_center[anchored] - mount[row_guide[anchored]]
+        # Sample broad finite chords rather than individual simulation edges.
+        # This keeps short folds and point density irregularities out of the
+        # material frame, while the rod still follows changes in bend over arc.
+        fractions = np.linspace(0., 1., 11)
+        self.drive_a = np.empty((len(guides), len(fractions)), dtype=np.intp)
+        self.drive_b = self.drive_a.copy()
+        for i, end in enumerate(self.ends):
+            u = free_u[release[i]:end]
+            self.drive_a[i] = np.searchsorted(u, np.maximum(0., fractions - .30)) + release[i]
+            self.drive_b[i] = np.searchsorted(u, np.minimum(1., fractions + .30)) + release[i]
+        self.drive_b = np.minimum(np.maximum(self.drive_a + 1, self.drive_b), self.ends[:, None] - 1)
+        self.drive_a = np.minimum(self.drive_a, self.drive_b - 1)
+        self.drive_rest = _unit(self.rest[self.drive_b] - self.rest[self.drive_a])
+        normal = np.eye(3)[np.argmin(abs(self.drive_rest), axis=-1)]
+        self.drive_normal = _unit(normal - np.sum(normal * self.drive_rest, axis=-1, keepdims=True) * self.drive_rest)
+        coord = np.minimum(self.rod_coord, 10.)
+        self.rod_row_seg = np.minimum(coord.astype(np.intp), 9)
+        self.rod_row_t = (coord - self.rod_row_seg)[:, None]
+        self.rod_row_overhang = np.maximum(self.rod_coord - 10, 0)[:, None] * self.rod_step[row_guide, None]
+        self.rod_transition = np.linspace(0., 1., 11)[None, :, None]
 
     def _layer_pairs(self):
         pairs = []
         r = self.rows
         for guide_id in np.unique(r['guide_id']):
-            members = np.flatnonzero(r['guide_id'] == guide_id)
+            members = np.flatnonzero((r['guide_id'] == guide_id) & ~self.anchored_rows)
             for layer in np.unique(r['layer_id'][members]):
                 a = members[r['layer_id'][members] == layer]
                 b = members[r['layer_id'][members] > layer]
@@ -1178,6 +1208,8 @@ class RealisticCardDynamics:
         self.skin_centers = self.row_center.copy()
         self.material = np.zeros((len(self.rows), 4))
         self.material[:, 0] = 1.
+        self.station_material = np.zeros(self.drive_rest.shape[:-1] + (4,))
+        self.station_material[..., 0] = 1.
         self.frame_flips = 0
 
     def _neck_distance(self, local):
@@ -1209,19 +1241,21 @@ class RealisticCardDynamics:
         target = self.rest @ rotation.T + translation
         fixed = self.inv_mass == 0.
         x0 = self.x
-        x = x0 + h * (self.velocity * np.exp(-11. * h) + h * self.gravity)
+        x = x0 + h * (self.velocity * np.exp(-5.8 * h) + h * self.gravity)
         x[fixed] = target[fixed]
-        pose_lam = np.zeros_like(x)
-        alpha = self.pose_compliance[:, None] / h**2
+        mount = self.mount
+        mount_lam = np.zeros((len(mount), 3))
+        alpha = self.mount_compliance[:, None] / h**2
         w = self.inv_mass
+        mount_weight = w[mount, None]
         for _, _, _, _, lam in self.constraints:
             lam.fill(0.)
         for cage in self.cages.values():
             cage.lam.fill(0.)
         for _ in range(self.iterations):
-            dl = -(x - target + alpha * pose_lam) / (w[:, None] + alpha)
-            pose_lam += dl
-            x += w[:, None] * dl
+            dl = -(x[mount] - target[mount] + alpha * mount_lam) / (mount_weight + alpha)
+            mount_lam += dl
+            x[mount] += mount_weight * dl
             for a, b, rest, compliance, lam in self.constraints:
                 delta = x[b] - x[a]
                 length = np.linalg.norm(delta, axis=1)
@@ -1231,43 +1265,117 @@ class RealisticCardDynamics:
                 change = delta * (dl / np.maximum(length, 1e-12))[:, None]
                 x[a] -= w[a, None] * change
                 x[b] += w[b, None] * change
-            for cage in self.cages.values():
-                for _ in range(3):
+            for kind, cage in self.cages.items():
+                for _ in range(24 if kind == 2 else 3):
                     cage.solve(x, w, h)
             self._collide(x, rotation, translation)
         self.velocity = (x - x0) / h
         self.x = x
         local = (x - translation) @ rotation
-        self._transport_material(local - self.rest)
+        self._transport_material(local)
 
-    def _transport_material(self, displacement):
-        coefficients = np.add.reduceat(self.flex_fit[:, :, None] * displacement[:, None, :], self.starts, axis=0)
-        for bundle in self.bundles:
-            coefficients[bundle] = .26 * coefficients[bundle] + .74 * np.median(coefficients[bundle], axis=0)
-        coeff = coefficients[self.row_guide]
-        center_delta = np.einsum('ij,ijk->ik', self.row_flex, coeff)
-        row_gradient = np.einsum('ij,ijk->ik', self.row_derivative, coeff)
-        # The first variation of row-rigid skinning estimates the deformation
-        # gradient. Limit it in the rest triangle's tangent plane so even a
-        # thin hem or an acute crease has a bounded local strain. Each guide
-        # gets one smooth scale shared by all of its cards and layers.
-        spin = np.cross(self.row_axis, row_gradient)
-        d = center_delta[self.vertex_row] + np.cross(spin[self.vertex_row], self.offset)
-        edges = d[self.edge_pairs]
-        edge_gradient = np.linalg.norm(edges[:, 1] - edges[:, 0], axis=1) / self.edge_length
-        triangles = d[self.tris]
-        transverse = triangles[:, 2] - triangles[:, 0] - self.tri_along[:, None] * (triangles[:, 1] - triangles[:, 0])
-        transverse_gradient = np.linalg.norm(transverse, axis=1) / self.tri_altitude
-        max_gradient = np.zeros(len(self.guides))
-        np.maximum.at(max_gradient, self.row_guide, np.linalg.norm(row_gradient, axis=1))
-        np.maximum.at(max_gradient, self.edge_guide, edge_gradient)
-        np.maximum.at(max_gradient, self.tri_guide, transverse_gradient)
-        scale = (1. / np.hypot(1., max_gradient / .18))[self.row_guide, None]
-        self.skin_centers = self.row_center + scale * center_delta
-        tangent = _unit(self.row_axis + scale * row_gradient)
-        updated = _temporal_swing(self.row_axis, tangent, self.row_normal, self.material)
-        self.frame_flips += int(np.count_nonzero(np.abs(np.sum(updated * self.material, axis=1)) < .12))
-        self.material = updated
+    def _transport_material(self, local):
+        # Follow the finite swing of each guide chord through time, carrying
+        # its previous material normal through ambiguous tangent directions.
+        tangent = _unit(local[self.drive_b] - local[self.drive_a])
+        flat = self.station_material.reshape(-1, 4)
+        updated = _temporal_swing(self.drive_rest.reshape(-1, 3), tangent.reshape(-1, 3),
+                                  self.drive_normal.reshape(-1, 3), flat)
+        self.frame_flips += int(np.count_nonzero(np.sum(updated * flat, axis=1) < .12))
+        self.station_material = updated.reshape(self.station_material.shape)
+        rotations = self.station_material.copy()
+        # A transverse section of a plait or tail carries one material frame.
+        for members in self.bundles:
+            q = rotations[members]
+            q = np.where(np.sum(q * q[:1], axis=-1, keepdims=True) < 0., -q, q)
+            rotations[members] = _unit(q.mean(axis=0))
+        if len(self.loose):
+            q = rotations[self.loose_neighbors]
+            q = np.where(np.sum(q * q[:, :1], axis=-1, keepdims=True) < 0., -q, q)
+            rotations[self.loose] = _unit(np.sum(q * self.loose_weights[:, :, None, None], axis=1))
+        identity = np.zeros_like(rotations)
+        identity[..., 0] = 1.
+        # The bundle carrier transports a tied tail or a plait cross-section
+        # as a unit; the articulated rod carries its remaining bending motion.
+        self.bundle_carriers = []
+        for members, rows in zip(self.bundles, self.bundle_rows, strict=True):
+            guide = members[0]
+            kind = self.guides['group_kind'][guide]
+            carrier = _slerp_quaternion(identity[guide, 4], rotations[guide, 4], .22 if kind == 1 else .34)
+            pivot = self.rod_start[guide]
+            rows = rows[~self.anchored_rows[rows]]
+            self.bundle_carriers.append((rows, carrier, pivot))
+            inverse = carrier * np.array([1., -1., -1., -1.])
+            rotations[members] = _compose_quaternion(inverse, rotations[members])
+        rotations = np.where(rotations[..., :1] < 0, -rotations, rotations)
+        # Limit the loose-layer joint angle so isolated narrow accents do not
+        # spin away from the rest of the lock when a raw guide reverses.
+        if len(self.loose):
+            q = rotations[self.loose]
+            angle = 2. * np.arccos(np.clip(q[..., :1], 0., 1.))
+            gain = np.minimum(1., np.radians(44.) / np.maximum(angle, 1e-10))
+            rotations[self.loose] = _slerp_quaternion(identity[self.loose], q, gain)
+        # Bend increases over the first several sections of the mount.
+        transition = np.minimum(1., self.rod_transition * 1.50)
+        transition = transition**2 * (3 - 2*transition)
+        rotations = _slerp_quaternion(identity, rotations, transition)
+        # Smooth differing local bend and accumulated twist over neighboring
+        # cross-sections. The magnitude of a common finite swing is preserved.
+        for _ in range(3):
+            blended = _slerp_quaternion(rotations[:, :-2], rotations[:, 2:], .5)
+            rotations[:, 1:-1] = _slerp_quaternion(rotations[:, 1:-1], blended, .5)
+        self.rod_rotations, self.rod_identity = rotations, identity
+
+    def _skin_rods(self, rotations):
+        mid = _slerp_quaternion(rotations[:, :-1], rotations[:, 1:], .5)
+        displacement = _rotate_quaternion(mid, self.rod_axis[:, None, :]) * self.rod_step[:, None, None]
+        path = np.concatenate((self.rod_start[:, None], self.rod_start[:, None] + np.cumsum(displacement, axis=1)), axis=1)
+        g, k, t = self.rod_guide, self.rod_row_seg, self.rod_row_t
+        self.material = _slerp_quaternion(rotations[g, k], rotations[g, k + 1], t)
+        center = path[g, k] + t * displacement[g, k]
+        center += _rotate_quaternion(rotations[g, -1], self.rod_axis[g]) * self.rod_row_overhang
+        self.skin_centers = center + _rotate_quaternion(self.material, self.rod_row_offset)
+        for rows, rotation, pivot in self.bundle_carriers:
+            self.skin_centers[rows] = pivot + _rotate_quaternion(rotation, self.skin_centers[rows] - pivot)
+            self.material[rows] = _compose_quaternion(rotation, self.material[rows])
+
+    def _project_material(self):
+        # Project joint swing against the actual card mesh. A tessellated rail
+        # can contain very short longitudinal edges near a curl or a hem.
+        # Feasible joint rotation is tested against those edges and faces;
+        # each gathered bundle uses the same constraint domain throughout.
+        rotations = self.rod_rotations
+        lo = np.zeros(len(self.guides))
+        hi = np.ones(len(self.guides))
+        amount = hi.copy()
+        for iteration in range(9):
+            self._skin_rods(_slerp_quaternion(self.rod_identity, rotations, amount[self.rod_domain, None, None]))
+            x = self.skin_centers[self.vertex_row] + _rotate_quaternion(self.material[self.vertex_row], self.offset)
+            strain, orientation = self._shape_errors(x)
+            failed = np.zeros(len(self.guides), dtype=bool)
+            failed[self.edge_domain[strain > .17]] = True
+            failed[self.tri_domain[orientation < .12]] = True
+            a, _ = self.layer_pairs.T
+            failed[self.rod_domain[self.rod_guide[a[self._layer_error(self.skin_centers) > .023]]]] = True
+            if iteration == 0:
+                active = failed.copy()
+                if not np.any(active):
+                    return
+            lo = np.where(failed, lo, amount)
+            hi = np.where(failed, amount, hi)
+            amount = np.where(active, (lo + hi) * .5, 1.)
+        self._skin_rods(_slerp_quaternion(self.rod_identity, rotations, lo[self.rod_domain, None, None]))
+
+    def _shape_errors(self, x):
+        delta = np.diff(x[self.edge_pairs], axis=1)[:, 0]
+        strain = np.abs(np.linalg.norm(delta, axis=1) / self.edge_length - 1.)
+        tri = x[self.tris]
+        face = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        q = self.material[self.vertex_row[self.tris]]
+        q = np.where(np.sum(q * q[:, :1], axis=2, keepdims=True) < 0., -q, q)
+        expected = _rotate_quaternion(_unit(q.sum(axis=1)), self.rest_tri_n)
+        orientation = np.sum(face * expected, axis=1) / self.rest_area_squared
+        return strain, orientation
 
     def step(self, rotation=None, translation=None):
         """Advance one frame in mesh space. Rotate about the fitted skull center.
@@ -1290,6 +1398,9 @@ class RealisticCardDynamics:
             t = i / self.substeps
             self._substep(np.asarray(qa.slerp(qb, t).to_matrix()),
                           (1. - t) * self.translation + t * target, h)
+        previous_material = self.material
+        self._project_material()
+        self.frame_flips += int(np.count_nonzero(np.abs(np.sum(self.material * previous_material, axis=1)) < .12))
         self.rotation, self.translation = rotation, target
         return self.vertices()
 
@@ -1299,29 +1410,26 @@ class RealisticCardDynamics:
         local = _rotate_quaternion(q, self.offset)
         return ((center + local) @ self.rotation.T + self.translation) * self.radius + self.center
 
+    def _layer_error(self, centers):
+        a, b = self.layer_pairs.T
+        return np.abs(np.linalg.norm(centers[a] - centers[b], axis=1) -
+                      np.linalg.norm(self.row_center[a] - self.row_center[b], axis=1))
+
     def metrics(self, vertices):
         x = (vertices - self.center) / self.radius
-        delta = np.diff(x[self.edge_pairs], axis=1)[:, 0]
-        strain = np.abs(np.linalg.norm(delta, axis=1) / self.edge_length - 1.)
-        tri = x[self.tris]
-        face = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        q = self.material[self.vertex_row[self.tris]]
-        q = np.where(np.sum(q * q[:, :1], axis=2, keepdims=True) < 0., -q, q)
-        expected = _rotate_quaternion(_unit(q.sum(axis=1)), self.rest_tri_n) @ self.rotation.T
-        inverted = np.count_nonzero(np.sum(face * expected, axis=1) <= 0.)
-        a, b = self.layer_pairs.T
-        if len(a):
-            first = self.rows['first_vertex'].astype(np.intp)
-            count = self.rows['vertex_count']
-            centers = np.add.reduceat(x, first, axis=0) / count[:, None]
-            rest_centers = np.add.reduceat(self.rest_vertices, first, axis=0) / count[:, None]
-            separation = np.max(np.abs(np.linalg.norm(centers[a] - centers[b], axis=1) -
-                                       np.linalg.norm(rest_centers[a] - rest_centers[b], axis=1)))
-        else:
-            separation = 0.
+        local = (x - self.translation) @ self.rotation
+        strain, orientation = self._shape_errors(local)
+        inverted = np.count_nonzero(orientation <= 0.)
+        first = self.rows['first_vertex'].astype(np.intp)
+        centers = np.add.reduceat(x, first, axis=0) / self.rows['vertex_count'][:, None]
+        separation = self._layer_error(centers).max(initial=0.)
         braid = self.cages[2]
         collar_target = self.rest[self.collar_points] @ self.rotation.T + self.translation
+        displacement = np.linalg.norm(local - self.rest_vertices, axis=1) * self.radius
         return dict(unbound_verts=len(x) - len(self.vertex_row), cross_group_binds=self.cross_group_binds,
+                    max_dynamic_displacement=float(displacement.max()),
+                    tail_dynamic_displacement=float(displacement[self.vertex_kind == 1].max(initial=0.)),
+                    braid_dynamic_displacement=float(displacement[self.vertex_kind == 2].max(initial=0.)),
                     frame_flips=self.frame_flips, inverted_tris=int(inverted), max_edge_strain=float(strain.max()),
                     layer_separation=float(separation * self.radius),
                     throat_drift=float(np.linalg.norm(self.x[self.collar_points] - collar_target, axis=1).max(initial=0.) * self.radius),

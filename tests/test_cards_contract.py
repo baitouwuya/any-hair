@@ -303,6 +303,27 @@ def groom_fingerprint(source, config, library_path=None):
         lib.mtg_free_groom(C.byref(out))
 
 
+def crown_ray_coverage(vertices, triangles, center, radii, front_axis):
+    """Count occluded probes on the upper scalp from the three review cameras."""
+    from mathutils.bvhtree import BVHTree
+
+    bvh = BVHTree.FromPolygons(vertices.tolist(), triangles.tolist(), all_triangles=True)
+    front = np.asarray({1: (1., 0., 0.), 2: (-1., 0., 0.), 3: (0., 1., 0.), 4: (0., -1., 0.)}[int(front_axis)])
+    up = np.array([0., 0., 1.])
+    grid = np.linspace(-.71, .71, 25)
+    probes = np.array([(x, y, np.sqrt(1. - x*x - y*y))
+                       for x in grid for y in grid if x*x + y*y <= .71**2])
+    height = max(radii) * 3.
+    coverage = []
+    for direction in (up, up + .88*front, up - .88*front):
+        direction = direction / np.linalg.norm(direction)
+        visible = probes[(probes / radii) @ direction > 0.]
+        targets = center + visible * radii
+        hits = sum(bvh.ray_cast(p + height*direction, -direction, height)[0] is not None for p in targets)
+        coverage.append(hits / len(targets))
+    return coverage
+
+
 def fixture_geometry_metrics(test, result, scalp, scalp_bvh, surface_samples, budget):
     from mathutils.bvhtree import BVHTree
 
@@ -388,6 +409,18 @@ def run_fixture(test, name):
                 test.assertEqual(digest_cards(result), digest_cards(repeat), '4 vs 8 threads including atlas bytes')
                 stats['deterministic_4_vs_8'] = True
             print('CARDS', name, budget, json.dumps(stats, sort_keys=True), flush=True)
+    if name == 'ex04':
+        realistic = abi.solve_cards_v2(source, config, abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_REALISTIC_MH_STRIP,
+            material_mode=abi.AH_CARD_MATERIAL_ALPHA_ATLAS,
+            triangle_budget=32000, atlas_width=512, atlas_height=512, tile_count=16,
+        ))
+        motion = realistic['motion_rig']
+        coverage = crown_ray_coverage(realistic['vertices'], realistic['indices'],
+                                      motion['head_center'], motion['head_radii'], motion['front_axis'])
+        test.assertEqual(coverage, [1., 1., 1.], 'Cards v2 crown must cover all three projected views')
+        test.assertLessEqual(len(realistic['indices']), 32000)
+        print('CARDS_V2_CROWN', name, coverage, flush=True)
 
 
 def synthetic_clearance(test, cards, center, head_radii):

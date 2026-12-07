@@ -965,7 +965,7 @@ struct MotionBuild {
         // Classify the assembled motion domain using source-facing coordinates.
         // Braid evidence is local to individual lobes, so qualifying outgoing
         // tracks on the same side share one cage even across scan islands.
-        std::array<bool, 2> braid_side{};
+        std::array<bool, 2> braid_side{}, tail_side{};
         const auto position = [&](const AhCardsMotionPoint &point) {
             return (frame.canonical_position({point.position[0], point.position[1], point.position[2]}) -
                     cranial.head_center) * (1.f / cranial.skull_radius);
@@ -980,6 +980,14 @@ struct MotionBuild {
                     braid_side[p.y > 0.f] = true;
             }
         }
+        // Establish which sides actually have a gathered tail before assigning
+        // accent rails that begin just downstream of the measured tie.
+        for (const auto &guide : out.motion_guides) {
+            const auto stations = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
+            const auto tip = position(stations.back());
+            if (tip.z < -2.9f && std::abs(tip.y) > 1.1f)
+                tail_side[tip.y > 0.f] = true;
+        }
         std::map<std::tuple<U32, int, int>, U32> groups;
         for (auto &guide : out.motion_guides) {
             const auto stations = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
@@ -991,7 +999,8 @@ struct MotionBuild {
                  std::ranges::any_of(stations, [](const auto &p) { return p.braid_section >= 0; }))) {
                 guide.group_kind = AH_CARD_MOTION_BRAID;
                 guide.throat_index = int(guide.emergence_index);
-            } else if (tip.z < -2.9f && side * tip.y > 1.1f) {
+            } else if (tail_side[side > 0] && ((tip.z < -1.4f && side * tip.y > .86f && tip.x < .52f) ||
+                                               (tip.z < -2.7f && side * tip.y > .40f))) {
                 float best = std::numeric_limits<float>::infinity();
                 for (U32 i = guide.emergence_index; i + 3 < stations.size(); ++i) {
                     const auto p = position(stations[i]);
@@ -1003,6 +1012,8 @@ struct MotionBuild {
                         best = score;
                     }
                 }
+                if (guide.throat_index < 0)
+                    guide.throat_index = int(guide.emergence_index);
                 if (guide.throat_index >= 0)
                     guide.group_kind = AH_CARD_MOTION_TAIL;
             }
@@ -1036,10 +1047,28 @@ struct MotionBuild {
     }
 };
 
+// Fold scan-derived crown relief gently into the fitted dome. Preserve
+// the ordering of the directional layers through the compression.
+Vec3f tuck_crown_relief(const SourceAnalysis &src, Vec3f p, float mm, float strength) {
+    const auto &head = src.cranial;
+    const auto d = p - head.head_center;
+    const float x = d.x / head.head_radii.x, y = d.y / head.head_radii.y;
+    const float radial = x*x + y*y;
+    if (strength <= 0.f || radial >= 1.f || d.z < .18f * head.head_radii.z || src.explicit_head)
+        return p;
+    const float dome = head.head_center.z + head.head_radii.z * std::sqrt(1.f - radial);
+    const float excess = std::max(0.f, p.z - dome - 6.f*mm);
+    const float influence = 1.f - smooth((radial - .67f) / .33f);
+    const float compressed = 6.f*mm * std::log1p(excess / (6.f*mm));
+    p.z -= influence * strength * (excess - compressed);
+    return p;
+}
+
 bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralGuideView &g, const Rail &rail,
                 Tier tier, U32 role, U32 key, U32 allowance, Coverage &coverage,
                 MotionBuild &motion, std::size_t lane) {
     const bool base = tier == Tier::foundation, body = tier == Tier::body, fly = tier == Tier::stray;
+    const bool raised = g.raised_region >= 0 || g.feature == FeatureKind::ahoge || g.feature == FeatureKind::thin_wisp;
     const bool curved = g.feature == FeatureKind::decorative_curl || g.feature == FeatureKind::drill ||
                         g.feature == FeatureKind::braid_lobe || g.raised_region >= 0 || rail.turn > 2.4f;
     const U32 columns = base || (body && curved && allowance >= 44) ? 3u : 2u;
@@ -1097,10 +1126,15 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
             const float evidence_center = std::clamp(.20f * (s.left + s.right), -2.5f * mm, 2.5f * mm);
             const float stagger = base ? 0.f : (body ? .10f : .14f) * width * wave * smooth(v / .30f);
             const float center = evidence_center + stagger;
-            const float emergence = smooth(v / tuck_zone);
+            const float emergence = .5f - .5f * std::cos(.5f * tau * sat(v / tuck_zone));
             const float roll = (base ? .016f : body ? .04f : .065f) * wave * emergence;
             const float lift_wave = (base ? .058f : body ? .18f : fly ? .49f : .28f) * wave * smooth(v);
-            const float proud = mm * std::lerp(-root_inset, lift + lift_wave, emergence);
+            const auto head_delta = s.pos - src.cranial.head_center;
+            const float skull = src.cranial.skull_radius;
+            const float crown = smooth((head_delta.z / skull - .35f) / .30f) *
+                                (1.f - smooth((std::hypot(head_delta.x, head_delta.y) / skull - .83f) / .37f));
+            const float crown_lift = std::lerp(lift + lift_wave, std::min(lift + lift_wave, .06f), crown);
+            const float proud = mm * std::lerp(-root_inset, crown_lift, emergence);
             const auto tangent = unit(cross(s.normal, s.lateral));
             const auto centerline = s.pos + s.lateral * center + s.normal * s.front;
             auto &row = rows[i];
@@ -1109,7 +1143,10 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
                 const float u = float(c) / float(columns - 1), dx = (u - .5f) * width;
                 const float axial = i + 1 == count ? hem_offset(*g.hem, center + dx, .25f * last_step) : 0.f;
                 const float sag = columns == 3 && c != 1 ? edge_sag(src, g.component, s, centerline, dx, mm) : 0.f;
-                row.position[c] = centerline + s.lateral * dx + s.normal * (proud + roll * dx + sag) + tangent * axial;
+                const auto position = centerline + s.lateral * dx +
+                    s.normal * (proud + (1.f - .85f * crown) * roll * dx + sag) + tangent * axial;
+                const float tuck = raised || (!base && !body) ? .96f : .48f * (1.f - emergence);
+                row.position[c] = tuck_crown_relief(src, position, mm, tuck);
             }
             if (!footprint.empty())
                 footprint[i] = {centerline, s.lateral, s.outward, optical_half_width(tier, v, width)};
@@ -1173,6 +1210,85 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
     out.flags |= AH_CARD_V2_OUTPUT_REJECTED_RAILS;
     return false;
 }
+// An overlapping set of opaque-root bands follows the scalp dome beneath
+// the directional strips. Sampling the scalp chart leaves the actual fringe
+// and undercut outside the seal, including on authored partial scalp meshes.
+void emit_crown_seal(const CardV2Context &ctx, CardV2Geometry &out, MotionBuild &motion, float mm, U32 budget) {
+    const auto &src = ctx.analysis.source;
+    const auto &scalp = src.scalp;
+    const auto &head = src.cranial;
+    if (scalp.is_explicit || scalp.mesh.triangles.empty() || src.explicit_head)
+        return;
+    constexpr U32 bands = 24, stations = 19, columns = 3;
+    constexpr U32 cost = 2 * (stations - 1) * (columns - 1);
+    const U32 count = std::min(bands, budget / cost);
+    if (count < 4)
+        return;
+    const auto c = head.head_center;
+    const auto r = head.head_radii;
+    const Vec3f down{0.f, 0.f, -1.f};
+    const float roof = std::max(src.source_crown_roof_z, c.z + r.z) + 5.f * mm;
+    const float clearance = std::max(ctx.solve.head_clearance_mm, 2.2f) * mm;
+    const U32 tile = choose_tile(ctx, AH_CARD_LAYER_BASE, Tier::foundation, 0);
+    const auto &rect = ctx.tiles[tile];
+    for (U32 band = 0; band < count; ++band) {
+        const float y_mid = std::lerp(-.94f, .94f, (float(band) + .5f) / float(count));
+        const float dy = 1.10f / float(count);
+        std::array<CardV2Row, stations> rows{};
+        std::array<Section, stations> sections{};
+        for (U32 i = 0; i < stations; ++i) {
+            const float v = float(i) / float(stations - 1);
+            for (U32 j = 0; j < columns; ++j) {
+                const float u = float(j) / float(columns - 1);
+                const float y = std::lerp(y_mid - dy, y_mid + dy, u);
+                const float x = std::lerp(.985f, -.985f, v) * std::sqrt(std::max(.08f, 1.f - y*y));
+                const Vec3f origin{c.x + x*r.x, c.y + y*r.y, roof};
+                const auto pin = ray_cast(scalp.mesh, scalp.bvh, origin, down, roof - c.z);
+                const auto bed = crown_bed_hit(src, origin.x, origin.y);
+                const float fit = c.z + r.z * std::sqrt(std::max(0.f, 1.f - x*x - y*y));
+                const float bed_z = bed ? std::min(bed->position.z - 4.0f*mm, fit + 8.f*mm) : fit;
+                const float scalp_z = pin ? pin->position.z : fit;
+                const float z = std::max({scalp_z + clearance, fit + clearance, bed_z});
+                // Offset neighboring overlaps slightly to prevent coplanar seams.
+                rows[i].position[j] = {origin.x, origin.y, z + mm * .12f * float(band % 3)};
+                if (j == 1)
+                    rows[i].color = bed ? sample_base_color(ctx.mesh, bed->ref, ctx.solve.fallback_color)
+                                        : ctx.solve.fallback_color;
+            }
+            // The entire patch is on the scalp. Keep monotonically increasing
+            // sidecar addresses inside the emergence station for the full band.
+            sections[i].rail_fraction = v * .001f;
+        }
+        const auto anchor = rows[stations / 2].position[1];
+        auto best = ctx.locks.eligible.front();
+        float distance = std::numeric_limits<float>::infinity();
+        for (const auto lane : ctx.locks.eligible) {
+            const auto g = structural_guide(ctx.analysis, ctx.locks, lane);
+            const float d = length(g.points.front().position - anchor);
+            if (d < distance) {
+                distance = d;
+                best = lane;
+            }
+        }
+        const auto g = structural_guide(ctx.analysis, ctx.locks, best);
+        auto range = card_v2_range(ctx, g, AH_CARD_LAYER_BASE, false);
+        range.tile_index = tile;
+        const auto index_begin = out.index_uv.size(), quad_begin = out.quad_index_uv.size();
+        if (!append_card_v2_grid(ctx, rows, columns, range, out))
+            continue;
+        // Use the opaque interior of a dense tile. Band edges overlap to hide
+        // seams, and retain the fine longitudinal texture of the source look.
+        const auto crop = [&](auto &uv, std::size_t begin) {
+            for (auto i = begin; i < uv.size(); i += 2) {
+                uv[i] = std::lerp(rect.u0, rect.u1, .12f + .76f * ((uv[i] - rect.u0) / (rect.u1 - rect.u0)));
+                uv[i + 1] = std::lerp(rect.v0, rect.v1, .10f + .60f * ((uv[i + 1] - rect.v0) / (rect.v1 - rect.v0)));
+            }
+        };
+        crop(out.index_uv, index_begin);
+        crop(out.quad_index_uv, quad_begin);
+        motion.append_rows(best, g, sections, rows, columns, g.points.size());
+    }
+}
 } // namespace
 
 void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
@@ -1182,6 +1298,7 @@ void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
     const U32 goal = ctx.options.triangle_budget * 95 / 100;
     Coverage coverage(ctx.analysis.source, mm);
     MotionBuild motion{ctx, out, {}};
+    emit_crown_seal(ctx, out, motion, mm, goal / 12);
     const auto candidates = coverage_candidates(ctx, coverage);
     std::array<CoverageQueue, 2> queues;
     for (std::size_t i = 0; i < candidates.size(); ++i)

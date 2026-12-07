@@ -458,8 +458,13 @@ def card_section_cages(points, guides, skull_radius, head_center, front_axis):
             continue
         if group_kind == 1:
             members = members[throat[members] >= 0]
-            ids = starts[members] + throat[members]
-            sections[1].append((ids, np.zeros(len(ids))))
+            roots = starts[members] + throat[members]
+            # The tie itself is kinematic. Bracing the first two free rings
+            # constrains flare just below it without pinning dangling lengths.
+            for ring in (0, 1, 2):
+                ids = roots + ring
+                ids = ids[ids < ends[members]]
+                sections[1].append((ids, np.zeros(len(ids))))
             continue
         # Use a plane family in the principal direction of the hanging plait.
         entry = starts[members] + np.maximum(guides['emergence_index'][members], throat[members])

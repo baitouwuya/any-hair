@@ -24,6 +24,7 @@ from mathutils.bvhtree import BVHTree
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "addon"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 sys.dont_write_bytecode = True
 
@@ -297,6 +298,7 @@ class HairCardsBlenderTests(unittest.TestCase):
 
     def test_realistic_cards_motion_contract(self) -> None:
         from mathutils import Euler
+        from test_cards_contract import crown_ray_coverage
         from any_hair.core.card_setup import read_card_motion
         from any_hair.core.xpbd_conformal_adapter import (
             RealisticCardDynamics, bind_realistic_cards_blender, update_realistic_cards_blender,
@@ -321,22 +323,49 @@ class HairCardsBlenderTests(unittest.TestCase):
                 bad['rows']['motion_group_id'][0] ^= 1
                 with self.assertRaisesRegex(ValueError, 'cross-group'):
                     RealisticCardDynamics(bad)
-                max_displacement = 0.
-                for frame in range(1, 17):
-                    t = frame * np.pi / 16
-                    rotation = np.asarray(Euler((.14 * np.sin(2*t), .16 * np.sin(3*t), .4 * np.sin(2*t)),
-                                                'XYZ').to_matrix())
+                from math import sin, pi
+
+                def assert_crown(vertices):
+                    coverage = crown_ray_coverage(vertices, motion['triangles'], rig.center,
+                                                  motion['head_radii'], motion['front_axis'])
+                    self.assertEqual(coverage, [1., 1., 1.], (fixture.parent.name, coverage))
+
+                assert_crown(rig.vertices())
+                self.assertEqual(cards.get('any_hair_geometry_solver'), 'native_stage02_realistic_mh_strip_v2')
+                self.assertLessEqual(result.triangle_count, 32000)
+                starts = motion['rows']['first_vertex']
+                ends = starts + motion['rows']['vertex_count'] - 1
+                widths = np.linalg.norm(motion['rest_vertices'][ends] - motion['rest_vertices'][starts], axis=1)
+                min_displacement = (.14, .30, .20)[kind] * rig.radius
+                displacement_key = ('max_dynamic_displacement', 'tail_dynamic_displacement',
+                                    'braid_dynamic_displacement')[kind]
+                peak, peak_pose = 0., motion['rest_vertices']
+                for frame in range(1, 48):
+                    t = frame / 47
+                    envelope = sin(pi*t)**1.2
+                    yaw = .49 * sin(2*pi*t) * envelope
+                    nod = .20 * sin(4*pi*t) * envelope
+                    roll = -.15 * sin(3*pi*t) * envelope
+                    axis = motion['front_axis']
+                    sign = 1 if axis % 2 else -1
+                    tilt = (roll, nod) if axis < 3 else (-nod, roll)
+                    rotation = np.asarray(Euler((sign*tilt[0], sign*tilt[1], yaw), 'XYZ').to_matrix())
                     vertices = update_realistic_cards_blender(cards, rig, rotation)
                     gates = rig.metrics(vertices)
                     for gate in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
                         self.assertEqual(gates[gate], 0, (frame, gates))
                     self.assertLess(gates['max_edge_strain'], .25, (frame, gates))
                     self.assertLess(gates['layer_separation'], .025 * rig.radius)
-                    self.assertLess(gates['throat_drift'], .005 * rig.radius)
-                    self.assertLess(gates['braid_cross_section_drift'], .07 * rig.radius)
-                    rigid = (motion['rest_vertices'] - rig.center) @ rotation.T + rig.center
-                    max_displacement = max(max_displacement, np.linalg.norm(vertices - rigid, axis=1).max())
-                self.assertGreater(max_displacement, .01 * rig.radius)
+                    self.assertLess(gates['throat_drift'], .01 * rig.radius)
+                    self.assertLess(gates['braid_cross_section_drift'], .05 * rig.radius)
+                    if gates[displacement_key] > peak:
+                        peak = gates[displacement_key]
+                        peak_pose = (vertices - rig.center) @ rotation + rig.center
+                self.assertGreaterEqual(peak, min_displacement, (fixture.parent.name, displacement_key))
+                assert_crown(peak_pose)
+                np.testing.assert_allclose(np.linalg.norm(peak_pose[ends] - peak_pose[starts], axis=1),
+                                           widths, rtol=2e-5, atol=2e-7)
+                print('REALISTIC_V2_SWING', fixture.parent.name, round(peak / rig.radius, 4), flush=True)
                 np.testing.assert_allclose(bind_realistic_cards_blender(cards).vertices(),
                                            motion['rest_vertices'], atol=2e-7)
 
