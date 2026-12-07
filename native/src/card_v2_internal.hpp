@@ -12,8 +12,8 @@ struct CardV2Options {
 
 struct CardV2Context {
     // Borrowed through the backend call. MeshView owns no input memory. All
-    // geometry in analysis/locks is canonical. Anime only consumes analysis.
-    // Use its frame for ABI output.
+    // geometry in analysis/locks is canonical and shared by both styles.
+    // Use the analysis frame for ABI output.
     const MeshView &mesh;
     const StructuralAnalysis &analysis;
     const StructuralLockSet &locks;
@@ -82,6 +82,18 @@ struct CardV2Row {
     std::size_t row_count, float lateral_limit, std::uint32_t &range_flags);
 [[nodiscard]] AhCardsV2CardRange card_v2_range(const CardV2Context&, const StructuralGuideView&,
     std::uint32_t layer_role, bool closed);
+// Stage-2 coverage, layers, crown seal, and motion bindings shared by both styles.
+void build_shingled_cards_v2(const CardV2Context&, CardV2Geometry&, bool blades);
+
+// Recover the narrow exterior continuation of a cheek lock when peeling the
+// interior leaves no admissible distal lane in the requested bank.
+[[nodiscard]] std::vector<CardV2Row> recover_anime_cheek_v2(const CardV2Context&, float side);
+
+// The final row supplies a single apex at position[0]; other rows are ordered
+// lateral edge, outward ridge, opposite edge, and inward backing.
+bool append_anime_blade_v2(const CardV2Context&, std::span<const CardV2Row>,
+                          AhCardsV2CardRange, CardV2Geometry&);
+
 // Append quads, their two-triangle equivalents and both corner UV streams.
 // A geometrically collapsed row/face returns false and marks the output.
 bool append_card_v2_grid(const CardV2Context&, std::span<const CardV2Row>, std::uint32_t columns,

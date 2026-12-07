@@ -1040,7 +1040,8 @@ class RealisticCardDynamics:
             raise ValueError('Invalid guide point partition')
         row_ends = r['first_vertex'].astype(np.intp) + r['vertex_count']
         final_row = np.r_[r['card_id'][1:] != r['card_id'][:-1], True]
-        apex = ((r['vertex_count'] == 1) & final_row & (r['fraction'] == 1.) & (r['scalp_arc_u'] == 1.)) if len(r) else False
+        # A welded tip ends its blade, which may cover only part of a guide.
+        apex = (r['vertex_count'] == 1) & final_row if len(r) else False
         if (not len(r) or row_ends[-1] != len(self.rest_vertices) or np.any((r['vertex_count'] < 2) & ~apex) or
                 not np.array_equal(r['first_vertex'], np.r_[0, row_ends[:-1]])):
             raise ValueError('Invalid Cards v2 vertex row partition')

@@ -282,7 +282,29 @@ def _build_cards_mesh(
         normals / np.maximum(norms_len, 1e-6),
         np.array([0.0, 0.0, 1.0], dtype=np.float32),
     )
-    mesh.normals_split_custom_set_from_vertices(safe_normals)
+    if mixed:
+        # Preserve the foil profile at the knife edges. An area-weighted
+        # vertex normal across the backing and front converts these into
+        # rounded highlights even on a four-sided cross-section.
+        default_loop_normals = np.empty((len(mesh.loops), 3), dtype=np.float32)
+        mesh.corner_normals.foreach_get("vector", default_loop_normals.ravel())
+        polygon_normals = np.empty((face_count, 3), dtype=np.float32)
+        mesh.polygons.foreach_get("normal", polygon_normals.ravel())
+        per_loop_faces = np.repeat(polygon_normals, loop_sizes, axis=0)
+        is_body = np.repeat(loop_sizes == 4, loop_sizes)
+        # Ring edges 0 and 2 are already split by the antiparallel test.
+        # Blend the longitudinally smooth normals toward the face, retaining
+        # a readable ridge without facet lines at every cross-section.
+        blade_normals = default_loop_normals.copy()
+        blade_normals[is_body] = (.70 * blade_normals[is_body] + .06 * per_loop_faces[is_body] +
+                                  .24 * safe_normals[loop_vids[is_body]])
+        magnitudes = np.linalg.norm(blade_normals, axis=1, keepdims=True)
+        blade_normals = np.where(magnitudes > 1e-6,
+                                 blade_normals / np.maximum(magnitudes, 1e-6),
+                                 safe_normals[loop_vids])
+        mesh.normals_split_custom_set(blade_normals)
+    else:
+        mesh.normals_split_custom_set_from_vertices(safe_normals)
     corner_check = np.empty((len(mesh.corner_normals), 3), dtype=np.float32)
     mesh.corner_normals.foreach_get("vector", corner_check.ravel())
     zero_corners = np.abs(np.linalg.norm(corner_check, axis=1) - 1.0) > 1e-4
@@ -333,6 +355,11 @@ def _build_cards_mesh(
     tip_attr.data.foreach_set("value", face_tip)
     tube_attr = mesh.attributes.new(name="card_is_closed_tube", type="INT", domain="FACE")
     tube_attr.data.foreach_set("value", face_tube)
+    if mixed:
+        # A sculpted detail can share a parent guide with a different feature.
+        # Keep authored blade roles on the actual faces for inspection.
+        feature_attr = mesh.attributes.new(name="card_feature_role", type="INT", domain="FACE")
+        feature_attr.data.foreach_set("value", card_ranges["feature_role"][face_card].astype(np.int32))
 
     if np.any(face_card < 0):
         raise ValueError("Card ranges do not cover all card faces")

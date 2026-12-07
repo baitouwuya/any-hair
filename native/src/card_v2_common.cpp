@@ -298,7 +298,7 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         out.index_uv.size() != 2 * out.indices.size() || out.quad_index_uv.size() != 2 * out.quad_indices.size())
         broken();
     const bool anime = ctx.options.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
-    const auto lock_count = anime ? out.cards.size() : ctx.locks.representative.size();
+    const auto lock_count = ctx.locks.representative.size();
     std::size_t vertex = 0, index = 0, quad = 0, card_id = 0, motion_row = 0;
     for (const auto &card : out.cards) {
         if (card.first_vertex != vertex || card.first_index != index || card.first_quad_index != quad ||
@@ -317,11 +317,10 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
             broken();
         if (anime) {
             if (!(card.flags & AH_CARD_V2_RANGE_LOFT_CAPS) || !card.is_closed_tube ||
-                card.structural_lock_id != card_id || card_id >= out.motion_guides.size() ||
                 motion_row >= out.motion_rows.size())
                 broken();
             const auto sides = out.motion_rows[motion_row].vertex_count;
-            if (sides < 4 || sides > 8 || (card.vertex_count - 1) % sides)
+            if (sides != 4 || (card.vertex_count - 1) % sides)
                 broken();
             const auto rings = (card.vertex_count - 1) / sides;
             if (rings < 2 || card.quad_index_count != (rings - 1) * sides * 4 ||
@@ -358,14 +357,16 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
                 expect_tri({apex - sides + j, apex - sides + (j + 1) % sides, apex});
             for (std::uint32_t i = 0; i <= rings; ++i) {
                 const auto &row = out.motion_rows[motion_row++];
-                if (row.guide_id != card_id || row.card_id != card_id || row.first_vertex != root + i * sides ||
+                if (row.guide_id >= out.motion_guides.size() ||
+                    out.motion_guides[row.guide_id].structural_lock_id != card.structural_lock_id ||
+                    row.card_id != card_id || row.first_vertex != root + i * sides ||
                     row.vertex_count != (i == rings ? 1u : sides))
                     broken();
             }
         }
         ++card_id;
     }
-    if ((anime && (motion_row != out.motion_rows.size() || card_id != out.motion_guides.size())) ||
+    if ((anime && motion_row != out.motion_rows.size()) ||
         vertex != out.vertices.size() || index != out.indices.size() || quad != out.quad_indices.size())
         broken();
 }

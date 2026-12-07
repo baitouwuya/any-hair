@@ -844,7 +844,7 @@ struct StructuralSolve {
 
 StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh,
                                 const MtgSolveConfig *config, const SolveOptions &o,
-                                const ExplicitScalpInput *scalp, bool groom_sampling, bool trace_paths = true) {
+                                const ExplicitScalpInput *scalp, bool groom_sampling) {
     std::optional<MeshView> head;
     if (config && config->head_mesh)
         head = validate_mesh(config->head_mesh);
@@ -881,10 +881,6 @@ StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh
     field = solve_geodesic(a, f, o);
     result.dijkstra_ms = elapsed(stage);
     rectify_directed_flow(a, f, field, o);
-    if (!trace_paths) {
-        stats.trace_emit_ms = elapsed(stage);
-        return result;
-    }
     const auto legacy_budget = groom_sampling ? std::optional{o.render_budget()} : std::nullopt;
     const auto trace_start = Clock::now();
     traces = trace_geodesic_paths(a, f, field, o, legacy_budget);
@@ -1083,7 +1079,7 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     const auto o = validate_options(config, false);
     const auto mesh = validate_mesh(source);
     const bool anime = cards.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
-    const auto structure = build_structure(*source, mesh, config, o, scalp ? &*scalp : nullptr, false, !anime);
+    const auto structure = build_structure(*source, mesh, config, o, scalp ? &*scalp : nullptr, false);
     const auto stage02_ms = elapsed(stage02_start);
 
     const auto backend_start = Clock::now();
@@ -1117,7 +1113,7 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     result.card_count = std::uint32_t(geometry.cards.size());
     result.tile_count = std::uint32_t(storage->tiles.size());
     result.atlas_plane_count = std::uint32_t(storage->planes.size());
-    result.structural_lock_count = anime ? result.card_count : std::uint32_t(structure.locks.representative.size());
+    result.structural_lock_count = std::uint32_t(structure.locks.representative.size());
     result.triangle_budget = cards.triangle_budget;
     result.style_mode = cards.style;
     result.material_mode = cards.material;

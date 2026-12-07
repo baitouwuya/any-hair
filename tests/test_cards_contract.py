@@ -453,11 +453,9 @@ def assert_structured_anime(test, result):
     motion = result['motion_rig']
     test.assertIsNotNone(motion)
     guides, points, rows = (motion[k] for k in ('guides', 'points', 'rows'))
-    np.testing.assert_array_equal(ranges['structural_lock_id'], np.arange(len(ranges)))
-    np.testing.assert_array_equal(guides['structural_lock_id'], ranges['structural_lock_id'])
-    test.assertEqual(len(guides), len(ranges))
-    test.assertEqual(result['metadata']['structural_lock_count'], len(ranges))
-    test.assertEqual(result['metadata']['solver'], 'native_stage01_anime_vroid_loft_v2')
+    test.assertTrue(np.all(ranges['structural_lock_id'] < result['metadata']['structural_lock_count']))
+    test.assertLess(len(guides), len(ranges), 'Layered blades should reuse authoritative lanes')
+    test.assertEqual(result['metadata']['solver'], 'native_stage02_anime_vroid_blades_v2')
     np.testing.assert_array_equal(rows['motion_group_id'], guides[rows['guide_id']]['motion_group_id'])
     np.testing.assert_array_equal(rows['first_vertex'], np.r_[0, np.cumsum(rows['vertex_count'])[:-1]])
     test.assertEqual(int(rows['vertex_count'].sum()), len(result['vertices']))
@@ -466,12 +464,15 @@ def assert_structured_anime(test, result):
         test.assertEqual(rec['is_closed_tube'], 1)
         rs = rows[rows['card_id'] == card_id]
         sides = int(rs['vertex_count'][0])
-        test.assertIn(sides, range(4, 9))
+        test.assertEqual(sides, 4)
         rings = len(rs) - 1
         test.assertGreaterEqual(rings, 2)
         np.testing.assert_array_equal(rs['vertex_count'], [sides] * rings + [1])
         test.assertTrue(np.all(np.diff(rs['scalp_arc_u']) > 0))
-        guide = guides[card_id]
+        guide_id = int(rs['guide_id'][0])
+        np.testing.assert_array_equal(rs['guide_id'], guide_id)
+        guide = guides[guide_id]
+        test.assertEqual(guide['structural_lock_id'], rec['structural_lock_id'])
         start = int(guide['first_point'])
         g = points[start:start + int(guide['point_count'])]
         test.assertTrue(np.all(np.diff(g['scalp_arc_u']) > 0))
@@ -479,6 +480,13 @@ def assert_structured_anime(test, result):
         test.assertEqual(float(g['scalp_arc_u'][0]), 0.)
         test.assertEqual(float(g['scalp_arc_u'][-1]), 1.)
         first = int(rec['first_vertex'])
+        ring = result['vertices'][first:first+sides*rings].reshape(-1, 4, 3).astype(np.float64)
+        width = np.linalg.norm(ring[:, 0] - ring[:, 2], axis=1)
+        thickness = np.linalg.norm(ring[:, 1] - ring[:, 3], axis=1)
+        test.assertTrue(np.all((width / thickness >= 4.5) & (width / thickness <= 7.)))
+        np.testing.assert_allclose(rs['rest_width'][:-1], width, rtol=1e-4)
+        np.testing.assert_allclose(rs['rest_thickness'][:-1], thickness, rtol=1e-4)
+        test.assertLess(width[-1], .55 * width.max())
         starts = first + sides * np.arange(rings - 1)[:, None]
         k = np.arange(sides)
         next_k = (k + 1) % sides

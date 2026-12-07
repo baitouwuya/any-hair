@@ -924,7 +924,7 @@ def solve_cards_v2(source, solve_config=None, card_config=None, *, library_path=
         tri_uv = _view(out.index_uv, out.index_count, 2).copy()
         solver_name = 'native_stage02_realistic_mh_strip_v2'
         if out.style_mode == AH_CARD_STYLE_ANIME_VROID_TUBE:
-            solver_name = ('native_stage01_anime_vroid_loft_v2'
+            solver_name = ('native_stage02_anime_vroid_blades_v2'
                            if np.all(ranges['flags'] & AH_CARD_V2_RANGE_LOFT_CAPS)
                            else 'native_stage02_anime_vroid_tube_v2')
         meta = dict(

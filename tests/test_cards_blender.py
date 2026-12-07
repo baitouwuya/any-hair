@@ -396,7 +396,7 @@ class HairCardsBlenderTests(unittest.TestCase):
                 mesh = bpy.data.objects[res.object_name].data
                 _assert_v2_quad_mesh(self, mesh, 32000, style="REALISTIC", expected_tiles=16)
 
-    def test_anime_vrm_mmd_independent_branch(self) -> None:
+    def test_anime_vrm_mmd_stage02_blades(self) -> None:
         from unittest import mock
         from any_hair.core import native_bridge
 
@@ -420,11 +420,11 @@ class HairCardsBlenderTests(unittest.TestCase):
                 self.assertEqual(res.atlas_size, (1024, 1024))
                 self.assertLessEqual(res.triangle_count, 16000)
                 self.assertGreater(res.triangle_count, 12000)
-                self.assertGreater(res.card_count, 40)
+                self.assertIn(res.card_count, range(120, 211))
                 meta = res.stats["metadata"]
                 self.assertEqual(meta["source_triangle_count"], 0)
                 self.assertEqual(meta["native_curve_count"], 0)
-                self.assertEqual(meta["solver"], "native_stage01_anime_vroid_loft_v2")
+                self.assertEqual(meta["solver"], "native_stage02_anime_vroid_blades_v2")
                 cards = bpy.data.objects[res.object_name]
                 self.assertEqual(cards.get("any_hair_card_style"), "ANIME")
                 self.assertEqual(cards.get("any_hair_material_mode"), "OPAQUE")
@@ -436,20 +436,36 @@ class HairCardsBlenderTests(unittest.TestCase):
                 motion = read_card_motion(cards.data)
                 rig = bind_cards_blender(cards)
                 np.testing.assert_allclose(rig.vertices(), motion['rest_vertices'], atol=2e-7)
-                self.assertEqual(len(motion['guides']), res.card_count)
+                self.assertLess(len(motion['guides']), res.card_count)
+                self.assertEqual(set(motion['rows']['vertex_count']), {1, 4})
                 self.assertEqual(np.count_nonzero(motion['rows']['vertex_count'] == 1), res.card_count)
+                apex_rows = motion['rows'][motion['rows']['vertex_count'] == 1]
+                apex_guides = motion['guides'][apex_rows['guide_id']]
+                if path == EX07_GLB:
+                    tails = apex_guides[apex_guides['group_kind'] == 1]
+                    _, counts = np.unique(tails['motion_group_id'], return_counts=True)
+                    self.assertEqual(len(counts), 2)
+                    self.assertTrue(np.all((counts >= 14) & (counts <= 24)))
                 if path == EX08_GLB:
-                    # Distal cheek curls descend independently between the
-                    # two plaits. Thin lofts ending at the crown cannot pass.
+                    braids = apex_guides[apex_guides['group_kind'] == 2]
+                    self.assertEqual(len(np.unique(braids['motion_group_id'])), 2)
+                    # Test the emitted curl, including a detail that shares a
+                    # proximal Stage-2 guide with an adjacent facial lock.
+                    face_cards = np.empty(len(cards.data.polygons), dtype=np.int32)
+                    role = np.empty_like(face_cards)
+                    cards.data.attributes['card_id'].data.foreach_get('value', face_cards)
+                    cards.data.attributes['card_feature_role'].data.foreach_get('value', role)
+                    front = np.array({1: (1, 0, 0), 2: (-1, 0, 0), 3: (0, 1, 0), 4: (0, -1, 0)}[int(motion['front_axis'])])
+                    across = np.array((-front[1], front[0], 0))
                     cheek_sides = set()
-                    for guide in motion['guides'][motion['guides']['feature_role'] == 3]:
-                        first = int(guide['first_point'] + guide['emergence_index'])
-                        end = int(guide['first_point'] + guide['point_count'] - 1)
-                        root, tip = motion['points']['position'][[first, end]]
+                    for card_id in np.unique(face_cards[role == 3]):
+                        blade = motion['rows'][motion['rows']['card_id'] == card_id]
+                        verts = motion['rest_vertices']
+                        root, tip = verts[blade['first_vertex'][[0, -1]]]
                         relative_tip = (tip - rig.center) / rig.radius
                         if (root[2] - tip[2] > .40 * rig.radius and
-                                relative_tip[0] > .14 and relative_tip[2] < -.88):
-                            cheek_sides.add(np.sign(relative_tip[1]))
+                                relative_tip @ front > .14 and relative_tip[2] < -.88):
+                            cheek_sides.add(np.sign(relative_tip @ across))
                     self.assertEqual(cheek_sides, {-1, 1})
                 lag = 0.
                 for step in range(10):
