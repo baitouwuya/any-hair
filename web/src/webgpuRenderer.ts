@@ -1,4 +1,5 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
+import type { GpuDeviceSnapshot } from './diagnostics';
 import { getLang } from './i18n';
 import backdropWgsl from './shaders/backdrop.wgsl?raw';
 import finishWgsl from './shaders/finish.wgsl?raw';
@@ -404,6 +405,19 @@ export class WebGPUGroomRenderer {
   private activeUntil = performance.now() + 2000;
   private isIdle = false;
   public currentFps = 0;
+  private adapterMeta: {
+    vendor: string;
+    architecture: string;
+    device: string;
+    description: string;
+    isFallbackAdapter: boolean;
+  } = {
+    vendor: '',
+    architecture: '',
+    device: '',
+    description: '',
+    isFallbackAdapter: false,
+  };
   public maxStorageBindingBytes = 128 * 1024 * 1024;
   public onFps?: (fps: number, idle: boolean) => void;
   public onGpuError?: (msg: string) => void;
@@ -548,15 +562,24 @@ export class WebGPUGroomRenderer {
       };
       try {
         device = await adapter.requestDevice({ requiredLimits });
-        break;
       } catch (err1) {
         lastErr = err1;
         try {
           device = await adapter.requestDevice();
-          break;
         } catch (err2) {
           lastErr = err2;
         }
+      }
+      if (device) {
+        const info = (adapter as GPUAdapter & { info?: Record<string, unknown> }).info;
+        this.adapterMeta = {
+          vendor: String(info?.vendor ?? ''),
+          architecture: String(info?.architecture ?? ''),
+          device: String(info?.device ?? ''),
+          description: String(info?.description ?? ''),
+          isFallbackAdapter: Boolean(opts.forceFallbackAdapter || info?.isFallbackAdapter),
+        };
+        break;
       }
     }
 
@@ -1692,20 +1715,29 @@ export class WebGPUGroomRenderer {
     this.activeUntil = Math.max(this.activeUntil, nowMs + 160);
   }
 
-  private renderFrame = (): void => {
-    this.rafId = 0;
-    if (this.paused || document.hidden) return;
-    const nowStart = performance.now();
-    this.resizeIfNeeded();
-    if (!this.msaaView || !this.depthView) return;
-    this.stepCameraSmoothing(nowStart);
+  private renderSceneAtCurrentCamera(
+    nowStart: number,
+    skipAnim: boolean,
+    offscreen?: {
+      width: number;
+      height: number;
+      msaaView: GPUTextureView;
+      depthView: GPUTextureView;
+      resolveView: GPUTextureView;
+    },
+  ): void {
+    const msaaView = offscreen ? offscreen.msaaView : this.msaaView;
+    const depthView = offscreen ? offscreen.depthView : this.depthView;
+    const targetW = offscreen ? offscreen.width : this.texW;
+    const targetH = offscreen ? offscreen.height : this.texH;
+    if (!msaaView || !depthView || targetW <= 0 || targetH <= 0) return;
 
     const cosEl = Math.cos(this.camElevation);
     const ex = this.camTarget[0] + this.camDistance * cosEl * Math.cos(this.camAzimuth);
     const ey = this.camTarget[1] + this.camDistance * cosEl * Math.sin(this.camAzimuth);
     const ez = this.camTarget[2] + this.camDistance * Math.sin(this.camElevation);
 
-    const aspect = this.texW / Math.max(1, this.texH);
+    const aspect = targetW / Math.max(1, targetH);
     const near = Math.max(0.002, this.camDistance * 0.01);
     const far = Math.max(20.0, this.camDistance * 20.0);
     writePerspective(this.projMat, this.fovY, aspect, near, far);
@@ -1725,7 +1757,7 @@ export class WebGPUGroomRenderer {
 
     const solvePreviewing = Boolean(this.solveVisActive && this.sourceGpu);
     const solveAnimSec = this.solveVisActive ? (nowStart - this.solveVisStartMs) * 0.001 : 0;
-    if (solvePreviewing) {
+    if (solvePreviewing && !skipAnim) {
       this.activeUntil = Math.max(this.activeUntil, nowStart + 250);
     }
 
@@ -1762,7 +1794,7 @@ export class WebGPUGroomRenderer {
     const enc = this.device.createCommandEncoder();
     if (this.groomGpu) {
       const g = this.groomGpu;
-      this.animateGroom(enc, g, nowStart);
+      if (!skipAnim) this.animateGroom(enc, g, nowStart);
       writeMat4Mul(this.headMeshVp, this.vpMat, this.headMatrixRaw);
       this.headCamera.set(ex, ey, ez).applyMatrix4(this.headMatrixInverse);
       this.headLight.set(lx, ly, lz).transformDirection(this.headMatrixInverse);
@@ -1828,7 +1860,7 @@ export class WebGPUGroomRenderer {
       const u = this.hairUboArr;
       u.set(this.vpMat, 0);
       u.set(this.lightVpMat, 16);
-      u[32] = ex; u[33] = ey; u[34] = ez; u[35] = this.texH;
+      u[32] = ex; u[33] = ey; u[34] = ez; u[35] = targetH;
       this.posedFront.copy(this.headForward).applyQuaternion(this.headRotation);
       u[36] = g.headCenter[0] + this.headMove.x;
       u[37] = g.headCenter[1] + this.headMove.y;
@@ -1887,10 +1919,10 @@ export class WebGPUGroomRenderer {
       }
     }
 
-    const viewTex = this.ctx.getCurrentTexture().createView();
+    const viewTex = offscreen ? offscreen.resolveView : this.ctx.getCurrentTexture().createView();
     const pass = enc.beginRenderPass({
       colorAttachments: [{
-        view: this.msaaView,
+        view: msaaView,
         resolveTarget: viewTex,
         // Transparent premultiplied clear so the 3D hair & scalp composite cleanly over the
         // studio grey backdrop AND physically occlude the floating 3D spatial frosted-glass UI!
@@ -1899,7 +1931,7 @@ export class WebGPUGroomRenderer {
         storeOp: 'discard',
       }],
       depthStencilAttachment: {
-        view: this.depthView,
+        view: depthView,
         depthClearValue: 1.0,
         depthLoadOp: 'clear',
         depthStoreOp: 'store',
@@ -1967,6 +1999,17 @@ export class WebGPUGroomRenderer {
 
     pass.end();
     this.device.queue.submit([enc.finish()]);
+  }
+
+  private renderFrame = (): void => {
+    this.rafId = 0;
+    if (this.paused || document.hidden) return;
+    const nowStart = performance.now();
+    this.resizeIfNeeded();
+    if (!this.msaaView || !this.depthView) return;
+    this.stepCameraSmoothing(nowStart);
+
+    this.renderSceneAtCurrentCamera(nowStart, false);
 
     this.frameCounter++;
     const now = performance.now();
@@ -1984,6 +2027,186 @@ export class WebGPUGroomRenderer {
       this.onFps?.(this.currentFps, true);
     }
   };
+
+  public getDeviceInfo(): GpuDeviceSnapshot {
+    return {
+      vendor: this.adapterMeta.vendor,
+      architecture: this.adapterMeta.architecture,
+      device: this.adapterMeta.device,
+      description: this.adapterMeta.description,
+      isFallbackAdapter: this.adapterMeta.isFallbackAdapter,
+      maxBufferSize: this.device?.limits?.maxBufferSize ?? 0,
+      maxStorageBufferBindingSize: this.maxStorageBindingBytes,
+      canvasSize: [this.texW, this.texH],
+      currentFps: this.currentFps,
+    };
+  }
+
+  /** Renders a 3×2 6-view contact sheet completely offscreen (zero swapchain flicker / zero deadlock). */
+  public async captureRenderCanvas(tileSize = 512): Promise<HTMLCanvasElement | null> {
+    if (!this.device || this.paused) return null;
+    const cols = 3;
+    const rows = 2;
+    // Align tile width to 64px so bytesPerRow = tile * 4 is always a multiple of 256 for copyTextureToBuffer
+    const tile = Math.max(256, Math.min(640, Math.round(tileSize / 64) * 64));
+    const bytesPerRow = tile * 4;
+    const bufSize = bytesPerRow * tile;
+
+    const msaaTex = this.device.createTexture({
+      size: [tile, tile],
+      sampleCount: 4,
+      format: this.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const depthTex = this.device.createTexture({
+      size: [tile, tile],
+      sampleCount: 4,
+      format: 'depth24plus',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const resolveTex = this.device.createTexture({
+      size: [tile, tile],
+      format: this.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const readBuf = this.device.createBuffer({
+      size: bufSize,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    const offscreen = {
+      width: tile,
+      height: tile,
+      msaaView: msaaTex.createView(),
+      depthView: depthTex.createView(),
+      resolveView: resolveTex.createView(),
+    };
+
+    const sheet = document.createElement('canvas');
+    sheet.width = cols * tile;
+    sheet.height = rows * tile;
+    const ctx2d = sheet.getContext('2d');
+    const tileCanvas = document.createElement('canvas');
+    tileCanvas.width = tile;
+    tileCanvas.height = tile;
+    const tileCtx = tileCanvas.getContext('2d');
+
+    const savedAz = this.camAzimuth;
+    const savedEl = this.camElevation;
+    const savedDist = this.camDistance;
+    const savedTarget: [number, number, number] = [...this.camTarget];
+
+    try {
+      if (!ctx2d || !tileCtx) return null;
+      const front = this.groomGpu ? this.groomGpu.frontDir : [0, -1, 0];
+      const frontAngle = Math.atan2(front[1], front[0]);
+      const views: Array<{ label: string; az: number; el: number }> = [
+        { label: 'FRONT', az: frontAngle, el: 0.08 },
+        { label: '3/4', az: frontAngle + 0.55, el: 0.16 },
+        { label: 'LEFT', az: frontAngle + Math.PI * 0.5, el: 0.08 },
+        { label: 'BACK', az: frontAngle + Math.PI, el: 0.08 },
+        { label: 'RIGHT', az: frontAngle - Math.PI * 0.5, el: 0.08 },
+        { label: 'TOP', az: frontAngle, el: 1.38 },
+      ];
+
+      const isBgra = this.format === 'bgra8unorm';
+      const now = performance.now();
+      const rgba = new Uint8ClampedArray(tile * tile * 4);
+
+      this.camDistance = this.baseCamDistance * 0.98;
+      this.camTarget = [...this.baseCamTarget];
+
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i];
+        this.camAzimuth = v.az;
+        this.camElevation = v.el;
+        this.renderSceneAtCurrentCamera(now, true, offscreen);
+
+        const copyEnc = this.device.createCommandEncoder();
+        copyEnc.copyTextureToBuffer(
+          { texture: resolveTex },
+          { buffer: readBuf, bytesPerRow, rowsPerImage: tile },
+          [tile, tile, 1],
+        );
+        this.device.queue.submit([copyEnc.finish()]);
+
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const mapped = new Uint8Array(readBuf.getMappedRange());
+        // Un-premultiply alpha and swizzle BGRA -> RGBA when needed
+        for (let p = 0; p < mapped.length; p += 4) {
+          const a = mapped[p + 3];
+          const b0 = mapped[p];
+          const g0 = mapped[p + 1];
+          const r0 = mapped[p + 2];
+          const r = isBgra ? r0 : b0;
+          const g = g0;
+          const b = isBgra ? b0 : r0;
+          if (a > 0 && a < 255) {
+            const inv = 255 / a;
+            rgba[p] = Math.min(255, Math.round(r * inv));
+            rgba[p + 1] = Math.min(255, Math.round(g * inv));
+            rgba[p + 2] = Math.min(255, Math.round(b * inv));
+          } else {
+            rgba[p] = r;
+            rgba[p + 1] = g;
+            rgba[p + 2] = b;
+          }
+          rgba[p + 3] = a;
+        }
+        readBuf.unmap();
+
+        tileCtx.putImageData(new ImageData(rgba, tile, tile), 0, 0);
+
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const dx = col * tile;
+        const dy = row * tile;
+
+        const grad = ctx2d.createRadialGradient(
+          dx + tile * 0.5, dy + tile * 0.46, 0,
+          dx + tile * 0.5, dy + tile * 0.5, tile * 0.72,
+        );
+        grad.addColorStop(0, '#b2b9c4');
+        grad.addColorStop(1, '#8c94a1');
+        ctx2d.fillStyle = grad;
+        ctx2d.fillRect(dx, dy, tile, tile);
+        ctx2d.drawImage(tileCanvas, dx, dy);
+
+        ctx2d.fillStyle = 'rgba(15, 23, 42, 0.54)';
+        ctx2d.fillRect(dx + 10, dy + 10, 56, 20);
+        ctx2d.fillStyle = '#f8fafc';
+        ctx2d.font = '600 11px system-ui, -apple-system, sans-serif';
+        ctx2d.textBaseline = 'middle';
+        ctx2d.fillText(v.label, dx + 18, dy + 20);
+      }
+
+      ctx2d.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx2d.lineWidth = 1;
+      for (let c = 1; c < cols; c++) {
+        ctx2d.beginPath();
+        ctx2d.moveTo(c * tile + 0.5, 0);
+        ctx2d.lineTo(c * tile + 0.5, sheet.height);
+        ctx2d.stroke();
+      }
+      ctx2d.beginPath();
+      ctx2d.moveTo(0, tile + 0.5);
+      ctx2d.lineTo(sheet.width, tile + 0.5);
+      ctx2d.stroke();
+
+      return sheet;
+    } finally {
+      this.camAzimuth = savedAz;
+      this.camElevation = savedEl;
+      this.camDistance = savedDist;
+      this.camTarget = savedTarget;
+      tileCanvas.width = 0;
+      tileCanvas.height = 0;
+      readBuf.destroy();
+      resolveTex.destroy();
+      depthTex.destroy();
+      msaaTex.destroy();
+    }
+  }
 
   private startLoop(): void {
     this.markActive(1500);

@@ -1,5 +1,7 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
+import { initRuntimeDiagnostics, recordLog } from './diagnostics';
 import { exportXGenBundleZip } from './xgenExport';
+import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
 import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangChange, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
@@ -21,6 +23,7 @@ function hexToLinearRgb(hex: string): [number, number, number] {
 const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y' };
 
 async function bootstrap() {
+  initRuntimeDiagnostics();
   applyDomTranslations();
   document.querySelectorAll<HTMLButtonElement>('[data-lang-btn]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -296,11 +299,53 @@ async function bootstrap() {
     }
   });
 
+  let sourceMesh: LoadedMesh | null = null;
+  let lastLocalModelFile: File | null = null;
+  let headMesh: LoadedMesh | null = null;
+  let currentGroom: GroomBuffers | null = null;
+  let activeSampleIdRef = '';
+  let gpuInitialized = false;
+
   const renderer = new WebGPUGroomRenderer(canvas, viewportHit);
   renderer.onGpuError = (msg) => showAppError('gpu', msg);
   btnDockResetCam?.addEventListener('click', () => renderer.resetView());
+
+  const suggestFeedbackCategory = (): FeedbackCategory => {
+    if (lastActiveError?.kind === 'gpu') return 'gpu_compat';
+    if (lastActiveError?.kind === 'export') return 'export_issue';
+    if (lastActiveError?.kind === 'solve' || lastActiveError?.kind === 'load' || lastActiveError?.kind === 'head') return 'solve_error';
+    return 'solve_error';
+  };
+
+  initFeedbackModal(() => ({
+    stage: app.dataset.stage === 'studio' ? 'studio' : 'landing',
+    suggestedCategory: suggestFeedbackCategory(),
+    sourceMesh,
+    lastLocalFile: lastLocalModelFile,
+    hasSolvedGroom: Boolean(currentGroom),
+    activeSampleId: activeSampleIdRef || null,
+    lastErrorKind: lastActiveError?.kind ?? null,
+    lastErrorRaw: lastActiveError ? (lastActiveError.raw instanceof Error ? lastActiveError.raw.message : String(lastActiveError.raw ?? '')) : null,
+    gpuInfo: gpuInitialized ? renderer.getDeviceInfo() : null,
+    solveParams: sourceMesh
+      ? {
+          frontAxis: Number(($<HTMLSelectElement>('sel-front')?.value) ?? 0),
+          partingMode: Number(($<HTMLSelectElement>('sel-parting')?.value) ?? 0),
+          strandCount: Number(($<HTMLInputElement>('inp-strands')?.value) ?? 20000),
+          pointsPerCurve: Number(($<HTMLInputElement>('inp-points')?.value) ?? 24),
+          flowPrecision: Number(($<HTMLSelectElement>('sel-flow')?.value) ?? 0),
+          volumeLoft: Number(($<HTMLInputElement>('inp-loft')?.value) ?? 1.0),
+          hasHeadMesh: Boolean(headMesh),
+        }
+      : null,
+    captureRenderCanvas: () => (gpuInitialized ? renderer.captureRenderCanvas(512) : Promise.resolve(null)),
+  }));
+
   try {
     await renderer.init();
+    gpuInitialized = true;
+    const gInfo = renderer.getDeviceInfo();
+    recordLog('webgpu', `Ready: ${gInfo.vendor || 'unknown'} ${gInfo.description || gInfo.architecture || ''} (maxStorage=${Math.round(gInfo.maxStorageBufferBindingSize / 1048576)}MB)`);
   } catch (err) {
     document.getElementById('landing-stage')?.classList.add('webgpu-unavailable');
     showAppError('gpu', err, undefined, true);
@@ -312,9 +357,6 @@ async function bootstrap() {
     return;
   }
 
-  let sourceMesh: LoadedMesh | null = null;
-  let headMesh: LoadedMesh | null = null;
-  let currentGroom: GroomBuffers | null = null;
   let pendingPresetChildren: number | null = null;
   let solving = false;
   let autoFrontRetried = false;
@@ -480,6 +522,11 @@ async function bootstrap() {
           ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
           : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`);
       const doneHideDelay = fallbackAxisLabel ? 2600 : 650;
+      const elapsedSec = solveStartMs > 0 ? (performance.now() - solveStartMs) / 1000 : 0;
+      recordLog(
+        'solve_done',
+        `${sourceMesh?.name ?? 'unknown'}: ${currentGroom.renderCount} strands (${currentGroom.guideCount} guides) in ${elapsedSec.toFixed(2)}s${fallbackAxisLabel ? ` [fallbackFront=${fallbackAxisLabel}]` : ''}`,
+      );
       autoFrontNoticeAxis = null;
       setStatus(doneMsg, false, 100);
       solveDoneHideTimer = window.setTimeout(() => {
@@ -498,6 +545,7 @@ async function bootstrap() {
         autoFrontRetried = true;
         const fallbackAxis = renderer.getCameraFrontAxis();
         autoFrontNoticeAxis = fallbackAxis;
+        recordLog('solve_retry', `Ambiguous front axis, retrying with camera front ${FRONT_LABELS[fallbackAxis] ?? fallbackAxis}`, 'warn');
         $<HTMLSelectElement>('sel-front').value = String(fallbackAxis);
         stopProgressTimers();
         solving = false;
@@ -727,6 +775,10 @@ async function bootstrap() {
       : t('solver.stage1');
     setStatus(initialStageMsg, false, 2, 1);
     const id = ++reqId;
+    recordLog(
+      'solve_start',
+      `#${id} ${sourceMesh.name} (${sourceMesh.triangleCount}t, strands=${params.strandCount}, pts=${params.pointsPerCurve}, loft=${params.volumeLoft.toFixed(2)}, front=${params.frontAxis}${headMesh ? ', head=1' : ''}${isAutoFrontRetry ? ', retry=1' : ''})`,
+    );
     clearWorkerAckTimer();
     workerAckTimer = window.setTimeout(() => {
       if (solving && id === reqId) {
@@ -798,6 +850,20 @@ async function bootstrap() {
       updateMeshMeta();
       updateHud();
       const warnKind = sourceMesh.diagnostics?.warningKind ?? null;
+      const texTags: string[] = [];
+      if (sourceMesh.baseColorTex) texTags.push(`baseColor(${sourceMesh.baseColorTex.width}x${sourceMesh.baseColorTex.height})`);
+      if (sourceMesh.normalTex) texTags.push(`normal(${sourceMesh.normalTex.width}x${sourceMesh.normalTex.height})`);
+      if (sourceMesh.vertexColors) texTags.push('vcol');
+      const srcOrigin = activeSampleIdRef && !lastLocalModelFile
+        ? `sample:${activeSampleIdRef}`
+        : `local(${lastLocalModelFile ? `${(lastLocalModelFile.size / (1024 * 1024)).toFixed(2)}MB` : 'buf'})`;
+      recordLog(
+        'mesh_load',
+        `${srcOrigin} ${sourceMesh.name} (${sourceMesh.vertexCount}v, ${sourceMesh.triangleCount}t${texTags.length ? `, tex=${texTags.join('+')}` : ''})`,
+      );
+      if (warnKind) {
+        recordLog('mesh_warn', `${sourceMesh.name}: ${warnKind}`, 'warn');
+      }
       const warnKey = meshWarnKey(warnKind);
       if (autoSolve) {
         runSolve();
@@ -818,6 +884,8 @@ async function bootstrap() {
     const f = (e.target as HTMLInputElement).files?.[0];
     if (!f) return;
     fileSourceInput.value = '';
+    lastLocalModelFile = f;
+    activeSampleIdRef = '';
     if (app.dataset.stage === 'landing') {
       await landing.triggerFileTransition(f);
     } else {
@@ -833,6 +901,7 @@ async function bootstrap() {
     try {
       setStatus(getLang() === 'en' ? 'Parsing head collision mesh...' : '解析头模网格...');
       headMesh = await loadMeshFromArrayBuffer(await f.arrayBuffer(), f.name);
+      recordLog('head_load', `${headMesh.name} (${headMesh.vertexCount}v, ${headMesh.triangleCount}t)`);
       updateMeshMeta();
       lastActiveError = null;
       setStatus(null);
@@ -850,6 +919,7 @@ async function bootstrap() {
     if (!sourceMesh || solving) return;
     try {
       sourceMesh = rotateMeshUpAxis(sourceMesh);
+      recordLog('rotate_up', `Rotated up-axis for ${sourceMesh.name}`);
       currentGroom = null;
       solverSettingsPending = false;
       autoFrontRetried = false;
@@ -891,6 +961,8 @@ async function bootstrap() {
 
   const selectSample = async (sample: SampleItem) => {
     activeSampleId = sample.id;
+    activeSampleIdRef = sample.id;
+    lastLocalModelFile = null;
     syncSampleGridActive();
     const filename = sample.model.split('/').pop() || `${sample.id}.glb`;
     await loadSource(loadMeshFromUrl(sample.model, filename), false);
@@ -933,12 +1005,19 @@ async function bootstrap() {
     $('landing-hub'),
     $('landing-liquid-layer'),
     {
-      onSelectSample: (sample) => selectSample(sample),
+      onSelectSample: (sample) => {
+        lastLocalModelFile = null;
+        activeSampleIdRef = sample.id;
+        return selectSample(sample);
+      },
       onPrefetchSample: (sample) => {
         void prefetchMeshUrl(sample.model);
       },
-      onSelectLocalFile: (file) =>
-        loadSource(file.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, file.name)), false, file.name),
+      onSelectLocalFile: (file) => {
+        lastLocalModelFile = file;
+        activeSampleIdRef = '';
+        return loadSource(file.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, file.name)), false, file.name);
+      },
       onRequestFileDialog: () => fileSourceInput.click(),
       onStageChange: (stage) => renderer.setPaused(stage === 'landing'),
     },
@@ -972,6 +1051,8 @@ async function bootstrap() {
     dropOverlay.classList.add('hidden');
     const f = e.dataTransfer?.files?.[0];
     if (!f) return;
+    lastLocalModelFile = f;
+    activeSampleIdRef = '';
     if (app.dataset.stage === 'landing') {
       await landing.triggerFileTransition(f);
     } else {
@@ -1107,38 +1188,47 @@ async function bootstrap() {
   });
 
   // Export buttons (guarded against browser Blob/ArrayBuffer OOM)
-  const runExport = (fn: () => void) => {
+  const runExport = (kind: string, fn: () => { filename: string; size: number }) => {
     if (!currentGroom) return;
     try {
-      fn();
+      const { filename, size } = fn();
+      recordLog('export', `${kind}: ${filename} (${(size / 1024).toFixed(1)} KB)`);
     } catch (err) {
       showAppError('export', err);
     }
   };
-  btnExportAbc.addEventListener('click', () => runExport(() => {
+  btnExportAbc.addEventListener('click', () => runExport('abc_groom', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const blob = exportGroomAlembic(currentGroom!, false);
-    triggerDownload(blob, `${base}_ue_groom.abc`);
+    const filename = `${base}_ue_groom.abc`;
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportGuides.addEventListener('click', () => runExport(() => {
+  btnExportGuides.addEventListener('click', () => runExport('abc_guides', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const blob = exportGroomAlembic(currentGroom!, true);
-    triggerDownload(blob, `${base}_guides.abc`);
+    const filename = `${base}_guides.abc`;
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportScalp.addEventListener('click', () => runExport(() => {
+  btnExportScalp.addEventListener('click', () => runExport('scalp_obj', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const blob = exportScalpObj(currentGroom!);
-    triggerDownload(blob, `${base}_scalp.obj`);
+    const filename = `${base}_scalp.obj`;
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportXgenGuides.addEventListener('click', () => runExport(() => {
+  btnExportXgenGuides.addEventListener('click', () => runExport('xgen_guides', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_GUIDES');
     triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportXgenInteractive.addEventListener('click', () => runExport(() => {
+  btnExportXgenInteractive.addEventListener('click', () => runExport('xgen_interactive', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_INTERACTIVE');
     triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
 
   window.addEventListener('unhandledrejection', (ev) => {

@@ -1,10 +1,29 @@
 import { getLang, onLangChange, type Lang } from './i18n';
 
-/** Bump this version string whenever a new release ships to trigger the changelog modal for returning users. */
-export const APP_VERSION = '1.0.0';
-export const VERSION_STORAGE_KEY = 'anyhair_seen_version';
+/**
+ * Native C++ / DLL core & Blender add-on version.
+ * Bumping CORE_VERSION opens the full release-notes modal for returning users.
+ */
+export const CORE_VERSION = '1.0.0';
+
+/**
+ * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
+ * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
+ * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
+ */
+export const WEB_VERSION = '2026.12.07-1705';
+
+/** Backward-compatible alias for the main core version. */
+export const APP_VERSION = CORE_VERSION;
+
+export const CORE_VERSION_STORAGE_KEY = 'anyhair_seen_core_version';
+export const WEB_VERSION_STORAGE_KEY = 'anyhair_seen_web_version';
+const LEGACY_VERSION_STORAGE_KEY = 'anyhair_seen_version';
+
+const WEB_PILL_DURATION_MS = 6000;
 
 export type ReleaseModalMode = 'welcome' | 'changelog';
+export type ReleasePreviewMode = ReleaseModalMode | 'web';
 
 interface ReleaseHighlight {
   badge: string;
@@ -24,11 +43,17 @@ interface ReleaseCopy {
   closeAria: string;
 }
 
+interface WebUpdatePillCopy {
+  badge: string;
+  summary: string;
+  closeAria: string;
+}
+
 const GITHUB_URL = 'https://github.com/baitouwuya/any-hair';
 
 const WELCOME_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
-    kicker: `AnyHair · v${APP_VERSION}`,
+    kicker: `AnyHair Core · v${CORE_VERSION}`,
     title: '欢迎使用 AnyHair WebGPU Studio',
     subtitle: '浏览器端零门槛发块转三维体积毛发工作台，基于原生 C++20 多线程内核与 WebGPU 实时渲染。',
     items: [
@@ -40,7 +65,7 @@ const WELCOME_COPY: Record<Lang, ReleaseCopy> = {
       {
         badge: '02',
         title: '实时 GPU 造型与物理预览',
-        desc: '支持 60 FPS 调节子发密度、粗细、聚束、碎发与 PBR 发丝着色，并内置 XPBD 甩头惯性晃动预览。',
+        desc: '支持 60 FPS 调节子发密度、粗细、聚束、碎发与 PBR 发丝着色（含实时 3D 自遮蔽 Self-AO），并内置 XPBD 甩头惯性晃动预览。',
       },
       {
         badge: '03',
@@ -56,7 +81,7 @@ const WELCOME_COPY: Record<Lang, ReleaseCopy> = {
     closeAria: '关闭欢迎弹窗',
   },
   en: {
-    kicker: `AnyHair · v${APP_VERSION}`,
+    kicker: `AnyHair Core · v${CORE_VERSION}`,
     title: 'Welcome to AnyHair WebGPU Studio',
     subtitle: 'Zero-setup browser studio converting sculpted 3D hair meshes into volumetric strand grooms via C++20 WASM & WebGPU.',
     items: [
@@ -68,7 +93,7 @@ const WELCOME_COPY: Record<Lang, ReleaseCopy> = {
       {
         badge: '02',
         title: 'Real-Time GPU Grooming & Physics',
-        desc: 'Tune children, density, clumping, flyaways, and physical hair shading at 60 FPS, plus interactive XPBD inertial head-shake physics.',
+        desc: 'Tune children, density, clumping, flyaways, and physical hair shading (with real-time 3D Self-AO) at 60 FPS, plus interactive XPBD head-shake physics.',
       },
       {
         badge: '03',
@@ -87,29 +112,29 @@ const WELCOME_COPY: Record<Lang, ReleaseCopy> = {
 
 const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
-    kicker: `更新日志 · v${APP_VERSION}`,
-    title: `AnyHair 已更新至 v${APP_VERSION}`,
-    subtitle: '本次更新带来原生 BVH4 SIMD128 提速、Maya XGen 一键导出及上传模型自动修复：',
+    kicker: `核心更新 · v${CORE_VERSION}`,
+    title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
+    subtitle: '本次核心升级同步最新原生 C++20 求解引擎，并带来实时 3D Self-AO 与 Maya XGen 一键导出：',
     items: [
       {
-        badge: '加速',
-        title: '原生内核升级 · BVH4 SIMD128 提速约 35%',
-        desc: '同步最新 C++20 求解内核并开启 4 路 WASM SIMD128 加速，471 万面 H3.5 模型解算由 ~19s 缩短至 ~12s。',
+        badge: '内核',
+        title: '原生内核升级 · BVH4 SIMD128 提速与发丝算法优化',
+        desc: '同步最新 C++20 核心并开启 4 路 WASM SIMD128 加速，优化发梢弧度与发顶呆毛表现，471 万面 H3.5 模型解算缩短至 ~12s。',
+      },
+      {
+        badge: '质感',
+        title: '新增实时 3D 体积发丝自遮蔽（Self-AO）',
+        desc: '基于 64³ 实时体素密度场与有色多重散射吸收，大幅提升发束夹缝与发根层次感，浅色头发也保持通透不发灰。',
       },
       {
         badge: '导出',
         title: '新增 Maya XGen 一键导出 (.zip)',
-        desc: '导出面板新增 XGen 导发与交互毛发包，自动打包 Maya Y-up 厘米 .abc、绑定头皮 .abc 及一键绑定脚本 .py。',
+        desc: '支持导出 XGen 导发与交互毛发包，自动打包 Maya Y-up 厘米 .abc、绑定头皮 .abc 及一键绑定脚本 .py。',
       },
       {
         badge: '修复',
-        title: '上传模型自动修复与薄发片诊断',
-        desc: '自动焊接微缝顶点、统一翻面法线与 Alpha 透明黑边，新增一键 ↻90° 朝向修正；检测到零厚度发片时主动提示。',
-      },
-      {
-        badge: '体验',
-        title: '视角正脸兜底、双语切换与 Tripo 入口',
-        desc: '对称模型自动按当前视角正脸重试不再报错；新增中/英文切换、WebGPU 驱动多级降级及主页/顶部 Tripo 入口。',
+        title: '上传模型自动修复与全链路中文报错指引',
+        desc: '自动焊接微缝顶点、统一法线与透明黑边，新增一键 ↻90° 扶正与中英文报错排查提示。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -120,29 +145,29 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
     closeAria: '关闭更新弹窗',
   },
   en: {
-    kicker: `What's New · v${APP_VERSION}`,
-    title: `Updated to AnyHair v${APP_VERSION}`,
-    subtitle: 'This release brings native BVH4 SIMD128 acceleration, Maya XGen export, and automatic mesh repair:',
+    kicker: `Core Update · v${CORE_VERSION}`,
+    title: `AnyHair Core Updated to v${CORE_VERSION}`,
+    subtitle: 'This core release syncs the latest native C++20 solver with real-time 3D Self-AO and Maya XGen export:',
     items: [
       {
-        badge: 'FAST',
-        title: 'BVH4 SIMD128 Solver Acceleration (~35% Faster)',
-        desc: 'Synced the latest C++20 solver core with 4-wide WASM SIMD128 acceleration, cutting 4.71M-tri H3.5 solves from ~19s down to ~12s.',
+        badge: 'CORE',
+        title: 'Native C++20 Core · BVH4 SIMD128 & Strand Fixes',
+        desc: 'Synced the latest C++20 solver with 4-wide WASM SIMD128 acceleration, Auto C-curl & crown ahoge fixes, cutting 4.71M-tri solves to ~12s.',
+      },
+      {
+        badge: 'LOOK',
+        title: 'Real-Time 3D Volumetric Hair Self-AO',
+        desc: '64³ voxel density AO with colored multi-bounce absorption deepens lock crevices and root contact without muddying pastel or blonde hair.',
       },
       {
         badge: 'XGEN',
         title: 'Maya XGen Export Bundles (.zip)',
-        desc: 'Export Classic XGen Guides or Interactive Groom bundles with Maya Y-up cm .abc curves, binding scalp PolyMesh, and one-click Maya loader .py.',
+        desc: 'Export Classic XGen Guides or Interactive Groom bundles with Maya Y-up cm .abc curves, binding scalp PolyMesh, and Maya loader .py.',
       },
       {
         badge: 'FIX',
-        title: 'Auto-Repair & Diagnostics for User Uploads',
-        desc: 'Automatically welds split UV/Draco seams, fixes mixed/inverted winding and alpha-black textures, adds ↻90° up-axis rotation, and flags thin hair cards.',
-      },
-      {
-        badge: 'UX',
-        title: 'Camera-Front Recovery, i18n & Tripo Shortcut',
-        desc: 'Symmetric meshes auto-retry using your current view front; added EN/ZH switching, WebGPU fallback handling, and Tripo shortcuts.',
+        title: 'Mesh Auto-Repair & Friendly Error Guidance',
+        desc: 'Auto-welds seams, fixes winding & alpha-black textures, adds ↻90° orientation fix, and provides actionable troubleshooting prompts.',
       },
     ],
     noticeLabel: 'Note',
@@ -154,23 +179,166 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   },
 };
 
-function readStoredVersion(): string | null {
+const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
+  zh: {
+    badge: `Web ${WEB_VERSION}`,
+    summary: 'Web 端已更新：新增右上角问题反馈（自动截取 6 视图与 Draco+WebP 压缩上传）',
+    closeAria: '关闭 Web 更新提示',
+  },
+  en: {
+    badge: `Web ${WEB_VERSION}`,
+    summary: 'Web updated: one-click feedback with 6-view capture & Draco+WebP compression',
+    closeAria: 'Dismiss web update notice',
+  },
+};
+
+function readStorage(key: string): string | null {
   try {
-    return localStorage.getItem(VERSION_STORAGE_KEY);
+    return localStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function writeStoredVersion(version: string): void {
+function writeStorage(key: string, value: string): void {
   try {
-    localStorage.setItem(VERSION_STORAGE_KEY, version);
+    localStorage.setItem(key, value);
   } catch {
     // ignore storage quota/privacy mode errors
   }
 }
 
+function readStoredVersions(): { core: string | null; web: string | null } {
+  const legacy = readStorage(LEGACY_VERSION_STORAGE_KEY);
+  return {
+    core: readStorage(CORE_VERSION_STORAGE_KEY) ?? legacy,
+    web: readStorage(WEB_VERSION_STORAGE_KEY) ?? legacy,
+  };
+}
+
+function markCoreAndWebSeen(): void {
+  writeStorage(CORE_VERSION_STORAGE_KEY, CORE_VERSION);
+  writeStorage(WEB_VERSION_STORAGE_KEY, WEB_VERSION);
+  writeStorage(LEGACY_VERSION_STORAGE_KEY, CORE_VERSION);
+}
+
+function markWebSeen(): void {
+  writeStorage(WEB_VERSION_STORAGE_KEY, WEB_VERSION);
+}
+
+function showWebUpdatePill(isPreview: boolean): void {
+  const pill = document.getElementById('web-update-pill');
+  const badgeEl = document.getElementById('web-update-badge');
+  const textEl = document.getElementById('web-update-text');
+  const closeBtn = document.getElementById('web-update-close') as HTMLButtonElement | null;
+  const barEl = document.getElementById('web-update-bar');
+  if (!pill || !badgeEl || !textEl || !closeBtn) return;
+
+  if (!isPreview) {
+    markWebSeen();
+  }
+
+  const render = () => {
+    const copy = WEB_UPDATE_COPY[getLang()];
+    badgeEl.textContent = copy.badge;
+    textEl.textContent = copy.summary;
+    closeBtn.setAttribute('aria-label', copy.closeAria);
+  };
+
+  let closed = false;
+  let paused = false;
+  let remainingMs = WEB_PILL_DURATION_MS;
+  let lastTickMs = performance.now();
+  let rafId = 0;
+
+  const dismiss = () => {
+    if (closed) return;
+    closed = true;
+    if (rafId) cancelAnimationFrame(rafId);
+    pill.classList.remove('open');
+    window.setTimeout(() => {
+      pill.classList.add('hidden');
+    }, 280);
+  };
+
+  const tick = (now: number) => {
+    if (closed) return;
+    const dt = Math.min(100, Math.max(0, now - lastTickMs));
+    lastTickMs = now;
+    if (!paused) {
+      remainingMs = Math.max(0, remainingMs - dt);
+      if (barEl) {
+        barEl.style.transform = `scaleX(${(remainingMs / WEB_PILL_DURATION_MS).toFixed(4)})`;
+      }
+      if (remainingMs <= 0) {
+        dismiss();
+        return;
+      }
+    }
+    rafId = requestAnimationFrame(tick);
+  };
+
+  render();
+  onLangChange(() => {
+    if (!closed) render();
+  });
+
+  if (barEl) barEl.style.transform = 'scaleX(1)';
+  pill.classList.remove('hidden');
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      pill.classList.add('open');
+      lastTickMs = performance.now();
+      rafId = requestAnimationFrame(tick);
+    });
+  });
+
+  pill.addEventListener('mouseenter', () => {
+    paused = true;
+  });
+  pill.addEventListener('mouseleave', () => {
+    paused = false;
+    lastTickMs = performance.now();
+  });
+  closeBtn.addEventListener('click', dismiss);
+}
+
 export function initReleaseModal(): void {
+  let previewOverride: ReleasePreviewMode | null = null;
+  try {
+    const p = new URLSearchParams(window.location.search).get('modal');
+    if (p === 'welcome' || p === 'changelog' || p === 'web') previewOverride = p;
+  } catch {
+    // ignore URL errors
+  }
+
+  const stored = readStoredVersions();
+
+  // Web-only update: show brief auto-dismissing top capsule (unless a core modal is also needed)
+  if (previewOverride === 'web') {
+    showWebUpdatePill(true);
+    return;
+  }
+
+  let modalMode: ReleaseModalMode | null = previewOverride;
+  let fromCoreVersion: string | null = null;
+
+  if (!modalMode) {
+    if (!stored.core) {
+      modalMode = 'welcome';
+    } else if (stored.core !== CORE_VERSION) {
+      modalMode = 'changelog';
+      fromCoreVersion = stored.core;
+    } else if (stored.web !== WEB_VERSION) {
+      showWebUpdatePill(false);
+      return;
+    }
+  } else if (modalMode === 'changelog') {
+    fromCoreVersion = stored.core && stored.core !== CORE_VERSION ? stored.core : '0.9.0';
+  }
+
+  if (!modalMode) return;
+
   const overlay = document.getElementById('release-modal');
   const kickerEl = document.getElementById('release-kicker');
   const titleEl = document.getElementById('release-title');
@@ -181,39 +349,14 @@ export function initReleaseModal(): void {
   const closeBtn = document.getElementById('release-close') as HTMLButtonElement | null;
   if (!overlay || !kickerEl || !titleEl || !subtitleEl || !listEl || !ctaBtn || !closeBtn) return;
 
-  let previewOverride: ReleaseModalMode | null = null;
-  try {
-    const p = new URLSearchParams(window.location.search).get('modal');
-    if (p === 'welcome' || p === 'changelog') previewOverride = p;
-  } catch {
-    // ignore URL errors
-  }
-
-  const stored = readStoredVersion();
-  let mode: ReleaseModalMode | null = previewOverride;
-  let fromVersion: string | null = null;
-
-  if (!mode) {
-    if (!stored) {
-      mode = 'welcome';
-    } else if (stored !== APP_VERSION) {
-      mode = 'changelog';
-      fromVersion = stored;
-    }
-  } else if (mode === 'changelog') {
-    fromVersion = stored && stored !== APP_VERSION ? stored : '0.9.0';
-  }
-
-  if (!mode) return;
-
-  const activeMode: ReleaseModalMode = mode;
+  const activeMode: ReleaseModalMode = modalMode;
 
   const render = () => {
     const lang = getLang();
     const copy = activeMode === 'welcome' ? WELCOME_COPY[lang] : CHANGELOG_COPY[lang];
     kickerEl.textContent =
-      activeMode === 'changelog' && fromVersion
-        ? `${copy.kicker} (${fromVersion} → ${APP_VERSION})`
+      activeMode === 'changelog' && fromCoreVersion
+        ? `${copy.kicker} (${fromCoreVersion} → ${CORE_VERSION})`
         : copy.kicker;
     titleEl.textContent = copy.title;
     subtitleEl.textContent = copy.subtitle;
@@ -261,7 +404,7 @@ export function initReleaseModal(): void {
     if (closed) return;
     closed = true;
     if (!previewOverride) {
-      writeStoredVersion(APP_VERSION);
+      markCoreAndWebSeen();
     }
     overlay.classList.remove('open');
     window.setTimeout(() => {

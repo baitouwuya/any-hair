@@ -9,10 +9,18 @@
 </head>
 <body>
   <div id="app" data-layout="radial" data-drawer-open="true" data-stage="landing" data-entering="false">
-    <!-- Global Frosted-Glass Language Switcher (Start Screen + Studio) -->
-    <div id="lang-switch" class="lang-switch" role="group" data-i18n-aria="lang.aria" aria-label="语言切换">
-      <button type="button" class="lang-switch-btn active" data-lang-btn="zh" aria-pressed="true">中</button>
-      <button type="button" class="lang-switch-btn" data-lang-btn="en" aria-pressed="false">EN</button>
+    <!-- Global Frosted-Glass Top-Right Controls: Feedback + Language Switcher (Start Screen + Studio) -->
+    <div class="top-right-tools">
+      <button type="button" id="btn-feedback-open" class="feedback-trigger-btn" title="提交问题反馈或上传复现模型" aria-label="问题反馈">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+        </svg>
+        <span id="btn-feedback-label">反馈</span>
+      </button>
+      <div id="lang-switch" class="lang-switch" role="group" data-i18n-aria="lang.aria" aria-label="语言切换">
+        <button type="button" class="lang-switch-btn active" data-lang-btn="zh" aria-pressed="true">中</button>
+        <button type="button" class="lang-switch-btn" data-lang-btn="en" aria-pressed="false">EN</button>
+      </div>
     </div>
 
     <!-- Layer 0: Clean Studio Neutral Grey Cyclorama & 3D Camera Interaction Plane -->
@@ -596,6 +604,69 @@
     <!-- Drop overlay -->
     <div id="drop-overlay" class="drop-overlay hidden">
       <div class="drop-box" data-i18n="drop.hint">松开以加载发块模型 (.glb / .gltf / .obj)</div>
+    </div>
+
+    <!-- Auto-dismiss Top Capsule for Web-only Updates -->
+    <div id="web-update-pill" class="web-update-pill hidden" role="status" aria-live="polite">
+      <span id="web-update-badge" class="web-update-badge">Web 2026.12.07-0330</span>
+      <span id="web-update-text" class="web-update-text"></span>
+      <button id="web-update-close" type="button" class="web-update-close" aria-label="关闭更新提示">×</button>
+      <span id="web-update-bar" class="web-update-bar" aria-hidden="true"></span>
+    </div>
+
+    <!-- Feedback / Bug Report Modal (Auto-Capture Studio Mesh Draco+Gzip & WebP Render -> R2) -->
+    <div id="feedback-modal" class="release-modal feedback-modal hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-title">
+      <div class="release-card feedback-card">
+        <div class="release-head">
+          <span id="feedback-kicker" class="release-kicker">问题反馈 · FEEDBACK</span>
+          <button id="feedback-close" type="button" class="release-close" aria-label="关闭反馈弹窗">×</button>
+        </div>
+        <h2 id="feedback-title" class="release-title">提交问题反馈</h2>
+        <p id="feedback-subtitle" class="release-subtitle"></p>
+        <form id="feedback-form" class="feedback-form">
+          <div class="feedback-field">
+            <label for="feedback-category" class="feedback-label">
+              <span id="feedback-category-label">问题类型</span>
+            </label>
+            <select id="feedback-category" class="feedback-select"></select>
+          </div>
+          <div class="feedback-field">
+            <label for="feedback-message" class="feedback-label">
+              <span id="feedback-desc-label">问题描述</span>
+              <span id="feedback-desc-opt" class="feedback-optional">（可选）</span>
+            </label>
+            <textarea id="feedback-message" class="feedback-textarea" rows="3" maxlength="4000"></textarea>
+          </div>
+
+          <div class="feedback-consent-list">
+            <div id="feedback-consent-assets-box" class="feedback-consent-card">
+              <label class="feedback-consent-row">
+                <input id="chk-feedback-assets" type="checkbox" checked />
+                <span class="feedback-consent-copy">
+                  <span id="feedback-consent-assets-title" class="feedback-consent-title">同意上传当前原模型与 6 视图结果渲染图</span>
+                  <span id="feedback-consent-assets-sub" class="feedback-consent-sub"></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="feedback-consent-card">
+              <label class="feedback-consent-row">
+                <input id="chk-feedback-device" type="checkbox" checked />
+                <span class="feedback-consent-copy">
+                  <span id="feedback-consent-device-title" class="feedback-consent-title">同意附带设备信息与运行日志</span>
+                  <span id="feedback-consent-device-sub" class="feedback-consent-sub"></span>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div id="feedback-landing-note" class="feedback-diag hidden"></div>
+          <div id="feedback-status" class="feedback-status hidden"></div>
+          <div class="release-foot">
+            <button id="feedback-submit" type="submit" class="btn btn-accent release-cta">提交反馈</button>
+          </div>
+        </form>
+      </div>
     </div>
 
     <!-- Versioned Welcome / Release Notes Modal -->
