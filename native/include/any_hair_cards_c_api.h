@@ -279,6 +279,42 @@ typedef struct AhCardsV2Output {
     double backend_ms;             /* topology and UV generation */
     double atlas_ms;               /* pixel bake, exactly zero in skip mode */
 } AhCardsV2Output;
+/* Optional immutable sidecar. IDs are dense in their respective arrays.
+ * MTG_INVALID_ID denotes an absent throat or braid section. Positions and
+ * distances use the same world BU as card vertices. T x N = B. */
+#define AH_CARDS_MOTION_VERSION 1u
+enum { AH_CARD_MOTION_LOOSE = 0, AH_CARD_MOTION_TAIL = 1, AH_CARD_MOTION_BRAID = 2 };
+
+typedef struct AhCardsMotionGuide {
+    uint32_t first_point, point_count, structural_lock_id, motion_group_id;
+    int32_t component_id, attachment_component_id, scalp_triangle, throat_index;
+    uint32_t feature_role, group_kind, emergence_index; /* local index, pin is point 0 */
+    float scalp_barycentric[3];
+} AhCardsMotionGuide;
+
+typedef struct AhCardsMotionPoint {
+    float position[3], tangent[3], normal[3], binormal[3];
+    float scalp_arc_u; /* full pin-to-tip arc, independent of atlas V */
+    int32_t braid_section;
+} AhCardsMotionPoint;
+
+typedef struct AhCardsMotionRow {
+    uint32_t first_vertex, vertex_count, card_id, guide_id;
+    uint32_t motion_group_id, layer_id, segment; /* guide-local segment */
+    float fraction, scalp_arc_u, rest_width, rest_thickness;
+} AhCardsMotionRow;
+
+typedef struct AhCardsMotionRig {
+    uint32_t struct_size, version, guide_count, point_count, row_count, group_count;
+    const AhCardsMotionGuide* guides;
+    const AhCardsMotionPoint* points;
+    const AhCardsMotionRow* rows;
+    float head_center[3], head_radii[3]; /* world XYZ axes */
+    float neck_center_xy[2], neck_top_radii_xy[2], neck_bottom_radii_xy[2];
+    float neck_z_bottom, neck_z_top; /* absent if top <= bottom */
+    float skull_radius;
+    uint32_t reserved;
+} AhCardsMotionRig;
 #pragma pack(pop)
 
 /* Use the native CMake target for the desktop v2 exports. The legacy version
@@ -300,6 +336,11 @@ MTG_API uint32_t MTG_CALL ah_cards_abi_version_v2(void) AH_CARD_NOEXCEPT;
 MTG_API int32_t MTG_CALL ah_solve_cards_v2(const MtgInputMesh* source, const MtgSolveConfig* solve_config,
                                          const AhCardsV2Config* card_config, AhCardsV2Output* out_cards) AH_CARD_NOEXCEPT;
 MTG_API void MTG_CALL ah_free_cards_v2(AhCardsV2Output* out_cards) AH_CARD_NOEXCEPT;
+/* Borrow the motion sidecar until the owning output is freed. Initialize
+ * the destination with its size/version. Anime returns an empty rig. A
+ * failed query leaves the destination untouched. */
+MTG_API int32_t MTG_CALL ah_cards_motion_rig_v2(const AhCardsV2Output* cards,
+                                               AhCardsMotionRig* rig) AH_CARD_NOEXCEPT;
 #endif /* !__EMSCRIPTEN__ */
 
 #ifdef __cplusplus
@@ -456,6 +497,57 @@ AH_CARDS_V2_OFFSET(AhCardsV2Output, groom_mm_world, 176);
 AH_CARDS_V2_OFFSET(AhCardsV2Output, stage02_ms, 184);
 AH_CARDS_V2_OFFSET(AhCardsV2Output, backend_ms, 192);
 AH_CARDS_V2_OFFSET(AhCardsV2Output, atlas_ms, 200);
+AH_CARDS_V2_LAYOUT(AhCardsMotionGuide, 56, 4);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, first_point, 0);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, point_count, 4);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, structural_lock_id, 8);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, motion_group_id, 12);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, component_id, 16);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, attachment_component_id, 20);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, scalp_triangle, 24);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, throat_index, 28);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, feature_role, 32);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, group_kind, 36);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, emergence_index, 40);
+AH_CARDS_V2_OFFSET(AhCardsMotionGuide, scalp_barycentric, 44);
+AH_CARDS_V2_LAYOUT(AhCardsMotionPoint, 56, 4);
+AH_CARDS_V2_OFFSET(AhCardsMotionPoint, position, 0);
+AH_CARDS_V2_OFFSET(AhCardsMotionPoint, tangent, 12);
+AH_CARDS_V2_OFFSET(AhCardsMotionPoint, normal, 24);
+AH_CARDS_V2_OFFSET(AhCardsMotionPoint, binormal, 36);
+AH_CARDS_V2_OFFSET(AhCardsMotionPoint, scalp_arc_u, 48);
+AH_CARDS_V2_OFFSET(AhCardsMotionPoint, braid_section, 52);
+AH_CARDS_V2_LAYOUT(AhCardsMotionRow, 44, 4);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, first_vertex, 0);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, vertex_count, 4);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, card_id, 8);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, guide_id, 12);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, motion_group_id, 16);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, layer_id, 20);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, segment, 24);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, fraction, 28);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, scalp_arc_u, 32);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, rest_width, 36);
+AH_CARDS_V2_OFFSET(AhCardsMotionRow, rest_thickness, 40);
+AH_CARDS_V2_LAYOUT(AhCardsMotionRig, 112, 8);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, struct_size, 0);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, version, 4);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, guide_count, 8);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, point_count, 12);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, row_count, 16);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, group_count, 20);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, guides, 24);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, points, 32);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, rows, 40);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, head_center, 48);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, head_radii, 60);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, neck_center_xy, 72);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, neck_top_radii_xy, 80);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, neck_bottom_radii_xy, 88);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, neck_z_bottom, 96);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, neck_z_top, 100);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, skull_radius, 104);
+AH_CARDS_V2_OFFSET(AhCardsMotionRig, reserved, 108);
 #undef AH_CARDS_V2_LAYOUT
 #undef AH_CARDS_V2_OFFSET
 #endif /* !__EMSCRIPTEN__ */

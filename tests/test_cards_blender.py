@@ -289,6 +289,51 @@ class HairCardsBlenderTests(unittest.TestCase):
             self.assertGreaterEqual(float(ruvs.min()), -1e-4)
             self.assertLessEqual(float(ruvs.max()), 1.0 + 1e-4)
 
+    def test_realistic_cards_motion_contract(self) -> None:
+        from mathutils import Euler
+        from any_hair.core.card_setup import read_card_motion
+        from any_hair.core.xpbd_conformal_adapter import (
+            RealisticCardDynamics, bind_realistic_cards_blender, update_realistic_cards_blender,
+        )
+
+        for fixture, kind in ((EX04_GLB, 0), (EX07_GLB, 1), (EX08_GLB, 2)):
+            with self.subTest(fixture=fixture.parent.name):
+                _reset_scene()
+                source = _import_glb(fixture)
+                result = run_cards_pipeline(bpy.context, source, None, GroomConfig(),
+                                            CardConfig(triangle_budget=32000, atlas_resolution=512))
+                cards = bpy.data.objects[result.object_name]
+                rig = bind_realistic_cards_blender(cards)
+                motion = read_card_motion(cards.data)
+                np.testing.assert_allclose(rig.vertices(), motion['rest_vertices'], atol=2e-7)
+                if kind:
+                    group = rig.guides['motion_group_id'][rig.guides['group_kind'] == kind]
+                    self.assertEqual(len(np.unique(group)), 2)
+                    self.assertGreater(len(rig.cages[kind].lam), 10)
+                bad = motion.copy()
+                bad['rows'] = motion['rows'].copy()
+                bad['rows']['motion_group_id'][0] ^= 1
+                with self.assertRaisesRegex(ValueError, 'cross-group'):
+                    RealisticCardDynamics(bad)
+                max_displacement = 0.
+                for frame in range(1, 17):
+                    t = frame * np.pi / 16
+                    rotation = np.asarray(Euler((.14 * np.sin(2*t), .16 * np.sin(3*t), .4 * np.sin(2*t)),
+                                                'XYZ').to_matrix())
+                    vertices = update_realistic_cards_blender(cards, rig, rotation)
+                    gates = rig.metrics(vertices)
+                    for gate in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
+                        self.assertEqual(gates[gate], 0, (frame, gates))
+                    self.assertLess(gates['max_edge_strain'], .25, (frame, gates))
+                    self.assertLess(gates['layer_separation'], .025 * rig.radius)
+                    self.assertLess(gates['throat_drift'], .005 * rig.radius)
+                    self.assertLess(gates['braid_cross_section_drift'], .07 * rig.radius)
+                    rigid = (motion['rest_vertices'] - rig.center) @ rotation.T + rig.center
+                    max_displacement = max(max_displacement, np.linalg.norm(vertices - rigid, axis=1).max())
+                self.assertGreater(max_displacement, .01 * rig.radius)
+                np.testing.assert_allclose(bind_realistic_cards_blender(cards).vertices(),
+                                           motion['rest_vertices'], atol=2e-7)
+
     def test_complex_fixtures_at_default_budget(self) -> None:
         from unittest import mock
         from any_hair.core import native_bridge

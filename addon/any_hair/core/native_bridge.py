@@ -694,7 +694,69 @@ class AhCardsV2Output(C.Structure):
     ]
 
 
+AH_CARDS_MOTION_VERSION = 1
+AH_CARD_MOTION_LOOSE, AH_CARD_MOTION_TAIL, AH_CARD_MOTION_BRAID = range(3)
+
+
+class AhCardsMotionGuide(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('first_point', U32), ('point_count', U32), ('structural_lock_id', U32), ('motion_group_id', U32),
+        ('component_id', I32), ('attachment_component_id', I32), ('scalp_triangle', I32),
+        ('throat_index', I32),
+        ('feature_role', U32), ('group_kind', U32), ('emergence_index', U32),
+        ('scalp_barycentric', F32 * 3),
+    ]
+
+
+class AhCardsMotionPoint(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('position', F32 * 3), ('tangent', F32 * 3), ('normal', F32 * 3), ('binormal', F32 * 3),
+        ('scalp_arc_u', F32),
+        ('braid_section', I32),
+    ]
+
+
+class AhCardsMotionRow(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('first_vertex', U32), ('vertex_count', U32), ('card_id', U32), ('guide_id', U32),
+        ('motion_group_id', U32), ('layer_id', U32), ('segment', U32),
+        ('fraction', F32), ('scalp_arc_u', F32), ('rest_width', F32), ('rest_thickness', F32),
+    ]
+
+
+class AhCardsMotionRig(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('version', U32), ('guide_count', U32), ('point_count', U32),
+        ('row_count', U32), ('group_count', U32),
+        ('guides', C.POINTER(AhCardsMotionGuide)),
+        ('points', C.POINTER(AhCardsMotionPoint)),
+        ('rows', C.POINTER(AhCardsMotionRow)),
+        ('head_center', F32 * 3), ('head_radii', F32 * 3),
+        ('neck_center_xy', F32 * 2), ('neck_top_radii_xy', F32 * 2), ('neck_bottom_radii_xy', F32 * 2),
+        ('neck_z_bottom', F32), ('neck_z_top', F32), ('skull_radius', F32),
+        ('reserved', U32),
+    ]
+
+
 CARD_V2_ABI_LAYOUT = {
+    AhCardsMotionRig: (112, 8, dict(struct_size=0, version=4, guide_count=8, point_count=12, row_count=16,
+                                    group_count=20, guides=24, points=32, rows=40, head_center=48,
+                                    head_radii=60, neck_center_xy=72, neck_top_radii_xy=80,
+                                    neck_bottom_radii_xy=88, neck_z_bottom=96, neck_z_top=100,
+                                    skull_radius=104, reserved=108)),
+    AhCardsMotionRow: (44, 4, dict(first_vertex=0, vertex_count=4, card_id=8, guide_id=12,
+                                    motion_group_id=16, layer_id=20, segment=24, fraction=28,
+                                    scalp_arc_u=32, rest_width=36, rest_thickness=40)),
+    AhCardsMotionPoint: (56, 4, dict(position=0, tangent=12, normal=24, binormal=36, scalp_arc_u=48,
+                                      braid_section=52)),
+    AhCardsMotionGuide: (56, 4, dict(first_point=0, point_count=4, structural_lock_id=8, motion_group_id=12,
+                                      component_id=16, attachment_component_id=20, scalp_triangle=24,
+                                      throat_index=28, feature_role=32, group_kind=36, emergence_index=40,
+                                      scalp_barycentric=44)),
     AhCardsV2Config: (56, 8, dict(struct_size=0, abi_version=4, style_mode=8, material_mode=12,
                                   seed=16, triangle_budget=20, atlas_width=24, atlas_height=28,
                                   tile_count=32, atlas_plane_mask=36, flags=40, reserved=44, scalp=48)),
@@ -745,6 +807,10 @@ def load_cards_v2_library(path=None):
     version = lib.ah_cards_abi_version_v2()
     if version != AH_CARDS_ABI_VERSION_2:
         raise RuntimeError(f'{lib._name} exports cards ABI v2={version}, expected {AH_CARDS_ABI_VERSION_2}')
+    motion_query = getattr(lib, 'ah_cards_motion_rig_v2', None)
+    if motion_query is not None:
+        motion_query.restype = I32
+        motion_query.argtypes = [C.POINTER(AhCardsV2Output), C.POINTER(AhCardsMotionRig)]
     return lib
 
 
@@ -757,6 +823,39 @@ def make_card_v2_config(*, style_mode=AH_CARD_STYLE_ANIME_VROID_TUBE, material_m
         raise ValueError('Cards v2 config values must fit uint32')
     return AhCardsV2Config(C.sizeof(AhCardsV2Config), AH_CARDS_ABI_VERSION_2,
                            *(int(v) for v in values), 0, scalp)
+
+
+def _copy_card_motion(lib, out):
+    """Copy the optional desktop sidecar before the owning result is freed."""
+    import numpy as np
+
+    query = getattr(lib, 'ah_cards_motion_rig_v2', None)
+    if query is None:
+        return None  # Original v2 DLLs still support static cards.
+    rig = AhCardsMotionRig(C.sizeof(AhCardsMotionRig), AH_CARDS_MOTION_VERSION)
+    if query(C.byref(out), C.byref(rig)) != 0:
+        raise RuntimeError('Cards v2 motion sidecar query failed')
+    if out.style_mode == AH_CARD_STYLE_ANIME_VROID_TUBE and not rig.guide_count:
+        return None
+    if not (rig.guide_count and rig.point_count and rig.row_count and rig.group_count and
+            rig.guides and rig.points and rig.rows):
+        raise RuntimeError('Cards v2 returned an incomplete motion rig')
+
+    def copy(ptr, count, record):
+        dtype = np.dtype(record)
+        return np.frombuffer(C.string_at(ptr, count * C.sizeof(record)), dtype=dtype).copy()
+
+    return dict(
+        guides=copy(rig.guides, rig.guide_count, AhCardsMotionGuide),
+        points=copy(rig.points, rig.point_count, AhCardsMotionPoint),
+        rows=copy(rig.rows, rig.row_count, AhCardsMotionRow),
+        head_center=np.array(rig.head_center), head_radii=np.array(rig.head_radii),
+        neck_center_xy=np.array(rig.neck_center_xy), neck_top_radii_xy=np.array(rig.neck_top_radii_xy),
+        neck_bottom_radii_xy=np.array(rig.neck_bottom_radii_xy),
+        neck_z=np.array([rig.neck_z_bottom, rig.neck_z_top]), skull_radius=np.array(rig.skull_radius),
+        group_count=np.array(rig.group_count), front_axis=np.array(out.frame.front_axis),
+        meters_per_world_unit=np.array(out.meters_per_world_unit),
+    )
 
 
 def solve_cards_v2(source, solve_config=None, card_config=None, *, library_path=None):
@@ -856,6 +955,7 @@ def solve_cards_v2(source, solve_config=None, card_config=None, *, library_path=
             quads=quads,
             index_uv=tri_uv,
             quad_index_uv=quad_uv,
+            motion_rig=_copy_card_motion(lib, out),
             card_ranges=ranges,
             tiles=tiles,
             atlas_planes=planes,

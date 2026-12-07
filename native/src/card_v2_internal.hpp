@@ -26,6 +26,10 @@ struct CardV2Geometry {
     std::vector<std::uint32_t> indices, quad_indices;
     std::vector<float> index_uv, quad_index_uv;
     std::vector<AhCardsV2CardRange> cards;
+    std::vector<AhCardsMotionGuide> motion_guides;
+    std::vector<AhCardsMotionPoint> motion_points;
+    std::vector<AhCardsMotionRow> motion_rows;
+    AhCardsMotionRig motion{};
     std::uint32_t flags{};
 };
 

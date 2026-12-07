@@ -940,3 +940,405 @@ def attach_xpbd_hair_dynamics(
     stage.ensure_cache_active(False)
     groom_obj.update_tag()
     return stage
+
+
+def _rotate_quaternion(q, v):
+    axis = q[..., 1:]
+    cross = 2. * np.cross(axis, v)
+    return v + q[..., :1] * cross + np.cross(axis, cross)
+
+
+def _compose_quaternion(a, b):
+    aw, av = a[..., :1], a[..., 1:]
+    bw, bv = b[..., :1], b[..., 1:]
+    return np.concatenate((aw * bw - np.sum(av * bv, axis=-1, keepdims=True),
+                           aw * bv + bw * av + np.cross(av, bv)), axis=-1)
+
+
+def _temporal_swing(previous, tangent, normal, rotation):
+    """Carry a material rotation forward by the minimal tangent swing."""
+    old = _rotate_quaternion(rotation, previous)
+    cosine = np.clip(np.sum(old * tangent, axis=-1, keepdims=True), -1., 1.)
+    axis = np.cross(old, tangent)
+    # At the antipode the shortest axis is undefined. Use the carried material
+    # normal, without selecting a world-axis-dependent branch or sign.
+    reversal = (1. + cosine[:, 0]) < 1e-10
+    axis[reversal] = _rotate_quaternion(rotation[reversal], normal[reversal])
+    cosine[reversal] = -1.
+    swing = _unit(np.concatenate((1. + cosine, axis), axis=1))
+    updated = _unit(_compose_quaternion(swing, rotation))
+    sign = np.sum(updated * rotation, axis=1) < 0.
+    updated[sign] *= -1.
+    return updated
+
+
+class _SectionDistance:
+    """XPBD bilateral distance between two interpolated guide particles."""
+    def __init__(self, rest, indices, fractions, compliance):
+        self.indices = np.stack((indices, indices + (fractions > 0.)), axis=-1)
+        self.coeff = np.stack((1. - fractions, fractions), axis=-1)
+        self.coeff[:, 1] *= -1.
+        self.rest = np.linalg.norm(self.delta(rest), axis=1)
+        self.compliance = compliance
+        self.lam = np.zeros(len(indices))
+        self.active = np.abs(self.coeff) > 0.
+        degree = np.bincount(self.indices[self.active], minlength=len(rest))
+        self.relaxation = 1. / np.maximum(1, np.max(degree[self.indices], axis=(1, 2)))
+
+    def delta(self, x):
+        return np.sum(self.coeff[..., None] * x[self.indices], axis=(1, 2))
+
+    def solve(self, x, inv_mass, h):
+        if not len(self.lam):
+            return
+        direction = self.delta(x)
+        distance = np.linalg.norm(direction, axis=1)
+        weights = inv_mass[self.indices]
+        alpha = self.compliance / h**2
+        denominator = np.sum(weights * self.coeff**2, axis=(1, 2)) + alpha
+        dl = -(distance - self.rest + alpha * self.lam) / denominator * self.relaxation
+        self.lam += dl
+        normal = direction / np.maximum(distance[:, None], 1e-12)
+        correction = (weights * self.coeff * dl[:, None, None])[..., None] * normal[:, None, None, :]
+        np.add.at(x, self.indices[self.active], correction[self.active])
+
+
+class RealisticCardDynamics:
+    """Fixed-substep guide XPBD and row-rigid material transport for Cards v2.
+
+    The input head pose is a rigid transform of the original card mesh space.
+    Station addresses and skinning weights are immutable for the rig lifetime.
+    Flutter is absent. All dynamic state lives on the guide particles.
+    """
+    def __init__(self, motion, *, fps=24., substeps=6, iterations=5):
+        from .gathered_throats import card_section_cages
+
+        self.fps, self.substeps, self.iterations = float(fps), int(substeps), int(iterations)
+        if not np.isfinite(self.fps) or self.fps <= 0 or min(self.substeps, self.iterations) < 1:
+            raise ValueError('Expected positive FPS, substeps and iterations')
+        self.radius = float(motion['skull_radius'])
+        self.center = np.asarray(motion['head_center'], dtype=np.float64)
+        if not np.isfinite(self.radius) or self.radius <= 0.:
+            raise ValueError('Invalid Cards v2 skull radius')
+        self.guides, points, self.rows = (motion[k] for k in ('guides', 'points', 'rows'))
+        r, g = self.rows, self.guides
+        self.rest = (points['position'].astype(np.float64) - self.center) / self.radius
+        self.rest_vertices = (motion['rest_vertices'].astype(np.float64) - self.center) / self.radius
+        self.tris = np.asarray(motion['triangles'], dtype=np.intp)
+        self.starts = g['first_point'].astype(np.intp)
+        self.ends = self.starts + g['point_count']
+        expected = np.r_[0, self.ends[:-1]]
+        if (not len(g) or self.ends[-1] != len(points) or np.any(g['point_count'] < 2) or
+                not np.array_equal(self.starts, expected)):
+            raise ValueError('Invalid guide point partition')
+        row_ends = r['first_vertex'].astype(np.intp) + r['vertex_count']
+        if (not len(r) or row_ends[-1] != len(self.rest_vertices) or np.any(r['vertex_count'] < 2) or
+                not np.array_equal(r['first_vertex'], np.r_[0, row_ends[:-1]])):
+            raise ValueError('Invalid Cards v2 vertex row partition')
+        guide = g[r['guide_id']]
+        self.cross_group_binds = int(np.count_nonzero(r['motion_group_id'] != guide['motion_group_id']))
+        if (self.cross_group_binds or np.any(r['segment'] < guide['emergence_index']) or
+                np.any(r['segment'] >= guide['point_count'] - 1) or
+                not np.all((r['fraction'] >= 0.) & (r['fraction'] <= 1.))):
+            raise ValueError('Invalid or cross-group Cards v2 station address')
+        self.seg = guide['first_point'].astype(np.intp) + r['segment']
+        self.weight = r['fraction'].astype(np.float64)[:, None]
+        self.vertex_row = np.repeat(np.arange(len(r)), r['vertex_count'])
+        point_rows = np.repeat(np.arange(len(g)), g['point_count'])
+        index = np.arange(len(points))
+        first = r['first_vertex'].astype(np.intp)
+        self.row_center = np.add.reduceat(self.rest_vertices, first, axis=0) / r['vertex_count'][:, None]
+        self.offset = self.rest_vertices - self.row_center[self.vertex_row]
+        emergence = self.starts + g['emergence_index']
+        knots = points['scalp_arc_u'].astype(np.float64)
+        self.inv_mass = (index > emergence[point_rows]).astype(np.float64)
+        throat, cages = card_section_cages(self.rest, g, 1., np.zeros(3), motion['front_axis'])
+        self.cages = {kind: _SectionDistance(self.rest, ids, fraction, (3e-8 if kind == 1 else 1.5e-7))
+                      for kind, (ids, fraction) in cages.items()}
+        # Vector XPBD attachment at the measured tie retains the exact rest
+        # flare of the collar while the incoming strands stay with the scalp.
+        ties = (g['group_kind'] == 1) & (throat >= 0)
+        self.collar_points = self.starts[ties] + throat[ties]
+        throat_prefix = np.full(len(g), -1, dtype=np.intp)
+        throat_prefix[ties] = self.collar_points
+        self.inv_mass[index < throat_prefix[point_rows]] = 0.
+        release = np.maximum(emergence, throat_prefix)
+        release_u = knots[release][point_rows]
+        free_u = np.clip((knots - release_u) / np.maximum(1. - release_u, 1e-6), 0., 1.)
+        self.pose_compliance = (9e-6 + 7.0e-4 * free_u**1.8)
+        # Fit the low-frequency bend to solved displacements in a physical
+        # guide coordinate. The affine station coordinate stays well behaved
+        # even across a U-turn or near-coincident longitudinal card edges.
+        self.point_rows = point_rows
+        row_guide = r['guide_id'].astype(np.intp)
+        mount = self.rest[release]
+        axis = self.rest[self.ends - 1] - mount
+        axis_length = np.linalg.norm(axis, axis=1)
+        use_fallback = axis_length < .10
+        axis[use_fallback] = points['tangent'][release[use_fallback]] * .10
+        axis_length = np.maximum(np.linalg.norm(axis, axis=1), .10)
+        axis = _unit(axis)
+        # Plait lobes and tail sections share a longitudinal axis. The rest
+        # per-guide depth from its own mount is still used for pinning.
+        group_id = g['motion_group_id']
+        structured = g['group_kind'] > 0
+        self.bundles = [np.flatnonzero(group_id == key) for key in np.unique(group_id[structured])]
+        for bundle in self.bundles:
+            direction = axis[bundle].sum(axis=0)
+            if np.linalg.norm(direction) > .2:
+                axis[bundle] = _unit(direction)
+        self.row_axis = axis[row_guide]
+        normal = points['normal'][self.seg].astype(np.float64)
+        normal -= self.row_axis * np.sum(normal * self.row_axis, axis=1, keepdims=True)
+        fallback = np.eye(3)[np.abs(self.row_axis).argmin(axis=1)]
+        fallback -= self.row_axis * np.sum(fallback * self.row_axis, axis=1, keepdims=True)
+        self.row_normal = _unit(np.where(np.linalg.norm(normal, axis=1, keepdims=True) < 1e-5, fallback, normal))
+        p_axis = axis[point_rows]
+        s_coord = np.clip(np.sum((self.rest - mount[point_rows]) * p_axis, axis=1) / axis_length[point_rows], 0., 1.)
+        s_coord[index <= release[point_rows]] = 0.
+        # Evaluate the same guide's field at the row's actual rest location.
+        # The second term is a fixed cross-section offset from the bound station.
+        station_center = self._sample(self.rest)
+        row_s = np.sum((station_center - mount[row_guide]) * self.row_axis, axis=1)
+        axial_offset = np.sum((self.row_center - station_center) * self.row_axis, axis=1)
+        # Use the true bound station near the mount. A smooth extension over
+        # the local row offset prevents a wide hem from inheriting the steep
+        # angular gradient of one short guide chord.
+        offset_band = .025
+        row_s += axial_offset - offset_band * np.tanh(axial_offset / offset_band)
+        # Keep the bend smoothly extensible at the tip (avoid a derivative
+        # jump for the overhanging ends of a shaped hem).
+        row_s = np.maximum(0., row_s / axis_length[row_guide])
+        clamped = np.minimum(row_s, 1.)
+        self.row_flex = clamped[:, None]**np.array([2., 3.])
+        self.row_flex += np.maximum(row_s - 1., 0.)[:, None] * np.array([2., 3.])
+        self.row_derivative = clamped[:, None]**np.array([1., 2.]) * np.array([2., 3.]) / axis_length[row_guide, None]
+        self.fit_basis = s_coord[:, None]**np.array([2., 3.])
+        self.flex_fit = np.empty_like(self.fit_basis)
+        for start, end in zip(self.starts, self.ends, strict=True):
+            basis = self.fit_basis[start:end]
+            self.flex_fit[start:end] = (np.linalg.solve(basis.T @ basis + .025 * np.eye(2), basis.T)).T
+        self.row_guide = row_guide
+        self.pose_compliance[self.collar_points] = 8e-9
+        self.head_radii = np.array(motion['head_radii']) / self.radius
+        self.neck_center = (motion['neck_center_xy'] - self.center[:2]) / self.radius
+        self.neck_top = motion['neck_top_radii_xy'] / self.radius
+        self.neck_bottom = motion['neck_bottom_radii_xy'] / self.radius
+        self.neck_z = (motion['neck_z'] - self.center[2]) / self.radius
+        self.head_floor = np.minimum(np.linalg.norm(self.rest / self.head_radii, axis=1), 1.)
+        self.neck_floor = self._neck_distance(self.rest)[0].clip(max=1.)
+        self.gravity = np.array([0., 0., -9.81 / (self.radius * float(motion['meters_per_world_unit']))])
+        self.constraints = []
+        for stride, compliance in ((1, 2e-9), (2, 2e-8)):
+            valid = index[index + stride < self.ends[point_rows]]
+            for phase in range(2 * stride):
+                start = valid[(valid - self.starts[point_rows[valid]]) % (2 * stride) == phase]
+                self.constraints.append((start, start + stride,
+                                         np.linalg.norm(self.rest[start + stride] - self.rest[start], axis=1),
+                                         compliance, np.zeros(len(start))))
+        self.edge_pairs = np.unique(np.sort(self.tris[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
+        self.edge_length = np.linalg.norm(np.diff(self.rest_vertices[self.edge_pairs], axis=1)[:, 0], axis=1)
+        tri = self.rest_vertices[self.tris]
+        edge = tri[:, 1] - tri[:, 0]
+        opposite = tri[:, 2] - tri[:, 0]
+        self.rest_tri_n = np.cross(edge, opposite)
+        length = np.linalg.norm(edge, axis=1)
+        self.tri_along = np.einsum('ij,ij->i', edge, opposite) / length**2
+        self.tri_altitude = np.linalg.norm(self.rest_tri_n, axis=1) / length
+        self.tri_guide = self.row_guide[self.vertex_row[self.tris[:, 0]]]
+        self.edge_guide = self.row_guide[self.vertex_row[self.edge_pairs[:, 0]]]
+        self.layer_pairs = self._layer_pairs()
+        self.reset()
+
+    def _sample(self, values):
+        return (1. - self.weight) * values[self.seg] + self.weight * values[self.seg + 1]
+
+    def _layer_pairs(self):
+        pairs = []
+        r = self.rows
+        for guide_id in np.unique(r['guide_id']):
+            members = np.flatnonzero(r['guide_id'] == guide_id)
+            for layer in np.unique(r['layer_id'][members]):
+                a = members[r['layer_id'][members] == layer]
+                b = members[r['layer_id'][members] > layer]
+                if len(b):
+                    distance = abs(r['scalp_arc_u'][a, None] - r['scalp_arc_u'][None, b])
+                    near = distance.argmin(axis=1)
+                    keep = distance[np.arange(len(a)), near] <= .04
+                    pairs.extend(zip(a[keep], b[near[keep]]))
+        return np.asarray(pairs, dtype=np.intp).reshape(-1, 2)
+
+    def reset(self):
+        self.x = self.rest.copy()
+        self.velocity = np.zeros_like(self.x)
+        self.rotation = np.eye(3)
+        self.translation = np.zeros(3)
+        self.skin_centers = self.row_center.copy()
+        self.material = np.zeros((len(self.rows), 4))
+        self.material[:, 0] = 1.
+        self.frame_flips = 0
+
+    def _neck_distance(self, local):
+        z0, z1 = self.neck_z
+        if z1 <= z0:
+            return np.full(len(local), np.inf), np.ones((len(local), 2))
+        t = np.clip((local[:, 2] - z0) / (z1 - z0), 0., 1.)[:, None]
+        radius = self.neck_bottom + t * (self.neck_top - self.neck_bottom)
+        distance = np.linalg.norm((local[:, :2] - self.neck_center) / radius, axis=1)
+        distance[(local[:, 2] < z0) | (local[:, 2] > z1)] = np.inf
+        return distance, radius
+
+    def _collide(self, x, rotation, translation):
+        # Project in the moving collider's rest space. A scanned guide already
+        # under the fitted analytic surface may keep its authored rest depth.
+        local = (x - translation) @ rotation
+        radial = local / self.head_radii
+        distance = np.linalg.norm(radial, axis=1)
+        hit = (distance < self.head_floor) & (self.inv_mass > 0.) & (distance > 1e-10)
+        local[hit] *= (self.head_floor[hit] / distance[hit])[:, None]
+        neck, _ = self._neck_distance(local)
+        in_neck = (neck < self.neck_floor) & (self.inv_mass > 0.) & (neck > 1e-10)
+        local[in_neck, :2] = self.neck_center + (local[in_neck, :2] - self.neck_center) * (
+            self.neck_floor[in_neck] / neck[in_neck])[:, None]
+        hit |= in_neck
+        x[hit] = local[hit] @ rotation.T + translation
+
+    def _substep(self, rotation, translation, h):
+        target = self.rest @ rotation.T + translation
+        fixed = self.inv_mass == 0.
+        x0 = self.x
+        x = x0 + h * (self.velocity * np.exp(-11. * h) + h * self.gravity)
+        x[fixed] = target[fixed]
+        pose_lam = np.zeros_like(x)
+        alpha = self.pose_compliance[:, None] / h**2
+        w = self.inv_mass
+        for _, _, _, _, lam in self.constraints:
+            lam.fill(0.)
+        for cage in self.cages.values():
+            cage.lam.fill(0.)
+        for _ in range(self.iterations):
+            dl = -(x - target + alpha * pose_lam) / (w[:, None] + alpha)
+            pose_lam += dl
+            x += w[:, None] * dl
+            for a, b, rest, compliance, lam in self.constraints:
+                delta = x[b] - x[a]
+                length = np.linalg.norm(delta, axis=1)
+                alpha_distance = compliance / h**2
+                dl = -(length - rest + alpha_distance * lam) / (w[a] + w[b] + alpha_distance)
+                lam += dl
+                change = delta * (dl / np.maximum(length, 1e-12))[:, None]
+                x[a] -= w[a, None] * change
+                x[b] += w[b, None] * change
+            for cage in self.cages.values():
+                cage.solve(x, w, h)
+            self._collide(x, rotation, translation)
+        self.velocity = (x - x0) / h
+        self.x = x
+        local = (x - translation) @ rotation
+        self._transport_material(local - self.rest)
+
+    def _transport_material(self, displacement):
+        coefficients = np.add.reduceat(self.flex_fit[:, :, None] * displacement[:, None, :], self.starts, axis=0)
+        for bundle in self.bundles:
+            coefficients[bundle] = .26 * coefficients[bundle] + .74 * np.median(coefficients[bundle], axis=0)
+        coeff = coefficients[self.row_guide]
+        center_delta = np.einsum('ij,ijk->ik', self.row_flex, coeff)
+        row_gradient = np.einsum('ij,ijk->ik', self.row_derivative, coeff)
+        # The first variation of row-rigid skinning estimates the deformation
+        # gradient. Limit it in the rest triangle's tangent plane so even a
+        # thin hem or an acute crease has a bounded local strain. Each guide
+        # gets one smooth scale shared by all of its cards and layers.
+        spin = np.cross(self.row_axis, row_gradient)
+        d = center_delta[self.vertex_row] + np.cross(spin[self.vertex_row], self.offset)
+        edges = d[self.edge_pairs]
+        edge_gradient = np.linalg.norm(edges[:, 1] - edges[:, 0], axis=1) / self.edge_length
+        triangles = d[self.tris]
+        transverse = triangles[:, 2] - triangles[:, 0] - self.tri_along[:, None] * (triangles[:, 1] - triangles[:, 0])
+        transverse_gradient = np.linalg.norm(transverse, axis=1) / self.tri_altitude
+        max_gradient = np.zeros(len(self.guides))
+        np.maximum.at(max_gradient, self.row_guide, np.linalg.norm(row_gradient, axis=1))
+        np.maximum.at(max_gradient, self.edge_guide, edge_gradient)
+        np.maximum.at(max_gradient, self.tri_guide, transverse_gradient)
+        scale = (1. / np.hypot(1., max_gradient / .18))[self.row_guide, None]
+        self.skin_centers = self.row_center + scale * center_delta
+        tangent = _unit(self.row_axis + scale * row_gradient)
+        updated = _temporal_swing(self.row_axis, tangent, self.row_normal, self.material)
+        self.frame_flips += int(np.count_nonzero(np.abs(np.sum(updated * self.material, axis=1)) < .12))
+        self.material = updated
+
+    def step(self, rotation=None, translation=None):
+        """Advance one frame in mesh space. Rotate about the fitted skull center.
+
+        Translation uses mesh units. Use reset() before replaying a frame range.
+        """
+        from mathutils import Matrix
+
+        rotation = np.eye(3) if rotation is None else np.asarray(rotation, dtype=np.float64)
+        translation = np.zeros(3) if translation is None else np.asarray(translation, dtype=np.float64)
+        if (rotation.shape != (3, 3) or translation.shape != (3,) or not np.isfinite(translation).all() or
+                not np.allclose(rotation @ rotation.T, np.eye(3), atol=1e-6) or np.linalg.det(rotation) < 0.):
+            raise ValueError('Expected a proper rigid head pose')
+        qa = Matrix(self.rotation.tolist()).to_quaternion()
+        qb = Matrix(rotation.tolist()).to_quaternion()
+        target = translation / self.radius
+        self.frame_flips = 0
+        h = 1. / (self.fps * self.substeps)
+        for i in range(1, self.substeps + 1):
+            t = i / self.substeps
+            self._substep(np.asarray(qa.slerp(qb, t).to_matrix()),
+                          (1. - t) * self.translation + t * target, h)
+        self.rotation, self.translation = rotation, target
+        return self.vertices()
+
+    def vertices(self):
+        q = self.material[self.vertex_row]
+        center = self.skin_centers[self.vertex_row]
+        local = _rotate_quaternion(q, self.offset)
+        return ((center + local) @ self.rotation.T + self.translation) * self.radius + self.center
+
+    def metrics(self, vertices):
+        x = (vertices - self.center) / self.radius
+        delta = np.diff(x[self.edge_pairs], axis=1)[:, 0]
+        strain = np.abs(np.linalg.norm(delta, axis=1) / self.edge_length - 1.)
+        tri = x[self.tris]
+        face = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        q = self.material[self.vertex_row[self.tris]]
+        q = np.where(np.sum(q * q[:, :1], axis=2, keepdims=True) < 0., -q, q)
+        expected = _rotate_quaternion(_unit(q.sum(axis=1)), self.rest_tri_n) @ self.rotation.T
+        inverted = np.count_nonzero(np.sum(face * expected, axis=1) <= 0.)
+        a, b = self.layer_pairs.T
+        if len(a):
+            first = self.rows['first_vertex'].astype(np.intp)
+            count = self.rows['vertex_count']
+            centers = np.add.reduceat(x, first, axis=0) / count[:, None]
+            rest_centers = np.add.reduceat(self.rest_vertices, first, axis=0) / count[:, None]
+            separation = np.max(np.abs(np.linalg.norm(centers[a] - centers[b], axis=1) -
+                                       np.linalg.norm(rest_centers[a] - rest_centers[b], axis=1)))
+        else:
+            separation = 0.
+        braid = self.cages[2]
+        collar_target = self.rest[self.collar_points] @ self.rotation.T + self.translation
+        return dict(unbound_verts=len(x) - len(self.vertex_row), cross_group_binds=self.cross_group_binds,
+                    frame_flips=self.frame_flips, inverted_tris=int(inverted), max_edge_strain=float(strain.max()),
+                    layer_separation=float(separation * self.radius),
+                    throat_drift=float(np.linalg.norm(self.x[self.collar_points] - collar_target, axis=1).max(initial=0.) * self.radius),
+                    braid_cross_section_drift=float(np.abs(np.linalg.norm(braid.delta(self.x), axis=1) - braid.rest).max(initial=0.) * self.radius))
+
+
+def bind_realistic_cards_blender(cards, **solver_options):
+    """Open the persistent native rig on an undeformed or previously stepped mesh."""
+    from .card_setup import read_card_motion
+
+    if cards.type != 'MESH' or cards.get('any_hair_card_style') != 'REALISTIC':
+        raise ValueError('Expected a Realistic Cards v2 mesh')
+    motion = read_card_motion(cards.data)
+    if len(motion['rest_vertices']) != len(cards.data.vertices):
+        raise ValueError('Cards mesh topology changed after the native solve')
+    return RealisticCardDynamics(motion, **solver_options)
+
+
+def update_realistic_cards_blender(cards, rig, rotation=None, translation=None):
+    vertices = rig.step(rotation, translation)
+    cards.data.vertices.foreach_set('co', np.ascontiguousarray(vertices, dtype=np.float32).ravel())
+    cards.data.update()
+    return vertices

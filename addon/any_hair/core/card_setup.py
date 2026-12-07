@@ -152,6 +152,30 @@ def _load_external_atlas(path_str: str, created: list[tuple[Any, Any]]) -> bpy.t
     return img
 
 
+_CARD_MOTION = "any_hair_card_motion_v1"
+
+
+def _store_card_motion(mesh, motion, vertices, triangles):
+    from base64 import b85encode
+    from io import BytesIO
+
+    # Persist rest geometry and motion addresses on the same mesh datablock.
+    # A .blend reload or a prior evaluation must never rebind deformed vertices.
+    buffer = BytesIO()
+    np.savez_compressed(buffer, **motion, rest_vertices=vertices, triangles=triangles)
+    mesh[_CARD_MOTION] = b85encode(buffer.getvalue()).decode("ascii")
+
+
+def read_card_motion(mesh):
+    from base64 import b85decode
+    from io import BytesIO
+
+    if _CARD_MOTION not in mesh:
+        raise ValueError("Generate Realistic Cards v2 with a motion-enabled native library first")
+    with np.load(BytesIO(b85decode(mesh[_CARD_MOTION])), allow_pickle=False) as data:
+        return dict(data)
+
+
 def _build_cards_mesh(
     name: str,
     solved: dict[str, Any],
@@ -284,6 +308,9 @@ def _build_cards_mesh(
         raise ValueError("Card ranges do not cover all card faces")
     id_attr = mesh.attributes.new(name="card_id", type="INT", domain="FACE")
     id_attr.data.foreach_set("value", face_card)
+
+    if (motion := solved.get("motion_rig")) is not None:
+        _store_card_motion(mesh, motion, vertices, solved["indices"])
 
     return mesh
 

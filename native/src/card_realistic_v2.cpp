@@ -748,6 +748,8 @@ struct Section {
     FaceId seed;
     LinearRgb color;
     float left, right, front, pitch;
+    U32 rail_segment;
+    float rail_fraction;
 };
 Section at_arc(const Rail &rail, float v) {
     const auto &arc = rail.arc;
@@ -769,7 +771,7 @@ Section at_arc(const Rail &rail, float v) {
                    std::lerp(s.left, t.left, f),
                    std::lerp(s.right, t.right, f),
                    std::lerp(s.depth ? s.depth->y : 0.f, t.depth ? t.depth->y : 0.f, f),
-                   std::lerp(rail.pitch[j - 1], rail.pitch[j], f)};
+                   std::lerp(rail.pitch[j - 1], rail.pitch[j], f), U32(j - 1), f};
     for (int c = 0; c < 3; ++c)
         result.color[c] = std::lerp(a.color[c], b.color[c], f);
     return result;
@@ -858,8 +860,185 @@ float edge_sag(const SourceAnalysis &src, ComponentId component, const Section &
     return -std::min(.070f * std::abs(dx), .85f * mm);
 }
 
+void write_xyz(float (&dst)[3], Vec3f p) {
+    dst[0] = p.x;
+    dst[1] = p.y;
+    dst[2] = p.z;
+}
+
+// Preserve the exact Stage-2 lane that generated the strip. A lock can own
+// several lanes, so the representative ID alone is not a binding address.
+struct MotionBuild {
+    const CardV2Context &ctx;
+    CardV2Geometry &out;
+    std::map<std::size_t, U32> lanes;
+
+    U32 guide_id(std::size_t lane, const StructuralGuideView &g, const AhCardsV2CardRange &range) {
+        const auto [entry, fresh] = lanes.try_emplace(lane, U32(lanes.size()));
+        if (!fresh)
+            return entry->second;
+        const auto &source = ctx.analysis.source;
+        const auto &frame = source.frame;
+        AhCardsMotionGuide record{};
+        record.first_point = U32(out.motion_points.size());
+        record.structural_lock_id = range.structural_lock_id;
+        record.component_id = g.component;
+        record.attachment_component_id = g.attachment_component;
+        record.scalp_triangle = g.scalp_route.pin.triangle;
+        record.feature_role = range.feature_role;
+        write_xyz(record.scalp_barycentric, g.scalp_route.pin.barycentric);
+        const float epsilon = frame.canonical_mm(.001);
+        std::vector<Vec3f> prefix;
+        for (const auto point : g.scalp_route.core)
+            if ((prefix.empty() || length(point - prefix.back()) > epsilon) &&
+                length(point - g.points.front().position) > epsilon)
+                prefix.push_back(point);
+        record.emergence_index = U32(prefix.size());
+        record.throat_index = invalid_id;
+        float arc = 0.f;
+        Vec3f previous{};
+        const auto append = [&](Vec3f point, Vec3f t, Vec3f n, int section) {
+            if (out.motion_points.size() != record.first_point)
+                arc += length(point - previous);
+            previous = point;
+            AhCardsMotionPoint station{};
+            write_xyz(station.position, frame.world_position(point));
+            write_xyz(station.tangent, frame.world_direction(t));
+            write_xyz(station.normal, frame.world_direction(n));
+            write_xyz(station.binormal, frame.world_direction(unit(cross(t, n))));
+            station.scalp_arc_u = arc;
+            station.braid_section = section;
+            out.motion_points.push_back(station);
+        };
+        for (U32 i = 0; i < prefix.size(); ++i) {
+            const auto next = i + 1 < prefix.size() ? prefix[i + 1] : g.points.front().position;
+            const auto t = unit(next - prefix[i]);
+            auto n = g.frames.front().frame.normal;
+            n = n - t * dot(t, n);
+            if (length(n) < .01f)
+                n = cross(g.frames.front().frame.binormal, t);
+            append(prefix[i], t, unit(n), invalid_id);
+        }
+        for (U32 i = 0; i < g.points.size(); ++i) {
+            const auto station = structural_station(ctx.analysis, g, i);
+            append(station.pos, station.tangent, station.outward_normal, station.braid_section);
+        }
+        for (auto &point : std::span(out.motion_points).subspan(record.first_point))
+            point.scalp_arc_u /= arc;
+        record.point_count = U32(out.motion_points.size()) - record.first_point;
+        out.motion_guides.push_back(record);
+        return entry->second;
+    }
+
+    void append_rows(std::size_t lane, const StructuralGuideView &g, std::span<const Section> sections,
+                     std::span<const CardV2Row> rows, U32 columns, std::size_t rail_size) {
+        const auto &range = out.cards.back();
+        const auto id = guide_id(lane, g, range);
+        const auto &guide = out.motion_guides[id];
+        const auto points = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
+        const auto &frame = ctx.analysis.source.frame;
+        for (U32 i = 0; i < rows.size(); ++i) {
+            const auto &section = sections[i];
+            const U32 a = U32(section.rail_segment * (g.points.size() - 1) / (rail_size - 1));
+            const U32 b = U32((section.rail_segment + 1) * (g.points.size() - 1) / (rail_size - 1));
+            const float u = std::lerp(points[guide.emergence_index + a].scalp_arc_u,
+                                      points[guide.emergence_index + b].scalp_arc_u, section.rail_fraction);
+            const auto upper = std::upper_bound(points.begin() + 1, points.end() - 1, u,
+                [](float value, const AhCardsMotionPoint &point) { return value < point.scalp_arc_u; });
+            const U32 segment = U32(upper - points.begin() - 1);
+            const float fraction = sat((u - points[segment].scalp_arc_u) /
+                                       (points[segment + 1].scalp_arc_u - points[segment].scalp_arc_u));
+            const auto &pos = rows[i].position;
+            const float width = length(pos[columns - 1] - pos[0]);
+            const float thickness = columns == 3 ? length(pos[1] - (pos[0] + pos[2]) * .5f) : 0.f;
+            out.motion_rows.push_back({range.first_vertex + i * columns, columns, U32(out.cards.size() - 1), id,
+                guide.motion_group_id, range.layer_role, segment, fraction, u,
+                frame.world_length(width), frame.world_length(thickness)});
+        }
+    }
+
+    void finish() {
+        const auto &source = ctx.analysis.source;
+        const auto &frame = source.frame;
+        const auto &cranial = source.cranial;
+        auto &rig = out.motion;
+        // Classify the assembled motion domain using source-facing coordinates.
+        // Braid evidence is local to individual lobes, so qualifying outgoing
+        // tracks on the same side share one cage even across scan islands.
+        std::array<bool, 2> braid_side{};
+        const auto position = [&](const AhCardsMotionPoint &point) {
+            return (frame.canonical_position({point.position[0], point.position[1], point.position[2]}) -
+                    cranial.head_center) * (1.f / cranial.skull_radius);
+        };
+        for (const auto &guide : out.motion_guides) {
+            const auto stations = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
+            for (const auto &station : stations) {
+                if (station.braid_section < 0)
+                    continue;
+                const auto p = position(station);
+                if (p.x < -.20f && std::abs(p.y) > .54f)
+                    braid_side[p.y > 0.f] = true;
+            }
+        }
+        std::map<std::tuple<U32, int, int>, U32> groups;
+        for (auto &guide : out.motion_guides) {
+            const auto stations = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
+            const auto tip = position(stations.back());
+            const int side = tip.y > 0.f ? 1 : -1;
+            const auto departure = position(stations[guide.emergence_index]);
+            if (braid_side[side > 0] && tip.z < -.73f && tip.x < -.28f && side * tip.y > .68f &&
+                (guide.feature_role == AH_CARD_V2_FEATURE_BRAID || side * departure.y > .72f ||
+                 std::ranges::any_of(stations, [](const auto &p) { return p.braid_section >= 0; }))) {
+                guide.group_kind = AH_CARD_MOTION_BRAID;
+                guide.throat_index = int(guide.emergence_index);
+            } else if (tip.z < -2.9f && side * tip.y > 1.1f) {
+                float best = std::numeric_limits<float>::infinity();
+                for (U32 i = guide.emergence_index; i + 3 < stations.size(); ++i) {
+                    const auto p = position(stations[i]);
+                    if (side * p.y < .80f || p.z < -.32f || p.z > 1.05f || p.x < -1.28f || p.x > .21f)
+                        continue;
+                    const float score = std::abs(side * p.y - 1.21f) + .50f * std::abs(p.z - .53f);
+                    if (score < best) {
+                        guide.throat_index = int(i);
+                        best = score;
+                    }
+                }
+                if (guide.throat_index >= 0)
+                    guide.group_kind = AH_CARD_MOTION_TAIL;
+            }
+            const bool loose = guide.group_kind == AH_CARD_MOTION_LOOSE;
+            const auto key = std::tuple{guide.group_kind, loose ? guide.component_id : 0, loose ? 0 : side};
+            guide.motion_group_id = groups.try_emplace(key, U32(groups.size())).first->second;
+        }
+        for (auto &row : out.motion_rows)
+            row.motion_group_id = out.motion_guides[row.guide_id].motion_group_id;
+        rig.group_count = U32(groups.size());
+        write_xyz(rig.head_center, frame.world_position(cranial.head_center));
+        const auto radii = frame.world_direction(cranial.head_radii);
+        write_xyz(rig.head_radii, {frame.world_length(std::abs(radii.x)), frame.world_length(std::abs(radii.y)),
+                                   frame.world_length(radii.z)});
+        rig.skull_radius = frame.world_length(cranial.skull_radius);
+        if (cranial.neck) {
+            const auto &neck = *cranial.neck;
+            const auto center = frame.world_position({neck.center_xy.x, neck.center_xy.y, neck.z_bottom});
+            const auto copy_radii = [&](float (&dst)[2], Vec2f xy) {
+                const auto v = frame.world_direction({xy.x, xy.y, 0.f});
+                dst[0] = frame.world_length(std::abs(v.x));
+                dst[1] = frame.world_length(std::abs(v.y));
+            };
+            rig.neck_center_xy[0] = center.x;
+            rig.neck_center_xy[1] = center.y;
+            copy_radii(rig.neck_bottom_radii_xy, neck.bottom_radii_xy);
+            copy_radii(rig.neck_top_radii_xy, neck.top_radii_xy);
+            rig.neck_z_bottom = center.z;
+            rig.neck_z_top = frame.world_position({0.f, 0.f, neck.z_top}).z;
+        }
+    }
+};
+
 bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralGuideView &g, const Rail &rail,
-                Tier tier, U32 role, U32 key, U32 allowance, Coverage &coverage) {
+                Tier tier, U32 role, U32 key, U32 allowance, Coverage &coverage,
+                MotionBuild &motion, std::size_t lane) {
     const bool base = tier == Tier::foundation, body = tier == Tier::body, fly = tier == Tier::stray;
     const bool curved = g.feature == FeatureKind::decorative_curl || g.feature == FeatureKind::drill ||
                         g.feature == FeatureKind::braid_lobe || g.raised_region >= 0 || rail.turn > 2.4f;
@@ -961,6 +1140,7 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
             if (clear) {
                 if (!append_card_v2_grid(ctx, rows, columns, range, out))
                     return false;
+                motion.append_rows(lane, g, sections, rows, columns, rail.samples.size());
                 if (!footprint.empty()) {
                     for (U32 i = 0; i < count; ++i) {
                         const auto &row = rows[i];
@@ -1001,6 +1181,7 @@ void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
     const float mm = ctx.analysis.source.frame.canonical_mm(1);
     const U32 goal = ctx.options.triangle_budget * 95 / 100;
     Coverage coverage(ctx.analysis.source, mm);
+    MotionBuild motion{ctx, out, {}};
     const auto candidates = coverage_candidates(ctx, coverage);
     std::array<CoverageQueue, 2> queues;
     for (std::size_t i = 0; i < candidates.size(); ++i)
@@ -1046,7 +1227,7 @@ void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
                 guide.hem = &rail.local_hem;
             const U32 role = pass == 0 ? (emitted[pass] % 3 == 0 ? AH_CARD_LAYER_LINING : AH_CARD_LAYER_BASE)
                             : pass == 1 ? AH_CARD_LAYER_BODY : AH_CARD_LAYER_BREAKUP;
-            if (emit_strip(ctx, out, guide, rail, tier, role, key, allowance, coverage)) {
+            if (emit_strip(ctx, out, guide, rail, tier, role, key, allowance, coverage, motion, lane)) {
                 ++emitted[pass];
                 return true;
             }
@@ -1087,6 +1268,7 @@ void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
         if (!try_next(best, std::min(remaining, fill_allowance[best])))
             exhausted[best] = true;
     }
+    motion.finish();
 }
 } // namespace mtg
 #endif

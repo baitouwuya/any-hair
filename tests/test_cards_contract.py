@@ -581,6 +581,51 @@ class CardContract(unittest.TestCase):
         self.assertEqual(len(mh['indices']), 2 * len(mh['quads']))
         self.assertTrue(np.all(mh['card_ranges']['is_closed_tube'] == 0))
         self.assertEqual(len(mh['tiles']), 16)
+        self.assertIsNone(anime['motion_rig'])
+        motion = mh['motion_rig']
+        self.assertIsNotNone(motion)
+        guides, points, rows = (motion[name] for name in ('guides', 'points', 'rows'))
+        starts = guides['first_point']
+        ends = starts + guides['point_count']
+        np.testing.assert_array_equal(starts, np.r_[0, ends[:-1]])
+        self.assertEqual(ends[-1], len(points))
+        self.assertTrue(np.all(guides['scalp_triangle'] >= 0))
+        np.testing.assert_allclose(guides['scalp_barycentric'].sum(axis=1), 1, atol=2e-5)
+        arc = points['scalp_arc_u']
+        np.testing.assert_array_equal(arc[starts], 0.)
+        np.testing.assert_array_equal(arc[ends - 1], 1.)
+        for first, end in zip(starts, ends, strict=True):
+            self.assertTrue(np.all(np.diff(arc[first:end]) > 0.))
+        t, n, b = (points[name] for name in ('tangent', 'normal', 'binormal'))
+        frames = np.stack((t, n, b), axis=1)
+        np.testing.assert_allclose(frames @ frames.transpose(0, 2, 1),
+                                   np.broadcast_to(np.eye(3), frames.shape), atol=2e-5)
+        np.testing.assert_allclose(np.cross(t, n), b, atol=2e-5)
+        row_end = rows['first_vertex'] + rows['vertex_count']
+        np.testing.assert_array_equal(rows['first_vertex'], np.r_[0, row_end[:-1]])
+        self.assertEqual(row_end[-1], len(mh['vertices']))
+        bindings = guides[rows['guide_id']]
+        ranges = mh['card_ranges'][rows['card_id']]
+        for field in ('component_id', 'structural_lock_id', 'feature_role'):
+            np.testing.assert_array_equal(bindings[field], ranges[field])
+        np.testing.assert_array_equal(rows['motion_group_id'], bindings['motion_group_id'])
+        np.testing.assert_array_equal(rows['layer_id'], ranges['layer_role'])
+        segment = bindings['first_point'] + rows['segment']
+        self.assertTrue(np.all(rows['segment'] >= bindings['emergence_index']))
+        self.assertTrue(np.all(rows['segment'] + 1 < bindings['point_count']))
+        fraction = rows['fraction']
+        self.assertTrue(np.all((fraction >= 0.) & (fraction <= 1.)))
+        np.testing.assert_allclose(arc[segment] * (1 - fraction) + arc[segment + 1] * fraction,
+                                   rows['scalp_arc_u'], atol=2e-7)
+        self.assertTrue(np.all(rows['rest_width'] > 0))
+        self.assertTrue(np.all(rows['rest_thickness'] >= 0))
+        new_card = np.r_[True, np.diff(rows['card_id']) > 0]
+        self.assertTrue(np.all(np.diff(rows['scalp_arc_u'])[~new_card[1:]] > 0.))
+        emergence_u = arc[bindings['first_point'] + bindings['emergence_index']]
+        self.assertTrue(np.any((rows['scalp_arc_u'] > emergence_u + 1e-4) & new_card &
+                               (rows['layer_id'] == 1)), 'Body roots retain their native trim')
+        self.assertTrue(np.any((rows['scalp_arc_u'] > emergence_u + 1e-4) & new_card &
+                               (rows['layer_id'] == 2)), 'Breakup roots retain their native trim')
         mh_rgba = mh['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
         mh_alpha = mh_rgba[..., 3].astype(np.float32) / 255.0
         tile_means = [float(mh_alpha[170:682, i * 64:(i + 1) * 64].mean()) for i in range(16)]

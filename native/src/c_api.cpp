@@ -1255,6 +1255,28 @@ extern "C" MTG_API std::int32_t MTG_CALL ah_solve_cards_v2(const MtgInputMesh *s
         return mtg::record_error(error, MTG_INTERNAL_ERROR, "Unknown native Cards v2 exception");
     }
 }
+extern "C" MTG_API std::int32_t MTG_CALL ah_cards_motion_rig_v2(
+        const AhCardsV2Output *cards, AhCardsMotionRig *rig) noexcept {
+    if (!cards || !rig || !mtg::aligned(cards) || !mtg::aligned(rig))
+        return MTG_INVALID_ARGUMENT;
+    if (cards->struct_size != sizeof(*cards) || cards->abi_version != AH_CARDS_ABI_VERSION_2 ||
+        rig->struct_size != sizeof(*rig) || rig->version != AH_CARDS_MOTION_VERSION)
+        return MTG_ABI_MISMATCH;
+    if (!cards->owner)
+        return MTG_INVALID_ARGUMENT;
+    const auto &geometry = static_cast<const mtg::CardV2Storage *>(cards->owner)->geometry;
+    auto result = geometry.motion;
+    result.struct_size = sizeof(result);
+    result.version = AH_CARDS_MOTION_VERSION;
+    result.guide_count = std::uint32_t(geometry.motion_guides.size());
+    result.point_count = std::uint32_t(geometry.motion_points.size());
+    result.row_count = std::uint32_t(geometry.motion_rows.size());
+    result.guides = mtg::view_data(geometry.motion_guides);
+    result.points = mtg::view_data(geometry.motion_points);
+    result.rows = mtg::view_data(geometry.motion_rows);
+    *rig = result;
+    return MTG_OK;
+}
 extern "C" MTG_API void MTG_CALL ah_free_cards_v2(AhCardsV2Output *out) noexcept {
     if (!out || !mtg::aligned(out) || out->struct_size != sizeof(*out) || out->abi_version != AH_CARDS_ABI_VERSION_2)
         return;
