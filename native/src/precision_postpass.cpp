@@ -253,54 +253,100 @@ void fit_tip(const SourceAnalysis &a, const FlowAndFeatures &f, const DraftCurve
     for (std::size_t j = 1; j < n; ++j)
         p[j].sample = candidate[j];
 }
+bool raised_curve(const FlowAndFeatures &f, const DraftCurve &c) {
+    return c.stem_routed || (c.feature >= 0 && f.features[c.feature].kind == FeatureKind::ahoge);
+}
+
+// A tip can descend below the highest scalp vertex and still be free on the
+// far side of the crown. Find where the terminal arc reaches a local bed or
+// returns to its ascending stem, keeping the descending arc up to that point.
+struct AhogeReturn {
+    std::size_t apex;
+    float station;
+};
+
+std::optional<AhogeReturn> ahoge_return_cut(const SourceAnalysis &a, const FlowAndFeatures &f,
+                                           const DraftCurve &c, std::span<const DraftPoint> path, unsigned join) {
+    const auto last = path.size() - 1;
+    const auto pos = [&](std::size_t j) { return path[j].sample.position; };
+    if (last <= join + 2 || c.braid_bundle >= 0 || c.updo_region >= 0 || pos(last).z >= pos(last - 1).z)
+        return {};
+    const auto apex = std::size_t(std::max_element(path.begin(), path.end(), [](const auto &p, const auto &q) {
+        return p.sample.position.z < q.sample.position.z;
+    }) - path.begin());
+    const float r = a.cranial.skull_radius;
+    const auto peak = pos(apex), stem = pos(0);
+    const float rise = peak.z - stem.z, drop = peak.z - pos(last).z;
+    if (apex < 2 || apex <= join || apex + 1 >= last || drop < .065f * r)
+        return {};
+
+    const bool typed = raised_curve(f, c);
+    if (!typed) {
+        const float roof = a.scalp.bvh.nodes.front().bounds.max.z;
+        if (peak.z <= roof + .16f * r || stem.z <= roof - .18f * r || rise <= .12f * r ||
+            rise >= .35f * r || length(peak - stem) >= .57f * r || drop <= .24f * r)
+            return {};
+    }
+
+    const float phase = c.kind == CurveKind::macro_guide ? .5f : c.flyaway_key;
+    const float stem_clearance = std::lerp(.10f, .14f, phase) * r;
+    const float bed_clearance = std::lerp(.036f, .062f, phase) * r;
+    const auto clearance = [&](Vec3f p) {
+        float gap = INFINITY;
+        for (std::size_t j = 1; j < apex; ++j) {
+            const auto start = pos(j - 1), segment = pos(j) - start;
+            const float squared = dot(segment, segment);
+            if (squared > 0.f) {
+                const float u = std::clamp(dot(p - start, segment) / squared, 0.f, 1.f);
+                gap = std::min(gap, length(p - (start + segment * u)) / stem_clearance);
+            }
+        }
+        // Use the underlying crown sheet as the contact surface for a
+        // descending tip on the side away from its stem.
+        if (const auto bed = crown_bed_hit(a, p.x, p.y); bed && bed->normal.z > .18f) {
+            const auto face = bed->ref.face;
+            const auto feature = f.feature_by_face[face];
+            if (raised_region(a, f, face) < 0 && feature >= 0 && f.features[feature].kind != FeatureKind::ahoge)
+                gap = std::min(gap, (p.z - bed->position.z) * bed->normal.z / bed_clearance);
+        }
+        return gap;
+    };
+    if (clearance(pos(last)) >= 1.f)
+        return {};
+    for (auto j = last; j > apex; --j) {
+        if (clearance(pos(j - 1)) < 1.f)
+            continue;
+        float lo = 0.f, hi = 1.f;
+        for (unsigned k = 0; k < 5; ++k) {
+            const float mid = .5f * (lo + hi);
+            if (clearance(mix(pos(j - 1), pos(j), mid)) >= 1.f)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const float station = float(j - 1) + lo;
+        if (station > float(apex))
+            return AhogeReturn{apex, station};
+        break;
+    }
+    return {};
+}
 } // namespace
 
 void open_ahoge_tips(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &, GroomDraft &d,
                      MtgSolveStats &stats) {
     for (const auto &c : d.curves) {
-        auto p = std::span(d.points).subspan(c.points.first, c.points.count);
-        const auto n = p.size();
-        const auto apex = std::size_t(std::max_element(p.begin(), p.end(), [](const auto &x, const auto &y) {
-            return x.sample.position.z < y.sample.position.z;
-        }) - p.begin());
-        const float radius = a.cranial.skull_radius;
-        const float roof = a.scalp.bvh.nodes.front().bounds.max.z;
-        const auto peak = p[apex].sample.position;
-        const auto stem = p.front().sample.position;
-        const float rise = peak.z - stem.z;
-        const float drop = peak.z - p.back().sample.position.z;
-        if (apex < 2 || apex + 2 >= n || drop < .065f * radius)
+        auto path = std::span(d.points).subspan(c.points.first, c.points.count);
+        const auto last = path.size() - 1;
+        const auto cut = ahoge_return_cut(a, f, c, path, 0);
+        if (!cut)
             continue;
-        const bool plume = length(c.plume_width_axis) > .5f;
-        const bool typed = c.stem_routed || (c.feature >= 0 && f.features[c.feature].kind == FeatureKind::ahoge);
-        const bool low_crest = !plume && peak.z > roof + .16f * radius && stem.z > roof - .18f * radius &&
-            rise > .12f * radius && rise < .35f * radius && length(peak - stem) < .57f * radius &&
-            drop > .24f * radius;
-        if (!typed && !low_crest)
-            continue;
-        float gap = INFINITY;
-        for (std::size_t i = 0; i + 1 < apex; ++i)
-            gap = std::min(gap, length(p[i].sample.position - p.back().sample.position));
-        const float reach = plume ? .108f * radius : std::max(.18f * radius, .45f * drop);
-        if (!low_crest && gap > reach)
-            continue;
-        const float phase = c.kind == CurveKind::macro_guide ? .5f : c.flyaway_key;
-        float cut = float(apex) + std::lerp(.18f, .40f, phase) * float(n - 1 - apex);
-        if (low_crest) {
-            const float z = peak.z - std::lerp(.055f, .117f, phase) * radius;
-            for (std::size_t j = apex + 1; j < n; ++j) {
-                if (p[j].sample.position.z > z)
-                    continue;
-                const float before = p[j - 1].sample.position.z;
-                const float after = p[j].sample.position.z;
-                cut = float(j - 1) + std::clamp((before - z) / std::max(before - after, 1e-8f), 0.f, 1.f);
-                break;
-            }
-        }
-        // Traverse backwards because the interpolant uses earlier source controls.
-        for (std::size_t j = n - 1; j > 0; --j) {
-            const float station = float(j) * cut / float(n - 1);
-            p[j].sample = at_index(p, station);
+        const auto apex = cut->apex;
+        // Keep the stem and crest controls, and resample only the descending
+        // tail. Traverse backwards to keep the source controls available.
+        for (auto j = last; j > apex; --j) {
+            const float u = float(j - apex) / float(last - apex);
+            path[j].sample = at_index(path, std::lerp(float(apex), cut->station, u));
         }
         ++stats.opened_ahoge_count;
     }
@@ -377,10 +423,6 @@ bool exterior_edit_supported(const SourceAnalysis &a, Vec3f from, Vec3f to, floa
     if (length(to - from) <= 9.f * mm)
         return true;
     return probe(mix(from, to, .25f)) && probe(mix(from, to, .75f));
-}
-
-bool raised_curve(const FlowAndFeatures &f, const DraftCurve &c) {
-    return c.stem_routed || (c.feature >= 0 && f.features[c.feature].kind == FeatureKind::ahoge);
 }
 
 class CrownContinuations {
@@ -7129,9 +7171,16 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
             ArcStations terminal;
             terminal.set(span);
             const float phase = curve.kind == CurveKind::macro_guide ? .5f : curve.flyaway_key;
-            const float cap = closed_return_station(a, span, terminal, new_join, raised, mm, phase);
-            if (open_compact_crown_return(a, curve, span, terminal, new_join, mm, repaired) ||
-                (cap < terminal.distance.back() && trim_free_tip(span, terminal, new_join, cap, mm, repaired))) {
+            const auto cut = ahoge_return_cut(a, f, curve, span, new_join);
+            float cap;
+            if (cut) {
+                const auto j = std::size_t(cut->station);
+                cap = std::lerp(terminal.distance[j], terminal.distance[j + 1], cut->station - float(j));
+            } else {
+                cap = closed_return_station(a, span, terminal, new_join, raised, mm, phase);
+            }
+            if ((!cut && open_compact_crown_return(a, curve, span, terminal, new_join, mm, repaired)) ||
+                (cap < terminal.distance.back() && trim_free_tip(span, terminal, new_join, cap, mm, repaired, cut.has_value()))) {
                 extras[i].path.swap(repaired);
                 extras[i].join = new_join;
                 span = extras[i].path;

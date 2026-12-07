@@ -2695,17 +2695,39 @@ void measure_profiles(SourceAnalysis &s, const SolveOptions &o) {
     }
 }
 
-std::optional<SurfaceHit> crown_roof(const SourceAnalysis &s, float x, float y) {
+} // namespace
+
+std::optional<SurfaceHit> crown_bed_hit(const SourceAnalysis &s, float x, float y) {
     const float r = s.cranial.skull_radius;
     const float top = s.exterior_bvh.nodes.front().bounds.max.z + .02f * r;
     const float floor = s.cranial.head_center.z + .70f * r;
-    return ray_cast(s.mesh, s.exterior_bvh, {x, y, top}, {0.f, 0.f, -1.f}, std::max(0.f, top - floor));
+    const auto roof = ray_cast(s.mesh, s.exterior_bvh, {x, y, top}, {0.f, 0.f, -1.f}, std::max(0.f, top - floor));
+    const float air_gap = .065f * r;
+    if (!roof || roof->position.z - floor < air_gap)
+        return roof;
+
+    // A broad overhang can survive the height-field opening. An outward
+    // crossing with a clear interval above it identifies the lower bed even
+    // when the upper lock is welded to the crown elsewhere.
+    const float epsilon = .0002f * r;
+    std::optional<SurfaceHit> lower;
+    for (float z = floor; z < roof->position.z;) {
+        const auto hit = ray_cast(s.mesh, s.exterior_bvh, {x, y, z}, {0.f, 0.f, 1.f}, roof->position.z - z + epsilon);
+        if (!hit)
+            break;
+        if (lower && hit->position.z - lower->position.z >= air_gap) {
+            lower->distance = top - lower->position.z;
+            return lower;
+        }
+        lower = hit->normal.z > .18f ? hit : std::nullopt;
+        z = hit->position.z + epsilon;
+    }
+    return roof;
 }
 
-// The highest hit is the visible silhouette, including locks suspended over
-// the dome. Open the height field with a disk wider than a single lock, in
-// coordinates flattened by the fitted skull curvature. Opening removes high
-// islands/ridges while retaining valleys and the height of the broad banks.
+namespace {
+// Open the measured bed in coordinates flattened by the fitted skull
+// curvature. Opening removes high ridges while retaining valleys and banks.
 class CranialRoof {
     static constexpr int half = 46, side = 2 * half + 1, disk_radius = 8;
     const SourceAnalysis &source;
@@ -2731,7 +2753,7 @@ public:
         for (int i = -half; i <= half; ++i)
             for (int j = -half; j <= half; ++j) {
                 const float x = float(i) * pitch, y = float(j) * pitch;
-                if (const auto hit = crown_roof(s, x, y))
+                if (const auto hit = crown_bed_hit(s, x, y))
                     samples[index(i, j)] = hit->position.z + curvature(x, y);
             }
         // An incomplete footprint near the edge of the chart or an aperture
@@ -2763,23 +2785,23 @@ public:
     }
 
     float height(float x, float y) const {
-        const auto hit = crown_roof(source, x, y);
+        const auto hit = crown_bed_hit(source, x, y);
         if (!hit)
             return -inf;
-        const float visible = hit->position.z;
+        const float bed = hit->position.z;
         const float a = x / pitch, b = y / pitch;
         const int i = int(std::floor(a)), j = int(std::floor(b));
         if (i < -half || i >= half || j < -half || j >= half)
-            return visible;
+            return bed;
         const float l0 = opened[index(i, j)], l1 = opened[index(i + 1, j)];
         const float r0 = opened[index(i, j + 1)], r1 = opened[index(i + 1, j + 1)];
         if (!std::isfinite(l0 + l1 + r0 + r1))
-            return visible;
+            return bed;
         const float dome = std::lerp(std::lerp(l0, l1, a - float(i)), std::lerp(r0, r1, a - float(i)),
                                      b - float(j)) - curvature(x, y);
         // Allow relief on sculpted lock banks. A high, unsupported roof is
         // limited to the dome across the whole footprint of the projection.
-        return std::min(visible, dome + .041f * source.cranial.skull_radius);
+        return std::min(bed, dome + .041f * source.cranial.skull_radius);
     }
 };
 

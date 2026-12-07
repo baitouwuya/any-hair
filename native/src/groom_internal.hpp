@@ -468,6 +468,8 @@ struct FlowAndFeatures {
 [[nodiscard]] ManifoldTopology build_manifold_topology(const CanonicalMesh&, std::span<const FaceInfo>);
 [[nodiscard]] std::optional<SurfaceHit> ray_cast(const CanonicalMesh&, const TriangleBvh&,
     Vec3f origin, Vec3f unit_direction, float max_distance, FaceId ignore = invalid_id);
+// Measured crown surface, below a detached loft when an air gap separates the layers.
+[[nodiscard]] std::optional<SurfaceHit> crown_bed_hit(const SourceAnalysis&, float x, float y);
 [[nodiscard]] std::optional<SurfaceHit> nearest_exterior(const SourceAnalysis&, Vec3f point,
     float max_distance, const SurfaceFilter& filter = {});
 [[nodiscard]] std::optional<SurfaceHit> nearest_exterior_seeded(const SourceAnalysis&, Vec3f point,
