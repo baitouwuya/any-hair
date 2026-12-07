@@ -187,6 +187,7 @@ enum {
     AH_CARD_V2_RANGE_DEPTH_UNOBSERVED = 1u << 0, /* at least one station has no paired depth witness */
     AH_CARD_V2_RANGE_WIDTH_UNOBSERVED = 1u << 1, /* at least one station uses a designed width */
     AH_CARD_V2_RANGE_RAISED_SECTION = 1u << 2,   /* at least one station uses a directly measured raised cut */
+    AH_CARD_V2_RANGE_LOFT_CAPS = 1u << 3, /* quad body first, then triangle-only caps */
     AH_CARD_V2_OUTPUT_REDUCED_DENSITY = 1u << 0, /* emitted triangles < 80% of effective budget */
     AH_CARD_V2_OUTPUT_REJECTED_RAILS = 1u << 1, /* collapsed card geometry was omitted */
 };
@@ -226,8 +227,8 @@ typedef struct AhCardsV2CardRange {
     uint32_t first_index;      /* offsets and counts are in index elements */
     uint32_t index_count;
     uint32_t first_quad_index;
-    uint32_t quad_index_count; /* zero = use triangles. Otherwise quads replace every triangle in this card. */
-    uint32_t structural_lock_id; /* Stage 2 representative ID, stable across style/material/triangle budgets */
+    uint32_t quad_index_count; /* quads replace the triangle prefix, or all triangles unless LOFT_CAPS is set */
+    uint32_t structural_lock_id; /* Realistic: Stage 2 representative ID. Anime: dense synthesized lock ID. */
     int32_t component_id;      /* welded exterior component domain, MTG_INVALID_ID when absent */
     uint32_t feature_role;     /* AH_CARD_V2_FEATURE_* */
     uint32_t layer_role;       /* AH_CARD_LAYER_* */
@@ -275,7 +276,7 @@ typedef struct AhCardsV2Output {
     MtgCanonicalFrame frame;
     double meters_per_world_unit;
     double groom_mm_world;
-    double stage02_ms;             /* structural analysis, tracing and lock construction */
+    double stage02_ms;             /* structural analysis and geodesic field, plus tracing and locks for Realistic */
     double backend_ms;             /* topology and UV generation */
     double atlas_ms;               /* pixel bake, exactly zero in skip mode */
 } AhCardsV2Output;
@@ -337,7 +338,7 @@ MTG_API int32_t MTG_CALL ah_solve_cards_v2(const MtgInputMesh* source, const Mtg
                                          const AhCardsV2Config* card_config, AhCardsV2Output* out_cards) AH_CARD_NOEXCEPT;
 MTG_API void MTG_CALL ah_free_cards_v2(AhCardsV2Output* out_cards) AH_CARD_NOEXCEPT;
 /* Borrow the motion sidecar until the owning output is freed. Initialize
- * the destination with its size/version. Anime returns an empty rig. A
+ * the destination with its size/version. A
  * failed query leaves the destination untouched. */
 MTG_API int32_t MTG_CALL ah_cards_motion_rig_v2(const AhCardsV2Output* cards,
                                                AhCardsMotionRig* rig) AH_CARD_NOEXCEPT;

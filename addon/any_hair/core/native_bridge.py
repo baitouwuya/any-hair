@@ -633,6 +633,7 @@ AH_CARDS_V2_MAX_TRIANGLES = 80000
 AH_CARDS_V2_ANIME_TRIANGLES = 16000
 AH_CARDS_V2_REALISTIC_TRIANGLES = 32000
 AH_CARDS_V2_MAX_TILES = 32
+AH_CARD_V2_RANGE_LOFT_CAPS = 1 << 3
 
 
 class AhCardsV2Config(C.Structure):
@@ -859,7 +860,7 @@ def _copy_card_motion(lib, out):
 
 
 def solve_cards_v2(source, solve_config=None, card_config=None, *, library_path=None):
-    """Solve Stage 0-2 + Cards v2 backend directly without child-strand synthesis."""
+    """Solve cards with Stage 0–1 sculpted sections or Stage 0–2 Realistic rails."""
     import numpy as np
 
     lib = load_cards_v2_library(library_path)
@@ -921,9 +922,11 @@ def solve_cards_v2(source, solve_config=None, card_config=None, *, library_path=
         quad_uv = (_view(out.quad_index_uv, out.quad_index_count, 2).copy()
                    if out.quad_index_count and out.quad_index_uv else np.zeros((0, 2), dtype=np.float32))
         tri_uv = _view(out.index_uv, out.index_count, 2).copy()
-        solver_name = ('native_stage02_anime_vroid_tube_v2'
-                       if out.style_mode == AH_CARD_STYLE_ANIME_VROID_TUBE
-                       else 'native_stage02_realistic_mh_strip_v2')
+        solver_name = 'native_stage02_realistic_mh_strip_v2'
+        if out.style_mode == AH_CARD_STYLE_ANIME_VROID_TUBE:
+            solver_name = ('native_stage01_anime_vroid_loft_v2'
+                           if np.all(ranges['flags'] & AH_CARD_V2_RANGE_LOFT_CAPS)
+                           else 'native_stage02_anime_vroid_tube_v2')
         meta = dict(
             abi_version=out.abi_version,
             solver=solver_name,

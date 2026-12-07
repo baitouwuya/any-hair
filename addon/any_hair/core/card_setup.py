@@ -171,7 +171,7 @@ def read_card_motion(mesh):
     from io import BytesIO
 
     if _CARD_MOTION not in mesh:
-        raise ValueError("Generate Realistic Cards v2 with a motion-enabled native library first")
+        raise ValueError("Generate Cards v2 with a motion-enabled native library first")
     with np.load(BytesIO(b85decode(mesh[_CARD_MOTION])), allow_pickle=False) as data:
         return dict(data)
 
@@ -187,17 +187,41 @@ def _build_cards_mesh(
     card_ranges = solved["card_ranges"]
 
     use_quads = "quads" in solved and len(solved["quads"]) > 0
-    if use_quads:
-        faces = np.ascontiguousarray(solved["quads"], dtype=np.int32)
-        corners = 4
-        loop_uv = np.ascontiguousarray(solved["quad_index_uv"], dtype=np.float32)
+    mixed = np.any(card_ranges["flags"] & native_bridge.AH_CARD_V2_RANGE_LOFT_CAPS)
+    face_spans = []
+    if mixed:
+        # The native triangle stream carries a triangulated copy of each
+        # quad body followed by the root cap and the welded tip fan.
+        index_parts, uv_parts, loop_sizes = [], [], []
+        face = 0
+        for rec in card_ranges:
+            q = int(rec["first_quad_index"])
+            q_count = int(rec["quad_index_count"])
+            t = int(rec["first_index"]) + q_count // 4 * 6
+            t_end = int(rec["first_index"] + rec["index_count"])
+            index_parts.extend((solved["quads"][q // 4:(q + q_count) // 4].ravel(),
+                                solved["indices"][t // 3:t_end // 3].ravel()))
+            uv_parts.extend((solved["quad_index_uv"][q:q + q_count], solved["index_uv"][t:t_end]))
+            n_quads, n_tris = q_count // 4, (t_end - t) // 3
+            loop_sizes.extend((np.full(n_quads, 4, np.int32), np.full(n_tris, 3, np.int32)))
+            face_spans.append((face, face + n_quads + n_tris))
+            face += n_quads + n_tris
+        loop_sizes = np.concatenate(loop_sizes)
+        loop_vids = np.concatenate(index_parts, dtype=np.int32)
+        loop_uv = np.concatenate(uv_parts, dtype=np.float32)
+        loop_starts = np.r_[0, np.cumsum(loop_sizes[:-1], dtype=np.int32)].astype(np.int32)
     else:
-        faces = np.ascontiguousarray(solved["indices"], dtype=np.int32)
-        corners = 3
-        loop_uv = np.ascontiguousarray(solved["index_uv"], dtype=np.float32)
+        corners = 4 if use_quads else 3
+        face_key, uv_key, prefix = ("quads", "quad_index_uv", "quad_") if use_quads else ("indices", "index_uv", "")
+        loop_vids = np.ascontiguousarray(solved[face_key], dtype=np.int32).ravel()
+        loop_uv = np.ascontiguousarray(solved[uv_key], dtype=np.float32)
+        loop_starts = np.arange(0, len(loop_vids), corners, dtype=np.int32)
+        for rec in card_ranges:
+            first = int(rec[f"first_{prefix}index"]) // corners
+            face_spans.append((first, first + int(rec[f"{prefix}index_count"]) // corners))
 
     v_count = len(vertices)
-    face_count = len(faces)
+    face_count = len(loop_starts)
 
     mesh = bpy.data.meshes.new(name)
     mesh[_OWNED] = True
@@ -206,12 +230,11 @@ def _build_cards_mesh(
     mesh.vertices.add(v_count)
     mesh.vertices.foreach_set("co", vertices.ravel())
 
-    loop_vids = faces.ravel()
     mesh.loops.add(len(loop_vids))
     mesh.loops.foreach_set("vertex_index", loop_vids)
 
     mesh.polygons.add(face_count)
-    mesh.polygons.foreach_set("loop_start", np.arange(0, len(loop_vids), corners, dtype=np.int32))
+    mesh.polygons.foreach_set("loop_start", loop_starts)
     mesh.polygons.foreach_set("use_smooth", np.ones(face_count, dtype=bool))
     mesh.update(calc_edges=True)
 
@@ -229,8 +252,14 @@ def _build_cards_mesh(
                 if edge.link_faces[0].normal.dot(edge.link_faces[1].normal) < -0.35:
                     edge.smooth = False
                     split_any = True
+        for face in bm.faces:
+            if face.calc_area() < 1e-9:
+                for edge in face.edges:
+                    if edge.smooth:
+                        edge.smooth = False
+                        split_any = True
         for vert in bm.verts:
-            if vert.normal.length < 1e-3:
+            if vert.normal.length < 0.05:
                 for edge in vert.link_edges:
                     if edge.smooth:
                         edge.smooth = False
@@ -256,13 +285,19 @@ def _build_cards_mesh(
     mesh.normals_split_custom_set_from_vertices(safe_normals)
     corner_check = np.empty((len(mesh.corner_normals), 3), dtype=np.float32)
     mesh.corner_normals.foreach_get("vector", corner_check.ravel())
-    zero_corners = np.linalg.norm(corner_check, axis=1) < 0.5
+    zero_corners = np.abs(np.linalg.norm(corner_check, axis=1) - 1.0) > 1e-4
     if np.any(zero_corners):
         poly_normals = np.empty((face_count, 3), dtype=np.float32)
         mesh.polygons.foreach_get("normal", poly_normals.ravel())
+        pnorm_len = np.linalg.norm(poly_normals, axis=1, keepdims=True)
+        poly_normals = np.where(
+            pnorm_len > 1e-6,
+            poly_normals / np.maximum(pnorm_len, 1e-6),
+            np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        )
         loop_normals = corner_check.copy()
         bad_idx = np.flatnonzero(zero_corners)
-        loop_normals[bad_idx] = poly_normals[bad_idx // corners]
+        loop_normals[bad_idx] = poly_normals[np.searchsorted(loop_starts, bad_idx, side="right") - 1]
         mesh.normals_split_custom_set(loop_normals)
 
     # Point-domain linear color attribute (glTF COLOR_0 compatible).
@@ -279,12 +314,7 @@ def _build_cards_mesh(
     face_tip = np.zeros(face_count, dtype=np.int32)
     face_tube = np.zeros(face_count, dtype=np.int32)
     for card_index, rec in enumerate(card_ranges):
-        if use_quads:
-            first = int(rec["first_quad_index"]) // 4
-            last = first + int(rec["quad_index_count"]) // 4
-        else:
-            first = int(rec["first_index"]) // 3
-            last = first + int(rec["index_count"]) // 3
+        first, last = face_spans[card_index]
         if 0 <= first < last <= face_count:
             face_layer[first:last] = int(rec["layer_role"])
             face_tile[first:last] = int(rec["tile_index"])

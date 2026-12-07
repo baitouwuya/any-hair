@@ -12,7 +12,8 @@ struct CardV2Options {
 
 struct CardV2Context {
     // Borrowed through the backend call. MeshView owns no input memory. All
-    // geometry in analysis/locks is canonical. Use its frame for ABI output.
+    // geometry in analysis/locks is canonical. Anime only consumes analysis.
+    // Use its frame for ABI output.
     const MeshView &mesh;
     const StructuralAnalysis &analysis;
     const StructuralLockSet &locks;
@@ -43,8 +44,8 @@ struct CardV2Storage {
 // Each backend owns its shape, tile-layout, and atlas-baking policy in its own
 // translation unit. Append world-space geometry within options.triangle_budget.
 // Card ranges partition the buffers in emission order. Every index is global
-// and belongs to its card. A nonempty quad range is a complete alternate
-// topology for that card.
+// and belongs to its card. LOFT_CAPS ranges use quads for the body and
+// triangles for the caps. Other quad ranges replace the entire triangle span.
 [[nodiscard]] std::vector<AhCardsV2TileRect> make_anime_tiles_v2(const CardV2Options&);
 void build_anime_cards_v2(const CardV2Context&, CardV2Geometry&);
 void bake_anime_atlas_v2(const CardV2Options&, CardV2Storage&);

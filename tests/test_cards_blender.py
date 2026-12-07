@@ -74,7 +74,13 @@ def _assert_v2_quad_mesh(test, mesh, budget, *, style="REALISTIC", expected_tile
     mesh.calc_loop_triangles()
     test.assertLessEqual(len(mesh.loop_triangles), budget)
     test.assertGreater(len(mesh.polygons), 0)
-    test.assertEqual(len(mesh.loop_triangles), 2 * len(mesh.polygons))
+    if style == "ANIME":
+        sizes = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", sizes)
+        test.assertEqual(set(sizes), {3, 4})
+        test.assertEqual(len(mesh.loop_triangles), int((sizes - 2).sum()))
+    else:
+        test.assertEqual(len(mesh.loop_triangles), 2 * len(mesh.polygons))
     areas = np.empty(len(mesh.loop_triangles), dtype=np.float32)
     mesh.loop_triangles.foreach_get("area", areas)
     test.assertTrue(np.all(areas > 0), "Every quad must triangulate without collapsed cells")
@@ -385,16 +391,51 @@ class HairCardsBlenderTests(unittest.TestCase):
                 self.assertEqual(res.atlas_size, (1024, 1024))
                 self.assertLessEqual(res.triangle_count, 16000)
                 self.assertGreater(res.triangle_count, 12000)
-                self.assertTrue(100 <= res.card_count <= 200)
+                self.assertGreater(res.card_count, 40)
                 meta = res.stats["metadata"]
                 self.assertEqual(meta["source_triangle_count"], 0)
                 self.assertEqual(meta["native_curve_count"], 0)
-                self.assertEqual(meta["solver"], "native_stage02_anime_vroid_tube_v2")
+                self.assertEqual(meta["solver"], "native_stage01_anime_vroid_loft_v2")
                 cards = bpy.data.objects[res.object_name]
                 self.assertEqual(cards.get("any_hair_card_style"), "ANIME")
                 self.assertEqual(cards.get("any_hair_material_mode"), "OPAQUE")
                 self.assertEqual(cards.get("any_hair_closed_tube_count"), res.card_count)
                 _assert_v2_quad_mesh(self, cards.data, 16000, style="ANIME", expected_tiles=1)
+                from any_hair.core.card_setup import read_card_motion
+                from any_hair.core.xpbd_conformal_adapter import bind_cards_blender
+
+                motion = read_card_motion(cards.data)
+                rig = bind_cards_blender(cards)
+                np.testing.assert_allclose(rig.vertices(), motion['rest_vertices'], atol=2e-7)
+                self.assertEqual(len(motion['guides']), res.card_count)
+                self.assertEqual(np.count_nonzero(motion['rows']['vertex_count'] == 1), res.card_count)
+                if path == EX08_GLB:
+                    # Distal cheek curls descend independently between the
+                    # two plaits. Thin lofts ending at the crown cannot pass.
+                    cheek_sides = set()
+                    for guide in motion['guides'][motion['guides']['feature_role'] == 3]:
+                        first = int(guide['first_point'] + guide['emergence_index'])
+                        end = int(guide['first_point'] + guide['point_count'] - 1)
+                        root, tip = motion['points']['position'][[first, end]]
+                        relative_tip = (tip - rig.center) / rig.radius
+                        if (root[2] - tip[2] > .40 * rig.radius and
+                                relative_tip[0] > .14 and relative_tip[2] < -.88):
+                            cheek_sides.add(np.sign(relative_tip[1]))
+                    self.assertEqual(cheek_sides, {-1, 1})
+                lag = 0.
+                for step in range(10):
+                    angle = .10 * np.sin(.48 * step)
+                    c, s = np.cos(angle), np.sin(angle)
+                    rotation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+                    translation = np.array([0., rig.radius * .12 * np.sin(.53 * step), 0.])
+                    vertices = rig.step(rotation, translation)
+                    gates = rig.metrics(vertices)
+                    for gate in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
+                        self.assertEqual(gates[gate], 0, (gate, step, path.parent.name))
+                    self.assertLess(gates['max_edge_strain'], .22)
+                    rigid = (motion['rest_vertices'] - rig.center) @ rotation.T + rig.center + translation
+                    lag = max(lag, float(np.linalg.norm(vertices - rigid, axis=1).max()))
+                self.assertGreater(lag, .01 * rig.radius)
                 atlas = cards.data.materials[0].node_tree.nodes["AtlasColor"].image
                 aw, ah = atlas.size
                 rgba = np.empty((ah, aw, 4), dtype=np.float32)

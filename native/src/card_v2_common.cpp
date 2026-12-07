@@ -297,13 +297,14 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
     if (out.indices.size() % 3 || out.indices.size() / 3 > ctx.options.triangle_budget ||
         out.index_uv.size() != 2 * out.indices.size() || out.quad_index_uv.size() != 2 * out.quad_indices.size())
         broken();
-    std::size_t vertex = 0, index = 0, quad = 0;
+    const bool anime = ctx.options.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
+    const auto lock_count = anime ? out.cards.size() : ctx.locks.representative.size();
+    std::size_t vertex = 0, index = 0, quad = 0, card_id = 0, motion_row = 0;
     for (const auto &card : out.cards) {
         if (card.first_vertex != vertex || card.first_index != index || card.first_quad_index != quad ||
             !card.vertex_count || !card.index_count || card.index_count % 3 || card.quad_index_count % 4 ||
-            (card.quad_index_count && card.quad_index_count / 4 * 6 != card.index_count) ||
-            card.tile_index >= ctx.tiles.size() || card.structural_lock_id >= ctx.locks.representative.size() ||
-            card.is_closed_tube > 1)
+            (!anime && card.quad_index_count && card.quad_index_count / 4 * 6 != card.index_count) ||
+            card.tile_index >= ctx.tiles.size() || card.structural_lock_id >= lock_count || card.is_closed_tube > 1)
             broken();
         vertex += card.vertex_count;
         index += card.index_count;
@@ -314,8 +315,58 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         if (!std::ranges::all_of(std::span(out.indices).subspan(card.first_index, card.index_count), contains) ||
             !std::ranges::all_of(std::span(out.quad_indices).subspan(card.first_quad_index, card.quad_index_count), contains))
             broken();
+        if (anime) {
+            if (!(card.flags & AH_CARD_V2_RANGE_LOFT_CAPS) || !card.is_closed_tube ||
+                card.structural_lock_id != card_id || card_id >= out.motion_guides.size() ||
+                motion_row >= out.motion_rows.size())
+                broken();
+            const auto sides = out.motion_rows[motion_row].vertex_count;
+            if (sides < 4 || sides > 8 || (card.vertex_count - 1) % sides)
+                broken();
+            const auto rings = (card.vertex_count - 1) / sides;
+            if (rings < 2 || card.quad_index_count != (rings - 1) * sides * 4 ||
+                card.index_count != (2 * sides * rings - 2) * 3 || motion_row + rings >= out.motion_rows.size())
+                broken();
+            const auto apex = card.first_vertex + rings * sides;
+            std::size_t qi = card.first_quad_index, ti = card.first_index;
+            const auto expect_tri = [&](std::array<std::uint32_t, 3> expected) {
+                for (const auto k : expected)
+                    if (out.indices[ti++] != k)
+                        broken();
+            };
+            for (std::uint32_t ring = 0; ring + 1 < rings; ++ring) {
+                const auto first = card.first_vertex + ring * sides;
+                for (std::uint32_t j = 0; j < sides; ++j) {
+                    const auto k = (j + 1) % sides;
+                    const std::array expected{first + j, first + k, first + sides + k, first + sides + j};
+                    for (const auto v : expected)
+                        if (out.quad_indices[qi++] != v)
+                            broken();
+                    expect_tri({expected[0], expected[1], expected[2]});
+                    expect_tri({expected[0], expected[2], expected[3]});
+                    const auto u = 2 * (qi - 4) + 1;
+                    if (!(out.quad_index_uv[u] == out.quad_index_uv[u + 2] &&
+                          out.quad_index_uv[u + 4] == out.quad_index_uv[u + 6] &&
+                          out.quad_index_uv[u] < out.quad_index_uv[u + 4]))
+                        broken();
+                }
+            }
+            const auto root = card.first_vertex;
+            for (std::uint32_t j = 1; j + 1 < sides; ++j)
+                expect_tri({root, root + j + 1, root + j});
+            for (std::uint32_t j = 0; j < sides; ++j)
+                expect_tri({apex - sides + j, apex - sides + (j + 1) % sides, apex});
+            for (std::uint32_t i = 0; i <= rings; ++i) {
+                const auto &row = out.motion_rows[motion_row++];
+                if (row.guide_id != card_id || row.card_id != card_id || row.first_vertex != root + i * sides ||
+                    row.vertex_count != (i == rings ? 1u : sides))
+                    broken();
+            }
+        }
+        ++card_id;
     }
-    if (vertex != out.vertices.size() || index != out.indices.size() || quad != out.quad_indices.size())
+    if ((anime && (motion_row != out.motion_rows.size() || card_id != out.motion_guides.size())) ||
+        vertex != out.vertices.size() || index != out.indices.size() || quad != out.quad_indices.size())
         broken();
 }
 

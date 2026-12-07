@@ -415,6 +415,66 @@ class FixtureWorker(unittest.TestCase):
         run_fixture(self, sys.argv[sys.argv.index('--fixture-worker')+1])
 
 
+def assert_structured_anime(test, result):
+    ranges, quads, triangles, uv = (result[k] for k in ('card_ranges', 'quads', 'indices', 'quad_index_uv'))
+    motion = result['motion_rig']
+    test.assertIsNotNone(motion)
+    guides, points, rows = (motion[k] for k in ('guides', 'points', 'rows'))
+    np.testing.assert_array_equal(ranges['structural_lock_id'], np.arange(len(ranges)))
+    np.testing.assert_array_equal(guides['structural_lock_id'], ranges['structural_lock_id'])
+    test.assertEqual(len(guides), len(ranges))
+    test.assertEqual(result['metadata']['structural_lock_count'], len(ranges))
+    test.assertEqual(result['metadata']['solver'], 'native_stage01_anime_vroid_loft_v2')
+    np.testing.assert_array_equal(rows['motion_group_id'], guides[rows['guide_id']]['motion_group_id'])
+    np.testing.assert_array_equal(rows['first_vertex'], np.r_[0, np.cumsum(rows['vertex_count'])[:-1]])
+    test.assertEqual(int(rows['vertex_count'].sum()), len(result['vertices']))
+    for card_id, rec in enumerate(ranges):
+        test.assertTrue(rec['flags'] & abi.AH_CARD_V2_RANGE_LOFT_CAPS)
+        test.assertEqual(rec['is_closed_tube'], 1)
+        rs = rows[rows['card_id'] == card_id]
+        sides = int(rs['vertex_count'][0])
+        test.assertIn(sides, range(4, 9))
+        rings = len(rs) - 1
+        test.assertGreaterEqual(rings, 2)
+        np.testing.assert_array_equal(rs['vertex_count'], [sides] * rings + [1])
+        test.assertTrue(np.all(np.diff(rs['scalp_arc_u']) > 0))
+        guide = guides[card_id]
+        start = int(guide['first_point'])
+        g = points[start:start + int(guide['point_count'])]
+        test.assertTrue(np.all(np.diff(g['scalp_arc_u']) > 0))
+        np.testing.assert_allclose(np.cross(g['tangent'], g['normal']), g['binormal'], atol=2e-5)
+        test.assertEqual(float(g['scalp_arc_u'][0]), 0.)
+        test.assertEqual(float(g['scalp_arc_u'][-1]), 1.)
+        first = int(rec['first_vertex'])
+        starts = first + sides * np.arange(rings - 1)[:, None]
+        k = np.arange(sides)
+        next_k = (k + 1) % sides
+        expected = np.stack([starts + k, starts + next_k, starts + sides + next_k,
+                             starts + sides + k], axis=-1).reshape(-1, 4)
+        q = int(rec['first_quad_index']) // 4
+        count = int(rec['quad_index_count']) // 4
+        np.testing.assert_array_equal(quads[q:q + count], expected)
+        v = uv[4*q:4*(q + count), 1].reshape(rings - 1, sides, 4)
+        test.assertTrue(np.all(v[..., 0] == v[..., 1]) and np.all(v[..., 2] == v[..., 3]))
+        test.assertTrue(np.all(v[..., 0] < v[..., 2]))
+        np.testing.assert_array_equal(v[1:, :, 0], v[:-1, :, 2])
+        i = int(rec['first_index']) // 3
+        n = int(rec['index_count']) // 3
+        body = np.stack([expected[:, [0, 1, 2]], expected[:, [0, 2, 3]]], axis=1).reshape(-1, 3)
+        root = [[first, first + j + 1, first + j] for j in range(1, sides - 1)]
+        apex = first + rings * sides
+        terminal = np.column_stack([apex - sides + k, apex - sides + next_k, np.full(sides, apex)])
+        ts = triangles[i:i+n]
+        np.testing.assert_array_equal(ts, np.concatenate([body, root, terminal]))
+        pos = result['vertices'][ts].astype(np.float64)
+        areas = np.linalg.norm(np.cross(pos[:, 1] - pos[:, 0], pos[:, 2] - pos[:, 0]), axis=1)
+        test.assertTrue(np.all(areas > 0))
+        edges = np.concatenate([ts[:, [0, 1]], ts[:, [1, 2]], ts[:, [2, 0]]])
+        _, inverse, counts = np.unique(np.sort(edges, axis=1), axis=0, return_inverse=True, return_counts=True)
+        test.assertTrue(np.all(counts == 2))
+        test.assertTrue(np.all(np.bincount(inverse, np.where(edges[:, 0] < edges[:, 1], 1, -1)) == 0))
+
+
 class CardContract(unittest.TestCase):
     def test_layout_and_exports(self):
         header = (ROOT/'native/include/any_hair_cards_c_api.h').read_text(encoding='utf-8')
@@ -543,7 +603,7 @@ class CardContract(unittest.TestCase):
         options = solve_options(head, front=1)
         options.strand_count = 99999999
 
-        # 1. VRoid Anime closed 4-sided diamond 3D lock tubes + 100% opaque gradient.
+        # 1. VRoid Anime ordered ring lofts with welded tips and opaque gradient.
         anime_cfg = abi.make_card_v2_config(
             style_mode=abi.AH_CARD_STYLE_ANIME_VROID_TUBE,
             material_mode=abi.AH_CARD_MATERIAL_OPAQUE_GRADIENT,
@@ -552,8 +612,7 @@ class CardContract(unittest.TestCase):
         anime = abi.solve_cards_v2(source, options, anime_cfg)
         self.assertGreater(len(anime['card_ranges']), 40)
         self.assertLessEqual(len(anime['indices']), 16000)
-        self.assertEqual(len(anime['indices']), 2 * len(anime['quads']))
-        self.assertTrue(np.all(anime['card_ranges']['is_closed_tube'] == 1))
+        assert_structured_anime(self, anime)
         self.assertIn(abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB, anime['atlas_planes'])
         anime_rgba = anime['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
         self.assertEqual(anime_rgba.shape, (1024, 512, 4))
@@ -581,7 +640,6 @@ class CardContract(unittest.TestCase):
         self.assertEqual(len(mh['indices']), 2 * len(mh['quads']))
         self.assertTrue(np.all(mh['card_ranges']['is_closed_tube'] == 0))
         self.assertEqual(len(mh['tiles']), 16)
-        self.assertIsNone(anime['motion_rig'])
         motion = mh['motion_rig']
         self.assertIsNotNone(motion)
         guides, points, rows = (motion[name] for name in ('guides', 'points', 'rows'))

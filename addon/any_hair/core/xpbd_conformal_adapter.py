@@ -1032,7 +1032,9 @@ class RealisticCardDynamics:
                 not np.array_equal(self.starts, expected)):
             raise ValueError('Invalid guide point partition')
         row_ends = r['first_vertex'].astype(np.intp) + r['vertex_count']
-        if (not len(r) or row_ends[-1] != len(self.rest_vertices) or np.any(r['vertex_count'] < 2) or
+        final_row = np.r_[r['card_id'][1:] != r['card_id'][:-1], True]
+        apex = ((r['vertex_count'] == 1) & final_row & (r['fraction'] == 1.) & (r['scalp_arc_u'] == 1.)) if len(r) else False
+        if (not len(r) or row_ends[-1] != len(self.rest_vertices) or np.any((r['vertex_count'] < 2) & ~apex) or
                 not np.array_equal(r['first_vertex'], np.r_[0, row_ends[:-1]])):
             raise ValueError('Invalid Cards v2 vertex row partition')
         guide = g[r['guide_id']]
@@ -1053,7 +1055,7 @@ class RealisticCardDynamics:
         knots = points['scalp_arc_u'].astype(np.float64)
         self.inv_mass = (index > emergence[point_rows]).astype(np.float64)
         throat, cages = card_section_cages(self.rest, g, 1., np.zeros(3), motion['front_axis'])
-        self.cages = {kind: _SectionDistance(self.rest, ids, fraction, (3e-8 if kind == 1 else 1.5e-7))
+        self.cages = {kind: _SectionDistance(self.rest, ids, fraction, (3e-8 if kind == 1 else 6e-8))
                       for kind, (ids, fraction) in cages.items()}
         # Vector XPBD attachment at the measured tie retains the exact rest
         # flare of the collar while the incoming strands stay with the scalp.
@@ -1230,7 +1232,8 @@ class RealisticCardDynamics:
                 x[a] -= w[a, None] * change
                 x[b] += w[b, None] * change
             for cage in self.cages.values():
-                cage.solve(x, w, h)
+                for _ in range(3):
+                    cage.solve(x, w, h)
             self._collide(x, rotation, translation)
         self.velocity = (x - x0) / h
         self.x = x
@@ -1325,16 +1328,23 @@ class RealisticCardDynamics:
                     braid_cross_section_drift=float(np.abs(np.linalg.norm(braid.delta(self.x), axis=1) - braid.rest).max(initial=0.) * self.radius))
 
 
-def bind_realistic_cards_blender(cards, **solver_options):
-    """Open the persistent native rig on an undeformed or previously stepped mesh."""
+def bind_cards_blender(cards, **solver_options):
+    """Open a persistent Cards v2 rig, including Anime lofts with welded tips."""
     from .card_setup import read_card_motion
 
-    if cards.type != 'MESH' or cards.get('any_hair_card_style') != 'REALISTIC':
-        raise ValueError('Expected a Realistic Cards v2 mesh')
+    if cards.type != 'MESH' or cards.get('any_hair_card_style') not in {'REALISTIC', 'ANIME'}:
+        raise ValueError('Expected a Cards v2 mesh')
     motion = read_card_motion(cards.data)
     if len(motion['rest_vertices']) != len(cards.data.vertices):
         raise ValueError('Cards mesh topology changed after the native solve')
     return RealisticCardDynamics(motion, **solver_options)
+
+
+def bind_realistic_cards_blender(cards, **solver_options):
+    """Open the persistent native rig on an undeformed or previously stepped mesh."""
+    if cards.type != 'MESH' or cards.get('any_hair_card_style') != 'REALISTIC':
+        raise ValueError('Expected a Realistic Cards v2 mesh')
+    return bind_cards_blender(cards, **solver_options)
 
 
 def update_realistic_cards_blender(cards, rig, rotation=None, translation=None):
