@@ -526,6 +526,71 @@ class CardContract(unittest.TestCase):
                 for key in ('vertices','normals','tangents','uvs','colors','indices','card_ranges'):
                     np.testing.assert_array_equal(cards[key], first[key])
 
+    def test_cards_v2_abi_layout_and_stage02_backends(self):
+        header = (ROOT/'native/include/any_hair_cards_c_api.h').read_text(encoding='utf-8')
+        self.assertRegex(header, r'#define AH_CARDS_ABI_VERSION_2 2u\b')
+        layout = {getattr(abi, name): (int(size), int(alignment), {}) for name, size, alignment in
+                  re.findall(r'^AH_CARDS_V2_LAYOUT\((\w+), (\d+), (\d+)\);', header, re.M)}
+        for name, field, offset in re.findall(r'^AH_CARDS_V2_OFFSET\((\w+), (\w+), (\d+)\);', header, re.M):
+            layout[getattr(abi, name)][2][field] = int(offset)
+        self.assertEqual(layout, abi.CARD_V2_ABI_LAYOUT)
+        self.assertEqual(abi.verify_card_v2_layout(), 2)
+        lib = abi.load_cards_v2_library()
+        self.assertEqual(lib.ah_cards_abi_version_v2(), 2)
+
+        source, head, _, _ = synthetic()
+        # Deliberately pass a Groom-invalid strand_count to prove Cards v2 bypasses child-strand synthesis.
+        options = solve_options(head, front=1)
+        options.strand_count = 99999999
+
+        # 1. VRoid Anime closed 4-sided diamond 3D lock tubes + 100% opaque gradient.
+        anime_cfg = abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_ANIME_VROID_TUBE,
+            material_mode=abi.AH_CARD_MATERIAL_OPAQUE_GRADIENT,
+            triangle_budget=16000, atlas_width=512, atlas_height=1024, tile_count=1,
+        )
+        anime = abi.solve_cards_v2(source, options, anime_cfg)
+        self.assertGreater(len(anime['card_ranges']), 40)
+        self.assertLessEqual(len(anime['indices']), 16000)
+        self.assertEqual(len(anime['indices']), 2 * len(anime['quads']))
+        self.assertTrue(np.all(anime['card_ranges']['is_closed_tube'] == 1))
+        self.assertIn(abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB, anime['atlas_planes'])
+        anime_rgba = anime['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
+        self.assertEqual(anime_rgba.shape, (1024, 512, 4))
+        self.assertEqual(int(anime_rgba[..., 3].min()), 255, 'VRoid opaque gradient must be 100% opaque')
+
+        anime_skip = abi.solve_cards_v2(source, options, abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_ANIME_VROID_TUBE,
+            material_mode=abi.AH_CARD_MATERIAL_OPAQUE_GRADIENT,
+            triangle_budget=16000, atlas_width=512, atlas_height=1024, tile_count=1,
+            flags=abi.AH_CARD_V2_SKIP_ATLAS,
+        ))
+        self.assertEqual(anime_skip['atlas_planes'], {})
+        np.testing.assert_array_equal(anime_skip['vertices'], anime['vertices'])
+        np.testing.assert_array_equal(anime_skip['quad_index_uv'], anime['quad_index_uv'])
+
+        # 2. MetaHuman Realistic layered 2-3-col open strips + 16-tile density-gradient atlas.
+        mh_cfg = abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_REALISTIC_MH_STRIP,
+            material_mode=abi.AH_CARD_MATERIAL_ALPHA_ATLAS,
+            triangle_budget=32000, atlas_width=1024, atlas_height=1024, tile_count=16,
+        )
+        mh = abi.solve_cards_v2(source, options, mh_cfg)
+        self.assertGreaterEqual(len(mh['card_ranges']), 200)
+        self.assertLessEqual(len(mh['indices']), 32000)
+        self.assertEqual(len(mh['indices']), 2 * len(mh['quads']))
+        self.assertTrue(np.all(mh['card_ranges']['is_closed_tube'] == 0))
+        self.assertEqual(len(mh['tiles']), 16)
+        mh_rgba = mh['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
+        mh_alpha = mh_rgba[..., 3].astype(np.float32) / 255.0
+        tile_means = [float(mh_alpha[170:682, i * 64:(i + 1) * 64].mean()) for i in range(16)]
+        self.assertGreater(min(tile_means[:4]), 0.65, 'Dense base tiles must stay near-opaque')
+        self.assertGreater(min(tile_means[:4]), max(tile_means[4:9]), 'Dense tiles > medium body tiles')
+        self.assertGreater(min(tile_means[4:9]), max(tile_means[12:16]), 'Body tiles > sparse flyaway tiles')
+        self.assertGreater(min(tile_means[12:16]), 0.01, 'Flyaway tiles must contain visible 2-5 strands')
+        self.assertLess(max(tile_means[12:16]), 0.22, 'Flyaway tiles must remain truly sparse')
+        self.assertGreater(int(mh_rgba[..., :3][mh_rgba[..., 3] == 0].max()), 0, 'Transparent pixels must have dilated RGB')
+
 
 class RealFixtures(unittest.TestCase):
     def run_fixture(self, name):

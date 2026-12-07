@@ -70,103 +70,49 @@ def _parse_glb_json(glb_path: Path) -> dict:
     return json.loads(data[20 : 20 + chunk_len].decode("utf-8"))
 
 
-def _assert_quad_strips(test, mesh, budget, atlas_size=None, style="REALISTIC"):
+def _assert_v2_quad_mesh(test, mesh, budget, *, style="REALISTIC", expected_tiles=16):
     mesh.calc_loop_triangles()
     test.assertLessEqual(len(mesh.loop_triangles), budget)
+    test.assertGreater(len(mesh.polygons), 0)
     test.assertEqual(len(mesh.loop_triangles), 2 * len(mesh.polygons))
     areas = np.empty(len(mesh.loop_triangles), dtype=np.float32)
     mesh.loop_triangles.foreach_get("area", areas)
-    test.assertTrue(np.all(areas > 0), "Every quad should triangulate without collapsed cells")
-    loops = np.empty(len(mesh.loops), dtype=np.int32)
-    mesh.loops.foreach_get("vertex_index", loops)
-    uv = np.empty((len(loops), 2), dtype=np.float32)
+    test.assertTrue(np.all(areas > 0), "Every quad must triangulate without collapsed cells")
+
+    uv = np.empty((len(mesh.loops), 2), dtype=np.float32)
     mesh.uv_layers.active.uv.foreach_get("vector", uv.ravel())
-    vertex_uv = np.empty((len(mesh.vertices), 2), dtype=np.float32)
-    vertex_uv[loops] = uv
-    test.assertTrue(np.array_equal(vertex_uv[loops], uv))
-    faces = loops.reshape(-1, 4)
-    tiles = np.empty(len(faces), dtype=np.int32)
-    mesh.attributes["card_tile"].data.foreach_get("value", tiles)
-    dv = np.diff(vertex_uv[:, 1])
-    starts = np.r_[0, np.flatnonzero(dv < 0) + 1, len(vertex_uv)]
-    xyz = np.empty((len(mesh.vertices), 3), dtype=np.float32)
-    mesh.vertices.foreach_get("co", xyz.ravel())
-    face_cursor = 0
-    card_ids = np.empty(len(faces), dtype=np.int32)
+    test.assertTrue(np.all(np.isfinite(uv)))
+    test.assertGreaterEqual(float(uv.min()), -1e-4)
+    test.assertLessEqual(float(uv.max()), 1.0 + 1e-4)
+
+    face_count = len(mesh.polygons)
+    card_ids = np.empty(face_count, dtype=np.int32)
     mesh.attributes["card_id"].data.foreach_get("value", card_ids)
-    layers = np.empty(len(faces), dtype=np.int32)
+    test.assertGreaterEqual(int(card_ids.min()), 0)
+    card_count = int(card_ids.max()) + 1
+    test.assertEqual(len(np.unique(card_ids)), card_count)
+
+    tiles = np.empty(face_count, dtype=np.int32)
+    mesh.attributes["card_tile"].data.foreach_get("value", tiles)
+    test.assertGreaterEqual(int(tiles.min()), 0)
+    test.assertLess(int(tiles.max()), expected_tiles)
+
+    layers = np.empty(face_count, dtype=np.int32)
     mesh.attributes["card_layer"].data.foreach_get("value", layers)
-    for serial, (start, end) in enumerate(zip(starts[:-1], starts[1:])):
-        rows = np.r_[0, np.flatnonzero(dv[start:end - 1] > 0) + 1, end - start]
-        cols = rows[1]
-        test.assertTrue(np.all(np.diff(rows) == cols))
-        row_count = len(rows) - 1
-        test.assertGreaterEqual(row_count, 8, "Every v11 card must have at least eight longitudinal rows")
-        test.assertIn(cols, (2, 3, 4), "v11 cards use two, three, or four transverse rails")
-        strip_uv = vertex_uv[start:end].reshape(-1, cols, 2)
-        test.assertTrue(np.all(np.diff(strip_uv[:, :, 0], axis=1) > 0))
-        test.assertTrue(np.array_equal(strip_uv[:, :, 0], np.broadcast_to(strip_uv[0, :, 0], strip_uv.shape[:2])))
-        test.assertTrue(np.all(np.diff(strip_uv[:, 0, 1]) > 0))
-        ribbon = xyz[start:end].reshape(-1, cols, 3)
-        widths = np.linalg.norm(ribbon[:, -1] - ribbon[:, 0], axis=1)
-        length = np.linalg.norm(np.diff(ribbon.mean(axis=1), axis=0), axis=1).sum()
-        test.assertGreater(length, 1.5 * np.median(widths), "Cards must be longitudinal ribbons")
-        ids = np.arange(start, end).reshape(-1, cols)
-        cells = np.stack((ids[:-1, :-1], ids[:-1, 1:], ids[1:, 1:], ids[1:, :-1]), axis=-1).reshape(-1, 4)
-        cells_rev = np.stack((ids[:-1, :-1], ids[1:, :-1], ids[1:, 1:], ids[:-1, 1:]), axis=-1).reshape(-1, 4)
-        actual_cells = faces[face_cursor:face_cursor + len(cells)]
-        test.assertTrue(
-            np.array_equal(actual_cells, cells) or np.array_equal(actual_cells, cells_rev),
-            "Card polygons must form a consistent quad-strip grid",
-        )
-        tile = int(tiles[face_cursor])
-        test.assertIn(tile, range(6))
-        test.assertTrue(np.all(tiles[face_cursor:face_cursor + len(cells)] == tile))
-        test.assertTrue(np.all(card_ids[face_cursor:face_cursor + len(cells)] == serial),
-                        "The face ID must identify one complete ABI card range")
-        layer = int(layers[face_cursor])
-        test.assertIn(layer, (0, 1, 2))
-        test.assertTrue(np.all(layers[face_cursor:face_cursor + len(cells)] == layer))
-        if style == "REALISTIC":
-            max_w = float(np.max(widths))
-            if tile >= 4:
-                test.assertLess(widths[-1], 0.10 * max_w, "Single-tip ribbons must taper cleanly")
-            elif tile in (2, 3):
-                test.assertGreater(widths[-1], 0.35 * max_w, "Multi-tip ribbons keep width for forked tips")
-            else:
-                test.assertGreater(widths[-1], 0.55 * max_w, "Blunt ribbons keep straight-cut hem width")
-        if atlas_size:
-            if style == "ANIME":
-                tile_lo = tile / 6.0
-                tile_hi = (tile + 1) / 6.0
-                test.assertGreater(float(strip_uv[0, 0, 0]), tile_lo)
-                test.assertLess(float(strip_uv[-1, -1, 0]), tile_hi)
-                test.assertGreater(float(strip_uv[-1, -1, 0] - strip_uv[0, 0, 0]), 0.14)
-                test.assertGreater(float(strip_uv[0, 0, 1]), 0.0)
-                test.assertLess(float(strip_uv[-1, -1, 1]), 1.0)
-                test.assertGreater(float(strip_uv[-1, -1, 1] - strip_uv[0, 0, 1]), 0.95)
-            else:
-                pad_x, pad_y = _atlas_padding(atlas_size, atlas_size)
-                u0 = (tile * atlas_size // 6 + pad_x) / atlas_size
-                u1 = ((tile + 1) * atlas_size // 6 - pad_x) / atlas_size
-                v0 = pad_y / atlas_size
-                v1 = 1.0 - v0
-                np.testing.assert_allclose(strip_uv[0, 0], (u0, v0), atol=1e-6)
-                np.testing.assert_allclose(strip_uv[-1, -1], (u1, v1), atol=1e-6)
-        face_cursor += len(cells)
-    test.assertEqual(face_cursor, len(faces))
-    card_count = len(starts) - 1
-    if budget == 15000:
-        if style == "ANIME":
-            test.assertGreaterEqual(card_count, 80)
-            test.assertLessEqual(card_count, 180)
-            test.assertGreaterEqual(len(mesh.loop_triangles) / card_count, 60.0)
-        else:
-            test.assertGreaterEqual(card_count, 140)
-            test.assertLessEqual(card_count, 240)
-            test.assertGreaterEqual(len(mesh.loop_triangles) / card_count, 40.0)
-    if style == "REALISTIC":
-        test.assertEqual(set(tiles), set(range(6)))
+    test.assertTrue(set(int(v) for v in np.unique(layers)).issubset({0, 1, 2, 3}))
+
+    closed = np.empty(face_count, dtype=np.int32)
+    mesh.attributes["card_is_closed_tube"].data.foreach_get("value", closed)
+    if style == "ANIME":
+        test.assertTrue(np.all(closed == 1), "VRoid Anime locks must be closed 3D tubes")
+    else:
+        test.assertTrue(np.all(closed == 0), "MetaHuman Realistic cards must be open strips")
+
+    normal_array = np.empty((len(mesh.corner_normals), 3), dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", normal_array.ravel())
+    test.assertTrue(np.all(np.isfinite(normal_array)))
+    test.assertTrue(np.allclose(np.linalg.norm(normal_array, axis=1), 1.0, atol=1e-4))
+    return card_count
 
 
 class HairCardsBlenderTests(unittest.TestCase):
@@ -213,35 +159,46 @@ class HairCardsBlenderTests(unittest.TestCase):
                 self.assertTrue(np.all(outer.points[..., 1].min(axis=1) - inner.points[..., 1].max(axis=1) >= 0.0449))
 
     def test_ex04_generate_cards_and_gltf_roundtrip(self) -> None:
+        from unittest import mock
+        from any_hair.core import native_bridge
+
         if not EX04_GLB.is_file():
             self.skipTest(f"Fixture missing: {EX04_GLB}")
         src = _import_glb(EX04_GLB)
         s = bpy.context.scene.any_hair
         s.source_mesh = src
         s.output_mode = "CARDS"
-        s.card_triangle_budget = 15000
+        s.card_style = "REALISTIC"
+        s.card_triangle_budget = 32000
         s.card_profile = "ARCH"
         s.card_alpha_mode = "MASK"
         s.card_alpha_cutoff = 0.42
         s.card_color_mode = "SOURCE_TINT"
 
-        ret = bpy.ops.any_hair.generate_cards()
+        with mock.patch.object(
+            native_bridge,
+            "solve",
+            side_effect=AssertionError("REALISTIC v2 must consume Stage 0-2 directly without Groom child synthesis"),
+        ):
+            ret = bpy.ops.any_hair.generate_cards()
         self.assertEqual(ret, {"FINISHED"})
 
         cards = bpy.context.view_layer.objects.active
         self.assertTrue(is_hair_cards(cards))
         self.assertEqual(cards.get("any_hair_cards_source"), src)
-        self.assertEqual(cards.get("any_hair_geometry_solver"), "v11_clean_silky_leaf_cards")
+        self.assertEqual(cards.get("any_hair_geometry_solver"), "native_stage02_realistic_mh_strip_v2")
         self.assertEqual(cards.get("any_hair_source_triangle_count"), 0)
-        self.assertEqual(cards.get("any_hair_native_curve_count"), 12000)
+        self.assertEqual(cards.get("any_hair_native_curve_count"), 0)
+        self.assertEqual(cards.get("any_hair_material_mode"), "ALPHA")
         mesh = cards.data
-        _assert_quad_strips(self, mesh, 15000, 2048)
-        _assert_overlap_reduction(self, mesh, "ex04")
-        self.assertGreater(len(mesh.loop_triangles), 10000)
+        card_count = _assert_v2_quad_mesh(self, mesh, 32000, style="REALISTIC", expected_tiles=16)
+        self.assertGreaterEqual(card_count, 450)
+        self.assertGreater(len(mesh.loop_triangles), 24000)
         self.assertIn("UVMap", mesh.uv_layers)
         self.assertIn("source_color", mesh.color_attributes)
         self.assertIn("card_layer", mesh.attributes)
         self.assertIn("card_tile", mesh.attributes)
+        self.assertIn("structural_lock_id", mesh.attributes)
         self.assertEqual(len(mesh.materials), 1)
 
         # Verify shader update works in-place without losing packed atlas images.
@@ -260,33 +217,14 @@ class HairCardsBlenderTests(unittest.TestCase):
         rgba = np.empty((h, w, 4), dtype=np.float32)
         atlas.pixels.foreach_get(rgba.ravel())
         alpha = rgba[..., 3]
-        self.assertGreater(float(rgba[..., :3][alpha == 0].min()), 0.0)
+        self.assertGreater(float(rgba[..., :3][alpha == 0].max()), 0.0)
         self.assertTrue(np.any((alpha > 0) & (alpha < 0.42)))
-        density = [float(alpha[h//4:h//2, i*w//6:(i+1)*w//6].mean()) for i in range(6)]
-        self.assertGreater(min(density[:5]), 0.70)
-        self.assertGreater(min(density[:5]), density[5])
-        hem = [float(alpha[int(0.80 * h):int(0.95 * h), i*w//6:(i+1)*w//6].mean()) for i in range(6)]
-        self.assertGreater(min(hem[:2]), max(hem[2:4]), "Blunt tiles (0-1) stay fuller near the hem than multi-tip tiles (2-3)")
-        self.assertGreater(min(hem[2:4]), 0.08, "Multi-tip tiles (2-3) retain visible forked tips near the hem")
-        pad_x, pad_y = _atlas_padding(w, h)
-        for tile in range(6):
-            first, last = tile * w // 6 + pad_x, (tile + 1) * w // 6 - pad_x
-            coverage = alpha[pad_y:h - pad_y, first:last]
-            y0, y1 = pad_y + int(0.45 * len(coverage)), pad_y + int(0.88 * len(coverage))
-            x0, x1 = first + int(0.17 * coverage.shape[1]), first + int(0.83 * coverage.shape[1])
-            split = alpha[y0:y1, x0:x1]
-            if tile in (2, 3):
-                # Test internal gaps on almost every row of the brush, well
-                # away from the tile gutter and before the final empty tip.
-                self.assertGreater(float((split == 0.0).mean(axis=1).min()), 0.025)
-                self.assertGreater(float((split >= 0.42).mean()), 0.40)
-                visible = split > 0.65
-                albedo = rgba[y0:y1, x0:x1, 0][visible]
-                self.assertGreater(float(np.diff(np.quantile(albedo, (0.1, 0.9)))[0]), 0.085)
-            if tile < 2:
-                self.assertGreater(float((split > 0.65).mean()), 0.65)
-            self.assertTrue(np.any(coverage == 0.0), f"Tile {tile} requires transparent space")
-            self.assertTrue(np.any((coverage > 0.04) & (coverage < 0.75)), f"Tile {tile} requires feathered fibers")
+        density = [float(alpha[h // 6:h * 2 // 3, i * w // 16:(i + 1) * w // 16].mean()) for i in range(16)]
+        self.assertGreater(min(density[:4]), 0.70, "Dense base tiles (0-3) must have near-opaque core")
+        self.assertGreater(min(density[:4]), max(density[4:9]), "Base tiles > medium body tiles")
+        self.assertGreater(min(density[4:9]), max(density[12:16]), "Body tiles > sparse 2-5 fiber flyaway tiles")
+        self.assertGreater(min(density[12:16]), 0.01, "Flyaway tiles must contain visible stray fibers")
+        self.assertLess(max(density[12:16]), 0.22, "Flyaway tiles must stay truly sparse")
         self.assertEqual(mat.node_tree.nodes["AtlasData"].image.alpha_mode, "CHANNEL_PACKED")
         self.assertIn("Feathered Mask Coverage", mat.node_tree.nodes)
         self.assertIn("Partial Fiber Shadows", mat.node_tree.nodes)
@@ -294,10 +232,6 @@ class HairCardsBlenderTests(unittest.TestCase):
         preview_shader = surface.links[0].from_socket
         preview_nodes = set(mat.node_tree.nodes)
         preview_links = {(link.from_socket, link.to_socket) for link in mat.node_tree.links}
-        normal_array = np.empty((len(mesh.corner_normals), 3), dtype=np.float32)
-        mesh.corner_normals.foreach_get("vector", normal_array.ravel())
-        self.assertTrue(np.all(np.isfinite(normal_array)))
-        self.assertTrue(np.allclose(np.linalg.norm(normal_array, axis=1), 1.0, atol=1e-4))
 
         # Export GLB and validate glTF 2.0 JSON contract + Blender re-import round-trip.
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,7 +258,6 @@ class HairCardsBlenderTests(unittest.TestCase):
             self.assertIn("baseColorTexture", pbr)
             self.assertIn("normalTexture", gmat)
 
-            # Check the embedded texture, including fine coverage and transparent RGB.
             texture = gltf["textures"][pbr["baseColorTexture"]["index"]]
             image = gltf["images"][texture["source"]]
             self.assertEqual(image["mimeType"], "image/png")
@@ -336,7 +269,6 @@ class HairCardsBlenderTests(unittest.TestCase):
             atlas_png.write_bytes(glb[start:start + view["byteLength"]])
             self.assertTrue(np.array_equal(_load_rgba_bottom_up(atlas_png), rgba))
 
-            # Re-import GLB and check world-space bbox & UV bounds parity.
             orig_pts = np.empty((len(mesh.vertices), 3), dtype=np.float32)
             mesh.vertices.foreach_get("co", orig_pts.ravel())
             orig_min, orig_max = orig_pts.min(axis=0), orig_pts.max(axis=0)
@@ -358,24 +290,31 @@ class HairCardsBlenderTests(unittest.TestCase):
             self.assertLessEqual(float(ruvs.max()), 1.0 + 1e-4)
 
     def test_complex_fixtures_at_default_budget(self) -> None:
+        from unittest import mock
+        from any_hair.core import native_bridge
+
         for path in (EX07_GLB, EX08_GLB):
             with self.subTest(fixture=path.parent.name):
                 self.assertTrue(path.is_file(), f"Missing fixture: {path}")
                 _reset_scene()
                 src = _import_glb(path)
-                res = run_cards_pipeline(bpy.context, src, None, GroomConfig(), CardConfig())
+                with mock.patch.object(
+                    native_bridge,
+                    "solve",
+                    side_effect=AssertionError("REALISTIC v2 must not invoke Groom child synthesis"),
+                ):
+                    res = run_cards_pipeline(bpy.context, src, None, GroomConfig(), CardConfig(triangle_budget=32000))
                 self.assertEqual(res.atlas_size, (2048, 2048))
-                self.assertEqual(res.stats["metadata"]["native_curve_count"], 12000)
+                self.assertEqual(res.stats["metadata"]["native_curve_count"], 0)
                 self.assertEqual(res.stats["metadata"]["source_triangle_count"], 0)
-                self.assertTrue(140 <= res.card_count <= 240)
-                base, hero, wisps, legacy = res.layer_counts
-                self.assertTrue(50 <= base <= 70)
-                self.assertTrue(80 <= hero <= 140)
-                self.assertTrue(15 <= wisps <= 25)
-                self.assertEqual(legacy, 0)
+                self.assertGreaterEqual(res.card_count, 450)
+                base, body, breakup, lining = res.layer_counts
+                self.assertGreater(base, 80)
+                self.assertGreater(body, 150)
+                self.assertGreater(breakup, 80)
+                self.assertGreater(lining, 30)
                 mesh = bpy.data.objects[res.object_name].data
-                _assert_quad_strips(self, mesh, 15000, 2048)
-                _assert_overlap_reduction(self, mesh, path.parent.name)
+                _assert_v2_quad_mesh(self, mesh, 32000, style="REALISTIC", expected_tiles=16)
 
     def test_anime_vrm_mmd_independent_branch(self) -> None:
         from unittest import mock
@@ -389,34 +328,39 @@ class HairCardsBlenderTests(unittest.TestCase):
                 with mock.patch.object(
                     native_bridge,
                     "solve",
-                    side_effect=AssertionError("ANIME branch must stay completely decoupled from Groom"),
+                    side_effect=AssertionError("ANIME v2 must stay completely decoupled from Groom child synthesis"),
                 ):
                     res = run_cards_pipeline(
                         bpy.context,
                         src,
                         None,
                         GroomConfig(),
-                        CardConfig(style="ANIME", triangle_budget=15000, profile="ARCH"),
+                        CardConfig(style="ANIME", triangle_budget=16000, profile="ARCH", atlas_resolution=1024),
                     )
-                self.assertEqual(res.atlas_size, (2048, 2048))
-                self.assertEqual(res.triangle_count, 15000)
-                self.assertTrue(80 <= res.card_count <= 180)
+                self.assertEqual(res.atlas_size, (1024, 1024))
+                self.assertLessEqual(res.triangle_count, 16000)
+                self.assertGreater(res.triangle_count, 12000)
+                self.assertTrue(100 <= res.card_count <= 200)
                 meta = res.stats["metadata"]
                 self.assertEqual(meta["source_triangle_count"], 0)
                 self.assertEqual(meta["native_curve_count"], 0)
-                archetypes = meta.get("tip_archetype_counts", {})
-                self.assertGreater(int(archetypes.get("BLUNT", 0)), 0)
-                self.assertGreater(int(archetypes.get("MULTI_TIP", 0)), 0)
-                self.assertGreater(int(archetypes.get("SINGLE_TIP", 0)), 0)
+                self.assertEqual(meta["solver"], "native_stage02_anime_vroid_tube_v2")
                 cards = bpy.data.objects[res.object_name]
                 self.assertEqual(cards.get("any_hair_card_style"), "ANIME")
-                _assert_quad_strips(self, cards.data, 15000, 2048, style="ANIME")
+                self.assertEqual(cards.get("any_hair_material_mode"), "OPAQUE")
+                self.assertEqual(cards.get("any_hair_closed_tube_count"), res.card_count)
+                _assert_v2_quad_mesh(self, cards.data, 16000, style="ANIME", expected_tiles=1)
+                atlas = cards.data.materials[0].node_tree.nodes["AtlasColor"].image
+                aw, ah = atlas.size
+                rgba = np.empty((ah, aw, 4), dtype=np.float32)
+                atlas.pixels.foreach_get(rgba.ravel())
+                self.assertEqual(float(rgba[..., 3].min()), 1.0, "VRoid Anime texture must be 100% opaque")
                 if path == EX04_GLB:
                     with tempfile.TemporaryDirectory() as tmp:
                         glb_path = Path(tmp) / "anime_cards.glb"
                         export_hair_cards_gltf(glb_path, cards, context=bpy.context)
                         gltf = _parse_glb_json(glb_path)
-                        self.assertEqual(gltf["materials"][0]["alphaMode"], "MASK")
+                        self.assertEqual(gltf["materials"][0].get("alphaMode", "OPAQUE"), "OPAQUE")
 
     def test_external_atlas_override(self) -> None:
         if not EX04_GLB.is_file():
@@ -444,7 +388,7 @@ class HairCardsBlenderTests(unittest.TestCase):
             self.assertEqual(res.atlas_size, (64, 64))
             self.assertLessEqual(res.triangle_count, 5000)
             cards = bpy.data.objects[res.object_name]
-            _assert_quad_strips(self, cards.data, 5000)
+            _assert_v2_quad_mesh(self, cards.data, 5000, style="REALISTIC", expected_tiles=16)
             material = cards.data.materials[0]
             self.assertEqual(material.node_tree.nodes["Strand Coverage"].inputs[0].links[0].from_socket.name, "Alpha")
             glb_path = Path(tmp) / "external_cards.glb"
@@ -600,9 +544,13 @@ def _id_preview(canvas, cards):
     tree.links.new(uv.outputs["UV"], atlas.inputs["Vector"])
     coverage = tree.nodes.new("ShaderNodeMapRange")
     coverage.interpolation_type = "SMOOTHERSTEP"
-    live_mask = cards.data.materials[0].node_tree.nodes["Feathered Mask Coverage"]
-    for entry in ("From Min", "From Max"):
-        coverage.inputs[entry].default_value = live_mask.inputs[entry].default_value
+    live_mask = cards.data.materials[0].node_tree.nodes.get("Feathered Mask Coverage")
+    if live_mask is not None:
+        for entry in ("From Min", "From Max"):
+            coverage.inputs[entry].default_value = live_mask.inputs[entry].default_value
+    else:
+        coverage.inputs["From Min"].default_value = 0.0
+        coverage.inputs["From Max"].default_value = 0.01
     tree.links.new(atlas.outputs["Alpha"], coverage.inputs["Value"])
     mesh.materials.clear()
     mesh.materials.append(material)

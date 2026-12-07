@@ -191,6 +191,32 @@ def _build_cards_mesh(
     mesh.polygons.foreach_set("use_smooth", np.ones(face_count, dtype=bool))
     mesh.update(calc_edges=True)
 
+    # Split sharp near-antiparallel crease edges (e.g., thin diamond bevels) so
+    # Blender's custom-normal tangent fan never cancels opposite faces to zero.
+    import bmesh
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.faces.ensure_lookup_table()
+        bm.normal_update()
+        split_any = False
+        for edge in bm.edges:
+            if len(edge.link_faces) == 2:
+                if edge.link_faces[0].normal.dot(edge.link_faces[1].normal) < -0.35:
+                    edge.smooth = False
+                    split_any = True
+        for vert in bm.verts:
+            if vert.normal.length < 1e-3:
+                for edge in vert.link_edges:
+                    if edge.smooth:
+                        edge.smooth = False
+                        split_any = True
+        if split_any:
+            bm.to_mesh(mesh)
+            mesh.update()
+    finally:
+        bm.free()
+
     uv_layer = mesh.uv_layers.new(name=_UV_NAME)
     uv_layer.active = True
     uv_layer.active_render = True
@@ -204,6 +230,16 @@ def _build_cards_mesh(
         np.array([0.0, 0.0, 1.0], dtype=np.float32),
     )
     mesh.normals_split_custom_set_from_vertices(safe_normals)
+    corner_check = np.empty((len(mesh.corner_normals), 3), dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", corner_check.ravel())
+    zero_corners = np.linalg.norm(corner_check, axis=1) < 0.5
+    if np.any(zero_corners):
+        poly_normals = np.empty((face_count, 3), dtype=np.float32)
+        mesh.polygons.foreach_get("normal", poly_normals.ravel())
+        loop_normals = corner_check.copy()
+        bad_idx = np.flatnonzero(zero_corners)
+        loop_normals[bad_idx] = poly_normals[bad_idx // corners]
+        mesh.normals_split_custom_set(loop_normals)
 
     # Point-domain linear color attribute (glTF COLOR_0 compatible).
     color_attr = mesh.color_attributes.new(name=_COLOR_ATTR, type="FLOAT_COLOR", domain="POINT")
