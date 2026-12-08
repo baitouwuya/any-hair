@@ -462,6 +462,33 @@ def couple_card_guides(points, tangents, guides, radius):
     return effective, neighbors
 
 
+
+def card_guide_field(points, domains, query, query_domains, radius):
+    """Fixed compact RBF stencil. Only samples from the same motion domain contribute."""
+    from mathutils.kdtree import KDTree
+
+    trees = {}
+    for domain in np.unique(domains):
+        members = np.flatnonzero(domains == domain)
+        tree = KDTree(len(members))
+        for index in members:
+            tree.insert(points[index], int(index))
+        tree.balance()
+        trees[domain] = tree
+    offsets, indices, weights = [0], [], []
+    for position, domain in zip(query, query_domains, strict=True):
+        hits = trees[domain].find_range(position, radius)
+        if hits:
+            _, sites, distances = zip(*hits, strict=True)
+            u = np.asarray(distances) / radius
+            # Wendland C2: the field and its first two derivatives vanish at
+            # the support boundary. A zero rest site regularizes empty support.
+            weight = np.maximum(1. - u, 0.)**4 * (1. + 4. * u)
+            indices.extend(sites)
+            weights.extend(weight / (.035 + weight.sum()))
+        offsets.append(len(indices))
+    return np.repeat(np.arange(len(query)), np.diff(offsets)), np.asarray(indices, dtype=np.intp), np.asarray(weights)
+
 def card_section_cages(points, guides, skull_radius, head_center, front_axis):
     """Address transverse XPBD links at shared physical sections of each group.
 

@@ -60,6 +60,139 @@ def _import_glb(path: Path) -> bpy.types.Object:
     return meshes[0]
 
 
+
+def _motion_pose(frame, axis):
+    from math import pi, sin
+    from mathutils import Euler
+
+    t = frame / 47
+    envelope = sin(pi * t) ** 1.2
+    yaw = .49 * sin(2 * pi * t) * envelope
+    nod = .20 * sin(4 * pi * t) * envelope
+    roll = -.15 * sin(3 * pi * t) * envelope
+    sign = 1 if axis % 2 else -1
+    x, y = (roll, nod) if axis < 3 else (-nod, roll)
+    return np.asarray(Euler((sign * x, sign * y, yaw), 'XYZ').to_matrix(), dtype=np.float64)
+
+
+def _temporal_metrics(displacements, materials):
+    from any_hair.core.xpbd_conformal_adapter import _compose_quaternion
+
+    vertex = np.linalg.norm(np.diff(displacements, n=2, axis=0), axis=2)
+    q = np.asarray(materials)
+    # Compare the relative rotations (angular velocities in a common head-local
+    # frame), so a change in axis counts even at constant angular speed.
+    inverse = np.array([1., -1., -1., -1.])
+    velocity = _compose_quaternion(q[1:], q[:-1] * inverse)
+    jump = _compose_quaternion(velocity[1:], velocity[:-1] * inverse)
+    angular = 2. * np.arctan2(np.linalg.norm(jump[..., 1:], axis=-1), abs(jump[..., 0]))
+    maximum, p99, rotation = vertex.max(axis=1), np.quantile(vertex, .99, axis=1), angular.max(axis=1)
+    return dict(max_vertex_jerk=float(maximum.max()), p99_vertex_jerk=float(np.quantile(vertex, .99)),
+                max_rot_jerk=float(rotation.max()), max_vertex_jerk_by_frame=maximum.tolist(),
+                p99_vertex_jerk_by_frame=p99.tolist(), max_rot_jerk_by_frame=rotation.tolist())
+
+
+
+def _sample_card_motion(rig, axis, advance=None):
+    advance = rig.step if advance is None else advance
+    for frame in range(48):
+        rotation = _motion_pose(frame, axis)
+        vertices = advance(rotation) if frame else rig.vertices()
+        local = (vertices - rig.center) @ rotation
+        yield vertices, local / rig.radius - rig.rest_vertices, rig.material.copy(), rig.metrics(vertices), local + rig.center
+
+def _audit_card_motion(output, styles, tags, render):
+    from any_hair.core.card_setup import read_card_motion
+    from any_hair.core.xpbd_conformal_adapter import bind_cards_blender
+
+    for style in styles:
+        folder = output / ('mh' if style == 'REALISTIC' else 'vroid')
+        folder.mkdir(parents=True, exist_ok=True)
+        for tag in tags:
+            _reset_scene()
+            source = _import_glb(dict(ex04=EX04_GLB, ex07=EX07_GLB, ex08=EX08_GLB)[tag])
+            result = run_cards_pipeline(bpy.context, source, None, GroomConfig(),
+                                        CardConfig(style=style, triangle_budget=32000 if style == 'REALISTIC' else 16000,
+                                                   atlas_resolution=512 if style == 'REALISTIC' else 1024))
+            cards = bpy.data.objects[result.object_name]
+            motion = read_card_motion(cards.data)
+            rig = bind_cards_blender(cards)
+            vertices, deltas, materials, gates, _ = zip(*_sample_card_motion(rig, motion['front_axis']))
+            maxima = {key: max(g[key] for g in gates) for key in gates[0]}
+            temporal = _temporal_metrics(deltas, materials)
+            stats = dict(radius=rig.radius, maxima=maxima, temporal=temporal, frames=gates)
+            (folder / f'{tag}_metrics.json').write_text(json.dumps(stats, indent=2), encoding='utf-8')
+            print('MOTION', style, tag, rig.radius, maxima,
+                  {k: v for k, v in temporal.items() if not k.endswith('_by_frame')}, flush=True)
+            if render:
+                _render_motion_sequence(folder, tag, cards, motion['front_axis'], vertices, rig.radius)
+
+
+def _render_motion_sequence(output, tag, cards, axis, poses, radius):
+    import subprocess
+
+    scene = bpy.context.scene
+    for obj in scene.objects:
+        obj.hide_render = obj != cards
+    scene.render.engine = 'BLENDER_WORKBENCH'
+    scene.display.render_aa = '8'
+    shading = scene.display.shading
+    shading.light = 'STUDIO'
+    shading.studiolight_rotate_z = .4
+    shading.color_type = 'OBJECT'
+    shading.show_shadows = False
+    shading.show_cavity = False
+    shading.background_type = 'WORLD'
+    scene.world = bpy.data.worlds.new('Motion review background')
+    scene.world.color = (.13, .15, .18)
+    cards.color = (.51, .30, .18, 1.) if cards.get('any_hair_card_style') == 'REALISTIC' else (.29, .39, .57, 1.)
+    scene.view_settings.view_transform = 'Standard'
+    scene.render.image_settings.file_format = 'PNG'
+    scene.render.image_settings.color_mode = 'RGBA'
+    scene.render.resolution_percentage = 100
+    scene.render.fps = 24
+    camera = bpy.data.objects.new('Motion review camera', bpy.data.cameras.new('Motion review camera'))
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    camera.data.type = 'ORTHO'
+    camera.data.clip_start = .01 * radius
+    front = Vector({1: (1., 0., 0.), 2: (-1., 0., 0.), 3: (0., 1., 0.), 4: (0., -1., 0.)}[int(axis)])
+    up = Vector((0., 0., 1.))
+    right = front.cross(up)
+    direction = ((-.78 if tag == 'ex08' else .76) * front + .64 * right + .09 * up).normalized()
+    bounds = np.concatenate(poses, axis=0)
+    keys = range(12, 18)
+
+    def write_frame(frame, filepath):
+        cards.data.vertices.foreach_set('co', np.ascontiguousarray(poses[frame], dtype=np.float32).ravel())
+        cards.data.update()
+        scene.render.filepath = str(filepath)
+        bpy.ops.render.render(write_still=True)
+
+    with tempfile.TemporaryDirectory(prefix=f'{tag}_review_', dir=output) as directory:
+        staging = Path(directory)
+        scene.render.resolution_x = scene.render.resolution_y = 640
+        _frame_camera(camera, direction, bounds, 10 * radius, 1.10)
+        for frame in range(len(poses)):
+            write_frame(frame, staging / f'frame_{frame:03d}.png')
+        subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-framerate', '24', '-i',
+                        str(staging / 'frame_%03d.png'), '-vf', 'setsar=1', '-c:v', 'libx264',
+                        '-threads', '4', '-crf', '17', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                        str(output / f'{tag}_48f_24fps.mp4')], check=True)
+        # Use a fixed zoom and aim for all six tiles, without reframing the
+        # swing. Ex07/ex08 emphasize the tips and the gathered sections.
+        camera.data.ortho_scale *= .83
+        if tag != 'ex04':
+            camera.location.z -= .22 * radius
+        scene.render.resolution_x = scene.render.resolution_y = 416
+        tiles = []
+        for frame in keys:
+            filepath = staging / f'zoom_{frame:03d}.png'
+            write_frame(frame, filepath)
+            tiles.append(_load_rgba_bottom_up(filepath))
+        _save_rgba_png(output / f'{tag}_frames_12-17.png',
+                       np.concatenate([np.concatenate(tiles[3:], axis=1), np.concatenate(tiles[:3], axis=1)], axis=0))
+
 def _parse_glb_json(glb_path: Path) -> dict:
     data = glb_path.read_bytes()
     magic, version, _length = struct.unpack_from("<III", data, 0)
@@ -296,8 +429,23 @@ class HairCardsBlenderTests(unittest.TestCase):
             self.assertGreaterEqual(float(ruvs.min()), -1e-4)
             self.assertLessEqual(float(ruvs.max()), 1.0 + 1e-4)
 
+    def _assert_motion_gates(self, rig, kind, deltas, materials, gates):
+        for frame, values in enumerate(gates):
+            for key in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
+                self.assertEqual(values[key], 0, (frame, key, values))
+            for key, limit in (('max_neighbor_detachment', .06), ('rendered_root_drift', 1e-6),
+                               ('layer_separation', .025), ('throat_drift', .005),
+                               ('braid_cross_section_drift', .05)):
+                self.assertLessEqual(values[key], limit * rig.radius, (frame, key, values))
+            self.assertLessEqual(values['max_edge_strain'], .20, (frame, values))
+        self.assertGreaterEqual(max(values['whole_mass_swing'] for values in gates),
+                                (.14, .30, .20)[kind] * rig.radius)
+        temporal = _temporal_metrics(deltas, materials)
+        for key, limit in (('max_vertex_jerk', (.032, .052, .068)[kind]),
+                           ('p99_vertex_jerk', (.018, .030, .032)[kind]), ('max_rot_jerk', .006)):
+            self.assertLessEqual(temporal[key], limit, (key, temporal[key], limit))
+
     def test_realistic_cards_motion_contract(self) -> None:
-        from mathutils import Euler
         from test_cards_contract import crown_ray_coverage
         from any_hair.core.card_setup import read_card_motion
         from any_hair.core.xpbd_conformal_adapter import (
@@ -323,7 +471,6 @@ class HairCardsBlenderTests(unittest.TestCase):
                 bad['rows']['motion_group_id'][0] ^= 1
                 with self.assertRaisesRegex(ValueError, 'cross-group'):
                     RealisticCardDynamics(bad)
-                from math import sin, pi
 
                 def assert_crown(vertices):
                     coverage = crown_ray_coverage(vertices, motion['triangles'], rig.center,
@@ -340,34 +487,14 @@ class HairCardsBlenderTests(unittest.TestCase):
                 displacement_key = ('max_dynamic_displacement', 'tail_dynamic_displacement',
                                     'braid_dynamic_displacement')[kind]
                 mass_key = ('whole_mass_swing', 'tail_mass_swing', 'braid_mass_swing')[kind]
-                peak_mass = 0.
-                peak, peak_pose = 0., motion['rest_vertices']
-                for frame in range(1, 48):
-                    t = frame / 47
-                    envelope = sin(pi*t)**1.2
-                    yaw = .49 * sin(2*pi*t) * envelope
-                    nod = .20 * sin(4*pi*t) * envelope
-                    roll = -.15 * sin(3*pi*t) * envelope
-                    axis = motion['front_axis']
-                    sign = 1 if axis % 2 else -1
-                    tilt = (roll, nod) if axis < 3 else (-nod, roll)
-                    rotation = np.asarray(Euler((sign*tilt[0], sign*tilt[1], yaw), 'XYZ').to_matrix())
-                    vertices = update_realistic_cards_blender(cards, rig, rotation)
-                    gates = rig.metrics(vertices)
-                    for gate in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
-                        self.assertEqual(gates[gate], 0, (frame, gates))
-                    self.assertLessEqual(gates['max_neighbor_detachment'], .060001 * rig.radius)
-                    self.assertLess(gates['rendered_root_drift'], 1e-6 * rig.radius)
-                    self.assertLess(gates['max_edge_strain'], .25, (frame, gates))
-                    self.assertLess(gates['layer_separation'], .025 * rig.radius)
-                    self.assertLess(gates['throat_drift'], .005 * rig.radius)
-                    self.assertLess(gates['braid_cross_section_drift'], .05 * rig.radius)
-                    peak_mass = max(peak_mass, gates[mass_key])
-                    if gates[displacement_key] > peak:
-                        peak = gates[displacement_key]
-                        peak_pose = (vertices - rig.center) @ rotation + rig.center
+                advance = lambda rotation: update_realistic_cards_blender(cards, rig, rotation)
+                _, deltas, materials, gates, local = zip(*_sample_card_motion(rig, motion['front_axis'], advance))
+                self._assert_motion_gates(rig, kind, deltas, materials, gates)
+                peak_frame = max(range(len(gates)), key=lambda i: gates[i][displacement_key])
+                peak, peak_pose = gates[peak_frame][displacement_key], local[peak_frame]
                 self.assertGreaterEqual(peak, min_displacement, (fixture.parent.name, displacement_key))
-                self.assertGreaterEqual(peak_mass, min_displacement, (fixture.parent.name, mass_key))
+                self.assertGreaterEqual(max(g[mass_key] for g in gates), min_displacement,
+                                        (fixture.parent.name, mass_key))
                 assert_crown(peak_pose)
                 np.testing.assert_allclose(np.linalg.norm(peak_pose[ends] - peak_pose[starts], axis=1),
                                            widths, rtol=2e-5, atol=2e-7)
@@ -490,6 +617,9 @@ class HairCardsBlenderTests(unittest.TestCase):
                     rigid = (motion['rest_vertices'] - rig.center) @ rotation.T + rig.center + translation
                     lag = max(lag, float(np.linalg.norm(vertices - rigid, axis=1).max()))
                 self.assertGreater(lag, .01 * rig.radius)
+                rig.reset()
+                _, deltas, materials, gates, _ = zip(*_sample_card_motion(rig, motion['front_axis']))
+                self._assert_motion_gates(rig, (EX04_GLB, EX07_GLB, EX08_GLB).index(path), deltas, materials, gates)
                 atlas = cards.data.materials[0].node_tree.nodes["AtlasColor"].image
                 aw, ah = atlas.size
                 rgba = np.empty((ah, aw, 4), dtype=np.float32)
@@ -828,6 +958,9 @@ def _render_fixture_boards(fixture_path, tag, out_dir, engines, closeups_only, r
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--motion-audit", type=Path)
+    parser.add_argument("--motion-style", choices=("REALISTIC", "ANIME"), action="append")
+    parser.add_argument("--motion-render", action="store_true")
     parser.add_argument("--render-dir", type=Path)
     parser.add_argument("--render-only", action="store_true")
     parser.add_argument("--closeups-only", action="store_true")
@@ -837,6 +970,10 @@ if __name__ == "__main__":
     parser.add_argument("--fixture", choices=("ex04", "ex07", "ex08"), action="append")
     parser.add_argument("--engine", choices=("CYCLES", "BLENDER_EEVEE"), action="append")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    if args.motion_audit:
+        _audit_card_motion(args.motion_audit, args.motion_style or ("REALISTIC", "ANIME"),
+                           args.fixture or ("ex04", "ex07", "ex08"), args.motion_render)
+        sys.exit(0)
     if not args.render_only:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(HairCardsBlenderTests)
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
