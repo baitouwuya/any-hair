@@ -86,6 +86,8 @@ struct CardV2Row {
 // Shared surface-flow planner and layered emission.
 void build_shingled_cards_v2(const CardV2Context&, CardV2Geometry&, bool blades);
 
+void anime_diamond_row(CardV2Row&, Vec3f center, Vec3f lateral, Vec3f normal, float width);
+
 // The final row supplies a single apex at position[0]; other rows are ordered
 // lateral edge, outward ridge, opposite edge, and inward backing.
 bool append_anime_blade_v2(const CardV2Context&, std::span<const CardV2Row>,

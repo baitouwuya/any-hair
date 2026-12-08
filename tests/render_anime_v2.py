@@ -12,9 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cards_blender import (
     bpy, np, Vector, CardConfig, GroomConfig, run_cards_pipeline,
     EX04_GLB, EX07_GLB, EX08_GLB, _import_glb, _reset_scene,
-    _frame_camera, _load_rgba_bottom_up, _save_rgba_png,
+    _frame_camera, _load_rgba_bottom_up, _save_rgba_png, _sculpted_tip_rows, _temporal_metrics,
 )
 from mathutils import Euler
+from bpy_extras.object_utils import world_to_camera_view
 from test_cards_contract import crown_ray_coverage
 from any_hair.core.card_setup import read_card_motion
 from any_hair.core.xpbd_conformal_adapter import bind_cards_blender
@@ -61,15 +62,24 @@ def diagnose(tag, output, size, motion_enabled, render_enabled):
                  groups=[dict(id=int(g), kind=int(kind[groups == g][0]), blades=int((groups == g).sum()))
                          for g in np.unique(groups)], radius=rig.radius,
                  features=np.bincount(role_per_card).tolist())
-    poses, metrics = [], []
+    apex, witnesses, errors = _sculpted_tip_rows(source, cards, motion)
+    tolerance = 2e-5 * rig.radius
+    stats['tip_alignment'] = dict(anchored=len(apex), within_tolerance=int(np.count_nonzero(errors <= tolerance)),
+                                  unique_source_vertices=len(np.unique(witnesses, axis=0)),
+                                  tolerance_world=tolerance, max_error_world=float(errors.max(initial=0.)))
+    poses, metrics, deltas, materials = [], [], [], []
     if motion_enabled:
         for frame in range(48):
-            vertices = rig.vertices() if frame == 0 else rig.step(pose(frame, axis))
+            rotation = pose(frame, axis)
+            vertices = rig.vertices() if frame == 0 else rig.step(rotation)
             poses.append(vertices.copy())
+            deltas.append((vertices - rig.center) @ rotation / rig.radius - rig.rest_vertices)
+            materials.append(rig.material.copy())
             metrics.append(rig.metrics(vertices))
         stats['maxima'] = {key: max(frame[key] for frame in metrics) for key in metrics[0]}
         stats['frames'] = metrics
-    print('DIAGNOSTICS', tag, json.dumps({k: v for k, v in stats.items() if k != 'frames'}), flush=True)
+        stats['temporal'] = _temporal_metrics(deltas, materials)
+    print('DIAGNOSTICS', tag, json.dumps({k: v for k, v in stats.items() if k not in ('frames', 'temporal')}), flush=True)
     (output / f'{tag}_metrics.json').write_text(json.dumps(stats, indent=2), encoding='utf8')
     if not render_enabled:
         return
@@ -146,6 +156,27 @@ def diagnose(tag, output, size, motion_enabled, render_enabled):
         board = np.concatenate([np.concatenate([tiles[i, mode] for i in range(4)], axis=1)
                                 for mode in reversed(modes)], axis=0)
         _save_rgba_png(output / f'{tag}_diagnostic.png', board)
+        if len(apex):
+            bpy.context.view_layer.update()
+            checks = []
+            for j, direction in enumerate(views):
+                frame(direction, points, size, 1.08)
+                bpy.context.view_layer.update()
+                pair = []
+                for mode, locations in (('source', witnesses), ('shaded', apex)):
+                    tile = tiles[j, mode].copy()
+                    for position, error in zip(locations, errors):
+                        uv = world_to_camera_view(scene, cam, Vector(position))
+                        x, y = int(uv.x * size), int(uv.y * size)
+                        if 3 <= x < size - 3 and 3 <= y < size - 3:
+                            color = (.15, .93, .37) if error <= tolerance else (1., .18, .09)
+                            tile[y - 2:y + 3, x, :3] = color
+                            tile[y, x - 2:x + 3, :3] = color
+                    pair.append(tile)
+                checks.append(pair)
+            _save_rgba_png(output / f'{tag}_tip_alignment.png', np.concatenate([
+                np.concatenate([pair[1] for pair in checks], axis=1),
+                np.concatenate([pair[0] for pair in checks], axis=1)], axis=0))
         crown_points = [Vector(rig.center) + Vector((x, y, z)) * rig.radius
                         for x in (-.88, .88) for y in (-.88, .88) for z in (.39, 1.12)]
         top_tiles = []

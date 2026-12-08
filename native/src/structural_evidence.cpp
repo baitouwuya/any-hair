@@ -2,6 +2,7 @@
 #include "structural_evidence.hpp"
 
 #include <algorithm>
+#include <map>
 
 namespace mtg {
 using namespace structural_math;
@@ -76,6 +77,146 @@ Vec3f card_root_underlap(const SourceAnalysis &source, const StructuralGuideView
     return tangent * (std::clamp((gap + 4.6f * mm) / std::max(.60f, dot(tangent, across)), 4.f * mm, 10.5f * mm)) -
            outward * (1.35f * mm);
 }
+
+#ifdef MTG_BUILD_CARDS_V2
+// A welded fan supplies direction and cone evidence independently of triangle
+// size and UV seams. Evaluate the peak at the original vertex, not a centroid.
+std::vector<SculptedCardTip> sculpted_card_tips(const StructuralAnalysis &analysis, std::span<const Vec3f> field) {
+    using namespace structural_math;
+    const auto &src = analysis.source;
+    const auto &flow = analysis.flow;
+    const auto &potential = analysis.field.distance;
+    const float radius = src.cranial.skull_radius;
+    struct Fan {
+        std::vector<VertexId> neighbors;
+        SurfaceRef apex;
+        Vec3f normal{}, flow_axis{};
+        float distance{}, weight{}, best_face{-INFINITY}, lobe_radius{};
+        std::int32_t braid{invalid_id};
+    };
+    std::vector<Fan> fans(src.mesh.vertices.size());
+    constexpr std::array<Vec3f, 3> corners{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    const auto &weld = src.topology.welded_vertex;
+    for (FaceId face = 0; face < FaceId(src.faces.size()); ++face) {
+        if (flow.feature_by_face[face] < 0 || !std::isfinite(potential[face]))
+            continue;
+        const auto &tri = src.mesh.triangles[face];
+        const auto center = (src.mesh.vertices[tri[0]] + src.mesh.vertices[tri[1]] + src.mesh.vertices[tri[2]]) * (1.f / 3.f);
+        const auto band = flow.braids.section_by_face.empty() ? invalid_id : flow.braids.section_by_face[face];
+        for (int k = 0; k < 3; ++k) {
+            auto &fan = fans[weld[tri[k]]];
+            const auto point = src.mesh.vertices[tri[k]];
+            const auto a = unit(src.mesh.vertices[tri[(k + 1) % 3]] - point);
+            const auto b = unit(src.mesh.vertices[tri[(k + 2) % 3]] - point);
+            const float angle = std::acos(std::clamp(dot(a, b), -1.f, 1.f));
+            fan.weight += angle;
+            fan.distance += angle * (potential[face] + dot(point - center, field[face]));
+            fan.normal = fan.normal + src.faces[face].normal * angle;
+            fan.flow_axis = fan.flow_axis + field[face] * angle;
+            fan.neighbors.push_back(weld[tri[(k + 1) % 3]]);
+            fan.neighbors.push_back(weld[tri[(k + 2) % 3]]);
+            // Prefer the incident wedge on the reverse flow side to launch
+            // the surface walk directly off this vertex.
+            const float entry = dot(unit(point - center), field[face]);
+            if (entry > fan.best_face) {
+                fan.apex = {face, corners[k]};
+                fan.best_face = entry;
+                fan.braid = band;
+            }
+        }
+    }
+    for (VertexId id = 0; id < VertexId(fans.size()); ++id) {
+        auto &fan = fans[id];
+        if (fan.weight <= 0.f)
+            continue;
+        fan.distance /= fan.weight;
+        fan.normal = unit(fan.normal);
+        std::ranges::sort(fan.neighbors);
+        fan.neighbors.erase(std::unique(fan.neighbors.begin(), fan.neighbors.end()), fan.neighbors.end());
+        if (fan.braid >= 0)
+            fan.lobe_radius = length(src.mesh.vertices[id] - flow.braids.sections[fan.braid].center);
+    }
+    struct Candidate { VertexId id; SculptedCardTip tip; };
+    std::vector<Candidate> candidates;
+    for (VertexId id = 0; id < VertexId(fans.size()); ++id) {
+        const auto &fan = fans[id];
+        if (fan.neighbors.size() < 3 || fan.apex.face < 0)
+            continue;
+        const auto point = src.mesh.vertices[id];
+        const auto relative = point - src.cranial.head_center;
+        const auto feature = flow.features[flow.feature_by_face[fan.apex.face]].kind;
+        const bool raised = feature == FeatureKind::ahoge || (!flow.raised_region_by_face.empty() &&
+            flow.raised_region_by_face[fan.apex.face] >= 0);
+        if (!raised && relative.z > .53f * radius && std::hypot(relative.x, relative.y) < 1.03f * radius)
+            continue;
+        const auto axis = unit(fan.flow_axis);
+        Vec3f cone{};
+        float longest = 0.f, rear = 0.f, forward = 0.f, peak = 0.f, rise = 0.f;
+        bool radial_peak = fan.braid >= 0;
+        for (const auto neighbor : fan.neighbors) {
+            const auto delta = src.mesh.vertices[neighbor] - point;
+            const float step = length(delta);
+            if (step <= 1e-8f)
+                continue;
+            cone = cone - delta * (1.f / step);
+            longest = std::max(longest, step);
+            rear = std::max(rear, -dot(delta, axis));
+            forward = std::max(forward, dot(delta, axis));
+            peak = std::max(peak, fans[neighbor].distance - fan.distance);
+            if (fans[neighbor].braid == fan.braid) {
+                const float drop = fan.lobe_radius - fans[neighbor].lobe_radius;
+                radial_peak = radial_peak && drop >= -.06f * step;
+                rise = std::max(rise, drop / step);
+            }
+        }
+        cone = cone * (1.f / float(fan.neighbors.size()));
+        const float convex = dot(cone, fan.normal);
+        const float terminal = dot(cone, axis);
+        const bool apex = fan.distance > (raised ? .065f : .19f) * radius &&
+            peak < .30f * longest && terminal > .19f && rear > 1.45f * forward &&
+            (convex > .085f || terminal > .36f);
+        const bool lobe = radial_peak && relative.z < -.48f * radius &&
+            convex > .13f && rise > .21f;
+        if (apex || lobe) {
+            const float score = apex ? 1.f + terminal + convex - peak / longest : convex + rise;
+            candidates.push_back({id, {fan.apex, apex ? unit(axis + cone) : axis, score, lobe && !apex}});
+        }
+    }
+    std::ranges::stable_sort(candidates, std::greater{}, [](const Candidate &c) { return c.tip.score; });
+    constexpr float lobe_spacing = .105f;
+    const float pitch = lobe_spacing * radius;
+    using Cell = std::array<int, 3>;
+    std::map<Cell, std::vector<VertexId>> occupied;
+    std::vector<SculptedCardTip> tips;
+    for (const auto &candidate : candidates) {
+        const auto point = src.mesh.vertices[candidate.id];
+        const auto &fan = fans[candidate.id];
+        const Cell cell{int(std::floor(point.x / pitch)), int(std::floor(point.y / pitch)),
+                        int(std::floor(point.z / pitch))};
+        const float spacing = (candidate.tip.braid_lobe ? lobe_spacing : .072f) * radius;
+        bool suppressed = false;
+        for (int x = -1; x <= 1 && !suppressed; ++x)
+            for (int y = -1; y <= 1 && !suppressed; ++y)
+                for (int z = -1; z <= 1 && !suppressed; ++z) {
+                    const auto it = occupied.find({cell[0] + x, cell[1] + y, cell[2] + z});
+                    if (it == occupied.end())
+                        continue;
+                    suppressed = std::ranges::any_of(it->second, [&](VertexId other) {
+                        const auto &prior = fans[other];
+                        return length(src.mesh.vertices[other] - point) < spacing &&
+                            (candidate.tip.braid_lobe || dot(fan.normal, prior.normal) > -.1f) &&
+                            src.faces[fan.apex.face].component == src.faces[prior.apex.face].component;
+                    });
+                }
+        if (!suppressed) {
+            occupied[cell].push_back(candidate.id);
+            tips.push_back(candidate.tip);
+        }
+    }
+    return tips;
+}
+
+#endif
 
 StructuralStation structural_station(const StructuralAnalysis &analysis, const StructuralGuideView &guide,
                                      std::size_t station_index) {

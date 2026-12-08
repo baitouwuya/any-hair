@@ -38,6 +38,16 @@ struct CardFlowRail {
 [[nodiscard]] Vec3f card_root_underlap(const SourceAnalysis&, const StructuralGuideView&, float mm);
 [[nodiscard]] bool route_card_rail(const StructuralAnalysis&, CardFlowRail&);
 void extend_card_flow_potential(StructuralAnalysis&);
+struct SculptedCardTip {
+    SurfaceRef apex;
+    Vec3f direction;
+    float score;
+    bool braid_lobe;
+};
+
+[[nodiscard]] std::vector<SculptedCardTip> sculpted_card_tips(const StructuralAnalysis&, std::span<const Vec3f>);
+[[nodiscard]] std::optional<CardFlowRail> trace_sculpted_card_tip(const StructuralAnalysis&,
+    std::span<const Vec3f>, const SculptedCardTip&, std::span<const FaceId> raised_faces);
 [[nodiscard]] std::vector<Vec3f> card_directed_field(const StructuralAnalysis&, const SolveOptions&);
 [[nodiscard]] std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis&, std::span<const Vec3f>,
                                                          SurfaceRef, bool origin, std::span<const FaceId> raised_faces);

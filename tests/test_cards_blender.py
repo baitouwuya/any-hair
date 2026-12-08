@@ -93,6 +93,29 @@ def _temporal_metrics(displacements, materials):
 
 
 
+def _sculpted_tip_rows(source, cards, motion):
+    from mathutils.kdtree import KDTree
+
+    anchor = cards.data.attributes.get('card_sculpted_apex')
+    if anchor is None:
+        return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
+    selected = np.empty(len(cards.data.polygons), dtype=bool)
+    ids = np.empty(len(selected), dtype=np.int32)
+    anchor.data.foreach_get('value', selected)
+    cards.data.attributes['card_id'].data.foreach_get('value', ids)
+    rows = motion['rows']
+    last_row = np.r_[rows['card_id'][1:] != rows['card_id'][:-1], True]
+    tips = rows[last_row & np.isin(rows['card_id'], np.unique(ids[selected]))]
+    positions = np.array([motion['rest_vertices'][row['first_vertex']:
+                         row['first_vertex'] + row['vertex_count']].mean(axis=0) for row in tips])
+    tree = KDTree(len(source.data.vertices))
+    for vertex in source.data.vertices:
+        tree.insert(source.matrix_world @ vertex.co, vertex.index)
+    tree.balance()
+    hits = [tree.find(Vector(position)) for position in positions]
+    return positions, np.asarray([tuple(hit[0]) for hit in hits]), np.asarray([hit[2] for hit in hits])
+
+
 def _sample_card_motion(rig, axis, advance=None):
     advance = rig.step if advance is None else advance
     for frame in range(48):
@@ -102,6 +125,7 @@ def _sample_card_motion(rig, axis, advance=None):
         yield vertices, local / rig.radius - rig.rest_vertices, rig.material.copy(), rig.metrics(vertices), local + rig.center
 
 def _audit_card_motion(output, styles, tags, render):
+    from test_cards_contract import crown_ray_coverage
     from any_hair.core.card_setup import read_card_motion
     from any_hair.core.xpbd_conformal_adapter import bind_cards_blender
 
@@ -117,10 +141,21 @@ def _audit_card_motion(output, styles, tags, render):
             cards = bpy.data.objects[result.object_name]
             motion = read_card_motion(cards.data)
             rig = bind_cards_blender(cards)
-            vertices, deltas, materials, gates, _ = zip(*_sample_card_motion(rig, motion['front_axis']))
+            vertices, deltas, materials, gates, local = zip(*_sample_card_motion(rig, motion['front_axis']))
             maxima = {key: max(g[key] for g in gates) for key in gates[0]}
             temporal = _temporal_metrics(deltas, materials)
-            stats = dict(radius=rig.radius, maxima=maxima, temporal=temporal, frames=gates)
+            peak = max(range(len(gates)), key=lambda i: gates[i]['max_dynamic_displacement'])
+            coverage = dict(rest=crown_ray_coverage(local[0], motion['triangles'], rig.center,
+                                                   motion['head_radii'], motion['front_axis']),
+                            at_peak=crown_ray_coverage(local[peak], motion['triangles'], rig.center,
+                                                      motion['head_radii'], motion['front_axis']))
+            apex, witnesses, errors = _sculpted_tip_rows(source, cards, motion)
+            tolerance = 2e-5 * rig.radius
+            tips = dict(anchored=len(apex), within_tolerance=int(np.count_nonzero(errors <= tolerance)),
+                        unique_source_vertices=len(np.unique(witnesses, axis=0)),
+                        tolerance_world=tolerance, max_error_world=float(errors.max(initial=0.)))
+            stats = dict(radius=rig.radius, triangles=result.triangle_count, cards=result.card_count,
+                         crown_coverage=coverage, tip_alignment=tips, maxima=maxima, temporal=temporal, frames=gates)
             (folder / f'{tag}_metrics.json').write_text(json.dumps(stats, indent=2), encoding='utf-8')
             print('MOTION', style, tag, rig.radius, maxima,
                   {k: v for k, v in temporal.items() if not k.endswith('_by_frame')}, flush=True)
@@ -572,6 +607,10 @@ class HairCardsBlenderTests(unittest.TestCase):
                 self.assertLess(len(motion['guides']), res.card_count)
                 self.assertEqual(set(motion['rows']['vertex_count']), {1, 4})
                 self.assertEqual(np.count_nonzero(motion['rows']['vertex_count'] == 1), res.card_count)
+                apex, witnesses, errors = _sculpted_tip_rows(src, cards, motion)
+                self.assertGreater(len(apex), 0)
+                self.assertEqual(len(np.unique(witnesses, axis=0)), len(apex))
+                self.assertLessEqual(float(errors.max()), 2e-5 * rig.radius)
                 apex_rows = motion['rows'][motion['rows']['vertex_count'] == 1]
                 apex_guides = motion['guides'][apex_rows['guide_id']]
                 if path == EX07_GLB:

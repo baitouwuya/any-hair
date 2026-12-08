@@ -188,6 +188,7 @@ enum {
     AH_CARD_V2_RANGE_WIDTH_UNOBSERVED = 1u << 1, /* at least one station uses a designed width */
     AH_CARD_V2_RANGE_RAISED_SECTION = 1u << 2,   /* at least one station uses a directly measured raised cut */
     AH_CARD_V2_RANGE_LOFT_CAPS = 1u << 3, /* quad body first, then triangle-only caps */
+    AH_CARD_V2_RANGE_SCULPTED_APEX = 1u << 4, /* terminal row is anchored to a detected source apex */
     AH_CARD_V2_OUTPUT_REDUCED_DENSITY = 1u << 0, /* emitted triangles < 80% of effective budget */
     AH_CARD_V2_OUTPUT_REJECTED_RAILS = 1u << 1, /* collapsed card geometry was omitted */
 };

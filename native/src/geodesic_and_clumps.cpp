@@ -2810,8 +2810,8 @@ bool route_card_rail(const StructuralAnalysis &analysis, CardFlowRail &rail) {
            rail.frames.size() == rail.lane.points.size();
 }
 
-std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis &analysis, std::span<const Vec3f> field,
-                                           SurfaceRef seed, bool origin, std::span<const FaceId> raised_faces) {
+static std::optional<CardFlowRail> trace_card_flow_impl(const StructuralAnalysis &analysis, std::span<const Vec3f> field,
+    SurfaceRef seed, bool origin, std::span<const FaceId> raised_faces, const SculptedCardTip *sculpted) {
     const auto &a = analysis.source;
     const auto &f = analysis.flow;
     const auto &g = analysis.field;
@@ -2826,12 +2826,23 @@ std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis &analysis, 
     const bool at_origin = origin && (!a.parting.split() ||
         std::abs(a.parting.distance(position(a, seed))) < a.frame.canonical_mm(.7f));
     const auto back = at_origin ? std::vector{sample(a, seed)} : trace_arm(a, f, g, field, seed, -1, 12.f * radius, axial, true);
-    const auto ahead = trace_arm(a, f, g, field, seed, 1, 12.f * radius, axial, true);
+    const auto ahead = sculpted ? std::vector{sample(a, sculpted->apex)} :
+        trace_arm(a, f, g, field, seed, 1, 12.f * radius, axial, true);
     CardFlowRail result;
     auto &points = result.lane.points;
     points.reserve(back.size() + ahead.size() - 1);
     points.insert(points.end(), back.rbegin(), back.rend());
     points.insert(points.end(), ahead.begin() + 1, ahead.end());
+    if (sculpted) {
+        const auto &apex = ahead.front();
+        points.pop_back(); // The integration began infinitesimally inside the incident face.
+        const float step = a.frame.canonical_mm(.85f);
+        while (points.size() > 1 && length(points.back().position - apex.position) < step)
+            points.pop_back();
+        if (points.empty() || dot(unit(apex.position - points.back().position), sculpted->direction) < -.12f)
+            return {};
+        points.push_back(apex);
+    }
     if (points.size() < 5)
         return {};
 
@@ -2842,8 +2853,8 @@ std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis &analysis, 
     const auto region = raised_region(a, f, seed.face);
     result.stem = type == FeatureKind::ahoge || region >= 0;
     const float extent = Arc(points).s.back();
-    if (extent < (result.stem ? .13f : .24f) * radius ||
-        (!result.stem && tip_distance < root_distance + .10f * radius && origin_relative.z > -.6f * radius))
+    if (extent < (sculpted && sculpted->braid_lobe ? .065f : result.stem ? .13f : .24f) * radius ||
+        (!sculpted && !result.stem && tip_distance < root_distance + .10f * radius && origin_relative.z > -.6f * radius))
         return {};
     // Reject crown dead ends and return strokes. An elevated stem is measured
     // as a separate feature and is allowed to terminate above the crown.
@@ -2892,6 +2903,18 @@ std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis &analysis, 
     if (!raised_faces.empty())
         result.cuts = measure_plume(a, g, result.lane, result.frames, raised_faces, true).measured;
     return result;
+}
+
+std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis &analysis, std::span<const Vec3f> field,
+    SurfaceRef seed, bool origin, std::span<const FaceId> raised_faces) {
+    return trace_card_flow_impl(analysis, field, seed, origin, raised_faces, nullptr);
+}
+
+std::optional<CardFlowRail> trace_sculpted_card_tip(const StructuralAnalysis &analysis, std::span<const Vec3f> field,
+    const SculptedCardTip &tip, std::span<const FaceId> raised_faces) {
+    auto seed = tip.apex;
+    seed.barycentric = mix(seed.barycentric, center_bary, .015f);
+    return trace_card_flow_impl(analysis, field, seed, false, raised_faces, &tip);
 }
 #endif
 

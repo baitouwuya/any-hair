@@ -318,6 +318,14 @@ std::optional<CardFlowRail> trace_card_cheek(const CardV2Context &ctx, float sid
     return result;
 }
 
+// Lateral knife edges share a plane. Only the central ridge catches the
+// outer highlight, and a shallow backing closes the blade.
+void anime_diamond_row(CardV2Row &row, Vec3f center, Vec3f lateral, Vec3f normal, float width) {
+    const auto edge = lateral * (.5f * width);
+    row.position = {center - edge, center + normal * (.145f * width),
+                    center + edge, center - normal * (.035f * width)};
+}
+
 bool append_anime_blade_v2(const CardV2Context &ctx, std::span<const CardV2Row> rows,
                            AhCardsV2CardRange range, CardV2Geometry &out) {
     constexpr U32 sides = 4;

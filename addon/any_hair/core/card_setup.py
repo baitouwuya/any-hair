@@ -365,6 +365,10 @@ def _build_cards_mesh(
         raise ValueError("Card ranges do not cover all card faces")
     id_attr = mesh.attributes.new(name="card_id", type="INT", domain="FACE")
     id_attr.data.foreach_set("value", face_card)
+    if np.any(card_ranges['flags'] & native_bridge.AH_CARD_V2_RANGE_SCULPTED_APEX):
+        anchor_attr = mesh.attributes.new(name="card_sculpted_apex", type="BOOLEAN", domain="FACE")
+        anchor_attr.data.foreach_set("value", (card_ranges['flags'][face_card] &
+                                               native_bridge.AH_CARD_V2_RANGE_SCULPTED_APEX) != 0)
 
     if (motion := solved.get("motion_rig")) is not None:
         _store_card_motion(mesh, motion, vertices, solved["indices"])

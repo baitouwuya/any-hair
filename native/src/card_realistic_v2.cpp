@@ -352,7 +352,7 @@ struct LayerShape {
     float min_width, max_width, lift_min, lift_max;
 };
 constexpr std::array<LayerShape, 4> layer_shapes{{
-    {23.f, 43.f, -.44f, .15f}, {12.f, 26.f, 1.f, 1.78f},
+    {27.f, 48.f, -.54f, .13f}, {12.f, 26.f, 1.f, 1.78f},
     {10.f, 18.f, 1.35f, 2.35f}, {12.f, 22.f, 2.55f, 3.95f}}};
 constexpr float site_pitch_mm = 3.5f;
 
@@ -1054,17 +1054,25 @@ Vec3f tuck_crown_relief(const SourceAnalysis &src, Vec3f p, float mm, float stre
     return p;
 }
 
-// Lateral knife edges share a plane. Only the central ridge catches the
-// outer highlight, and a shallow backing closes the blade.
-void diamond_row(CardV2Row &row, Vec3f center, Vec3f lateral, Vec3f normal, float width) {
-    const auto edge = lateral * (.5f * width);
-    row.position = {center - edge, center + normal * (.145f * width),
-                    center + edge, center - normal * (.035f * width)};
+// Limit only the crown-facing portions of a flow strip. A smoothly fitted
+// upper envelope keeps wide tangent-plane edges from breaking the silhouette.
+Vec3f fit_crown_row(const SourceAnalysis &src, Vec3f p, float influence, float offset) {
+    const auto &head = src.cranial;
+    const auto relative = p - head.head_center;
+    const float x = relative.x / head.head_radii.x;
+    const float y = relative.y / head.head_radii.y;
+    const float r2 = x*x + y*y;
+    const float dome = head.head_radii.z * std::sqrt(std::max(.04f, 1.f - r2));
+    const float roof = head.head_center.z + dome + .046f * head.skull_radius;
+    const float excess = std::max(0.f, p.z - roof + offset);
+    const float shoulder = .024f * head.skull_radius;
+    p.z -= influence * (excess - shoulder * std::log1p(excess / shoulder));
+    return p;
 }
 
 bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralGuideView &g, const Rail &rail,
                 Tier tier, U32 role, U32 key, U32 allowance, Coverage &coverage,
-                MotionBuild &motion, std::size_t lane, bool blade, bool plait, bool cheek) {
+                MotionBuild &motion, std::size_t lane, bool blade, bool plait, bool cheek, bool anchored = false) {
     const bool base = tier == Tier::foundation, body = tier == Tier::body, fly = tier == Tier::stray;
     const bool raised = g.raised_region >= 0 || g.feature == FeatureKind::ahoge || g.feature == FeatureKind::thin_wisp;
     const bool curved = g.feature == FeatureKind::decorative_curl || g.feature == FeatureKind::drill ||
@@ -1079,6 +1087,10 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
         return false;
     auto range = card_v2_range(ctx, g, role, false);
     range.flags |= rail.flags;
+    if (anchored) {
+        range.flags |= AH_CARD_V2_RANGE_SCULPTED_APEX;
+        range.tip_archetype = AH_CARD_V2_TIP_TAPERED;
+    }
     if (cheek)
         range.feature_role = AH_CARD_V2_FEATURE_CURL;
     if (!blade)
@@ -1128,6 +1140,7 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
     std::vector<Section> sections;
     sections.reserve(count);
     std::vector<FootprintRow> footprint(count);
+    std::vector<CardV2Row> unfitted(count);
     for (U32 i = 0; i < count; ++i) {
         const float v = row_v(i);
         auto section = at_arc(rail, v);
@@ -1153,19 +1166,27 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
             float width = fit[i] * std::lerp(local, mid_width * ratio, end);
             if (blade) {
                 const float taper = std::pow(sat((1.f - v) / (plait ? .18f : .42f)), plait ? .74f : 1.24f);
-                const float root = std::lerp(.92f, 1.f, smooth(v / .10f));
+                const auto cranial = (s.pos - src.cranial.head_center) * (1.f / src.cranial.skull_radius);
+                const float near_part = !raised && !plait && !base ?
+                    smooth((cranial.z - .60f) / .29f) * (1.f - smooth((std::hypot(cranial.x, cranial.y) - .64f) / .36f)) : 0.f;
+                const float root = anchored ? std::lerp(.48f, 1.f, smooth(v / .19f)) :
+                    std::lerp(.92f - .25f * near_part, 1.f, smooth(v / .17f));
                 const float elongated = smooth((rail.arc.back() / src.cranial.skull_radius - 1.2f) / 1.3f);
                 const float roof = smooth(((s.pos.z - src.cranial.head_center.z) / src.cranial.skull_radius - .38f) / .35f);
                 const float coverage_width = cheek ? .36f : std::lerp(1.28f, 1.72f, elongated) +
                     .48f * roof + (plait ? .20f : 0.f);
                 const float relief = raised ? std::min(1.f, std::max(4.f * mm, s.right - s.left) / local) : 1.f;
-                width = fit[i] * std::lerp(local, mid_width, .55f) * coverage_width * relief * root * taper;
+                const float observed = std::clamp(s.right - s.left, 3.5f * mm, local);
+                const float lock_width = std::lerp(std::min(.58f * local, observed), observed, .66f);
+                width = fit[i] * root * taper * (anchored ? lock_width :
+                    std::lerp(local, mid_width, .55f) * coverage_width * relief);
                 if (i + 2 == count)
                     width = std::min(width, .44f * mid_width * coverage_width * fit[i]);
             }
             const float evidence_center = std::clamp(.20f * (s.left + s.right), -2.5f * mm, 2.5f * mm);
             const float stagger = base ? 0.f : (body ? .10f : .14f) * width * wave * smooth(v / .30f);
-            const float center = evidence_center + stagger;
+            const float center = anchored ? evidence_center * .22f * (1.f - smooth((v - .78f) / .22f)) :
+                evidence_center + stagger;
             const float emergence = .5f - .5f * std::cos(.5f * tau * sat(v / tuck_zone));
             const float roll = (base ? .016f : body ? .04f : .065f) * wave * emergence;
             const float lift_wave = (base ? .058f : body ? .18f : fly ? .49f : .28f) * wave * smooth(v);
@@ -1173,8 +1194,15 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
             const float skull = src.cranial.skull_radius;
             const float crown = smooth((head_delta.z / skull - .35f) / .30f) *
                                 (1.f - smooth((std::hypot(head_delta.x, head_delta.y) / skull - .83f) / .37f));
-            if (!blade && !raised)
-                width *= 1.f + .09f * crown;
+            if (!blade && !raised) {
+                const float fringe = smooth((head_delta.x / skull - .11f) / .45f) *
+                    (1.f - smooth((-head_delta.z / skull - .45f) / .48f));
+                const float side = std::abs(head_delta.y) / skull;
+                const float temple = fringe * smooth((side - .35f) / .22f) * (1.f - smooth((side - .82f) / .28f));
+                width *= base ? 1.f + .13f * crown + .22f * fringe + .22f * temple : 1.f + .07f * crown;
+            }
+            if (!blade && anchored)
+                width *= std::lerp(1.f, .09f, smooth((v - .67f) / .33f));
             const float crown_lift = std::lerp(lift + lift_wave, std::clamp(lift + lift_wave, -.25f, .75f), crown);
             const float proud = mm * std::lerp(-root_inset * std::lerp(1.f, .18f, crown), crown_lift, emergence);
             const auto tangent = unit(cross(s.normal, s.lateral));
@@ -1183,12 +1211,29 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
             row.color = s.color;
             if (blade) {
                 const float tuck = raised ? 0.f : .45f * (1.f - emergence);
+                const auto exterior = s.pos + s.lateral * center + s.normal * (raised && !anchored ? s.front : 0.f);
+                const float crest = .145f * width;
+                const float embed = anchored ? std::lerp(3.1f * mm, -.35f * mm, emergence) :
+                    std::lerp(3.5f * mm, (plait ? -1.3f : base ? 1.65f : .55f) * mm, emergence);
+                const float outer_lift = anchored ? 0.f : (1.f - crown) * std::clamp(proud, -2.f * mm, 1.f * mm);
+                const float end_blend = anchored ? smooth((v - .83f) / .17f) : 0.f;
+                const float recess = std::lerp(embed + crest, 0.f, end_blend);
                 const float inset = (plait ? 2.7f : 3.f) * mm * (1.f - emergence) * (1.f - .82f * crown);
-                const float layer = base ? -1.4f * mm : (body ? -.5f : .25f) * mm;
-                const auto exterior = s.pos + s.lateral * center +
-                                      s.normal * (raised ? s.front : 0.f);
-                const auto position = cheek ? s.pos : tuck_crown_relief(src, exterior + s.normal * (proud - inset + layer), mm, tuck);
-                diamond_row(row, position, s.lateral, s.normal, width);
+                const float layer = (base ? -1.4f : body ? -.5f : .25f) * mm;
+                const float original = proud - inset + layer;
+                const float offset = anchored ? -recess :
+                    std::lerp(original, outer_lift - recess, crown * (.34f + .39f * (1.f - emergence)));
+                const auto position = cheek && !anchored ? s.pos :
+                    tuck_crown_relief(src, exterior + s.normal * offset, mm, tuck);
+                anime_diamond_row(row, position, s.lateral, s.normal, width);
+                if (!raised && !plait && !src.explicit_head) {
+                    const float edge_inset = mm * (anchored ? .7f : base ? 1.7f : 1.25f);
+                    for (U32 c = 0; c < columns; ++c)
+                        row.position[c] = fit_crown_row(src, row.position[c], crown * (.34f + .51f * (1.f - emergence)),
+                            edge_inset * (c == 1 ? .53f : 1.f) + 2.f * mm * (1.f - emergence));
+                }
+                if (anchored && i + 1 == count)
+                    row.position.fill(g.points.back().position);
                 if (!footprint.empty())
                     footprint[i] = {position, s.lateral, s.outward, .54f * width};
                 continue;
@@ -1201,9 +1246,32 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
                     s.normal * (proud + (1.f - .85f * crown) * roll * dx + sag) + tangent * axial;
                 const float tuck = raised || (!base && !body) ? .96f : .48f * (1.f - emergence);
                 row.position[c] = tuck_crown_relief(src, position, mm, tuck);
+                if (anchored) {
+                    const auto fitted = s.pos + s.lateral * dx;
+                    const float blend = smooth((v - .79f) / .21f);
+                    row.position[c] = row.position[c] * (1.f - blend) + fitted * blend;
+                }
             }
             if (!footprint.empty())
                 footprint[i] = {centerline, s.lateral, s.outward, optical_half_width(tier, v, width)};
+        }
+
+        if (blade && !raised && !plait && !cheek && !src.explicit_head) {
+            // Filter angular changes in the fitted rows along the crown rail.
+            // Weight by arc spacing so dense stations do not pull the profile
+            // toward themselves. Keep the exact terminal weld and lateral order.
+            std::ranges::copy(rows, unfitted.begin());
+            for (U32 i = 1; i + 2 < count; ++i) {
+                const auto p = (sections[i].pos - src.cranial.head_center) * (1.f / src.cranial.skull_radius);
+                const float crown = smooth((p.z - .37f) / .42f) *
+                    (1.f - smooth((std::hypot(p.x, p.y) - .68f) / .39f));
+                const float v = row_v(i), begin = row_v(i - 1), end = row_v(i + 1);
+                const float t = (v - begin) / (end - begin);
+                for (U32 c = 0; c < columns; ++c) {
+                    const auto chord = unfitted[i - 1].position[c] * (1.f - t) + unfitted[i + 1].position[c] * t;
+                    rows[i].position[c] = unfitted[i].position[c] + (chord - unfitted[i].position[c]) * (.56f * crown);
+                }
+            }
         }
 
         std::ranges::fill(refit, std::uint8_t{0});
@@ -1256,7 +1324,7 @@ bool emit_strip(const CardV2Context &ctx, CardV2Geometry &out, const StructuralG
                 if (blocked[i]) {
                     if (attempt == 2) {
                         refit[i] = 1;
-                    } else {
+                    } else if (!anchored || i + 1 != count) {
                         for (U32 c = 0; c < columns; ++c)
                             rows[i].position[c] = rows[i].position[c] + sections[i].normal * (mm * float(attempt + 1));
                     }
@@ -1441,7 +1509,8 @@ void build_shingled_cards_v2(const CardV2Context &ctx, CardV2Geometry &out, bool
     const auto field = card_directed_field(analysis, ctx.solve);
     const U32 budget = std::min(ctx.options.triangle_budget, blades ? 16000u : 32000u);
     const U32 target_cards = blades ? budget / 81 : budget / 49;
-    const std::array<U32, 4> shares{32, 38, 20, 10};
+    const std::array<U32, 4> shares = blades ? std::array<U32, 4>{32, 38, 20, 10} :
+        std::array<U32, 4>{45, 31, 16, 8};
     const auto &flow = analysis.flow;
     const auto &potential = analysis.field.distance;
     std::vector<std::vector<FaceId>> raised_faces(flow.raised_stems.size());
@@ -1461,7 +1530,7 @@ void build_shingled_cards_v2(const CardV2Context &ctx, CardV2Geometry &out, bool
         U32 site{};
         std::vector<U32> footprint;
         float continuity{};
-        bool measured_cheek{}, measured_plait{};
+        bool measured_cheek{}, measured_plait{}, plait_bank{};
     };
     std::vector<Seed> seeds(coverage.cloud.samples.size());
     for (U32 i = 0; i < seeds.size(); ++i) {
@@ -1544,6 +1613,7 @@ void build_shingled_cards_v2(const CardV2Context &ctx, CardV2Geometry &out, bool
         plait.hanging = 1.32f;
         plait.continuity = 1.f;
         plait.measured_plait = true;
+        plait.plait_bank = point.position.y > src.cranial.head_center.y;
         plait.path = std::move(path);
         seeds.push_back(std::move(plait));
     }
@@ -1608,11 +1678,60 @@ void build_shingled_cards_v2(const CardV2Context &ctx, CardV2Geometry &out, bool
     };
     std::array<bool, 2> cheek_covered{};
     const auto used = [&] { return U32(out.indices.size() / 3); };
+    const auto tips = sculpted_card_tips(analysis, field);
+    const U32 tip_budget = budget * (blades ? 17u : 13u) / 100u;
+    const U32 lobe_budget = blades ? tip_budget / 3u : 0u;
+    const auto emit_tip = [&](std::size_t index, U32 ceiling) {
+        const auto &tip = tips[index];
+        const auto region = flow.raised_region_by_face.empty() ? invalid_id : flow.raised_region_by_face[tip.apex.face];
+        const auto faces = region < 0 ? std::span<const FaceId>{} : std::span<const FaceId>(raised_faces[region]);
+        auto path = trace_sculpted_card_tip(analysis, field, tip, faces);
+        if (!path)
+            return;
+        const auto lock = StructuralLockId(out.motion_guides.size());
+        auto guide = path->view(analysis, lock);
+        auto rail = prepare_rail(ctx, guide, coverage);
+        if (!(rail.arc.back() > 0.f))
+            return;
+        guide.hem = &rail.local_hem;
+        const bool plait = tip.braid_lobe || guide.feature == FeatureKind::braid_lobe;
+        if (plait) {
+            guide.feature = FeatureKind::braid_lobe;
+            guide.updo_region = MTG_UPDO_PLAIT;
+        }
+        const auto key = hash32(U32(index) ^ ctx.options.seed);
+        const auto allowance = std::min(ceiling - used(), blades ? (plait ? 94u : 118u) : 64u);
+        emit_strip(ctx, out, guide, rail, Tier::body, AH_CARD_LAYER_BODY, key, allowance, coverage, motion,
+                   seeds.size() + index, blades, plait, is_cheek(guide), true);
+    };
+    const auto emit_tips = [&] {
+        const U32 start = used();
+        if (lobe_budget)
+            for (std::size_t i = 0; i < tips.size() && used() + 38u <= start + lobe_budget; ++i)
+                if (tips[i].braid_lobe)
+                    emit_tip(i, start + lobe_budget);
+        for (std::size_t i = 0; i < tips.size() && used() + (blades ? 38u : 24u) <= start + tip_budget; ++i)
+            if (!lobe_budget || !tips[i].braid_lobe)
+                emit_tip(i, start + tip_budget);
+    };
+    if (!blades)
+        emit_tips();
+    U32 coverage_budget = budget - used();
+    U32 anchored_cards = U32(out.cards.size());
     for (std::size_t layer = 0; layer < shares.size(); ++layer) {
-        const U32 quota = target_cards * shares[layer] / 100;
+        if (blades && layer == 2) {
+            const auto before = out.cards.size();
+            emit_tips();
+            anchored_cards = U32(out.cards.size() - before);
+            coverage_budget = budget - used();
+        }
+        const U32 nominal = target_cards * shares[layer] / 100;
+        const U32 quota = !blades ? (target_cards - std::min(anchored_cards, target_cards / 2)) * shares[layer] / 100 :
+            layer < 2 ? nominal : nominal - std::min(nominal / 2, anchored_cards * shares[layer] / 30);
         const U32 ceiling = layer + 1 == shares.size() ? budget :
-            used() + budget * shares[layer] / 100;
+            used() + coverage_budget * shares[layer] / (blades && layer == 2 ? 30u : 100u);
         U32 emitted = 0;
+        std::array<U32, 2> emitted_plaits{};
         auto score = [&](U32 i, bool origins) {
             const auto &seed = seeds[i];
             constexpr std::array<float, 4> roof_weight{4.0f, 2.1f, 1.5f, 2.5f};
@@ -1625,12 +1744,16 @@ void build_shingled_cards_v2(const CardV2Context &ctx, CardV2Geometry &out, bool
                 remaining = .12f * remaining + .88f * gain / float(seed.footprint.size());
                 remaining *= 1.f + 2.3f * seed.continuity * seed.hanging;
             }
+            const float plait_deficit = blades && seed.measured_plait && layer <= 1
+                ? 9.f / (1.f + .14f * float(emitted_plaits[seed.plait_bank])) : 0.f;
+            const float crown_gap = crown_coverage.deficit(seed.site) *
+                (blades && layer == 1 && !flow.braids.sections.empty() ? .42f : 1.f);
             return remaining *
-                   (seed.priority + roof_weight[layer] * seed.crown + limb_weight[layer] * seed.hanging +
-                    2.25f * crown_coverage.deficit(seed.site)) *
+                   (seed.priority + plait_deficit + roof_weight[layer] * seed.crown + limb_weight[layer] * seed.hanging +
+                    2.25f * crown_gap) *
                    (origins && seed.origin ? 2.f : 1.f) +
                    (i < first_routed ? (layer == 1 ? 2.f : layer == 3 && blades ? 9.f : 5.f) *
-                       crown_coverage.deficit(seed.site) : 0.f);
+                       crown_gap : 0.f);
         };
         // Origin launches are given a portion of the foundation allocation.
         // Each remaining slot starts at the highest uncovered surface witness.
@@ -1704,6 +1827,8 @@ void build_shingled_cards_v2(const CardV2Context &ctx, CardV2Geometry &out, bool
                                allowance, coverage, motion, rank.site, blades, plait, cheek)) {
                     if (seed.measured_cheek)
                         cheek_covered[bank] = true;
+                    if (seed.measured_plait)
+                        ++emitted_plaits[seed.plait_bank];
                     seed.lock = lock;
                     for (auto j = first; j < out.indices.size(); j += 3) {
                         const auto point = [&](std::size_t k) {
