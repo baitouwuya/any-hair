@@ -298,13 +298,30 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         out.index_uv.size() != 2 * out.indices.size() || out.quad_index_uv.size() != 2 * out.quad_indices.size())
         broken();
     const bool anime = ctx.options.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
-    const auto lock_count = ctx.locks.representative.size();
+    const auto lock_count = out.motion_guides.size();
     std::size_t vertex = 0, index = 0, quad = 0, card_id = 0, motion_row = 0;
     for (const auto &card : out.cards) {
         if (card.first_vertex != vertex || card.first_index != index || card.first_quad_index != quad ||
             !card.vertex_count || !card.index_count || card.index_count % 3 || card.quad_index_count % 4 ||
             (!anime && card.quad_index_count && card.quad_index_count / 4 * 6 != card.index_count) ||
             card.tile_index >= ctx.tiles.size() || card.structural_lock_id >= lock_count || card.is_closed_tube > 1)
+            broken();
+        const auto first_motion_row = motion_row;
+        auto next_vertex = card.first_vertex;
+        for (; motion_row < out.motion_rows.size() && out.motion_rows[motion_row].card_id == card_id; ++motion_row) {
+            const auto &binding = out.motion_rows[motion_row];
+            if (binding.first_vertex != next_vertex || !binding.vertex_count ||
+                binding.guide_id >= out.motion_guides.size())
+                broken();
+            next_vertex += binding.vertex_count;
+        }
+        if (motion_row <= first_motion_row + 1 || next_vertex != card.first_vertex + card.vertex_count)
+            broken();
+        const auto &root_row = out.motion_rows[first_motion_row];
+        const auto &tip_row = out.motion_rows[motion_row - 1];
+        const auto &guide = out.motion_guides[root_row.guide_id];
+        if (root_row.guide_id != tip_row.guide_id || root_row.segment != guide.emergence_index ||
+            root_row.fraction != 0.f || tip_row.segment + 2 != guide.point_count || tip_row.scalp_arc_u != 1.f)
             broken();
         vertex += card.vertex_count;
         index += card.index_count;
@@ -317,14 +334,14 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
             broken();
         if (anime) {
             if (!(card.flags & AH_CARD_V2_RANGE_LOFT_CAPS) || !card.is_closed_tube ||
-                motion_row >= out.motion_rows.size())
+                first_motion_row >= out.motion_rows.size())
                 broken();
-            const auto sides = out.motion_rows[motion_row].vertex_count;
+            const auto sides = root_row.vertex_count;
             if (sides != 4 || (card.vertex_count - 1) % sides)
                 broken();
             const auto rings = (card.vertex_count - 1) / sides;
             if (rings < 2 || card.quad_index_count != (rings - 1) * sides * 4 ||
-                card.index_count != (2 * sides * rings - 2) * 3 || motion_row + rings >= out.motion_rows.size())
+                card.index_count != (2 * sides * rings - 2) * 3 || motion_row - first_motion_row != rings + 1)
                 broken();
             const auto apex = card.first_vertex + rings * sides;
             std::size_t qi = card.first_quad_index, ti = card.first_index;
@@ -356,7 +373,7 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
             for (std::uint32_t j = 0; j < sides; ++j)
                 expect_tri({apex - sides + j, apex - sides + (j + 1) % sides, apex});
             for (std::uint32_t i = 0; i <= rings; ++i) {
-                const auto &row = out.motion_rows[motion_row++];
+                const auto &row = out.motion_rows[first_motion_row + i];
                 if (row.guide_id >= out.motion_guides.size() ||
                     out.motion_guides[row.guide_id].structural_lock_id != card.structural_lock_id ||
                     row.card_id != card_id || row.first_vertex != root + i * sides ||
@@ -366,7 +383,7 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         }
         ++card_id;
     }
-    if ((anime && motion_row != out.motion_rows.size()) ||
+    if (motion_row != out.motion_rows.size() ||
         vertex != out.vertices.size() || index != out.indices.size() || quad != out.quad_indices.size())
         broken();
 }

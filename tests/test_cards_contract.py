@@ -408,6 +408,10 @@ def run_fixture(test, name):
                 repeat = abi.solve_cards(source, four, card_config)
                 test.assertEqual(digest_cards(result), digest_cards(repeat), '4 vs 8 threads including atlas bytes')
                 stats['deterministic_4_vs_8'] = True
+                if reference:
+                    previous = abi.solve_cards(source, config, card_config, library_path=Path(reference).resolve())
+                    test.assertEqual(digest_cards(result), digest_cards(previous), 'Cards v1 before/after buffers and atlas')
+                    stats['reference_match'] = True
             print('CARDS', name, budget, json.dumps(stats, sort_keys=True), flush=True)
     if name == 'ex04':
         realistic = abi.solve_cards_v2(source, config, abi.make_card_v2_config(
@@ -721,10 +725,9 @@ class CardContract(unittest.TestCase):
         new_card = np.r_[True, np.diff(rows['card_id']) > 0]
         self.assertTrue(np.all(np.diff(rows['scalp_arc_u'])[~new_card[1:]] > 0.))
         emergence_u = arc[bindings['first_point'] + bindings['emergence_index']]
-        self.assertTrue(np.any((rows['scalp_arc_u'] > emergence_u + 1e-4) & new_card &
-                               (rows['layer_id'] == 1)), 'Body roots retain their native trim')
-        self.assertTrue(np.any((rows['scalp_arc_u'] > emergence_u + 1e-4) & new_card &
-                               (rows['layer_id'] == 2)), 'Breakup roots retain their native trim')
+        np.testing.assert_allclose(rows['scalp_arc_u'][new_card], emergence_u[new_card], atol=2e-7)
+        final_card = np.r_[new_card[1:], True]
+        np.testing.assert_array_equal(rows['scalp_arc_u'][final_card], 1.)
         mh_rgba = mh['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
         mh_alpha = mh_rgba[..., 3].astype(np.float32) / 255.0
         tile_means = [float(mh_alpha[170:682, i * 64:(i + 1) * 64].mean()) for i in range(16)]

@@ -155,17 +155,28 @@ def diagnose(tag, output, size, motion_enabled, render_enabled):
         _save_rgba_png(output / f'{tag}_crown.png', np.concatenate(top_tiles[::-1], axis=0))
         if poses:
             frame(views[1] if tag != 'ex08' else -views[1] + .25 * up, points, size * 2, 1.21)
+            key = {'ex04': 'whole_mass_swing', 'ex07': 'tail_dynamic_displacement',
+                   'ex08': 'braid_dynamic_displacement'}[tag]
+            peak = max(range(len(metrics)), key=lambda i: metrics[i][key])
+            rotation = pose(peak, axis)
+            rigid = (motion['rest_vertices'] - rig.center) @ rotation.T + rig.center
+            cards.data.vertices.foreach_set('co', np.ascontiguousarray(rigid, dtype=np.float32).ravel())
+            cards.data.update()
+            rigid_tile = snap('shaded')
             strip = []
             for index, vertices in enumerate(poses):
                 cards.data.vertices.foreach_set('co', np.ascontiguousarray(vertices, dtype=np.float32).ravel())
                 cards.data.update()
                 tile = snap('shaded', temporary / f'frame_{index:03d}.png')
+                if index == peak:
+                    _save_rgba_png(output / f'{tag}_rigid_dynamic_comparison.png',
+                                   np.concatenate((rigid_tile, tile), axis=1))
                 if index in KEYS:
                     strip.append(tile)
             _save_rgba_png(output / f'{tag}_xpbd_strip.png',
                            np.concatenate([np.concatenate(strip[3:], axis=1), np.concatenate(strip[:3], axis=1)], axis=0))
             subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-framerate', '24', '-i',
-                            str(temporary / 'frame_%03d.png'), '-c:v', 'libx264', '-crf', '18', '-pix_fmt',
+                            str(temporary / 'frame_%03d.png'), '-c:v', 'libx264', '-threads', '4', '-crf', '18', '-pix_fmt',
                             'yuv420p', str(output / f'{tag}_xpbd.mp4')], check=True)
 
 

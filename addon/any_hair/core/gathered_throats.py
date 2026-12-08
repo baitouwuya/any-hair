@@ -419,6 +419,49 @@ def apply_cinch(paths, labels, index, station, hold):
         hold[points] = 1. - t**3 * (10. + t * (-15. + 6. * t))
 
 
+def couple_card_guides(points, tangents, guides, radius):
+    """Match sustained, aligned downstream tracks in rest space."""
+    from mathutils.kdtree import KDTree
+
+    starts = guides['first_point'].astype(np.intp)
+    release = starts + guides['emergence_index']
+    end = starts + guides['point_count']
+    samples = np.stack([np.rint(release + (end - release - 1) * u).astype(np.intp)
+                        for u in np.linspace(.25, 1., 7)], axis=1)
+    owner = np.repeat(np.arange(len(guides)), guides['point_count'])
+    tree = KDTree(sum(end - release))
+    for start, stop in zip(release, end, strict=True):
+        for i in range(start, stop):
+            tree.insert(points[i], i)
+    tree.balance()
+    kind = guides['group_kind']
+    groups = guides['motion_group_id']
+    effective = guides.copy()
+    neighbors = []
+    for row, stations in enumerate(samples):
+        tracks = {}
+        for i in stations:
+            hits = {}
+            for _, j, distance in tree.find_range(points[i], .22 * radius):
+                other = owner[j]
+                if other == row or np.dot(tangents[i], tangents[j]) < .68:
+                    continue
+                if distance < hits.get(other, np.inf):
+                    hits[other] = distance
+            for other, distance in hits.items():
+                tracks.setdefault(other, []).append(distance / radius)
+        sustained = {other: float(np.mean(gaps)) for other, gaps in tracks.items() if len(gaps) >= 4}
+        neighbors.append(sustained)
+        if kind[row] != 0:
+            continue
+        bundles = [other for other in sustained if kind[other] > 0 and sustained[other] < (.19 if kind[other] == 2 else .14)]
+        if bundles:
+            other = min(bundles, key=lambda j: (sustained[j], j))
+            effective['group_kind'][row] = kind[other]
+            effective['motion_group_id'][row] = groups[other]
+    return effective, neighbors
+
+
 def card_section_cages(points, guides, skull_radius, head_center, front_axis):
     """Address transverse XPBD links at shared physical sections of each group.
 
@@ -439,16 +482,29 @@ def card_section_cages(points, guides, skull_radius, head_center, front_axis):
     canonical *= np.array([sign, sign if axis == 0 else -sign, 1])
     normalized = Paths(canonical, offsets)
     collar_records = find_collars(normalized, np.zeros(len(guides), np.int32)) if np.any(kind == 1) else []
+    collar_records = [collar for collar in collar_records if collar.side and collar.center[2] > -.38]
     labels, measured = label_collars(normalized, np.zeros(len(guides), np.int32), collar_records)
     throat = guides['throat_index'].astype(np.intp).copy()
     # The native guide provides an outgoing station. Where multiple lanes
     # actually cross a common collar, refine the section to that measured plane.
     for group in np.unique(groups[kind == 1]):
         members = np.flatnonzero(groups == group)
+        departure = starts[members] + guides['emergence_index'][members]
+        candidate = starts[members] + np.maximum(throat[members], 0)
+        throat[members[(throat[members] < 0) | (canonical[candidate, 2] < -.38) |
+                       (canonical[departure, 2] < -.38)]] = -1
         votes = np.bincount(labels[members])
         if len(votes) > 1 and votes[1:].max() >= 3:
-            found = members[labels[members] == 1 + votes[1:].argmax()]
+            label = 1 + votes[1:].argmax()
+            found = members[labels[members] == label]
             throat[found] = np.maximum(guides['emergence_index'][found], measured[found])
+            collar = collar_records[label - 1]
+            unmatched = members[labels[members] != label]
+            departures = canonical[starts[unmatched] + guides['emergence_index'][unmatched]]
+            downstream = (departures - collar.center) @ collar.normal
+            # A guide whose shell entry is already downstream of the measured
+            # tie follows the bundle. Its first render station is not a tie.
+            throat[unmatched[downstream > .16]] = -1
 
     sections = {1: [], 2: []}
     for group in np.unique(groups[kind > 0]):

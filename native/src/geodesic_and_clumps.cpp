@@ -1,5 +1,8 @@
 #include "groom_internal.hpp"
 #include <numbers>
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#include "structural_evidence.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -399,7 +402,11 @@ Exit triangle_exit(const SourceAnalysis &a, SurfaceRef ref, Vec3f heading, int e
 // edge midpoint. Keep the transported heading through low-confidence turns.
 std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                                   std::span<const Vec3f> field, SurfaceRef ref, float sign, float limit,
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+                                  bool axial, bool card_flow = false) {
+#else
                                   bool axial) {
+#endif
     const float radius = a.cranial.skull_radius;
     auto heading = field[ref.face] * sign;
     std::vector<PathSample> path{sample(a, ref)};
@@ -419,6 +426,16 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
         if (dot(line, heading) < 0)
             line = line * -1;
         auto dir = step ? unit(mix(heading, line, .34f + .28f * f.flow[ref.face].coherence)) : heading;
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+        const bool plait = card_flow && !f.braids.section_by_face.empty() && f.braids.section_by_face[ref.face] >= 0;
+        if (plait && step) {
+            // Where the plait has an observed axis, preserve the signed
+            // longitudinal direction rather than following a return around a lobe.
+            const auto axial = field[ref.face] * sign;
+            if (dot(axial, dir) > -.42f)
+                dir = unit(mix(dir, axial, .67f));
+        }
+#endif
         auto exit = triangle_exit(a, ref, dir, entered);
         if (exit.edge < 0) {
             dir = heading;
@@ -439,9 +456,37 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
         auto p = sample(a, hit);
         if (!f.has_updo_bun && raised_region(a, f, ref.face) < 0 &&
             kind(f, f.feature_by_face[ref.face]) != FeatureKind::ahoge &&
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+            crosses_part(a, path.back().position, p.position)) {
+            if (card_flow && sign < 0.f) {
+                const auto start = sample(a, ref);
+                const float from = a.parting.distance(start.position);
+                const float to = a.parting.distance(p.position);
+                if (from * to <= 0.f && std::abs(from - to) > 1e-8f) {
+                    const auto seam = sample(a, {ref.face, mix(ref.barycentric, hit.barycentric,
+                                                               std::clamp(from / (from - to), 0.f, 1.f))});
+                    if (length(seam.position - path.back().position) > 1e-8f)
+                        path.push_back(seam);
+                }
+            }
+            break;
+        }
+        auto h = last ? invalid_id : neighbor(a, f, ref.face, exit.edge);
+        if (card_flow && h < 0 && !last) {
+            // A segmentation boundary may cut a continuous sheet. Cross only
+            // a real welded hinge with compatible surface normals and flow.
+            const auto twin = a.topology.twin[3 * std::size_t(ref.face) + exit.edge];
+            if (twin >= 0 && f.feature_by_face[twin / 3] >= 0 &&
+                raised_region(a, f, ref.face) == raised_region(a, f, twin / 3) &&
+                dot(a.faces[ref.face].normal, a.faces[twin / 3].normal) > .42f &&
+                std::abs(dot(hinge_transport(a, 3 * ref.face + exit.edge, dir), field[twin / 3])) > .58f)
+                h = twin;
+        }
+#else
             crosses_part(a, path.back().position, p.position))
             break;
         const auto h = last ? invalid_id : neighbor(a, f, ref.face, exit.edge);
+#endif
         traveled += advance;
         if (traveled - saved >= spacing || h < 0) {
             bool returned = false;
@@ -530,10 +575,18 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
             }
         }
         if (h < 0) {
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+            const bool can_resume = card_flow && p.position.z < a.cranial.head_center.z - .25f * radius;
+            if (last || handoffs >= (card_flow ? 8u : 3u) || path.size() < 4 ||
+                (!can_resume && (sign < 0.f || p.position.z > a.cranial.head_center.z - .65f * radius ||
+                 a.topology.twin[3 * std::size_t(ref.face) + exit.edge] >= 0)))
+                break;
+#else
             if (last || sign < 0.f || handoffs >= 3 || path.size() < 4 ||
                 p.position.z > a.cranial.head_center.z - .65f * radius ||
                 a.topology.twin[3 * std::size_t(ref.face) + exit.edge] >= 0)
                 break;
+#endif
             const float mm = a.frame.canonical_mm(1.f);
             const auto &wall = a.faces[ref.face];
             std::optional<SurfaceHit> continuation;
@@ -556,6 +609,43 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
                 continuation = q;
                 break;
             }
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+            if (!continuation && can_resume) {
+                // At a fold, the transported heading may only see the wall
+                // it just left. Probe a forward cone and require support
+                // between the two source faces over the entire short turn.
+                const auto lateral = unit(cross(wall.normal, dir));
+                for (float reach : {3.2f, 5.8f, 8.4f}) {
+                    float best = 0.f;
+                    for (float side : {0.f, -.37f, .37f, -.68f, .68f}) {
+                        const auto probe = p.position + unit(dir + lateral * side) * (reach * mm);
+                        const auto q = nearest_exterior(a, probe, 1.85f * mm, {wall.normal, -.15f});
+                        if (!q || q->ref.face == ref.face || f.feature_by_face[q->ref.face] < 0 ||
+                            raised_region(a, f, ref.face) != raised_region(a, f, q->ref.face))
+                            continue;
+                        const auto span = q->position - p.position;
+                        const auto chord = unit(span);
+                        const float forward = dot(chord, dir);
+                        const float agreement = dot(chord, field[q->ref.face] * sign);
+                        const float progress = sign * (g.distance[q->ref.face] - g.distance[ref.face]);
+                        if (forward < .68f || agreement < .52f || progress < -1.5f * mm ||
+                            length(span) < 1.6f * mm || crosses_cavity(a, p.position, q->position) ||
+                            !source_span_supported(a, p.position, q->position, 1.65f * mm) ||
+                            std::ranges::any_of(path, [&](const auto &prior) {
+                                return length(prior.position - q->position) < 1.3f * mm;
+                            }))
+                            continue;
+                        const float score = forward + agreement;
+                        if (score > best) {
+                            best = score;
+                            continuation = q;
+                        }
+                    }
+                    if (continuation)
+                        break;
+                }
+            }
+#endif
             if (!continuation)
                 break;
             const auto &q = *continuation;
@@ -2639,6 +2729,171 @@ void extend_rails(const SourceAnalysis &a, const FlowAndFeatures &f, const Geode
             lanes[i] = std::move(whole[i]);
 }
 } // namespace
+
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+void extend_card_flow_potential(StructuralAnalysis &analysis) {
+    const auto &source = analysis.source;
+    auto &field = analysis.field;
+    // The attachment forest includes supported transitions past the flow
+    // segmentation cuts. Extend the scalar orientation to those faces.
+    std::vector<FaceId> prefix;
+    for (FaceId face = 0; face < FaceId(field.distance.size()); ++face) {
+        if (std::isfinite(field.distance[face]) || field.upstream[face] < 0)
+            continue;
+        auto cursor = face;
+        prefix.clear();
+        while (!std::isfinite(field.distance[cursor]) && field.upstream[cursor] >= 0 &&
+               field.upstream[cursor] != cursor) {
+            prefix.push_back(cursor);
+            cursor = field.upstream[cursor];
+        }
+        if (!std::isfinite(field.distance[cursor]))
+            continue;
+        auto center = position(source, {cursor, center_bary});
+        for (auto i = prefix.rbegin(); i != prefix.rend(); ++i) {
+            const auto next = *i;
+            const auto point = position(source, {next, center_bary});
+            field.distance[next] = field.distance[cursor] + length(point - center);
+            cursor = next;
+            center = point;
+        }
+    }
+}
+
+std::vector<Vec3f> card_directed_field(const StructuralAnalysis &analysis, const SolveOptions &options) {
+    auto field = directed_field(analysis.source, analysis.flow, analysis.field, options);
+    const auto &source = analysis.source;
+    const auto &braids = analysis.flow.braids;
+    std::vector<Vec3f> braid_axis(braids.sections.size());
+    for (const auto &link : braids.links) {
+        if (link.kind == BraidSectionLinkKind::counter_winding_pair)
+            continue;
+        const auto along = unit(braids.sections[link.to].center - braids.sections[link.from].center);
+        braid_axis[link.to] = braid_axis[link.to] + along;
+        braid_axis[link.from] = braid_axis[link.from] + along;
+    }
+    for (std::size_t i = 0; i < field.size(); ++i) {
+        const auto refined = analysis.flow.flow[i].tangent_axis;
+        if (dot(refined, field[i]) > .5f)
+            field[i] = unit(mix(field[i], refined, .65f));
+        const auto upstream = analysis.field.upstream[i];
+        if (upstream < 0 || upstream == FaceId(i) || analysis.flow.feature_by_face[i] < 0)
+            continue;
+        const auto point = position(source, {FaceId(i), center_bary});
+        const auto prior = position(source, {upstream, center_bary});
+        const auto guide = unit(tangent(point - prior, source.faces[i].normal));
+        const auto height = point.z - source.cranial.head_center.z;
+        if (height < -.38f * source.cranial.skull_radius && std::abs(dot(guide, field[i])) > .55f &&
+            length(point - prior) < .12f * source.cranial.skull_radius && dot(guide, field[i]) < 0.f)
+            field[i] = field[i] * -1.f;
+        const auto band = braids.section_by_face.empty() ? invalid_id : braids.section_by_face[i];
+        if (band >= 0) {
+            const auto axial = tangent(unit(braid_axis[band]), source.faces[i].normal);
+            if (length(axial) > .48f) {
+                const auto direction = unit(axial);
+                const auto oriented = dot(direction, field[i]) < 0.f ? field[i] * -1.f : field[i];
+                field[i] = unit(mix(oriented, direction, .59f));
+            }
+        }
+    }
+    return field;
+}
+
+bool route_card_rail(const StructuralAnalysis &analysis, CardFlowRail &rail) {
+    if (rail.lane.points.size() < 2 || rail.lane.feature < 0 ||
+        std::size_t(rail.lane.feature) >= analysis.flow.features.size())
+        return false;
+    if (rail.route.core.empty())
+        rail.route = scalp_route(analysis.source, analysis.field, rail.lane.points.front(), false, true, false);
+    rail.frames = stream_sections(rail.lane);
+    return !rail.route.core.empty() && rail.route.shell_entry.face >= 0 &&
+           rail.frames.size() == rail.lane.points.size();
+}
+
+std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis &analysis, std::span<const Vec3f> field,
+                                           SurfaceRef seed, bool origin, std::span<const FaceId> raised_faces) {
+    const auto &a = analysis.source;
+    const auto &f = analysis.flow;
+    const auto &g = analysis.field;
+    if (seed.face < 0 || f.feature_by_face[seed.face] < 0 || !std::isfinite(g.distance[seed.face]) ||
+        length(field[seed.face]) < .5f)
+        return {};
+    const float radius = a.cranial.skull_radius;
+    const auto type = kind(f, f.feature_by_face[seed.face]);
+    const auto origin_relative = position(a, seed) - a.cranial.head_center;
+    const bool axial = !f.has_updo_bun && type != FeatureKind::ahoge && type != FeatureKind::drill &&
+                       origin_relative.z > -.45f * radius;
+    const bool at_origin = origin && (!a.parting.split() ||
+        std::abs(a.parting.distance(position(a, seed))) < a.frame.canonical_mm(.7f));
+    const auto back = at_origin ? std::vector{sample(a, seed)} : trace_arm(a, f, g, field, seed, -1, 12.f * radius, axial, true);
+    const auto ahead = trace_arm(a, f, g, field, seed, 1, 12.f * radius, axial, true);
+    CardFlowRail result;
+    auto &points = result.lane.points;
+    points.reserve(back.size() + ahead.size() - 1);
+    points.insert(points.end(), back.rbegin(), back.rend());
+    points.insert(points.end(), ahead.begin() + 1, ahead.end());
+    if (points.size() < 5)
+        return {};
+
+    const auto root = points.front();
+    const auto tip = points.back();
+    const auto root_distance = g.distance[root.support.face];
+    const auto tip_distance = g.distance[tip.support.face];
+    const auto region = raised_region(a, f, seed.face);
+    result.stem = type == FeatureKind::ahoge || region >= 0;
+    const float extent = Arc(points).s.back();
+    if (extent < (result.stem ? .13f : .24f) * radius ||
+        (!result.stem && tip_distance < root_distance + .10f * radius && origin_relative.z > -.6f * radius))
+        return {};
+    // Reject crown dead ends and return strokes. An elevated stem is measured
+    // as a separate feature and is allowed to terminate above the crown.
+    const auto end = tip.position - a.cranial.head_center;
+    if (!result.stem && end.z > .58f * radius && std::hypot(end.x, end.y) < 1.04f * radius &&
+        g.distance[tip.support.face] < .65f * radius)
+        return {};
+    result.route = scalp_route(a, g, root, result.stem, true, region >= 0);
+    if (result.route.core.empty())
+        return {};
+    result.lane.feature = f.feature_by_face[seed.face];
+    const auto &braid_sections = f.braids.section_by_face;
+    if (!braid_sections.empty() && std::ranges::any_of(points, [&](const auto &p) {
+            return braid_sections[p.support.face] >= 0 && kind(f, f.feature_by_face[p.support.face]) == FeatureKind::braid_lobe;
+        })) {
+        const auto it = std::ranges::find_if(points, [&](const auto &p) {
+            return kind(f, f.feature_by_face[p.support.face]) == FeatureKind::braid_lobe;
+        });
+        result.lane.feature = f.feature_by_face[it->support.face];
+    }
+    result.lane.component = a.faces[seed.face].component;
+    result.lane.raised_region = region;
+    // Preserve measured hinge samples and the exact endpoints while bounding the rig size.
+    if (points.size() > 64) {
+        std::vector<PathSample> stations;
+        stations.reserve(64);
+        for (std::size_t i = 0; i < 64; ++i)
+            stations.push_back(points[i * (points.size() - 1) / 63]);
+        points = std::move(stations);
+    }
+    result.frames = stream_sections(result.lane);
+    // Lay the blades in the measured tangent plane. Parallel transport alone
+    // accumulates roll around a curl and can turn a wide card edge-on.
+    for (std::size_t i = 0; i < result.frames.size(); ++i) {
+        auto &section = result.frames[i];
+        const auto t = section.frame.tangent;
+        auto outward = points[i].outward * 2.f;
+        if (i > 0)
+            outward = outward + points[i - 1].outward;
+        if (i + 1 < points.size())
+            outward = outward + points[i + 1].outward;
+        const auto normal = unit(tangent(outward, t));
+        if (length(normal) > .5f)
+            section.frame = {normal, unit(cross(t, normal)), t};
+    }
+    if (!raised_faces.empty())
+        result.cuts = measure_plume(a, g, result.lane, result.frames, raised_faces, true).measured;
+    return result;
+}
+#endif
 
 StructuralLockSet build_structural_locks(const StructuralAnalysis &analysis, const SolveOptions &o,
                                          std::uint32_t lock_limit, bool retain_measured_cuts) {

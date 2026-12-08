@@ -12,7 +12,7 @@ struct CardV2Options {
 
 struct CardV2Context {
     // Borrowed through the backend call. MeshView owns no input memory. All
-    // geometry in analysis/locks is canonical and shared by both styles.
+    // geometry in analysis is canonical and shared by both styles.
     // Use the analysis frame for ABI output.
     const MeshView &mesh;
     const StructuralAnalysis &analysis;
@@ -47,6 +47,7 @@ struct CardV2Storage {
 // and belongs to its card. LOFT_CAPS ranges use quads for the body and
 // triangles for the caps. Other quad ranges replace the entire triangle span.
 [[nodiscard]] std::vector<AhCardsV2TileRect> make_anime_tiles_v2(const CardV2Options&);
+[[nodiscard]] std::optional<CardFlowRail> trace_card_cheek(const CardV2Context&, float side);
 void build_anime_cards_v2(const CardV2Context&, CardV2Geometry&);
 void bake_anime_atlas_v2(const CardV2Options&, CardV2Storage&);
 
@@ -82,12 +83,8 @@ struct CardV2Row {
     std::size_t row_count, float lateral_limit, std::uint32_t &range_flags);
 [[nodiscard]] AhCardsV2CardRange card_v2_range(const CardV2Context&, const StructuralGuideView&,
     std::uint32_t layer_role, bool closed);
-// Stage-2 coverage, layers, crown seal, and motion bindings shared by both styles.
+// Shared surface-flow planner and layered emission.
 void build_shingled_cards_v2(const CardV2Context&, CardV2Geometry&, bool blades);
-
-// Recover the narrow exterior continuation of a cheek lock when peeling the
-// interior leaves no admissible distal lane in the requested bank.
-[[nodiscard]] std::vector<CardV2Row> recover_anime_cheek_v2(const CardV2Context&, float side);
 
 // The final row supplies a single apex at position[0]; other rows are ordered
 // lateral edge, outward ridge, opposite edge, and inward backing.

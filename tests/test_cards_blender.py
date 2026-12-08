@@ -339,6 +339,8 @@ class HairCardsBlenderTests(unittest.TestCase):
                 min_displacement = (.14, .30, .20)[kind] * rig.radius
                 displacement_key = ('max_dynamic_displacement', 'tail_dynamic_displacement',
                                     'braid_dynamic_displacement')[kind]
+                mass_key = ('whole_mass_swing', 'tail_mass_swing', 'braid_mass_swing')[kind]
+                peak_mass = 0.
                 peak, peak_pose = 0., motion['rest_vertices']
                 for frame in range(1, 48):
                     t = frame / 47
@@ -354,14 +356,18 @@ class HairCardsBlenderTests(unittest.TestCase):
                     gates = rig.metrics(vertices)
                     for gate in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
                         self.assertEqual(gates[gate], 0, (frame, gates))
+                    self.assertLessEqual(gates['max_neighbor_detachment'], .060001 * rig.radius)
+                    self.assertLess(gates['rendered_root_drift'], 1e-6 * rig.radius)
                     self.assertLess(gates['max_edge_strain'], .25, (frame, gates))
                     self.assertLess(gates['layer_separation'], .025 * rig.radius)
-                    self.assertLess(gates['throat_drift'], .01 * rig.radius)
+                    self.assertLess(gates['throat_drift'], .005 * rig.radius)
                     self.assertLess(gates['braid_cross_section_drift'], .05 * rig.radius)
+                    peak_mass = max(peak_mass, gates[mass_key])
                     if gates[displacement_key] > peak:
                         peak = gates[displacement_key]
                         peak_pose = (vertices - rig.center) @ rotation + rig.center
                 self.assertGreaterEqual(peak, min_displacement, (fixture.parent.name, displacement_key))
+                self.assertGreaterEqual(peak_mass, min_displacement, (fixture.parent.name, mass_key))
                 assert_crown(peak_pose)
                 np.testing.assert_allclose(np.linalg.norm(peak_pose[ends] - peak_pose[starts], axis=1),
                                            widths, rtol=2e-5, atol=2e-7)
@@ -445,12 +451,13 @@ class HairCardsBlenderTests(unittest.TestCase):
                     tails = apex_guides[apex_guides['group_kind'] == 1]
                     _, counts = np.unique(tails['motion_group_id'], return_counts=True)
                     self.assertEqual(len(counts), 2)
-                    self.assertTrue(np.all((counts >= 14) & (counts <= 24)))
+                    # The coverage planner can allocate more than the former
+                    # fixed per-tail quota while respecting the global budget.
+                    self.assertTrue(np.all(counts >= 14))
                 if path == EX08_GLB:
                     braids = apex_guides[apex_guides['group_kind'] == 2]
                     self.assertEqual(len(np.unique(braids['motion_group_id'])), 2)
-                    # Test the emitted curl, including a detail that shares a
-                    # proximal Stage-2 guide with an adjacent facial lock.
+                    # Test the emitted cheek slips and decorative curls by geometry.
                     face_cards = np.empty(len(cards.data.polygons), dtype=np.int32)
                     role = np.empty_like(face_cards)
                     cards.data.attributes['card_id'].data.foreach_get('value', face_cards)
@@ -458,7 +465,7 @@ class HairCardsBlenderTests(unittest.TestCase):
                     front = np.array({1: (1, 0, 0), 2: (-1, 0, 0), 3: (0, 1, 0), 4: (0, -1, 0)}[int(motion['front_axis'])])
                     across = np.array((-front[1], front[0], 0))
                     cheek_sides = set()
-                    for card_id in np.unique(face_cards[role == 3]):
+                    for card_id in np.unique(face_cards[np.isin(role, (2, 3))]):
                         blade = motion['rows'][motion['rows']['card_id'] == card_id]
                         verts = motion['rest_vertices']
                         root, tip = verts[blade['first_vertex'][[0, -1]]]
@@ -477,6 +484,8 @@ class HairCardsBlenderTests(unittest.TestCase):
                     gates = rig.metrics(vertices)
                     for gate in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
                         self.assertEqual(gates[gate], 0, (gate, step, path.parent.name))
+                    self.assertLessEqual(gates['max_neighbor_detachment'], .060001 * rig.radius)
+                    self.assertLess(gates['rendered_root_drift'], 1e-6 * rig.radius)
                     self.assertLess(gates['max_edge_strain'], .22)
                     rigid = (motion['rest_vertices'] - rig.center) @ rotation.T + rig.center + translation
                     lag = max(lag, float(np.linalg.norm(vertices - rigid, axis=1).max()))

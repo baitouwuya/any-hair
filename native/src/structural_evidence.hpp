@@ -24,6 +24,25 @@ struct StructuralGuideView {
     const StructuralHem *hem; // Owned evidence for this rail if it is a representative.
 };
 
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+struct CardFlowRail {
+    StructuralLane lane;
+    ScalpRoute route;
+    std::vector<StreamSection> frames;
+    std::vector<RaisedSectionEvidence> cuts;
+    bool stem{};
+    [[nodiscard]] StructuralGuideView view(const StructuralAnalysis&, StructuralLockId) const;
+};
+
+[[nodiscard]] StructuralGuideView structural_guide(const StructuralAnalysis&, const StructuralLockSet&, std::size_t);
+[[nodiscard]] Vec3f card_root_underlap(const SourceAnalysis&, const StructuralGuideView&, float mm);
+[[nodiscard]] bool route_card_rail(const StructuralAnalysis&, CardFlowRail&);
+void extend_card_flow_potential(StructuralAnalysis&);
+[[nodiscard]] std::vector<Vec3f> card_directed_field(const StructuralAnalysis&, const SolveOptions&);
+[[nodiscard]] std::optional<CardFlowRail> trace_card_flow(const StructuralAnalysis&, std::span<const Vec3f>,
+                                                         SurfaceRef, bool origin, std::span<const FaceId> raised_faces);
+#endif
+
 struct StructuralStation {
     Vec3f pos, tangent, outward_normal, lateral_axis;
     // lateral_axis x tangent = outward_normal. The normal is transported from
@@ -42,14 +61,11 @@ struct StructuralSectionProbe {
     std::optional<Vec2f> depth;
 };
 
-[[nodiscard]] StructuralGuideView structural_guide(const StructuralAnalysis&, const StructuralLockSet&,
-                                                    std::size_t lane_index);
 [[nodiscard]] StructuralStation structural_station(const StructuralAnalysis&, const StructuralGuideView&,
                                                    std::size_t station_index);
 [[nodiscard]] StructuralSectionProbe probe_structural_section(const StructuralAnalysis&, const StructuralGuideView&,
     const StructuralStation&, float lateral_limit, float depth_limit);
 [[nodiscard]] StructuralHem probe_structural_hem(const StructuralAnalysis&, const StructuralGuideView&);
-void retain_structural_evidence(const StructuralAnalysis&, const SolveOptions&, StructuralLockSet&);
 
 namespace structural_math {
 constexpr Vec3f operator+(Vec3f a, Vec3f b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }

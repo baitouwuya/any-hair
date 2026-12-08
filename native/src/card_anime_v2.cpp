@@ -253,7 +253,7 @@ std::vector<CheekCut> cheek_cuts(const SourceAnalysis &source, float z, float si
 
 } // namespace
 
-std::vector<CardV2Row> recover_anime_cheek_v2(const CardV2Context &ctx, float side) {
+std::optional<CardFlowRail> trace_card_cheek(const CardV2Context &ctx, float side) {
     const auto &source = ctx.analysis.source;
     const auto &head = source.cranial;
     if (source.explicit_head)
@@ -298,26 +298,24 @@ std::vector<CardV2Row> recover_anime_cheek_v2(const CardV2Context &ctx, float si
     if (!best)
         return {};
     const auto &cuts = best->cuts;
-    const U32 count = std::min(20u, U32(cuts.size()));
-    std::vector<CardV2Row> rows(count);
+    CardFlowRail result{};
+    result.lane.feature = invalid_id;
+    const U32 count = std::min(24u, U32(cuts.size()));
     for (U32 i = 0; i < count; ++i) {
-        const float v = float(i) / float(count - 1);
-        const auto j = i * (cuts.size() - 1) / (count - 1);
-        const auto &cut = cuts[j];
-        const auto t = unit(cuts[std::min(j + 2, cuts.size() - 1)].center - cuts[j > 2 ? j - 2 : 0].center);
-        const auto l = unit(cross(t, Vec3f{1.f, 0.f, 0.f}));
-        const auto n = unit(cross(l, t));
-        float half = 0.f;
-        for (const auto p : cut.edge)
-            half = std::max(half, std::abs(dot(p - cut.center, l)));
-        const float w = std::clamp(2.f * half, .037f * r, .115f * r) *
-                        std::pow(saturate((1.f - v) / .41f), 1.12f);
-        const auto edge = l * (.5f * w);
-        rows[i].position = {cut.center - edge, cut.center + n * (.145f * w), cut.center + edge,
-                            cut.center - n * (.035f * w)};
-        rows[i].color = sample_base_color(ctx.mesh, {cut.face, {1.f/3, 1.f/3, 1.f/3}}, ctx.solve.fallback_color);
+        const auto &cut = cuts[i * (cuts.size() - 1) / (count - 1)];
+        const auto hit = nearest_exterior_seeded(source, cut.center, .18f * r, {}, cut.face);
+        if (!hit)
+            continue;
+        if (result.lane.feature < 0)
+            result.lane.feature = ctx.analysis.flow.feature_by_face[hit->ref.face];
+        result.lane.points.push_back({cut.center, {1.f, 0.f, 0.f}, hit->ref});
     }
-    return rows;
+    if (result.lane.points.size() < 5)
+        return {};
+    result.lane.component = source.faces[result.lane.points.front().support.face].component;
+    if (!route_card_rail(ctx.analysis, result))
+        return {};
+    return result;
 }
 
 bool append_anime_blade_v2(const CardV2Context &ctx, std::span<const CardV2Row> rows,

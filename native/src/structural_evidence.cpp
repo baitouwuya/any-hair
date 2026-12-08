@@ -2,10 +2,22 @@
 #include "structural_evidence.hpp"
 
 #include <algorithm>
-#include <map>
 
 namespace mtg {
 using namespace structural_math;
+
+#ifdef MTG_BUILD_CARDS_V2
+StructuralGuideView CardFlowRail::view(const StructuralAnalysis &analysis, StructuralLockId id) const {
+    const auto feature = analysis.flow.features[lane.feature].kind;
+    const auto tier = feature == FeatureKind::bang ? MTG_TIER_FRINGE :
+                      feature == FeatureKind::cheek_petal ? MTG_TIER_CHEEK : MTG_TIER_BODY;
+    const auto updo = feature == FeatureKind::braid_lobe ? MTG_UPDO_PLAIT :
+                      feature == FeatureKind::updo_coil ? MTG_UPDO_COIL : invalid_id;
+    return {id, lane.component, analysis.source.faces[route.shell_entry.face].component,
+            lane.feature, feature, tier, updo, lane.raised_region, feature == FeatureKind::posterior,
+            stem, route, lane.points, frames, cuts, nullptr};
+}
+#endif
 
 StructuralGuideView structural_guide(const StructuralAnalysis &analysis, const StructuralLockSet &locks,
                                      std::size_t lane_index) {
@@ -30,12 +42,39 @@ StructuralGuideView structural_guide(const StructuralAnalysis &analysis, const S
              allows_ascending_tip(analysis.source, analysis.flow, lane.feature,
                                   lane.points[lane.points.size() / 2].position))
         updo = MTG_UPDO_CAP;
-    const auto id = std::size_t(lane.structural_lock_id);
-    const auto *hem = id < locks.hems.size() && locks.representative.at(id) == lane_index
-        ? &locks.hems[id] : nullptr;
     return {lane.structural_lock_id, lane.component, analysis.source.faces.at(route.shell_entry.face).component,
             lane.feature, feature, tier, updo, lane.raised_region, lane.posterior,
-            locks.stem_lanes.at(lane_index) != 0, route, lane.points, sections, cuts, hem};
+            locks.stem_lanes.at(lane_index) != 0, route, lane.points, sections, cuts, nullptr};
+}
+
+Vec3f card_root_underlap(const SourceAnalysis &source, const StructuralGuideView &guide, float mm) {
+    const auto root = guide.points.front().position;
+    const auto relative = root - source.cranial.head_center;
+    const auto &part = source.parting;
+    if (guide.stem_routed || relative.z < .52f * source.cranial.skull_radius)
+        return {};
+    const auto backward = guide.frames.front().frame.tangent * -1.f;
+    Vec3f across{};
+    float gap{};
+    if (part.split()) {
+        if (root.x < part.knots.front().x || root.x > part.knots.back().x)
+            return {};
+        const float signed_gap = part.distance(root);
+        gap = std::abs(signed_gap);
+        const float side = gap > .12f * mm ? std::copysign(1.f, signed_gap) : -std::copysign(1.f, backward.y);
+        across = {0.f, -side, 0.f};
+    } else {
+        const Vec3f radial{root.x - part.whorl_center.x, root.y - part.whorl_center.y, 0.f};
+        gap = length(radial);
+        across = gap > .12f * mm ? radial * (-1.f / gap) : unit(Vec3f{backward.x, backward.y, 0.f});
+    }
+    if (gap > 5.5f * mm || dot(backward, across) < -.22f)
+        return {};
+    const auto outward = guide.points.front().outward;
+    const auto advance = unit(backward + across * .86f);
+    const auto tangent = unit(advance - outward * dot(advance, outward));
+    return tangent * (std::clamp((gap + 4.6f * mm) / std::max(.60f, dot(tangent, across)), 4.f * mm, 10.5f * mm)) -
+           outward * (1.35f * mm);
 }
 
 StructuralStation structural_station(const StructuralAnalysis &analysis, const StructuralGuideView &guide,
@@ -211,59 +250,6 @@ StructuralHem probe_structural_hem(const StructuralAnalysis &analysis, const Str
     }
     classify_hem(hem, step);
     return hem;
-}
-
-void retain_structural_evidence(const StructuralAnalysis &analysis, const SolveOptions &options, StructuralLockSet &locks) {
-    // Write each completed hem once. Start from an empty, immutable lock set
-    // while workers borrow the structural arrays.
-    std::vector<StructuralHem> hems(locks.representative.size());
-    parallel_ranges(hems.size(), options.thread_count, 24, [&](auto first, auto last) {
-        for (auto id = first; id < last; ++id)
-            hems[id] = probe_structural_hem(analysis, structural_guide(analysis, locks, locks.representative[id]));
-    });
-    locks.hems = std::move(hems);
-
-    const auto &f = analysis.flow;
-    const auto is_updo = [&](FeatureId feature) {
-        if (feature < 0)
-            return false;
-        const auto kind = f.features[feature].kind;
-        return kind == FeatureKind::updo_coil || kind == FeatureKind::braid_lobe;
-    };
-    if (std::ranges::none_of(f.features, [](const auto &feature) {
-            return feature.kind == FeatureKind::updo_coil || feature.kind == FeatureKind::braid_lobe;
-        }))
-        return;
-    for (std::size_t i = 0; i < f.links.size(); ++i) {
-        const auto &link = f.links[i];
-        const auto x = f.feature_by_face[link.a.face], y = f.feature_by_face[link.b.face];
-        if (is_updo(x) || is_updo(y))
-            locks.updo_connections.push_back({link.a, link.b, x, y, std::int32_t(i)});
-    }
-
-    // A real hinge can connect a cap, plait or coil without a synthetic link.
-    // Keep one measured transition for each pair of regions sharing a hinge.
-    const auto &twins = analysis.source.topology.twin;
-    std::map<std::pair<FeatureId, FeatureId>, StructuralUpdoConnection> hinges;
-    const auto midpoint = [](std::size_t edge) {
-        Vec3f weights{.5f, .5f, .5f};
-        if (edge % 3 == 0) weights.x = 0;
-        else if (edge % 3 == 1) weights.y = 0;
-        else weights.z = 0;
-        return SurfaceRef{FaceId(edge / 3), weights};
-    };
-    for (std::size_t edge = 0; edge < twins.size(); ++edge) {
-        const auto twin = twins[edge];
-        if (twin < 0 || std::size_t(twin) <= edge)
-            continue;
-        const auto x = f.feature_by_face[edge / 3], y = f.feature_by_face[twin / 3];
-        if (x != y && (is_updo(x) || is_updo(y))) {
-            const auto [low, high] = std::minmax(x, y);
-            hinges.try_emplace({low, high}, StructuralUpdoConnection{midpoint(edge), midpoint(twin), x, y});
-        }
-    }
-    for (const auto &entry : hinges)
-        locks.updo_connections.push_back(entry.second);
 }
 
 } // namespace mtg

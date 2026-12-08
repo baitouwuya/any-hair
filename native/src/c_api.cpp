@@ -889,7 +889,7 @@ StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh
     result.locks = build_structural_locks(result.analysis, o, lock_limit, !groom_sampling);
 #if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
     if (!groom_sampling)
-        retain_structural_evidence(result.analysis, o, result.locks);
+        extend_card_flow_potential(result.analysis);
 #endif
     stats.trace_emit_ms = elapsed(stage);
     return result;
@@ -1113,7 +1113,7 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     result.card_count = std::uint32_t(geometry.cards.size());
     result.tile_count = std::uint32_t(storage->tiles.size());
     result.atlas_plane_count = std::uint32_t(storage->planes.size());
-    result.structural_lock_count = std::uint32_t(structure.locks.representative.size());
+    result.structural_lock_count = std::uint32_t(geometry.motion_guides.size());
     result.triangle_budget = cards.triangle_budget;
     result.style_mode = cards.style;
     result.material_mode = cards.material;
