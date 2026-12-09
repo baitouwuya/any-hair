@@ -811,7 +811,7 @@ def attach_xpbd_hair_dynamics(
     linear_damping: float = 0.28,
     side_braids: bool = False,
 ):
-    """Configure generic gpu_xpbd_cloth (Schema 11+) Hair Dynamics on a generated groom.
+    """Configure generic gpu_xpbd_world (Schema 11+) Hair Dynamics on a generated groom.
 
     Communicates exclusively via producer-agnostic contracts (`xpbd_bind_u`, `lock_id`,
     `guide_curves_object`, and `hair_guide_spine_smoothing`).
@@ -819,20 +819,34 @@ def attach_xpbd_hair_dynamics(
     if groom_obj is None or getattr(groom_obj, 'type', None) != 'CURVES':
         raise ValueError('Expected a Blender CURVES groom object')
     if not hasattr(groom_obj, 'gpuxpbd'):
-        raise RuntimeError('gpu_xpbd_cloth extension is not registered in Blender')
+        raise RuntimeError('gpu_xpbd_world extension is not registered in Blender')
 
     import importlib
     import bpy
 
-    registered = [name for name in bpy.context.preferences.addons.keys()
-                  if name.rsplit('.', 1)[-1] == 'gpu_xpbd_cloth']
-    package = importlib.import_module(registered[0] if registered else 'gpu_xpbd_cloth')
+    addons = list(bpy.context.preferences.addons.keys())
+    package = None
+    for pkg_id in ('gpu_xpbd_world', 'gpu_xpbd_cloth'):
+        registered = [name for name in addons if name.rsplit('.', 1)[-1] == pkg_id]
+        if registered:
+            package = importlib.import_module(registered[0])
+            break
+    if package is None:
+        for pkg_id in ('gpu_xpbd_world', 'gpu_xpbd_cloth'):
+            try:
+                package = importlib.import_module(pkg_id)
+                break
+            except ModuleNotFoundError as exc:
+                if exc.name != pkg_id:
+                    raise
+    if package is None:
+        raise RuntimeError('gpu_xpbd_world extension is not registered in Blender')
     bake_abi = getattr(package, 'HAIR_GUIDE_BAKE_ABI', 0)
     if bake_abi < 2:
-        raise RuntimeError('Install the GPU XPBD Cloth 1.0.3 companion for native guide-proxy baking')
+        raise RuntimeError('Install the GPU XPBD World companion for native guide-proxy baking')
     sculpted = 'scalp_gather_end' in groom_obj.data.attributes
     if sculpted and bake_abi < 4:
-        raise RuntimeError('Install the GPU XPBD Cloth companion with sculpted structure support')
+        raise RuntimeError('Install the GPU XPBD World companion with sculpted structure support')
     xpbd_gn = importlib.import_module(package.__name__ + '.geonodes')
 
     if not 64 <= max_guide_curves <= 32768 or not 4 <= guide_points <= 64:
@@ -861,7 +875,7 @@ def attach_xpbd_hair_dynamics(
     tie_attr = groom_obj.data.attributes.get('xpbd_tie_group')
     if tie_attr is not None and bake_abi < 3:
         if np.any(_column(groom_obj.data, tie_attr.name, 'CURVE', np.int32) > 0):
-            raise RuntimeError('Install the GPU XPBD Cloth companion with gathered-tail support')
+            raise RuntimeError('Install the GPU XPBD World companion with gathered-tail support')
     stage = xpbd_gn.find_hair_stage(groom_obj, include_disabled=True)
     if stage is not None and xpbd_gn.is_hair_cache_bridge_tree(stage.cloth_group):
         xpbd_gn.remove_curves_cache_modifier(groom_obj)
