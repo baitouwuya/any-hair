@@ -11,7 +11,7 @@ export const CORE_VERSION = '1.0.0';
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.07-1705';
+export const WEB_VERSION = '2026.12.10-2045';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -182,12 +182,12 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已更新：新增右上角问题反馈（自动截取 6 视图与 Draco+WebP 压缩上传）',
+    summary: 'Web 端已更新：重构 Maya XGen 可编辑导出、优化 OBJ 顶点压缩与正脸朝向提示',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated: one-click feedback with 6-view capture & Draco+WebP compression',
+    summary: 'Web updated: editable Maya XGen export, OBJ vertex compaction & front-axis guidance',
     closeAria: 'Dismiss web update notice',
   },
 };

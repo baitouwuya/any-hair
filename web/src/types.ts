@@ -33,6 +33,28 @@ export interface LoadedMesh {
   diagnostics?: MeshDiagnostics;
 }
 
+export interface SolverMeshPayload {
+  vertexCount: number;
+  triangleCount: number;
+  positions: Float32Array;
+  indices: Int32Array;
+  triangleUv: Float32Array | null;
+  vertexColors: Float32Array | null;
+  baseColorTex: { width: number; height: number; rgba8: Uint8Array } | null;
+  normalTex: { width: number; height: number; rgba8: Uint8Array } | null;
+  baseColorLinear: [number, number, number];
+  /** Original vertex count before solver-only position deduplication */
+  originalVertexCount: number;
+}
+
+export interface SolverHeadPayload {
+  vertexCount: number;
+  triangleCount: number;
+  positions: Float32Array;
+  indices: Int32Array;
+  originalVertexCount: number;
+}
+
 export type ThreadMode = 'auto' | 'max' | 'half' | 'single';
 
 export interface SolveParams {

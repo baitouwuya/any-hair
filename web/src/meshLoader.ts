@@ -4,7 +4,13 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { getLang } from './i18n';
-import type { LoadedMesh, MeshDiagnostics, MeshWarningKind } from './types';
+import type {
+  LoadedMesh,
+  MeshDiagnostics,
+  MeshWarningKind,
+  SolverHeadPayload,
+  SolverMeshPayload,
+} from './types';
 
 let sharedDracoLoader: DRACOLoader | null = null;
 let dracoIdleTimer: number | null = null;
@@ -565,6 +571,210 @@ export function rotateMeshUpAxis(mesh: LoadedMesh): LoadedMesh {
     boundsMin,
     boundsMax,
   };
+}
+
+function nextPow2(n: number): number {
+  let p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+function hashPosBits(ux: number, uy: number, uz: number): number {
+  let h = Math.imul(ux ^ 0x9e3779b9, 0x85ebca6b);
+  h = Math.imul((h ^ uy) ^ (h >>> 13), 0xc2b2ae35);
+  h = Math.imul((h ^ uz) ^ (h >>> 16), 0x27d4eb2d);
+  return h ^ (h >>> 15);
+}
+
+/**
+ * Deduplicate bit-identical float32 vertex positions for the WASM solver without touching
+ * rendering attributes (per-corner UVs or split normals). OBJLoader always emits non-indexed
+ * meshes (3 * T vertices), so this typically shrinks vertex memory & Worker copy overhead by ~6x.
+ */
+function compactPositionsForSolver(
+  positions: Float32Array,
+  indices: Int32Array,
+  vertexColors: Float32Array | null,
+  forceCheck: boolean,
+): {
+  vertexCount: number;
+  positions: Float32Array;
+  indices: Int32Array;
+  vertexColors: Float32Array | null;
+} {
+  const vCount = Math.floor(positions.length / 3);
+  const tCount = Math.floor(indices.length / 3);
+  if (vCount <= 3 || tCount === 0 || (!forceCheck && vCount <= tCount * 0.75)) {
+    return { vertexCount: vCount, positions, indices, vertexColors };
+  }
+
+  const posU32 = new Uint32Array(positions.buffer, positions.byteOffset, vCount * 3);
+  const remap = new Int32Array(vCount);
+  const uniqueOrig = new Int32Array(vCount);
+  const canonical = (u: number) => (u === 0x80000000 ? 0 : u);
+
+  let tableSize = nextPow2(Math.max(1024, Math.min(vCount * 2, Math.max(tCount * 2, 1024))));
+  let mask = tableSize - 1;
+  let table = new Int32Array(tableSize);
+  let uniqueCount = 0;
+
+  const growTable = () => {
+    tableSize <<= 1;
+    mask = tableSize - 1;
+    table = new Int32Array(tableSize);
+    for (let u = 0; u < uniqueCount; u++) {
+      const o3 = uniqueOrig[u] * 3;
+      const ux = canonical(posU32[o3]);
+      const uy = canonical(posU32[o3 + 1]);
+      const uz = canonical(posU32[o3 + 2]);
+      let slot = hashPosBits(ux, uy, uz) & mask;
+      while (table[slot] !== 0) {
+        slot = (slot + 1) & mask;
+      }
+      table[slot] = u + 1;
+    }
+  };
+
+  for (let i = 0; i < vCount; i++) {
+    const i3 = i * 3;
+    const ux = canonical(posU32[i3]);
+    const uy = canonical(posU32[i3 + 1]);
+    const uz = canonical(posU32[i3 + 2]);
+    let slot = hashPosBits(ux, uy, uz) & mask;
+    let matched = -1;
+    while (true) {
+      const entry = table[slot];
+      if (entry === 0) break;
+      const u = entry - 1;
+      const o3 = uniqueOrig[u] * 3;
+      if (
+        canonical(posU32[o3]) === ux &&
+        canonical(posU32[o3 + 1]) === uy &&
+        canonical(posU32[o3 + 2]) === uz
+      ) {
+        matched = u;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+
+    if (matched >= 0) {
+      remap[i] = matched;
+    } else {
+      if (uniqueCount * 10 >= tableSize * 7) {
+        growTable();
+        slot = hashPosBits(ux, uy, uz) & mask;
+        while (table[slot] !== 0) {
+          slot = (slot + 1) & mask;
+        }
+      }
+      const u = uniqueCount++;
+      uniqueOrig[u] = i;
+      remap[i] = u;
+      table[slot] = u + 1;
+    }
+  }
+
+  // Only allocate compacted buffers when deduplication saves at least 5% of vertices
+  if (uniqueCount >= vCount * 0.95) {
+    return { vertexCount: vCount, positions, indices, vertexColors };
+  }
+
+  const outPositions = new Float32Array(uniqueCount * 3);
+  for (let u = 0; u < uniqueCount; u++) {
+    const src3 = uniqueOrig[u] * 3;
+    const dst3 = u * 3;
+    outPositions[dst3] = positions[src3];
+    outPositions[dst3 + 1] = positions[src3 + 1];
+    outPositions[dst3 + 2] = positions[src3 + 2];
+  }
+
+  const outIndices = new Int32Array(indices.length);
+  for (let k = 0; k < indices.length; k++) {
+    outIndices[k] = remap[indices[k]];
+  }
+
+  let outColors: Float32Array | null = null;
+  if (vertexColors && vertexColors.length >= vCount * 4) {
+    outColors = new Float32Array(uniqueCount * 4);
+    const counts = new Uint32Array(uniqueCount);
+    for (let i = 0; i < vCount; i++) {
+      const u = remap[i];
+      const s4 = i * 4;
+      const d4 = u * 4;
+      outColors[d4] += vertexColors[s4];
+      outColors[d4 + 1] += vertexColors[s4 + 1];
+      outColors[d4 + 2] += vertexColors[s4 + 2];
+      outColors[d4 + 3] += vertexColors[s4 + 3];
+      counts[u]++;
+    }
+    for (let u = 0; u < uniqueCount; u++) {
+      const c = counts[u];
+      if (c > 1) {
+        const inv = 1 / c;
+        const d4 = u * 4;
+        outColors[d4] *= inv;
+        outColors[d4 + 1] *= inv;
+        outColors[d4 + 2] *= inv;
+        outColors[d4 + 3] *= inv;
+      }
+    }
+  }
+
+  return {
+    vertexCount: uniqueCount,
+    positions: outPositions,
+    indices: outIndices,
+    vertexColors: outColors,
+  };
+}
+
+const solverMeshCache = new WeakMap<LoadedMesh, SolverMeshPayload>();
+const solverHeadCache = new WeakMap<LoadedMesh, SolverHeadPayload>();
+
+export function prepareMeshForSolver(mesh: LoadedMesh): SolverMeshPayload {
+  const cached = solverMeshCache.get(mesh);
+  if (cached) return cached;
+  const compacted = compactPositionsForSolver(
+    mesh.positions,
+    mesh.indices,
+    mesh.vertexColors,
+    (mesh.diagnostics?.repairedSeams ?? 0) > 0,
+  );
+  const payload: SolverMeshPayload = {
+    vertexCount: compacted.vertexCount,
+    triangleCount: mesh.triangleCount,
+    positions: compacted.positions,
+    indices: compacted.indices,
+    triangleUv: mesh.triangleUv,
+    vertexColors: compacted.vertexColors,
+    baseColorTex: mesh.baseColorTex,
+    normalTex: mesh.normalTex,
+    baseColorLinear: mesh.baseColorLinear,
+    originalVertexCount: mesh.vertexCount,
+  };
+  solverMeshCache.set(mesh, payload);
+  return payload;
+}
+
+export function prepareHeadMeshForSolver(mesh: LoadedMesh): SolverHeadPayload {
+  const cached = solverHeadCache.get(mesh);
+  if (cached) return cached;
+  const compacted = compactPositionsForSolver(
+    mesh.positions,
+    mesh.indices,
+    null,
+    (mesh.diagnostics?.repairedSeams ?? 0) > 0,
+  );
+  const payload: SolverHeadPayload = {
+    vertexCount: compacted.vertexCount,
+    triangleCount: mesh.triangleCount,
+    positions: compacted.positions,
+    indices: compacted.indices,
+    originalVertexCount: mesh.vertexCount,
+  };
+  solverHeadCache.set(mesh, payload);
+  return payload;
 }
 
 function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repairUserMesh = false): LoadedMesh {

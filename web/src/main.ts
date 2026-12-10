@@ -4,7 +4,7 @@ import { exportXGenBundleZip } from './xgenExport';
 import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
 import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangChange, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
-import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
+import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
 import type { FinishParams, GroomBuffers, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
 import { WebGPUGroomRenderer } from './webgpuRenderer';
@@ -190,11 +190,12 @@ async function bootstrap() {
 
   const setStatus = (
     msg: string | null,
-    isError: boolean | 'warn' = false,
+    isError: boolean | 'warn' | 'info' = false,
     progressPct: number | null = null,
     stageIdx?: number,
   ) => {
     const isWarn = isError === 'warn';
+    const isInfo = isError === 'info';
     const isErr = isError === true;
     if (!isWarn) activeWarnKind = null;
     if (!msg) {
@@ -209,7 +210,7 @@ async function bootstrap() {
       return;
     }
 
-    if (progressPct !== null && !isErr && !isWarn) {
+    if (progressPct !== null && !isErr && !isWarn && !isInfo) {
       const clamped = Math.max(0, Math.min(100, Math.round(progressPct)));
       solveCurrentPct = Math.max(solveCurrentPct, clamped);
       const displayPct = clamped === 100 ? 100 : solveCurrentPct;
@@ -231,13 +232,13 @@ async function bootstrap() {
 
     // Errors, advisories, or brief non-solve status messages use compact top pill
     updateBottomProgress(false, 1, '', 0, 0);
-    if (isErr) renderer?.setSolveVisual(false);
+    if (isErr || isWarn || isInfo) renderer?.setSolveVisual(false);
     statusText.textContent = msg;
     statusPill.classList.remove('hidden');
     statusPill.classList.toggle('error', isErr);
     statusPill.classList.toggle('warn', isWarn);
     const spinner = statusPill.querySelector('.spinner') as HTMLElement | null;
-    if (spinner) spinner.style.display = (isErr || isWarn) ? 'none' : 'inline-block';
+    if (spinner) spinner.style.display = (isErr || isWarn || isInfo) ? 'none' : 'inline-block';
     statusPct.classList.add('hidden');
     statusTime.classList.add('hidden');
     statusProgressWrap.classList.add('hidden');
@@ -361,6 +362,7 @@ async function bootstrap() {
   let solving = false;
   let autoFrontRetried = false;
   let lastSolveFrontAxis = 0;
+  let lastSolveTargetStrands = 20000;
   let autoFrontNoticeAxis: number | null = null;
   let reqId = 0;
   let workerAckTimer: number | null = null;
@@ -411,7 +413,7 @@ async function bootstrap() {
     btnSolve.disabled = !sourceMesh;
     if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
     setDockSolveLabel(null);
-    showAppError('solve', rawError, { hasHeadMesh: Boolean(headMesh) });
+    showAppError('solve', rawError, { hasHeadMesh: Boolean(headMesh), frontAxis: lastSolveFrontAxis });
     if (recreateWorker) {
       releaseSolverWorker();
     } else {
@@ -514,24 +516,36 @@ async function bootstrap() {
       btnXpbdReset.disabled = false;
       syncExportSummary();
       const fallbackAxisLabel = autoFrontNoticeAxis !== null ? (FRONT_LABELS[autoFrontNoticeAxis] ?? '+X') : null;
-      const doneMsg = fallbackAxisLabel
+      const sparseThreshold = Math.max(200, Math.round(lastSolveTargetStrands * 0.15));
+      const isSeverelySparse = currentGroom.renderCount < sparseThreshold;
+      const doneMsg = isSeverelySparse
         ? (getLang() === 'en'
-          ? `Done · ${currentGroom.renderCount.toLocaleString()} strands (view front ${fallbackAxisLabel})`
-          : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝（已按视角正脸 ${fallbackAxisLabel}）`)
-        : (getLang() === 'en'
-          ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
-          : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`);
+          ? `Only ${currentGroom.renderCount.toLocaleString()} strands generated (target ${lastSolveTargetStrands.toLocaleString()}).\nTry switching Front Axis (+X / -X / +Y / -Y) in bottom "Solve Hair", or click ↻90° if sideways. (Click to dismiss)`
+          : `仅生成 ${currentGroom.renderCount.toLocaleString()} 根发丝（远低于目标 ${lastSolveTargetStrands.toLocaleString()} 根）。\n请在底部「发丝解算」→「正脸朝向」手动切换 +X / -X / +Y / -Y 重试，若模型躺倒请先点 ↻90°。（点击关闭）`)
+        : fallbackAxisLabel
+          ? (getLang() === 'en'
+            ? `Done · ${currentGroom.renderCount.toLocaleString()} strands (view front ${fallbackAxisLabel})`
+            : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝（已按视角正脸 ${fallbackAxisLabel}）`)
+          : (getLang() === 'en'
+            ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
+            : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`);
       const doneHideDelay = fallbackAxisLabel ? 2600 : 650;
       const elapsedSec = solveStartMs > 0 ? (performance.now() - solveStartMs) / 1000 : 0;
       recordLog(
         'solve_done',
-        `${sourceMesh?.name ?? 'unknown'}: ${currentGroom.renderCount} strands (${currentGroom.guideCount} guides) in ${elapsedSec.toFixed(2)}s${fallbackAxisLabel ? ` [fallbackFront=${fallbackAxisLabel}]` : ''}`,
+        `${sourceMesh?.name ?? 'unknown'}: ${currentGroom.renderCount} strands (${currentGroom.guideCount} guides) in ${elapsedSec.toFixed(2)}s${fallbackAxisLabel ? ` [fallbackFront=${fallbackAxisLabel}]` : ''}${isSeverelySparse ? ' [sparse]' : ''}`,
+        isSeverelySparse ? 'warn' : 'info',
       );
       autoFrontNoticeAxis = null;
-      setStatus(doneMsg, false, 100);
-      solveDoneHideTimer = window.setTimeout(() => {
-        if (!solving) setStatus(null);
-      }, doneHideDelay);
+      if (isSeverelySparse) {
+        activeWarnKind = null;
+        setStatus(doneMsg, 'warn');
+      } else {
+        setStatus(doneMsg, false, 100);
+        solveDoneHideTimer = window.setTimeout(() => {
+          if (!solving) setStatus(null);
+        }, doneHideDelay);
+      }
       updateHud();
       // Reclaim multi-GB WASM heap + 24 pthreads after 15s idle (GPU rendering & export keep working!)
       scheduleWorkerReclaim(15000);
@@ -757,6 +771,7 @@ async function bootstrap() {
     }
     const params = readSolveParams();
     lastSolveFrontAxis = params.frontAxis;
+    lastSolveTargetStrands = params.strandCount;
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
     solving = true;
     lastActiveError = null;
@@ -775,9 +790,15 @@ async function bootstrap() {
       : t('solver.stage1');
     setStatus(initialStageMsg, false, 2, 1);
     const id = ++reqId;
+    const solverMesh = prepareMeshForSolver(sourceMesh);
+    const solverHead = headMesh ? prepareHeadMeshForSolver(headMesh) : null;
+    const compactNote =
+      solverMesh.vertexCount < solverMesh.originalVertexCount
+        ? `, compact=${solverMesh.originalVertexCount}v->${solverMesh.vertexCount}v`
+        : '';
     recordLog(
       'solve_start',
-      `#${id} ${sourceMesh.name} (${sourceMesh.triangleCount}t, strands=${params.strandCount}, pts=${params.pointsPerCurve}, loft=${params.volumeLoft.toFixed(2)}, front=${params.frontAxis}${headMesh ? ', head=1' : ''}${isAutoFrontRetry ? ', retry=1' : ''})`,
+      `#${id} ${sourceMesh.name} (${sourceMesh.triangleCount}t${compactNote}, strands=${params.strandCount}, pts=${params.pointsPerCurve}, loft=${params.volumeLoft.toFixed(2)}, front=${params.frontAxis}${headMesh ? ', head=1' : ''}${isAutoFrontRetry ? ', retry=1' : ''})`,
     );
     clearWorkerAckTimer();
     workerAckTimer = window.setTimeout(() => {
@@ -792,8 +813,8 @@ async function bootstrap() {
       const w = ensureSolverWorker();
       w.postMessage({
         id,
-        mesh: sourceMesh,
-        headMesh,
+        mesh: solverMesh,
+        headMesh: solverHead,
         params,
       });
     } catch (err) {
@@ -919,13 +940,19 @@ async function bootstrap() {
     if (!sourceMesh || solving) return;
     try {
       sourceMesh = rotateMeshUpAxis(sourceMesh);
-      recordLog('rotate_up', `Rotated up-axis for ${sourceMesh.name}`);
       currentGroom = null;
       solverSettingsPending = false;
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
       lastActiveError = null;
-      $<HTMLSelectElement>('sel-front').value = '0';
+      const selFront = $<HTMLSelectElement>('sel-front');
+      const prevFront = selFront.value;
+      // Rotation around X maps +-Y onto vertical -/+Z, so reset +-Y front to Auto; preserve +-X
+      const frontReset = prevFront === '3' || prevFront === '4';
+      if (frontReset) {
+        selFront.value = '0';
+      }
+      recordLog('rotate_up', `Rotated up-axis for ${sourceMesh.name} (front=${prevFront}->${selFront.value})`);
       btnExportAbc.disabled = true;
       btnExportGuides.disabled = true;
       btnExportScalp.disabled = true;
@@ -937,6 +964,27 @@ async function bootstrap() {
       syncExportSummary();
       renderer.setSourceMesh(sourceMesh);
       updateHud();
+      if (solveDoneHideTimer !== null) {
+        window.clearTimeout(solveDoneHideTimer);
+        solveDoneHideTimer = null;
+      }
+      const isEn = getLang() === 'en';
+      const curFrontLabel = FRONT_LABELS[Number(selFront.value)];
+      const rotateHint = frontReset
+        ? (isEn
+          ? 'Rotated mesh 90° · Front Axis reset to Auto (set +X/-X/+Y/-Y in Solve Hair if needed)'
+          : '已旋转模型 90° · 正脸朝向已重置为 Auto（如解算异常请在底部「发丝解算」手动切换方向）')
+        : curFrontLabel
+          ? (isEn
+            ? `Rotated mesh 90° · Kept Front Axis ${curFrontLabel} (switch in Solve Hair if needed)`
+            : `已旋转模型 90° · 保持正脸朝向 ${curFrontLabel}（如解算异常请在底部「发丝解算」切换方向）`)
+          : (isEn
+            ? 'Rotated mesh 90° · If solving fails, try manually setting Front Axis (+X/-X/+Y/-Y) in Solve Hair'
+            : '已旋转模型 90° · 若解算失败请在底部「发丝解算」→「正脸朝向」手动切换 +X/-X/+Y/-Y');
+      setStatus(rotateHint, 'info');
+      solveDoneHideTimer = window.setTimeout(() => {
+        if (!solving && !lastActiveError) setStatus(null);
+      }, 3600);
     } catch (err) {
       showAppError('gpu', err);
     }

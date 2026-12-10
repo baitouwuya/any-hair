@@ -403,6 +403,7 @@ export type AppErrorKind = 'solve' | 'load' | 'head' | 'gpu' | 'export';
 export interface AppErrorOptions {
   hasHeadMesh?: boolean;
   filename?: string;
+  frontAxis?: number;
 }
 
 function errorToText(rawError: unknown): string {
@@ -509,6 +510,15 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
   }
 
   // kind === 'solve'
+  const frontHintEn =
+    opts.frontAxis && opts.frontAxis !== 0
+      ? 'try another Front Axis (+X / -X / +Y / -Y or Auto) in bottom "Solve Hair"'
+      : 'manually try Front Axis (+X / -X / +Y / -Y) in bottom "Solve Hair" instead of Auto';
+  const frontHintZh =
+    opts.frontAxis && opts.frontAxis !== 0
+      ? '在底部「发丝解算」→「正脸朝向」切换其他方向（+X / -X / +Y / -Y 或 Auto）'
+      : '在底部「发丝解算」→「正脸朝向」手动尝试 +X / -X / +Y / -Y（不要仅依赖 Auto）';
+
   if (/No complete scalp-to-tip streams with cavity clearance/i.test(msg)) {
     if (isEn) {
       const headHint = opts.hasHeadMesh
@@ -516,7 +526,7 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
         : '';
       return (
         'No valid scalp-to-tip hair paths found (strands crossed the skull cavity or open boundaries).\n' +
-        'Check: 1) Upright pose (click ↻90° in Import if sideways); 2) Correct Front axis; ' +
+        `Check: 1) Upright pose (click ↻90° in Import if sideways); 2) ${frontHintEn}; ` +
         '3) Solid closed hair block (split hair & Voxel Remesh in Blender if hair cards/thin sheets/full body).' +
         headHint +
         dismiss
@@ -527,7 +537,7 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
       : '';
     return (
       '未能生成有效发丝路径（候选发丝穿过颅骨空腔或破面边界）。\n' +
-      '请检查：① 模型是否直立（躺倒请点导入区的 ↻90°）；② 正脸方向是否正确；' +
+      `请检查：① 模型是否直立（躺倒请点导入区的 ↻90°）；② ${frontHintZh}；` +
       '③ 是否为封闭实体发块（发片/薄片或含身体模型请先在 Blender 分离头发并做 Voxel Remesh）' +
       headHint +
       '。' +
@@ -543,14 +553,14 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
 
   if (/Explicit scalp/i.test(msg)) {
     return isEn
-      ? `The scalp region could not support valid hair roots (${msg}).\nCheck mesh topology or try solving with default auto-scalp.${dismiss}`
-      : `头皮区域未能生成足够的有效发根。\n请检查模型拓扑与朝向，或使用原生 Blender 插件手动指定头皮区域。${dismiss}`;
+      ? `The scalp region could not support valid hair roots (${msg}).\nTry checking pose / ${frontHintEn}, or use the native Blender add-on.${dismiss}`
+      : `头皮区域未能生成足够的有效发根。\n请检查模型直立姿态，并${frontHintZh}，或改用原生 Blender 插件手动指定头皮区域。${dismiss}`;
   }
 
   if (/No supported lanes on the hair exterior|No exterior source triangles|no exterior hair triangles/i.test(msg)) {
     return isEn
-      ? `No valid exterior hair surface or flow lanes detected.\nPlease upload a solid, outward-facing closed hair block (not thin hair cards or open sheets).${dismiss}`
-      : `未能识别有效的外表面发丝流场。\n请确认上传的是封闭实体发块（非发片/单面薄片/破面），且法线朝外、比例正常。${dismiss}`;
+      ? `No valid exterior hair surface or flow lanes detected.\nVerify the mesh is a solid closed hair block (not hair cards/open sheets), and ${frontHintEn}.${dismiss}`
+      : `未能识别有效的外表面发丝流场。\n请确认上传的是封闭实体发块（非发片/薄片/破面），并${frontHintZh}。${dismiss}`;
   }
 
   if (/Facial aperture is ambiguous|select the world front axis/i.test(msg)) {
@@ -608,8 +618,8 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
   }
 
   return isEn
-    ? `Solve failed: ${msg || 'Unknown error'}.\nCheck mesh orientation/topology or try the native Blender add-on.${dismiss}`
-    : `求解失败：${msg || '未知错误'}。\n请检查模型朝向与封闭性，或改用原生 Blender 插件解算。${dismiss}`;
+    ? `Solve failed: ${msg || 'Unknown error'}.\nCheck upright pose, ${frontHintEn}, or try the native Blender add-on.${dismiss}`
+    : `求解失败：${msg || '未知错误'}。\n请检查模型直立与封闭性、${frontHintZh}，或改用原生 Blender 插件解算。${dismiss}`;
 }
 
 export function formatSolveError(rawError: string, hasHeadMesh: boolean): string {
