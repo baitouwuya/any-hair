@@ -45,8 +45,8 @@ class ContractTests(unittest.TestCase):
 
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / 'addon/any_hair/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (1, 0, 0))
-        self.assertEqual(manifest['version'], '1.0.0')
+        self.assertEqual(addon.bl_info['version'], (1, 0, 1))
+        self.assertEqual(manifest['version'], '1.0.1')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 

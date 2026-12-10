@@ -3,7 +3,7 @@ from __future__ import annotations
 bl_info = {
     "name": "AnyHair",
     "author": "DSH Studio",
-    "version": (1, 0, 0),
+    "version": (1, 0, 1),
     "blender": (5, 0, 0),
     "location": "View3D > Sidebar (N) > AnyHair",
     "description": "Convert sculpted or AI-generated hair meshes into volumetric native Blender Hair Curves or Hair Cards",

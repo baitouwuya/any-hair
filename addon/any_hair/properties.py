@@ -21,7 +21,12 @@ from .core.types import (
     PARTING_MODE_DEFAULT,
 )
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
-from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
+from .core.xgen_export import (
+    DEFAULT_GUIDE_CAP,
+    DEFAULT_GUIDE_CV_COUNT,
+    XGEN_GUIDES,
+    XGEN_INTERACTIVE,
+)
 
 
 UE_EXPORT_PROFILES = (
@@ -42,10 +47,10 @@ def _poll_mesh_object(_self, obj: bpy.types.Object) -> bool:
 class AnyHairSettings(bpy.types.PropertyGroup):
     output_mode: EnumProperty(
         name="输出类型",
-        description="选择将源发块转换为原生 Hair Curves 发丝曲线，或游戏/实时可用的 Hair Cards 发片网格",
+        description="选择将源发块转换为原生 Hair Curves 发丝曲线（发片头发待开发中）",
         items=[
             ("CURVES", "发丝曲线 (Curves)", "生成原生可雕刻 Blender Hair Curves 与 UE Groom 导向曲线"),
-            ("CARDS", "发片头发 (Cards)", "生成多层立体拱形/V折发片网格、UV、程序化/外部贴图集与 glTF 导出"),
+            ("CARDS", "发片头发 (待开发中)", "发片头发模式正在持续开发中"),
         ],
         default="CURVES",
     )
@@ -172,6 +177,20 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="包含 Finish 修改器展开",
         description="Interactive Groom 模式下导出 Finish 修改器求值后的完整子发",
         default=True,
+    )
+    xgen_guide_count: IntProperty(
+        name="Classic 导发数量",
+        description="Classic XGen 空间分层抽稀后的导向曲线数量（建议 150-500 根；设为 0 则导出全部导发）",
+        default=DEFAULT_GUIDE_CAP,
+        min=0,
+        max=2000,
+    )
+    xgen_guide_cv_count: IntProperty(
+        name="导发控制点数 (CV)",
+        description="Classic XGen 每根导向曲线的弧长重采样控制点数（建议 8-12 点便于 Maya 手调；大于原点数时保持原样）",
+        default=DEFAULT_GUIDE_CV_COUNT,
+        min=4,
+        max=32,
     )
     seed: IntProperty(
         name="随机种子",

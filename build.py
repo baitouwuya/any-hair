@@ -1,5 +1,7 @@
 """Build, verify and package the host Blender extension. Run with Python 3.11+."""
 import argparse
+import base64
+import hashlib
 import os
 import platform
 import re
@@ -18,9 +20,15 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         tomllib = None
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'any_hair'
+CLI_PKG = ROOT / 'anyhair'
+WHEEL_TAGS = {
+    'windows-x64': 'win_amd64',
+    'macos-arm64': 'macosx_13_0_arm64',
+    'linux-x64': 'manylinux_2_17_x86_64',
+}
 SOURCES = ('spatial_and_manifold', 'flow_and_features', 'geodesic_and_clumps', 'precision_postpass', 'card_geometry', 'c_api')
 sys.path.insert(0, str(ADDON.parent))
 from any_hair.core.native_bridge import library_filename, load_cards_library, load_library
@@ -133,12 +141,106 @@ def package(binary, tag, dest, tbb=None):
             archive.write(tbb[3], 'bin/oneTBB-LICENSE.txt')
 
 
+def _iter_package_files(base):
+    for path in sorted(base.rglob('*')):
+        rel = path.relative_to(base)
+        if not path.is_file() or any(p.startswith('.') or p == '__pycache__' for p in rel.parts):
+            continue
+        if path.suffix.lower() in {'.pyc', '.pdb', '.exp', '.lib', '.obj'}:
+            continue
+        yield path, rel
+
+
+def package_cli_zip(binary, tag, dest, tbb=None):
+    with ZipFile(dest, 'w', ZIP_DEFLATED) as archive:
+        for path, rel in _iter_package_files(CLI_PKG):
+            archive.write(path, 'anyhair/' + rel.as_posix())
+        for path, rel in _iter_package_files(ADDON):
+            if rel.parts[0] == 'bin':
+                continue
+            archive.write(path, 'addon/any_hair/' + rel.as_posix())
+        archive.write(binary, 'addon/any_hair/bin/' + binary.name)
+        if tbb:
+            archive.write(tbb[2], 'addon/any_hair/bin/tbb12.dll')
+            archive.write(tbb[3], 'addon/any_hair/bin/oneTBB-LICENSE.txt')
+        for extra in ('LICENSE', 'pyproject.toml', 'docs/cli.md'):
+            extra_path = ROOT / extra
+            if extra_path.is_file():
+                archive.write(extra_path, extra)
+        if tag == 'windows-x64':
+            archive.writestr(
+                'anyhair.cmd',
+                '@echo off\r\nsetlocal\r\nset "PYTHONPATH=%~dp0;%PYTHONPATH%"\r\npython -B -m anyhair %*\r\n',
+            )
+        else:
+            archive.writestr(
+                'anyhair.sh',
+                '#!/usr/bin/env sh\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+                'PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" exec python3 -B -m anyhair "$@"\n',
+            )
+
+
+def package_cli_wheel(binary, tag, dest_dir, tbb=None):
+    wheel_plat = WHEEL_TAGS[tag]
+    wheel_path = dest_dir / f'anyhair-{VERSION}-py3-none-{wheel_plat}.whl'
+    dist_info = f'anyhair-{VERSION}.dist-info'
+    records = []
+
+    def add_bytes(archive, arcname, data):
+        archive.writestr(arcname, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode('ascii')
+        records.append(f'{arcname},sha256={digest},{len(data)}')
+
+    def add_file(archive, src, arcname):
+        add_bytes(archive, arcname, Path(src).read_bytes())
+
+    with ZipFile(wheel_path, 'w', ZIP_DEFLATED) as archive:
+        for path, rel in _iter_package_files(CLI_PKG):
+            add_file(archive, path, 'anyhair/' + rel.as_posix())
+        for path, rel in _iter_package_files(ADDON):
+            if rel.parts[0] == 'bin':
+                continue
+            add_file(archive, path, 'anyhair/_addon/any_hair/' + rel.as_posix())
+        add_file(archive, binary, 'anyhair/_addon/any_hair/bin/' + binary.name)
+        if tbb:
+            add_file(archive, tbb[2], 'anyhair/_addon/any_hair/bin/tbb12.dll')
+            add_file(archive, tbb[3], 'anyhair/_addon/any_hair/bin/oneTBB-LICENSE.txt')
+        metadata = (
+            'Metadata-Version: 2.1\n'
+            'Name: anyhair\n'
+            f'Version: {VERSION}\n'
+            'Summary: Command-line tools for AnyHair mesh-to-groom conversion\n'
+            'License: Apache-2.0\n'
+            'Requires-Python: >=3.10\n'
+            'Requires-Dist: numpy>=1.24\n'
+            'Provides-Extra: textures\n'
+            'Requires-Dist: Pillow>=10.0; extra == "textures"\n'
+        ).encode('utf-8')
+        wheel_meta = (
+            'Wheel-Version: 1.0\n'
+            'Generator: anyhair-build\n'
+            'Root-Is-Purelib: false\n'
+            f'Tag: py3-none-{wheel_plat}\n'
+        ).encode('utf-8')
+        entry_points = b'[console_scripts]\nanyhair = anyhair.cli:main\n'
+        add_bytes(archive, f'{dist_info}/METADATA', metadata)
+        add_bytes(archive, f'{dist_info}/WHEEL', wheel_meta)
+        add_bytes(archive, f'{dist_info}/entry_points.txt', entry_points)
+        if (ROOT / 'LICENSE').is_file():
+            add_file(archive, ROOT / 'LICENSE', f'{dist_info}/LICENSE')
+        record_name = f'{dist_info}/RECORD'
+        records.append(f'{record_name},,')
+        archive.writestr(record_name, ('\n'.join(records) + '\n').encode('utf-8'))
+    return wheel_path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     verify = parser.add_mutually_exclusive_group()
     verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the ABI 101 exports')
     verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify both native ABIs')
     parser.add_argument('--native-only', action='store_true', help='build and install the DLL without packaging')
+    parser.add_argument('--with-cli', action='store_true', help='also build compiled standalone CLI zip and wheel packages')
     args = parser.parse_args()
     if args.verify:
         load_library(args.verify.resolve())
@@ -159,13 +261,26 @@ def main():
         # The verifier releases its DLL mapping on process exit (required on Windows).
         subprocess.run([sys.executable, __file__, '--verify-cards', binary], check=True)
         archive = work / f'any_hair-{VERSION}-{tag}.zip'
+        cli_zip = None
+        cli_wheel = None
         if not args.native_only:
             package(binary, tag, archive, tbb)
+            if args.with_cli and CLI_PKG.is_dir():
+                cli_zip = work / f'anyhair-cli-{VERSION}-{tag}.zip'
+                package_cli_zip(binary, tag, cli_zip, tbb)
+                cli_wheel = package_cli_wheel(binary, tag, work, tbb)
         (ADDON / 'bin').mkdir(exist_ok=True)
         if tbb:
             (work / tbb[2].name).replace(ADDON / 'bin' / tbb[2].name)
         installed = binary.replace(ADDON / 'bin' / binary.name)
-        print(installed if args.native_only else archive.replace(dist / archive.name))
+        if args.native_only:
+            print(installed)
+        else:
+            print(archive.replace(dist / archive.name))
+            if cli_zip is not None:
+                print(cli_zip.replace(dist / cli_zip.name))
+            if cli_wheel is not None:
+                print(cli_wheel.replace(dist / cli_wheel.name))
 
 
 if __name__ == '__main__':

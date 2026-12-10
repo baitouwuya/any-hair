@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anyhair"
+version = "1.0.1"
+description = "Command-line tools for AnyHair mesh-to-groom conversion"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+textures = ["Pillow>=10.0"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+anyhair = "anyhair.cli:main"
+
+[tool.setuptools]
+packages = ["anyhair"]

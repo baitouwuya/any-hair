@@ -425,19 +425,18 @@ template <class Keep> TriangleBvh filtered_tree(const TriangleBvh &in, const Can
                 if (!keep(f))
                     continue;
                 out.primitives.push_back(f);
-                if (j < in.leaf_tris.size()) {
-                    out.leaf_tris.push_back(in.leaf_tris[j]);
-                } else {
-                    const auto &t = mesh.triangles[f];
-                    const auto v0 = mesh.vertices[t[0]];
-                    const auto e1 = mesh.vertices[t[1]] - v0;
-                    const auto e2 = mesh.vertices[t[2]] - v0;
-                    const auto cr = cross(e1, e2);
-                    out.leaf_tris.push_back({v0, f, e1, e2, dot(cr, cr)});
-                }
+                const auto &t = mesh.triangles[f];
+                const auto v0 = mesh.vertices[t[0]];
+                const auto v1 = mesh.vertices[t[1]];
+                const auto v2 = mesh.vertices[t[2]];
+                const auto e1 = v1 - v0;
+                const auto e2 = v2 - v0;
+                const auto cr = cross(e1, e2);
+                out.leaf_tris.push_back({v0, f, e1, e2, dot(cr, cr)});
                 ++v.count;
-                for (auto id : mesh.triangles[f])
-                    include(v.bounds, mesh.vertices[id]);
+                include(v.bounds, v0);
+                include(v.bounds, v1);
+                include(v.bounds, v2);
             }
         } else {
             v.first = n.first;
@@ -1649,7 +1648,7 @@ std::vector<FaceId> measure_faces(const CanonicalMesh &mesh, std::vector<FaceInf
             ids.push_back(static_cast<int>(i));
     return ids;
 }
-void resolve_front(SourceAnalysis &s, TriangleBvh &tree, unsigned threads) {
+void resolve_front(SourceAnalysis &s, TriangleBvh &tree, std::span<const FaceId> face_ids, unsigned threads) {
     // Multiple interior origins suppress isolated flyaways. Beyond a solid insert,
     // a second outward query can still see a genuine opening or a distant wall.
     constexpr std::array<Vec3f, 4> fronts{{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}}};
@@ -1696,14 +1695,10 @@ void resolve_front(SourceAnalysis &s, TriangleBvh &tree, unsigned threads) {
              [&](std::size_t i) { s.mesh.vertices[i] = s.frame.canonical_direction(s.mesh.vertices[i]); });
     parallel(s.faces.size(), threads,
              [&](std::size_t i) { s.faces[i].normal = s.frame.canonical_direction(s.faces[i].normal); });
-    // Cardinal yaw preserves axis alignment exactly.
-    parallel(tree.nodes.size(), threads, [&](std::size_t i) {
-        auto &b = tree.nodes[i].bounds;
-        auto a = s.frame.canonical_direction(b.min), z = s.frame.canonical_direction(b.max);
-        b = empty_box();
-        include(b, a);
-        include(b, z);
-    });
+    // Rebuild the BVH in the resolved canonical frame so binary nodes, BVH4
+    // SIMD bounds, leaf_tris, root_bounds, and primitive leaf order are
+    // bit-for-bit identical to solving with an explicit front_axis.
+    tree = make_bvh(s.mesh, face_ids, threads);
 }
 void fit_head(SourceAnalysis &s, const TriangleBvh &shell) {
     std::vector<float> rx, ry, rz;
@@ -3483,7 +3478,7 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
         throw SolveError(MTG_NO_GROOM, "No nondegenerate source triangles");
     auto raw = make_bvh(s.mesh, ids, o.thread_count);
     if (o.front_axis == MTG_FRONT_AUTO)
-        resolve_front(s, raw, o.thread_count);
+        resolve_front(s, raw, ids, o.thread_count);
     fit_head(s, raw);
     auto &frame = s.frame;
     frame.groom_meters_per_canonical_unit = frame.meters_per_world_unit * frame.world_units_per_canonical_unit;

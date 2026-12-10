@@ -9,13 +9,19 @@ from __future__ import annotations
 import ast
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from io import BytesIO
+import json
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 import numpy as np
 
@@ -180,21 +186,61 @@ def _tags(scope: str, pod: str, extent: int, **extra: str) -> dict[str, str]:
 
 
 class _GeometryAssertions:
-    def geometry(self, path, name, schema):
+    def archive_root(self, path):
         archive = _OgawaReadback(path)
         self.assertEqual(archive.info["_ai_Application"], "AnyHair")
         root, = archive.root.children.values()
-        self.assertEqual(root.tags, {"schema": "AbcGeom_Xform_v3", "schemaObjTitle": "AbcGeom_Xform_v3:.xform"})
-        xform = root.props.children[".xform"].children
+        return root
+
+    def assert_identity(self, obj):
+        self.assertEqual(obj.tags, {"schema": "AbcGeom_Xform_v3", "schemaObjTitle": "AbcGeom_Xform_v3:.xform"})
+        xform = obj.props.children[".xform"].children
         self.assertEqual(xform[".inherits"], _Leaf(1, 0, 1, {}, b"\1"))
         self.assertEqual(xform[".ops"], _Leaf(1, 1, 1, {}, b"\x30"))
         self.assertEqual(xform[".vals"], _Leaf(1, 11, 16, {}, np.eye(4, dtype="<f8").tobytes()))
-        shape = root.children[name]
+
+    def shape_geometry(self, shape, schema):
         geometry = shape.props.children[".geom"]
         tags = {"schema": schema, "schemaBaseType": "AbcGeom_GeomBase_v1"}
         self.assertEqual(geometry.tags, tags)
         self.assertEqual(shape.tags, {**tags, "schemaObjTitle": schema + ":.geom"})
         return geometry.children
+
+    def geometry(self, path, name, schema):
+        root = self.archive_root(path)
+        self.assert_identity(root)
+        self.assertEqual(list(root.children), [name])
+        return self.shape_geometry(root.children[name], schema)
+
+    def guide_geometries(self, path, count):
+        root = self.archive_root(path)
+        self.assert_identity(root)
+        self.assertEqual(list(root.children), ["Guides"])
+        guides = root.children["Guides"]
+        self.assert_identity(guides)
+        names = [f"guide_{i + 1:04d}" for i in range(count)]
+        self.assertEqual(list(guides.children), names)
+        for name in names:
+            transform = guides.children[name]
+            self.assert_identity(transform)
+            self.assertEqual(list(transform.children), [name + "Shape"])
+            yield self.shape_geometry(transform.children[name + "Shape"], "AbcGeom_Curve_v2")
+
+    def assert_guides(self, path, data):
+        start = 0
+        for i, geom in enumerate(self.guide_geometries(path, len(data.n_vertices))):
+            count = int(data.n_vertices[i])
+            station, row = slice(start, start + count), slice(i, i + 1)
+            self.assert_curves(geom, xgen.XGenCurveData(
+                data.points[station], data.n_vertices[row], data.width[station], data.root_uv[row],
+                data.groom_id[row], data.groom_group_id[row],
+                None if data.groom_color is None else data.groom_color[station], data.degree,
+            ), self.knots([count]) if data.degree == 3 else None)
+            start += count
+
+    @staticmethod
+    def knots(counts):
+        return [k for n in counts for k in [0] * 4 + list(range(1, n - 3)) + [n - 3] * 4]
 
     def array(self, leaf, expected, pod, dtype, extent=1, tags=None):
         array = np.asarray(expected, dtype=dtype)
@@ -260,7 +306,7 @@ class PurePythonTests(_GeometryAssertions, unittest.TestCase):
         data = _curves()
         with _scratch() as scratch:
             archive = xgen.write_xgen_alembic(scratch / "poly.abc", data)
-            self.assert_curves(self.geometry(archive, "Guides", "AbcGeom_Curve_v2"), data)
+            self.assert_guides(archive, data)
 
     def test_clamped_cubic_knots_preserve_endpoints_in_maya_and_alembic(self):
         data = _curves((4, 6), degree=3)
@@ -281,6 +327,111 @@ class PurePythonTests(_GeometryAssertions, unittest.TestCase):
                 np.testing.assert_array_equal(maya_knots[-3:], [count - 3]*3)
                 np.testing.assert_array_equal(cv[[start, start + count - 1]],
                                               data.points[[start, start + count - 1]])
+
+    def test_web_zip_and_addon_have_equivalent_curve_and_scalp_payloads(self):
+        web = ROOT / "web"
+        node = shutil.which("node")
+        if not node or not (web / "node_modules" / "typescript").is_dir():
+            self.skipTest("Web parity requires Node and the existing web TypeScript dependency")
+        counts = np.array([12, 7, 4, 10, 5], dtype="<i4")
+        n = len(counts)
+        point_count = int(counts.sum())
+        pos = np.concatenate([
+            np.column_stack((1 + row * .02 + t * t, 1 + t * .04, .35 + t * (row + 1) / 8))
+            for row, c in enumerate(counts) for t in [np.linspace(0, .2, c)]
+        ]).astype("<f4")
+        radius = np.linspace(.001, .00005, point_count, dtype="<f4")
+        rgb = (pos * np.float32(.25)).astype("<f4")
+        uv = np.arange(1, n * 2 + 1, dtype="<f4").reshape(-1, 2) * .0625
+        groups = np.array([0, 0, 5, 3, 3], dtype="<i4")
+        vertices = np.array([[1., 1., .35], [2., 1., .35], [1., 2., .35]], dtype="<f4")
+        uvs = np.array([[0., 0.], [1., 0.], [0., 1.]], dtype="<f4")
+        fixture = dict(offsets=[0, *np.cumsum(counts).tolist()], positions=pos.ravel().tolist(),
+                       radius=radius.tolist(), rgba=np.column_stack((rgb, np.ones(point_count))).ravel().tolist(),
+                       rootUv=uv.ravel().tolist(), lockId=groups.tolist(),
+                       scalpPositions=vertices.ravel().tolist(), scalpUv=uvs.ravel().tolist())
+        js = r"""
+const fs = require('node:fs');
+const ts = require('typescript');
+function load(path, resolve) {
+  const {outputText} = ts.transpileModule(fs.readFileSync(path, 'utf8'), {
+    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+  });
+  const module = {exports: {}};
+  new Function('module', 'exports', 'require', outputText)(module, module.exports, resolve);
+  return module.exports;
+}
+const ogawa = load('src/alembicExport.ts', require);
+const {exportXGenBundleZip} = load('src/xgenExport.ts', path => {
+  if (path !== './alembicExport') throw Error(`Unexpected import: ${path}`);
+  return ogawa;
+});
+const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+const groom = {
+  scalpVertexCount: 3, scalpTriangleCount: 1, scalpIndices: new Int32Array([0, 1, 2]),
+  scalpPositions: Float32Array.from(fixture.scalpPositions), scalpUv: Float32Array.from(fixture.scalpUv),
+};
+for (const prefix of ['guide', 'render']) {
+  groom[prefix + 'Count'] = fixture.offsets.length - 1;
+  groom[prefix + 'PointCount'] = fixture.radius.length;
+  groom[prefix + 'Offsets'] = Int32Array.from(fixture.offsets);
+  groom[prefix + 'LockId'] = Int32Array.from(fixture.lockId);
+  for (const [suffix, input] of [['Positions', 'positions'], ['Radius', 'radius'],
+       ['Color', 'rgba'], ['RootUv', 'rootUv']]) groom[prefix + suffix] = Float32Array.from(fixture[input]);
+}
+(async () => {
+  const options = {maxCurves: 3, guideCvCount: 6};
+  for (const profile of ['XGEN_GUIDES', 'XGEN_INTERACTIVE']) {
+    const bundle = exportXGenBundleZip(groom, 'Wavy Hair', profile, profile === 'XGEN_GUIDES' ? options : {});
+    console.log(Buffer.from(await bundle.blob.arrayBuffer()).toString('base64'));
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        completed = subprocess.run([node, "-e", js], input=json.dumps(fixture), cwd=web, text=True,
+                                   capture_output=True, timeout=15, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        from base64 import b64decode
+
+        classic, interactive = completed.stdout.splitlines()
+        maya_points = xgen.blender_to_maya_cm(pos).astype("<f4")
+        data = xgen.XGenCurveData(maya_points, counts, radius * 200, uv, np.arange(n, dtype="<i4"),
+                                  groups, rgb, degree=3)
+        with _scratch() as scratch:
+            for encoded, profile in ((classic, xgen.XGEN_GUIDES), (interactive, xgen.XGEN_INTERACTIVE)):
+                is_classic = profile == xgen.XGEN_GUIDES
+                suffix = "guides" if is_classic else "interactive"
+                stem = "Wavy_Hair_xgen_" + suffix
+                expected = xgen._limit_curves(data, profile, 3 if is_classic else 0, 6)
+                with ZipFile(BytesIO(b64decode(encoded))) as bundle:
+                    self.assertEqual(bundle.namelist(), [stem + ext for ext in (".abc", "_scalp.abc", "_maya_xgen.py")]
+                                     + ["README_MAYA.txt"])
+                    script = bundle.read(stem + "_maya_xgen.py").decode("utf-8")
+                    ast.parse(script)
+                    self.assertIn(f"EXPECTED_CURVES = {len(expected.n_vertices)}\n", script)
+                    self.assertRegex(bundle.read("README_MAYA.txt").decode("utf-8"), r"[\u4e00-\u9fff]")
+                    path = scratch / (stem + ".abc")
+                    path.write_bytes(bundle.read(path.name))
+                    if bpy is not None:
+                        before = set(bpy.context.scene.objects)
+                        self.assertEqual(bpy.ops.wm.alembic_import(filepath=str(path), as_background_job=False),
+                                         {"FINISHED"})
+                        imported = sorted((obj for obj in bpy.context.scene.objects
+                                           if obj not in before and obj.type == "CURVES"), key=lambda obj: obj.name)
+                        self.assertEqual(len(imported), len(expected.n_vertices) if is_classic else 1)
+                        np.testing.assert_array_equal([curve.points_length for obj in imported for curve in obj.data.curves],
+                                                      expected.n_vertices)
+                    if is_classic:
+                        self.assert_guides(path, expected)
+                    else:
+                        self.assert_curves(self.geometry(path, "InteractiveGroom", "AbcGeom_Curve_v2"),
+                                           expected, self.knots(counts))
+                    path = scratch / (stem + "_scalp.abc")
+                    path.write_bytes(bundle.read(path.name))
+                    geometry = self.geometry(path, "Scalp", "AbcGeom_PolyMesh_v1")
+                    self.points(geometry, xgen.blender_to_maya_cm(vertices))
+                    self.array(geometry[".faceIndices"], [2, 1, 0], 6, "<i4")
+                    self.array(geometry["uv"].children[".indices"], [2, 1, 0], 5, "<u4")
+                    np.testing.assert_array_equal(np.frombuffer(geometry["N"].raw, "<f4"), [0, 1, 0] * 3)
 
     def test_polymesh_exact_indexed_uv_and_normal_winding(self):
         vertices = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [3, 1, 0]])
@@ -345,21 +496,253 @@ class PurePythonTests(_GeometryAssertions, unittest.TestCase):
             self.assertFalse(new_script.exists())
             self.assertEqual(set(scratch.iterdir()), {scalp, archive})
 
-    def test_relative_maya_loader_is_syntactically_valid_for_both_profiles(self):
-        for profile in (xgen.XGEN_GUIDES, xgen.XGEN_INTERACTIVE):
-            with self.subTest(profile=profile):
-                directory = Path("nonportable folder")
-                path = directory / "Élan's Groom.abc"
-                scalp = directory / "Élan's Groom_scalp.abc"
-                script = xgen._maya_loader_script(path, profile=profile, scalp_path=scalp, group_name="AnyHair_XGen_Elan")
-                ast.parse(script)
-                compile(script, "groom_maya_xgen.py", "exec")
-                self.assertNotIn(str(directory), script)
-                self.assertIn(repr(path.name), script)
-                self.assertIn(repr(scalp.name), script)
-                self.assertIn("__file__", script)
-                self.assertIn("xg.modifyFaceBinding", script)
-                self.assertIn('cmds.createNode("xgmCurveToSpline"', script)
+    def test_stratification_uses_root_and_tip_and_preserves_original_order(self):
+        roots = np.array([[0, 0, 0], [.125, 0, 0], [2, 0, 0], [1, 0, 0], [2, 0, 0]], dtype="<f4")
+        tips = roots + [[0, 1, 0], [0, 20, 0], [0, 0, 2], [0, 2, 0], [0, 0, 2]]
+        points = np.column_stack((roots, tips)).reshape(-1, 3).astype("<f4")
+        counts = np.full(5, 2, dtype="<i4")
+        widths = np.arange(10, dtype="<f4") / 32
+        uv = np.arange(10, dtype="<f4").reshape(5, 2) / 16
+        ids = np.array([3, 12, 20, 48, 66], dtype="<i4")
+        groups = np.array([0, 0, 8, 3, 8], dtype="<i4")
+        data = xgen.XGenCurveData(points, counts, widths, uv, ids, groups)
+        for cap, rows in [(1, [0]), (2, [0, 2]), (3, [0, 2, 3]), (4, [0, 1, 2, 3])]:
+            with self.subTest(cap=cap):
+                sampled = xgen._limit_curves(data, xgen.XGEN_GUIDES, cap, 0)
+                indices = np.column_stack((2 * np.array(rows), 2 * np.array(rows) + 1)).ravel()
+                np.testing.assert_array_equal(sampled.groom_id, ids[rows])
+                np.testing.assert_array_equal(sampled.root_uv, uv[rows])
+                np.testing.assert_array_equal(sampled.groom_group_id, groups[rows])
+                np.testing.assert_array_equal(sampled.width, widths[indices])
+                np.testing.assert_array_equal(sampled.points, points[indices])
+        # Even a very long strand is excluded once its root is represented.
+        at_same_root = points.copy()
+        at_same_root[2] = at_same_root[0]
+        shared_root = replace(data, points=at_same_root, groom_group_id=np.array([0, 2, 8, 3, 8]))
+        distinct = xgen._limit_curves(shared_root, xgen.XGEN_GUIDES, 4, 0)
+        np.testing.assert_array_equal(distinct.groom_id, ids[[0, 2, 3]])
+        self.assertIs(xgen._limit_curves(shared_root, xgen.XGEN_GUIDES, 0, 0), shared_root)
+        self.assertIs(xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0), data)
+        self.assertIs(xgen._limit_curves(data, xgen.XGEN_GUIDES, 320, 10), data)
+        self.assertIs(xgen._limit_curves(data, xgen.XGEN_INTERACTIVE, 0, 2), data)
+        no_locks = replace(data, groom_group_id=np.zeros(5, dtype="<i4"))
+        # Row 1 starts closest to the seed but its tip extends farthest in 3D.
+        picked = xgen._limit_curves(no_locks, xgen.XGEN_GUIDES, 2, 0)
+        np.testing.assert_array_equal(picked.groom_id, ids[[0, 1]])
+
+    def test_arc_length_resampling_copies_endpoints_and_interpolates_point_data(self):
+        # Unequal chord lengths and a duplicate CV at the first interior target.
+        x = np.array([0, 1, 2, 2, 5, 6, 10, 11, 12], dtype="<f4")
+        long = np.column_stack((x, np.zeros((len(x), 2), dtype="<f4")))
+        short = np.array([[0, 2, 0], [1, 2, 1], [5, 2, 1], [6, 2, 0]], dtype="<f4")
+        pts = np.concatenate((long, short))
+        width = np.r_[x * .125, np.ones(4, dtype="<f4")]
+        rgb = pts * .0625
+        data = replace(_curves((len(x), 4), degree=3), points=pts, width=width, groom_color=rgb)
+        limited = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 7)
+        expected = np.concatenate((np.column_stack((np.arange(0, 13, 2), np.zeros((7, 2)))), short))
+        np.testing.assert_array_equal(limited.n_vertices, [7, 4])
+        np.testing.assert_array_equal(limited.points, expected)
+        np.testing.assert_array_equal(limited.width, [0, .25, .5, .75, 1, 1.25, 1.5, 1, 1, 1, 1])
+        np.testing.assert_array_equal(limited.groom_color, expected * .0625)
+        np.testing.assert_array_equal(limited.root_uv, data.root_uv)
+        self.assertEqual(limited.degree, 3)
+        with self.assertRaisesRegex(ValueError, "at least 4"):
+            xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 3)
+        with self.assertRaisesRegex(ValueError, "zero-length"):
+            xgen._limit_curves(replace(data, points=np.zeros_like(pts)), xgen.XGEN_GUIDES, 0, 7)
+        self.assertIs(xgen._limit_curves(data, xgen.XGEN_INTERACTIVE, 0, 7), data)
+
+
+class MayaLoaderTests(unittest.TestCase):
+    @staticmethod
+    def _loader(path, profile, scalp, cmds, *, cwd=None, count=64000):
+        maya = ModuleType("maya")
+        maya.cmds = cmds
+        maya.mel = Mock()
+        script = xgen._maya_loader_script(path, profile=profile, scalp_path=scalp,
+                                          group_name="AnyHair_XGen_Elan", curve_count=count)
+        scope = {"__name__": "anyhair_test_loader", "__file__": str(path.with_suffix(".py"))}
+        with patch.dict(sys.modules, {"maya": maya, "maya.cmds": cmds, "maya.mel": maya.mel}):
+            exec(compile(script, "groom_maya_xgen.py", "exec"), scope)
+        del scope["__file__"]  # Match a Python Script Editor tab for the tests.
+        if cwd is not None:
+            scope["os"] = SimpleNamespace(path=os.path, sep=os.sep, getcwd=lambda: str(cwd))
+        return scope
+
+    def test_script_editor_paths_share_one_folder_picker(self):
+        with _scratch() as scratch:
+            path = scratch / "\u00c9lan's Groom.abc"
+            scalp = scratch / "\u00c9lan's Groom_scalp.abc"
+            path.touch()
+            scalp.touch()
+            for profile in (xgen.XGEN_GUIDES, xgen.XGEN_INTERACTIVE):
+                with self.subTest(profile=profile):
+                    outside = str(scratch / "not-the-bundle")
+                    cmds = Mock()
+                    cmds.workspace.return_value = outside
+                    cmds.about.return_value = False
+                    cmds.fileDialog2.return_value = [str(scratch)]
+                    scope = self._loader(path, profile, scalp, cmds, cwd=outside)
+                    self.assertNotIn("__file__", scope)
+                    self.assertEqual(scope["_bundle_dir"](None, True), str(scratch))
+                    cmds.fileDialog2.assert_not_called()
+                    scope["EXPORT_DIR_HINT"] = None
+                    self.assertEqual(scope["_bundle_dir"](None, True), str(scratch))
+                    cmds.fileDialog2.assert_called_once_with(dialogStyle=2, fileMode=3,
+                                                             caption="Locate AnyHair Alembic folder")
+                    scope["__file__"] = str(scratch / "groom_maya_xgen.py")
+                    self.assertEqual(scope["_bundle_dir"](None, True), str(scratch))
+                    self.assertEqual(cmds.fileDialog2.call_count, 1)
+
+    def test_classic_unsaved_scene_prompts_before_any_import(self):
+        with _scratch() as scratch:
+            path = scratch / "groom.abc"
+            path.touch()
+            cmds = Mock()
+            cmds.upAxis.return_value = "y"
+            cmds.file.return_value = ""
+            cmds.workspace.return_value = str(scratch)
+            cmds.about.return_value = False
+            cmds.ls.return_value = ["|Scalp|ScalpShape"]
+            cmds.confirmDialog.return_value = "Cancel"
+            loader = self._loader(path, xgen.XGEN_GUIDES, None, cmds)
+            self.assertIsNone(loader["main"]())
+            self.assertIn("Save Scene", cmds.confirmDialog.call_args.kwargs["button"])
+            cmds.AbcImport.assert_not_called()
+            cmds.loadPlugin.assert_not_called()
+            cmds.confirmDialog.return_value = "Save Scene"
+            saved = str(scratch / "artist.mb")
+            cmds.fileDialog2.return_value = [saved]
+            loader["_ensure_classic_scene"]()
+            cmds.file.assert_any_call(rename=saved)
+            cmds.file.assert_called_with(save=True, type="mayaBinary")
+
+    def test_classic_conversion_uses_transforms_and_only_hides_sources_after_success(self):
+        shapes = ["|Guides|guide_0001|curveShape", "|Guides|guide_0002|curveShape"]
+        curves = ["|Guides|guide_0001", "|Guides|guide_0002"]
+        for arnold, count, shared in ((True, 2, False), (False, 1, False), (False, 1, True)):
+            with self.subTest(arnold=arnold, count=count, shared=shared):
+                cmds = Mock()
+                cmds.listRelatives.side_effect = lambda shape, **kw: [shape.rsplit("|", 1)[0]]
+                cmds.objExists.return_value = False
+                cmds.about.return_value = True
+                cmds.pointPosition.side_effect = [(0, 0, 0), (0, 0, 0) if shared else (1, 0, 0)]
+                selected = curves[:1] if shared else curves
+                xg = Mock()
+                xg.palettes.return_value = []
+                xg.descriptions.side_effect = [[], ["Groom_Description"]]
+                xg.palette.return_value = "Groom_Collection"
+                xg.getActive.side_effect = lambda _pal, _desc, kind: {
+                    "Primitive": "SplinePrimitive", "Renderer": "RendermanRenderer",
+                }[kind]
+                xg.boundGeometry.return_value = ["Scalp"]
+                xg.descriptionGuides.return_value = ["guide"] * count
+                loader = self._loader(Path("groom.abc"), xgen.XGEN_GUIDES, None, cmds, count=2)
+                loader["_scalp_area_cm2"] = Mock(return_value=400.)
+                with patch.dict(sys.modules, {"xgenm": xg}):
+                    if count == len(selected):
+                        self.assertEqual(loader["_classic"]("|Scalp|ScalpShape", shapes, "Groom", arnold),
+                                         "Groom_Description")
+                        xg.initInterpolation.assert_called_once_with("Groom_Collection", "Groom_Description")
+                        cmds.hide.assert_called_once_with(curves)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "created 1 guides from 2 selected transforms"):
+                            loader["_classic"]("|Scalp|ScalpShape", shapes, "Groom", arnold)
+                        cmds.hide.assert_not_called()
+                        cmds.select.assert_called_with(curves, replace=True)
+                xg.createBindDescription.assert_called_once_with("Groom_Collection", "Groom_Description",
+                                                                "Spline", "Random", "Renderman", "Guides", False)
+                xg.setAttr.assert_any_call("density", "20.0", "Groom_Collection", "Groom_Description", "RandomGenerator")
+                if arnold:
+                    xg.setAttr.assert_any_call("renderer", "Arnold Renderer", "Groom_Collection",
+                                               "Groom_Description", "RendermanRenderer")
+                else:
+                    xg.setActive.assert_called_once_with("Groom_Collection", "Groom_Description", "FileRenderer")
+                cmds.select.assert_any_call(selected, replace=True)
+                if shared:
+                    self.assertIn("share an existing guide root", cmds.warning.call_args.args[0])
+                cmds.xgmCurveToGuide.assert_called_once_with(description="Groom_Description", deleteCurve=False)
+
+    def test_interactive_connects_cache_below_sculpt_and_rolls_back_failed_imports(self):
+        path = Path("groom.abc")
+        for error in (None, "plug", "count"):
+            with self.subTest(error=error):
+                cmds = Mock()
+                description = "|Hair|HairShape"
+                original_types = {"artistHair": "xgmSplineDescription"}
+                new_types = {description: "xgmSplineDescription", "base": "xgmSplineBase",
+                             "scale": "xgmModifierScale", "sculpt": "xgmModifierSculpt"}
+                nodes = dict(original_types)
+                connections = {description + ".inSplineData": "sculpt.outSplineData",
+                               "sculpt.inSplineData": "scale.outSplineData",
+                               "scale.inSplineData": "base.outSplineData"}
+                cmds.nodeType.side_effect = nodes.__getitem__
+                cmds.listRelatives.side_effect = lambda shape, **kwargs: [shape.rsplit("|", 1)[0]]
+                cmds.help.return_value = "Synopsis: xgmCreateSplineDescription [flags]\n -cdh -createDefaultHair\n -n -name string\n -d -density float"
+                cmds.xgmCreateSplineDescription.side_effect = lambda **kwargs: nodes.update(new_types)
+                cmds.connectionInfo.side_effect = lambda plug, **kwargs: connections[plug]
+                def query_attr(attr, **kwargs):
+                    if kwargs.get("listChildren"):
+                        return ["enable", "lock", "ownerId", "strength"]
+                    return not (error == "plug" and attr == "fileName")
+
+                cmds.attributeQuery.side_effect = query_attr
+                cmds.listAttr.return_value = ["useMayaCurve", "useAlembicCurve"]
+                cmds.getAttr.side_effect = lambda plug, **kw: [0] if kw.get("multiIndices") else 1
+                cmds.isConnected.side_effect = lambda src, dst: connections.get(dst) == src
+                cmds.xgmSplineQuery.return_value = 2 if error == "count" else 64000
+                cmds.about.side_effect = lambda **kw: "2022" if kw.get("version") else False
+
+                def create_node(kind, name):
+                    nodes[name] = kind
+                    return name
+
+                cmds.createNode.side_effect = create_node
+                loader = self._loader(path, xgen.XGEN_INTERACTIVE, None, cmds)
+                loader["_bundle_dir"] = Mock(return_value="D:/bundle")
+                cmds.upAxis.return_value = "y"
+                cmds.ls.side_effect = lambda **kw: ["|Scalp|ScalpShape"] if kw.get("selection") else sorted(nodes)
+                cmds.polyEvaluate.return_value = 3
+                cmds.pluginInfo.return_value = ["xgenToolkit"]
+                converter = "AnyHair_XGen_Elan_CurveToSpline"
+                if error is not None:
+                    cause = "lacks fileName" if error == "plug" else "evaluated 2 splines"
+                    with self.assertRaisesRegex(RuntimeError, r"(?s)Maya 2022.*{}.*enable Cache".format(cause)):
+                        loader["main"]()
+                    self.assertCountEqual(cmds.delete.call_args.args[0], ["|Hair", "base", "scale", "sculpt", converter])
+                    cmds.select.assert_called_with("|Scalp", replace=True)
+                    self.assertIn(cause, cmds.confirmDialog.call_args.kwargs["message"])
+                else:
+                    self.assertEqual(loader["main"](), "|Hair")
+                    cmds.connectAttr.assert_any_call("scale.outSplineData", converter + ".inSplineData")
+                    cmds.connectAttr.assert_any_call("base.outMeshData", converter + ".inMeshData")
+                    cmds.connectAttr.assert_any_call(converter + ".outSplineData", "sculpt.inSplineData", force=True)
+                    cmds.connectAttr.assert_any_call("sculpt.message", description + ".activeSculpt", force=True)
+                    cmds.setAttr.assert_any_call(converter + ".fileName", "D:/bundle/groom.abc", type="string")
+                    cmds.setAttr.assert_any_call(converter + ".useAlembicCurve", True)
+                    cmds.setAttr.assert_any_call(converter + ".useMayaCurve", False)
+                    cmds.setAttr.assert_any_call("sculpt.tweaks[0].enable", True)
+                    cmds.setAttr.assert_any_call("sculpt.tweaks[0].lock", False)
+                    self.assertFalse(any(call.args[0] == "sculpt.activeTweak" for call in cmds.setAttr.call_args_list))
+                    cmds.xgmSplineQuery.assert_called_once_with(splineCount="|Hair")
+                    cmds.delete.assert_not_called()
+                cmds.help.assert_called_once_with("xgmCreateSplineDescription")
+                cmds.xgmCreateSplineDescription.assert_called_once_with(
+                    name="AnyHair_XGen_Elan_Description", createDefaultHair=True, density=.1)
+                cmds.AbcImport.assert_not_called()
+                self.assertFalse(any(".inputCurves[" in str(call) for call in cmds.connectAttr.call_args_list))
+
+    def test_web_loader_python_matches_addon_and_zip_has_bilingual_instructions(self):
+        source = (ROOT / "web" / "src" / "xgenExport.ts").read_text(encoding="utf-8")
+        payload = source.split("const MAYA_LOADER_BODY = String.raw`", 1)[1].split("`;", 1)[0]
+        self.assertEqual(payload, xgen._MAYA_LOADER.removeprefix("\n"))
+        shared_doc = source.split("const MAYA_LOADER_DOC = `", 1)[1].split("`;", 1)[0]
+        self.assertEqual(shared_doc, xgen._MAYA_LOADER_DOC)
+        self.assertIn("name: 'README_MAYA.txt'", source)
+        readme = source.split("const MAYA_README = `", 1)[1].split("`;", 1)[0]
+        self.assertRegex(readme, r"[\u4e00-\u9fff]")
+        self.assertIn("Ctrl+Enter", readme)
 
 
 @unittest.skipUnless(bpy is not None, "requires Blender 5.3")
@@ -450,11 +833,15 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
         return scalp, guide, groom, faces, uv
 
     @staticmethod
-    def _import(path, kind):
+    def _import_all(path, kind):
         before = set(bpy.context.scene.objects)
         result = bpy.ops.wm.alembic_import(filepath=str(path), as_background_job=False)
         assert result == {"FINISHED"}, result
-        found, = [obj for obj in bpy.context.scene.objects if obj not in before and obj.type == kind]
+        return sorted((obj for obj in bpy.context.scene.objects if obj not in before and obj.type == kind),
+                      key=lambda obj: obj.name)
+
+    def _import(self, path, kind):
+        found, = self._import_all(path, kind)
         return found
 
     @staticmethod
@@ -486,14 +873,12 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
 
             if profile == xgen.XGEN_GUIDES:
                 source = guide
-                name = "Guides"
                 expected_counts = [4, 6]
                 expected_ids = [1, 5]
                 expected_groups = [7, 8]
                 diameter = float(np.float32(.001))
             else:
                 source = groom.evaluated_get(bpy.context.evaluated_depsgraph_get())
-                name = "InteractiveGroom"
                 expected_counts = [5, 5, 4, 4, 7, 7]
                 expected_ids = [30, 39, 34, 40, 38, 41]
                 expected_groups = [7, 7, 8, 8, 9, 9]
@@ -501,7 +886,6 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
             self.assertEqual((result.curve_count, result.point_count), (len(expected_counts), sum(expected_counts)))
             world = self._world(source, [point.vector for point in source.data.position_data])
             root_uv = [tuple(item.vector) for item in source.data.attributes["surface_uv_coordinate"].data]
-            geometry = self.geometry(result.abc_path, name, "AbcGeom_Curve_v2")
             # Blender matrices are single precision. Compute the expected raw
             # writer values from individual matrix components in double precision.
             matrix = np.array(source.matrix_world, np.float64)
@@ -510,24 +894,28 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
             expected_xyz = self._maya_expected(direct).astype("<f4")
             width = np.full(len(local), diameter * np.sqrt(np.mean(np.sum(matrix[:3, :3] ** 2, axis=0))) * 100., dtype="<f4")
             color = np.tile([.4, .2, .7], (len(local), 1))
-            knots = [k for c in expected_counts for k in [0]*4 + list(range(1, c - 3)) + [c - 3]*4]
             expected = xgen.XGenCurveData(expected_xyz, np.array(expected_counts), width, np.array(root_uv),
                                           np.array(expected_ids), np.array(expected_groups), color, degree=3)
-            self.assert_curves(geometry, expected, knots)
+            if profile == xgen.XGEN_GUIDES:
+                self.assert_guides(result.abc_path, expected)
+            else:
+                geometry = self.geometry(result.abc_path, "InteractiveGroom", "AbcGeom_Curve_v2")
+                self.assert_curves(geometry, expected, self.knots(expected_counts))
 
-            imported_groom = self._import(result.abc_path, "CURVES")
-            self.assertEqual([c.points_length for c in imported_groom.data.curves], expected_counts)
+            grooms = self._import_all(result.abc_path, "CURVES")
+            self.assertEqual(len(grooms), len(expected_counts) if profile == xgen.XGEN_GUIDES else 1)
+            self.assertEqual([c.points_length for obj in grooms for c in obj.data.curves], expected_counts)
             for prop, value in (("curve_type", 3), ("nurbs_order", 4), ("knots_mode", 1)):
-                self.assertEqual([item.value for item in imported_groom.data.attributes[prop].data],
+                self.assertEqual([item.value for obj in grooms for item in obj.data.attributes[prop].data],
                                  [value] * len(expected_counts))
-            points = self._world(imported_groom, [point.vector for point in imported_groom.data.position_data])
+            points = np.vstack([self._world(obj, [point.vector for point in obj.data.position_data]) for obj in grooms])
             np.testing.assert_allclose(points, world * 100., atol=1e-4, rtol=0.)
             ends = np.cumsum(expected_counts)
             starts = ends - expected_counts
             endpoint_rows = np.r_[starts, ends - 1]
             np.testing.assert_allclose(self._maya_expected(points[endpoint_rows] / 100.),
                                        self._maya_expected(world[endpoint_rows]), atol=1e-4, rtol=0.)
-            np.testing.assert_allclose([item.value for item in imported_groom.data.attributes["radius"].data],
+            np.testing.assert_allclose([r.value for obj in grooms for r in obj.data.attributes["radius"].data],
                                        width * .5, atol=1e-6, rtol=0.)
 
             imported_scalp = self._import(result.scalp_path, "MESH")
@@ -583,16 +971,53 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
             self.array(geom["nVertices"], [5, 4], 6, "<i4")
             self.assertEqual(len(list(scratch.iterdir())), 3)
 
+    def test_default_guide_budget_and_explicit_lossless_export(self):
+        with _scratch() as scratch:
+            n = xgen.DEFAULT_GUIDE_CAP + 1
+            cv = xgen.DEFAULT_GUIDE_CV_COUNT + 2
+            hair = bpy.data.hair_curves.new("Dense solver guides")
+            hair.add_curves([cv] * n)
+            hair.set_types(type="NURBS")
+            self._attr(hair, "nurbs_order", "INT8", "CURVE", np.full(n, 4, np.int32))
+            self._attr(hair, "knots_mode", "INT8", "CURVE", np.ones(n, np.int32))
+            self._attr(hair, "lock_id", "INT", "CURVE", np.arange(n, dtype=np.int32) % 8)
+            self._attr(hair, "radius", "FLOAT", "POINT", np.full(n * cv, .0001, np.float32))
+            self._attr(hair, "surface_uv_coordinate", "FLOAT2", "CURVE", np.zeros((n, 2), np.float32), "vector")
+            points = np.column_stack((np.repeat(np.arange(n) / n, cv), np.zeros(n * cv),
+                                      np.tile(np.linspace(0, .20, cv), n))).astype("<f4")
+            hair.position_data.foreach_set("vector", points.ravel())
+            obj = bpy.data.objects.new("Guides", hair)
+            obj["any_hair_guides"] = True
+            bpy.context.collection.objects.link(obj)
+            bpy.context.view_layer.update()
+            options = dict(export_scalp=False, export_maya_script=False)
+            limited = xgen.export_xgen_groom(bpy.context, obj, scratch / "limited.abc", **options)
+            self.assertEqual((limited.curve_count, limited.point_count), (320, 3200))
+            for geometry in self.guide_geometries(limited.abc_path, 320):
+                self.array(geometry["nVertices"], [10], 6, "<i4")
+                row, = np.frombuffer(geometry[".arbGeomParams"].children["groom_id"].raw, "<i4")
+                xyz = np.frombuffer(geometry["P"].raw, "<f4").reshape(-1, 3)
+                np.testing.assert_array_equal(xyz[[0, -1]], self._maya_expected(points[[row * cv, (row + 1) * cv - 1]].astype(np.float64)).astype("<f4"))
+            unlimited = xgen.export_xgen_groom(bpy.context, obj, scratch / "lossless.abc", max_curves=0,
+                                               guide_cv_count=0, **options)
+            self.assertEqual((unlimited.curve_count, unlimited.point_count), (n, n * cv))
+            interactive = xgen.export_xgen_groom(bpy.context, obj, scratch / "interactive.abc",
+                                                 profile=xgen.XGEN_INTERACTIVE, **options)
+            self.assertEqual((interactive.curve_count, interactive.point_count), (n, n * cv))
+            geom = self.geometry(interactive.abc_path, "InteractiveGroom", "AbcGeom_Curve_v2")
+            self.array(geom["nVertices"], [cv] * n, 6, "<i4")
+
     def test_linear_roundtrip_preserves_poly_basis_and_every_cv(self):
         data = _curves()
         with _scratch() as scratch:
             path = xgen.write_xgen_alembic(scratch / "linear.abc", data)
-            curves = self._import(path, "CURVES").data
-            self.assertEqual([curve.points_length for curve in curves.curves], [2, 3])
-            self.assertEqual([item.value for item in curves.attributes["curve_type"].data], [1, 1])
+            curves = [obj.data for obj in self._import_all(path, "CURVES")]
+            self.assertEqual([len(c.curves) for c in curves], [1, 1])
+            self.assertEqual([curve.points_length for c in curves for curve in c.curves], [2, 3])
+            self.assertEqual([item.value for c in curves for item in c.attributes["curve_type"].data], [1, 1])
             expected = data.points[:, [0, 2, 1]] * [1., -1., 1.]
-            np.testing.assert_array_equal([point.vector[:] for point in curves.position_data], expected)
-            np.testing.assert_allclose([item.value for item in curves.attributes["radius"].data],
+            np.testing.assert_array_equal([point.vector[:] for c in curves for point in c.position_data], expected)
+            np.testing.assert_allclose([item.value for c in curves for item in c.attributes["radius"].data],
                                        data.width / 2., atol=1e-7, rtol=0.)
 
     def test_reflected_scalp_keeps_outward_normals_and_corner_uvs(self):

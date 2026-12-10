@@ -1,13 +1,12 @@
 """Export static AnyHair grooms to Maya's Y-up world space in centimetres.
 
-The curve archive stands alone for Maya's Curve to Spline cache input. A
-separate PolyMesh archive allows importing the original UV binding surface
-without also importing NURBS curves. Both files bake the same world basis,
-(x, y, z) -> (x, z, -y). Import into a Y-up Maya scene at identity transforms.
+Classic guides are individual, editable Maya NURBS transforms. Interactive
+strands share a single Alembic curves schema for Maya's Curve to Spline cache
+input. The separate scalp archive preserves the binding UVs. Both files bake
+(x, y, z) -> (x, z, -y) in centimetres for a Y-up scene.
 
 AnyHair's endpoint-clamped NURBS are written as open cubic B-splines with
-explicit endpoint knots. Authored polylines keep degree one. Alembic declares
-one curve type per schema, so unsupported or mixed spline bases are rejected.
+explicit endpoint knots. Authored polylines keep degree one.
 """
 
 from __future__ import annotations
@@ -35,6 +34,8 @@ if TYPE_CHECKING:
 
 XGEN_GUIDES = "XGEN_GUIDES"
 XGEN_INTERACTIVE = "XGEN_INTERACTIVE"
+DEFAULT_GUIDE_CAP = 320
+DEFAULT_GUIDE_CV_COUNT = 10
 MAYA_BASIS = np.array(((1., 0., 0.), (0., 0., 1.), (0., -1., 0.)))
 MAYA_BASIS.flags.writeable = False
 
@@ -152,6 +153,13 @@ def _validate_curves(curves: XGenCurveData) -> XGenCurveData:
     color = None if curves.groom_color is None else _floats(curves.groom_color, "Curve RGB", 3)
     if not len(counts) or np.any(counts <= curves.degree) or counts.sum(dtype=np.int64) != len(points):
         raise ValueError(f"Curve counts must total the CV count and have at least {curves.degree + 1} points per curve")
+    # Each strand must contain at least one nonzero segment. Ignore the
+    # discontinuity across strands rather than comparing just root and tip.
+    offsets = np.cumsum(counts, dtype=np.int64)
+    coincident = np.all(points[:-1] == points[1:], axis=1)
+    coincident[offsets[:-1] - 1] = True
+    if np.logical_and.reduceat(coincident, offsets - counts).any():
+        raise ValueError("XGen curves cannot have zero length")
     if len(width) != len(points) or np.any(width < 0.):
         raise ValueError("Curve widths need one nonnegative diameter per CV")
     if any(len(values) != len(counts) for values in (uv, ids, groups)):
@@ -288,19 +296,40 @@ def _polymesh_object(writer: _XGenOgawa, scalp: XGenScalpData):
 def _write_archive(stream: BinaryIO, curves: XGenCurveData | None, scalp: XGenScalpData | None,
                    profile: str, root_name: str) -> None:
     writer = _XGenOgawa(stream)
-    children = []
-    if curves is not None:
-        children.append(_curve_object(writer, "Guides" if profile == XGEN_GUIDES else "InteractiveGroom", curves))
-    if scalp is not None:
-        children.append(_polymesh_object(writer, scalp))
     xform_meta = f"schema={_XFORM}"
     xform = writer.compound(".xform", (
         writer.leaf(".inherits", _BOOL, 1, b"\1"),
         writer.leaf(".ops", _UINT8, 1, b"\x30"),  # Matrix operation.
         writer.leaf(".vals", _F64, 16, pack("<16d", *(float(i % 5 == 0) for i in range(16)))),
     ), xform_meta)
-    root = writer.object(root_name, xform_meta + f";schemaObjTitle={_XFORM}:.xform",
-                         writer.compound("", (xform,)), tuple(children))
+    xform_props = writer.compound("", (xform,))
+
+    def transform(name, children):
+        return writer.object(name, xform_meta + f";schemaObjTitle={_XFORM}:.xform", xform_props, children)
+
+    children = []
+    if curves is not None and profile == XGEN_GUIDES:
+        # AbcImport puts multiple curves from one schema under a common
+        # transform, and attaches a single curve directly to its ABC parent.
+        guides = []
+        offset = 0
+        for row, count in enumerate(curves.n_vertices):
+            guide_name = f"guide_{row + 1:04d}"
+            station = slice(offset, offset + int(count))
+            strand = slice(row, row + 1)
+            guide = XGenCurveData(
+                curves.points[station], curves.n_vertices[strand], curves.width[station],
+                curves.root_uv[strand], curves.groom_id[strand], curves.groom_group_id[strand],
+                None if curves.groom_color is None else curves.groom_color[station], curves.degree,
+            )
+            guides.append(transform(guide_name, (_curve_object(writer, guide_name + "Shape", guide),)))
+            offset = station.stop
+        children.append(transform("Guides", guides))
+    elif curves is not None:
+        children.append(_curve_object(writer, "InteractiveGroom", curves))
+    if scalp is not None:
+        children.append(_polymesh_object(writer, scalp))
+    root = transform(root_name, children)
     _, top, _ = writer.object("", "", writer.compound("", ()), (root,))
     writer.finish(top)
 
@@ -358,7 +387,7 @@ def write_xgen_alembic(
     profile: str = XGEN_GUIDES,
     root_name: str = "AnyHair_XGen",
 ) -> Path:
-    """Write a static Ogawa archive from pure Maya-space centimetre data."""
+    """Write prepared Maya-space data to Ogawa without reducing the supplied curves."""
     path = _abc_path(filepath, profile)
     if curves is None and scalp is None:
         raise ValueError("An XGen archive needs curves, a scalp mesh, or both")
@@ -446,7 +475,94 @@ def _unique_ids(ids: np.ndarray) -> np.ndarray:
     return ids
 
 
-def _extract_curves(obj: bpy.types.Object, scale_cm: float, max_curves: int, *, guides: bool) -> XGenCurveData:
+def _guide_rows(points: np.ndarray, offsets: np.ndarray, groups: np.ndarray, cap: int) -> np.ndarray:
+    """Cover locks using farthest root and tip positions, with one guide per root."""
+    roots = points[offsets[:-1]]
+    _, root_ids = np.unique(roots, axis=0, return_inverse=True)
+    _, locks = np.unique(groups, return_inverse=True)
+    features = np.concatenate((roots, points[offsets[1:] - 1]), axis=1).astype(np.float64)
+    covered_locks = np.zeros(int(locks.max()) + 1, dtype=bool)
+    nearest = np.full(len(groups), np.inf)
+    selected = np.empty(min(cap, int(root_ids.max()) + 1), dtype=np.int64)
+    for i in range(len(selected)):
+        candidates = np.where(covered_locks[locks], -np.inf, nearest)
+        row = int(np.argmax(candidates))  # Ties, including the seed, use source row order.
+        if candidates[row] == -np.inf:
+            row = int(np.argmax(nearest))
+        selected[i] = row
+        covered_locks[locks[row]] = True
+        delta = features - features[row]
+        # Match the Web sum of root and tip squared distances in float64.
+        d2 = delta[:, 0] * delta[:, 0]
+        for axis in range(1, 6):
+            d2 += delta[:, axis] * delta[:, axis]
+        np.minimum(nearest, d2, out=nearest)
+        nearest[root_ids == root_ids[row]] = -np.inf
+    return np.sort(selected)  # Archive order and groom IDs follow the source.
+
+
+def _arc_stations(points: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Map equally spaced lengths on the CV control polygon to source segments."""
+    dx, dy, dz = np.diff(points.astype(np.float64), axis=0).T
+    arc = np.r_[0., np.cumsum(np.sqrt(dx * dx + dy * dy + dz * dz))]
+    if arc[-1] == 0.:
+        raise ValueError("Cannot resample a zero-length XGen guide")
+    targets = arc[-1] * (np.arange(1, count - 1, dtype=np.float64) / (count - 1))
+    lo = np.searchsorted(arc, targets, side="right") - 1
+    weights = (targets - arc[lo]) / (arc[lo + 1] - arc[lo])
+    return lo, weights
+
+
+def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: int) -> XGenCurveData:
+    n = len(data.n_vertices)
+    cv_limit = guide_cv_count if profile == XGEN_GUIDES else 0
+    if 0 < cv_limit <= data.degree:
+        raise ValueError(f"guide_cv_count must be at least {data.degree + 1} for degree {data.degree} curves")
+    reduce_count = 0 < cap < n
+    if not reduce_count and (not cv_limit or np.all(data.n_vertices <= cv_limit)):
+        return data
+    offsets = np.r_[0, np.cumsum(data.n_vertices, dtype=np.int64)]
+    if not reduce_count:
+        rows = np.arange(n)
+    elif profile == XGEN_GUIDES:
+        rows = _guide_rows(data.points, offsets, data.groom_group_id, cap)
+    else:
+        # Preserve the explicit Interactive cap's existing uniform row sampling.
+        rows = np.arange(cap, dtype=np.int64) * n // cap
+    counts = data.n_vertices[rows]
+    if cv_limit:
+        counts = np.minimum(counts, cv_limit)
+    point_count = int(counts.sum(dtype=np.int64))
+    points = np.empty((point_count, 3), dtype="<f4")
+    widths = np.empty(point_count, dtype="<f4")
+    colors = None if data.groom_color is None else np.empty_like(points)
+    buffers = [(data.points, points), (data.width, widths)]
+    if colors is not None:
+        buffers.append((data.groom_color, colors))
+    out = 0
+    for row, count in zip(rows, counts):
+        first, stop = offsets[row:row + 2]
+        end = out + int(count)
+        if count == stop - first:
+            for source, dest in buffers:
+                dest[out:end] = source[first:stop]
+        else:
+            lo, weights = _arc_stations(data.points[first:stop], int(count))
+            lo += first
+            for source, dest in buffers:
+                left = source[lo].astype(np.float64)
+                right = source[lo + 1].astype(np.float64)
+                t = weights[:, None] if source.ndim == 2 else weights
+                dest[out + 1:end - 1] = left + (right - left) * t
+                dest[out], dest[end - 1] = source[first], source[stop - 1]
+            if np.all(points[out:end] == points[out]):
+                raise ValueError("The XGen guide collapsed during resampling. Increase guide_cv_count.")
+        out = end
+    return XGenCurveData(points, counts, widths, data.root_uv[rows], data.groom_id[rows],
+                         data.groom_group_id[rows], colors, data.degree)
+
+
+def _extract_curves(obj: bpy.types.Object, scale_cm: float, *, guides: bool) -> XGenCurveData:
     data = obj.data
     n, m = len(data.curves), len(data.position_data)
     if n == 0:
@@ -497,16 +613,6 @@ def _extract_curves(obj: bpy.types.Object, scale_cm: float, max_curves: int, *, 
     color = _attribute(data, "groom_color", "POINT", "FLOAT_COLOR", "color", 4)
     if color is None:
         color = _attribute(data, "source_color", "POINT", "FLOAT_COLOR", "color", 4)
-    if max_curves and max_curves < n:
-        # Keep stable scene order while sampling the entire authored groom.
-        rows = np.arange(max_curves, dtype=np.int64) * n // max_curves
-        counts = counts[rows]
-        point_end = np.cumsum(counts, dtype=np.int64)
-        points_to_keep = np.repeat(offsets[rows] - (point_end - counts), counts) + np.arange(point_end[-1])
-        points, width = points[points_to_keep], width[points_to_keep]
-        uv, groups, ids = uv[rows], groups[rows], ids[rows]
-        if color is not None:
-            color = color[points_to_keep]
     return _validate_curves(XGenCurveData(
         _world_points(points, matrix, scale_cm), counts, width.astype(np.float64) * (factor * uniform_scale * scale_cm),
         uv, _unique_ids(ids), groups, None if color is None else color[:, :3], degree,
@@ -599,156 +705,474 @@ def _extract_scalp(obj: bpy.types.Object, scale_cm: float, uv_name: str) -> XGen
     ))
 
 
-# The loader uses the documented Classic XGen Python API and Maya's real DAG
-# interfaces. xgmCurveToSpline is a modifier node, not a maya.cmds command.
-# See Autodesk Maya Help, "XGen Python API" (GUID-33ECC43B) and
-# "Create interactive groom hairs, guides, and wires from existing curves"
-# (GUID-E57BB3A6). The latter also describes the direct Alembic cache workflow.
+# Keep the loader and its instructions in sync with web/src/xgenExport.ts.
+_MAYA_LOADER_DOC = """Import an AnyHair XGen groom in Maya 2020-2025.
+
+1. Keep this script and the .abc files together in an ASCII folder without spaces.
+2. Use a Y-up scene. For Classic, set the Maya project and save the scene first.
+   If there is no scalp archive, select the matching UV-mapped scalp.
+3. Load this file in a Python Script Editor tab, select all, and press Ctrl+Enter.
+   You can also use runpy.run_path(path, run_name="__main__") or drop the file into
+   the viewport.
+
+Classic guides can be shaped with the Sculpt Guides Tool or by editing their CVs.
+Refresh the preview in the XGen Editor. Keep the project's XGen data with the scene.
+For Interactive Groom, click Edit on the Sculpt layer above Curve to Spline in
+Generate > Interactive Grooming Editor and use the brushes. Keep the curve Alembic
+at its cache path. The Alembic fixes the strand count and CV topology. Choose
+those at export time, before adding sculpt strokes. Save the Maya scene after editing.
+"""
+
 _MAYA_LOADER = r'''
 
 import os
 import re
 
 import maya.cmds as cmds
+import maya.mel as mel
 
 
-def _path(filename):
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+class _Cancelled(Exception):
+    pass
+
+
+def _path(directory, filename):
+    return os.path.join(directory, filename).replace(os.sep, "/")
+
+
+def _bundle_dir(directory, include_scalp):
+    files = [CURVE_FILE]
+    if include_scalp:
+        files.append(SCALP_FILE)
+
+    def has_bundle(folder):
+        return folder and all(os.path.isfile(_path(folder, filename)) for filename in files)
+
+    if directory is None:
+        script = globals().get("__file__")
+        cwd = getattr(os, "getcwdu", os.getcwd)()  # Maya 2020 uses Python 2 by default.
+        candidates = (os.path.dirname(os.path.abspath(script)) if script else None,
+                      EXPORT_DIR_HINT, cmds.workspace(query=True, rootDirectory=True), cwd)
+        for folder in candidates:
+            if has_bundle(folder):
+                return os.path.abspath(folder)
+        if not cmds.about(batch=True):
+            picked = cmds.fileDialog2(dialogStyle=2, fileMode=3, caption="Locate AnyHair Alembic folder")
+            if not picked:
+                raise _Cancelled()
+            directory = picked[0]
+    if not has_bundle(directory):
+        raise RuntimeError(u"Keep {} together in one folder. In batch, call main(directory=...)."
+                           .format(u" and ".join(files)))
+    return os.path.abspath(directory)
+
+
+def _warn_paths(*paths):
+    for path in paths:
+        if path and re.search(r"[^\x21-\x7e]", path):
+            cmds.warning(u"AnyHair: XGen is most reliable with ASCII paths without spaces: " + path)
+
+
+def _ensure_classic_scene():
+    project = cmds.workspace(query=True, rootDirectory=True)
+    if not project or not os.path.isdir(project):
+        raise RuntimeError("Use File > Set Project before creating Classic XGen guides.")
+    scene = cmds.file(query=True, sceneName=True)
+    if not scene or not os.path.isfile(scene) or os.path.splitext(scene)[1].lower() not in (".ma", ".mb"):
+        message = "Save a .ma or .mb scene in your Maya project so Classic XGen can store its collection and maps."
+        if cmds.about(batch=True):
+            raise RuntimeError(message)
+        choice = cmds.confirmDialog(title="AnyHair Classic XGen", message=message,
+                                    button=["Save Scene", "Cancel"], defaultButton="Save Scene",
+                                    cancelButton="Cancel", dismissString="Cancel")
+        if choice != "Save Scene":
+            raise _Cancelled()
+        picked = cmds.fileDialog2(dialogStyle=2, fileMode=0, caption="Save Maya scene",
+                                  startingDirectory=project,
+                                  fileFilter="Maya ASCII (*.ma);;Maya Binary (*.mb)")
+        if not picked:
+            raise _Cancelled()
+        destination = picked[0]
+        ext = os.path.splitext(destination)[1].lower()
+        if ext not in (".ma", ".mb"):
+            raise RuntimeError("Choose a .ma or .mb filename and run the loader again.")
+        cmds.file(rename=destination)
+        try:
+            cmds.file(save=True, type="mayaAscii" if ext == ".ma" else "mayaBinary")
+        except RuntimeError:
+            cmds.file(rename=scene or "untitled")
+            raise
+        scene = destination
+    _warn_paths(project, scene)
+
+
+def _loaded_plugins():
+    return cmds.pluginInfo(query=True, listPlugins=True) or []
 
 
 def _load_plugin(plugin):
-    try:
-        loaded = cmds.pluginInfo(plugin, query=True, loaded=True)
-    except RuntimeError:
-        loaded = False
-    if not loaded:
+    if plugin not in _loaded_plugins():
         cmds.loadPlugin(plugin, quiet=True)
+
+
+def _load_classic_renderer():
+    loaded = _loaded_plugins()
+    if "xgenToolkit" in loaded and "mtoa" not in loaded:
+        cmds.warning("AnyHair: XGen is already loaded. To use Arnold, load MtoA before XGen in a fresh Maya session. "
+                     "This description will use FileRenderer with viewport preview.")
+        return False
+    try:
+        _load_plugin("mtoa")
+    except RuntimeError as exc:
+        cmds.warning("AnyHair: MtoA is unavailable. This description will use FileRenderer with viewport preview. {}"
+                     .format(exc))
+        return False
+    return True
 
 
 def _shapes(group, kind):
     return cmds.ls(group, dag=True, type=kind, noIntermediate=True, long=True) or []
 
 
-def _import(filename, group, kind):
-    path = _path(filename)
-    if not os.path.isfile(path):
-        raise RuntimeError("Missing Alembic file: " + path)
+def _parent(shape):
+    parents = cmds.listRelatives(shape, parent=True, fullPath=True) or []
+    if len(parents) != 1:
+        raise RuntimeError("Expected one parent transform for " + shape)
+    return parents[0]
+
+
+def _import(path, group, kind):
     before = set(_shapes(group, kind))
     cmds.AbcImport(path, mode="import", reparent=group)
     shapes = [shape for shape in _shapes(group, kind) if shape not in before]
     if not shapes:
-        raise RuntimeError("Alembic import created no {0} shapes: {1}".format(kind, path))
+        raise RuntimeError(u"Alembic import did not create any {} shapes in {}".format(kind, path))
     return shapes
 
 
-def _classic(scalp, curves, name):
+def _command_flags(command):
+    # Full quick help includes the short and long flags on separate lines.
+    return set(re.findall(r"-([A-Za-z][A-Za-z0-9]*)", cmds.help(command) or ""))
+
+
+def _scalp_area_cm2(scalp):
+    import maya.api.OpenMaya as om
+
+    mesh = om.MSelectionList()
+    mesh.add(scalp)
+    faces = om.MItMeshPolygon(mesh.getDagPath(0))
+    area = 0.0
+    while not faces.isDone():
+        area += faces.getArea(om.MSpace.kWorld)
+        faces.next()
+    if not 0.0 < area < float("inf"):
+        raise RuntimeError("The binding scalp needs a positive surface area.")
+    return area
+
+
+def _classic_preview(description):
+    if cmds.about(batch=True):
+        return
+    cmds.select(description, replace=True)
+    try:
+        import xgenm.xgGlobal as xgg
+
+        mel.eval("XgCreateDescriptionEditor;")
+        if xgg.DescriptionEditor is None:
+            raise RuntimeError("The XGen Description Editor did not open.")
+        xgg.DescriptionEditor.refresh("Full")
+    except (ImportError, AttributeError, RuntimeError, TypeError) as exc:
+        cmds.warning("AnyHair: Open Generate > XGen Editor and choose {} to edit the new guides. {}"
+                     .format(description, exc))
+    try:
+        cmds.xgmPreview(selected=True, progress=False)
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        cmds.warning("AnyHair: Guides are ready. Click Preview in the XGen Editor to see the hairs. {}".format(exc))
+
+
+def _classic(scalp, shapes, name, arnold):
     import xgenm as xg
 
-    palette = name + "_Collection"
-    cmds.select(scalp + ".f[*]", replace=True)
-    # createDescription creates the named palette when needed. Face binding
-    # uses Maya's selection and creates the scalp patch if it is missing.
-    description = xg.createDescription(palette, name + "_Description",
-                                       "SplinePrimitive", "RandomGenerator", "RendermanRenderer", "Guides")
-    if not description:
-        raise RuntimeError("XGen could not create the Classic description on " + scalp)
-    if not xg.boundGeometry(palette, description):
-        cmds.select(scalp + ".f[*]", replace=True)
-        xg.modifyFaceBinding(palette, description, "Append")
-    if not xg.boundGeometry(palette, description):
-        raise RuntimeError("XGen could not bind the Classic description to " + scalp)
-    cmds.select(curves, replace=True)
+    shapes = sorted(shapes)
+    sources = [_parent(shape) for shape in shapes]
+    if len(sources) != EXPECTED_CURVES or len(set(sources)) != len(sources):
+        raise RuntimeError("Expected {} independent guide transforms. Re-export the Classic XGen bundle."
+                           .format(EXPECTED_CURVES))
+    # XGen Guide Check rejects guides at the same base. Keep each source curve
+    # in the scene and convert one representative per exact world-space root.
+    roots = set()
+    curves = []
+    for shape, source in zip(shapes, sources):
+        root = tuple(cmds.pointPosition(shape + ".cv[0]", world=True))
+        if root not in roots:
+            roots.add(root)
+            curves.append(source)
+    if len(curves) != len(sources):
+        cmds.warning("AnyHair: {} source curves share an existing guide root and will be kept as NURBS only."
+                     .format(len(sources) - len(curves)))
+    area = _scalp_area_cm2(scalp)
+    scalp_transform = _parent(scalp)
+    namespace = scalp_transform.rsplit("|", 1)[-1].rpartition(":")[0]
+    prefix = namespace + ":" if namespace else ""
+    previous_descriptions = set(xg.descriptions() or [])
+    used_names = set(xg.palettes() or []) | previous_descriptions
+    index = 1
+    while True:
+        stem = name if index == 1 else name + "_" + str(index)
+        palette = prefix + stem + "_Collection"
+        requested = prefix + stem + "_Description"
+        if not any(node in used_names or cmds.objExists(node) for node in (palette, requested)):
+            break
+        index += 1
+    description = requested
     try:
-        # Autodesk treats plugin commands as version-specific. Discover their
-        # flags from the installed build before using Curves to Guides.
-        syntax = cmds.help("xgmCurveToGuide", syntaxOnly=True) or ""
-        flags = set(re.findall(r"-([A-Za-z][A-Za-z0-9]*)", syntax))
-        if "description" not in flags:
-            raise RuntimeError("xgmCurveToGuide has no description flag in this Maya build")
-        options = {"description": description}
-        if "palette" in flags:
-            options["palette"] = palette
-        cmds.xgmCurveToGuide(**options)
-        if len(xg.descriptionGuides(description) or []) != len(curves):
-            raise RuntimeError("the imported curve and generated guide counts differ")
-        xg.initInterpolation(palette, description)
+        faces = scalp_transform + ".f[*]"
+        cmds.select(faces, replace=True)
+        # Maya's create-and-bind wrapper takes the same short tokens as the
+        # Create XGen Description UI. setActive takes a full renderer subtype.
+        xg.createBindDescription(palette, requested, "Spline", "Random", "Renderman", "Guides", False)
+        created = set(xg.descriptions() or []) - previous_descriptions
+        if len(created) != 1:
+            raise RuntimeError("XGen did not create one new Classic description on " + scalp_transform)
+        description, = created
+        palette = xg.palette(description)
+        if not palette or not xg.boundGeometry(palette, description):
+            raise RuntimeError("XGen did not create a collection and scalp patch for " + description)
+        if xg.getActive(palette, description, "Primitive") != "SplinePrimitive":
+            raise RuntimeError("XGen did not create a Spline description.")
+        if arnold:
+            # Arnold is a renderer setting within the RendermanRenderer output.
+            renderer = "RendermanRenderer"
+            try:
+                arnold = (xg.getActive(palette, description, "Renderer") == renderer
+                          or xg.setActive(palette, description, renderer))
+                arnold = arnold and xg.setAttr("renderer", "Arnold Renderer", palette, description, renderer)
+            except RuntimeError as exc:
+                cmds.warning("AnyHair: Could not configure the Arnold renderer. {}".format(exc))
+                arnold = False
+            if not arnold:
+                cmds.warning("AnyHair: Using FileRenderer. Load MtoA before XGen to enable Arnold in Preview/Output.")
+        if not arnold and not xg.setActive(palette, description, "FileRenderer"):
+            raise RuntimeError("XGen refused its FileRenderer output mode.")
+        if not xg.setAttr("density", str(8000.0 / area), palette, description, "RandomGenerator"):
+            raise RuntimeError("XGen could not set the initial density.")
+        if not xg.setAttr("width", "0.015", palette, description, "SplinePrimitive"):
+            raise RuntimeError("XGen could not set the initial width.")
+        cmds.select(curves, replace=True)
+        # xgmCurveToGuide uses the selected transforms and a description name.
+        cmds.xgmCurveToGuide(description=description, deleteCurve=False)
+        count = len(xg.descriptionGuides(description) or [])
+        if count != len(curves):
+            raise RuntimeError("XGen created {} guides from {} selected transforms.".format(count, len(curves)))
+        if not xg.initInterpolation(palette, description):
+            raise RuntimeError("XGen could not initialize guide interpolation.")
     except (AttributeError, RuntimeError, TypeError) as exc:
-        cmds.warning("AnyHair: {0}. In the XGen Editor choose {1} > Utilities > Curves to Guides, "
-                     "use Base Proximity, then click Add Guides for the selected curves. "
-                     "Check existing guides before retrying.".format(exc, description))
+        cmds.select(curves, replace=True)
+        raise RuntimeError("Classic XGen setup for {} failed. {}\n\n"
+                           "The NURBS guides remain selected. In the XGen Editor, use a bound "
+                           "Splines description controlled by Guides, then Utilities > Curves To Guides "
+                           "> Base Proximity > Add Guides. Use Guide Check to inspect overlapping roots "
+                           "or existing guides before retrying."
+                           .format(description, exc))
+
+    cmds.hide(sources)
+    _classic_preview(description)
     return description
 
 
-def _interactive(scalp, curves, group, name):
-    cmds.select(scalp, replace=True)
-    created = cmds.xgmCreateSplineDescription(createDefaultHair=True, name=name + "_Description")
-    shapes = _shapes(created, "xgmSplineDescription")
-    if len(shapes) != 1:
-        raise RuntimeError("Expected one XGen Interactive Groom description")
-    description = shapes[0]
-    history = cmds.listHistory(description) or []
-    bases = [node for node in history if cmds.nodeType(node) == "xgmSplineBase"]
-    if len(bases) != 1:
-        raise RuntimeError("Expected one XGen Interactive Groom base bound to the scalp")
-    base = bases[0]
-    source = base + ".outSplineData"
-    outlets = cmds.listConnections(source, source=False, destination=True, plugs=True) or []
-    if len(outlets) != 1:
-        raise RuntimeError("Expected one output connection on the new XGen base")
-    converter = None
+def _plugs(node, *attributes):
+    missing = [attr for attr in attributes if not cmds.attributeQuery(attr, node=node, exists=True)]
+    if missing:
+        available = cmds.listAttr(node) or []
+        raise RuntimeError("{} lacks {}. Installed attributes: {}"
+                           .format(node, ", ".join(missing), ", ".join(available)))
+    return tuple(node + "." + attr for attr in attributes)
+
+
+def _spline_stack(description):
+    # Walk actual connected spline data plugs. listHistory can also contain
+    # nodes from mesh deformation, messages and unrelated description inputs.
+    downstream, = _plugs(description, "inSplineData")
+    stack = []
+    while True:
+        source = cmds.connectionInfo(downstream, sourceFromDestination=True)
+        node, separator, _ = (source or "").partition(".")
+        if not separator or node in stack:
+            raise RuntimeError("Invalid XGen spline data connection into " + downstream)
+        out, = _plugs(node, "outSplineData")
+        if not cmds.isConnected(out, downstream):
+            raise RuntimeError("Expected spline data from {} into {}".format(out, downstream))
+        if cmds.nodeType(node) == "xgmSplineBase":
+            return node, stack
+        stack.append(node)
+        downstream, = _plugs(node, "inSplineData")
+
+
+def _ig_nodes():
+    return set(cmds.ls(type=["xgmSplineDescription", "xgmSplineBase", "xgmModifierScale",
+                            "xgmModifierSculpt", "xgmCurveToSpline"], long=True) or [])
+
+
+def _interactive(scalp, path, name):
+    scalp_transform = _parent(scalp)
+    before = _ig_nodes()
     try:
+        cmds.select(scalp_transform, replace=True)
+        # Ask the installed native creator for its defaults, including the
+        # initialized Sculpt layer. Maya versions register different flags.
+        flags = _command_flags("xgmCreateSplineDescription")
+        options = {key: value for key, value in (("name", name + "_Description"),
+                   ("createDefaultHair", True), ("density", 0.1)) if key in flags}
+        cmds.xgmCreateSplineDescription(**options)
+        shapes = [node for node in _ig_nodes() - before if cmds.nodeType(node) == "xgmSplineDescription"]
+        if len(shapes) != 1:
+            raise RuntimeError("Expected one newly created Interactive Groom description.")
+        description = shapes[0]
+        transform = _parent(description)
+        base, stack = _spline_stack(description)
+        sculpts = [node for node in stack if cmds.nodeType(node) == "xgmModifierSculpt"]
+        if len(sculpts) != 1:
+            raise RuntimeError("The native description did not create its editable Sculpt modifier.")
+        sculpt = sculpts[0]
+        sculpt_in, mute, frozen, tweaks, active_tweak = _plugs(
+            sculpt, "inSplineData", "mute", "frozen", "tweaks", "activeTweak")
+        # Keep the layer and activeTweak that Maya initializes. An array's
+        # logical index need not be the ID used by the artist-facing editor.
+        layers = cmds.getAttr(tweaks, multiIndices=True) or []
+        if len(layers) != 1 or not cmds.getAttr(active_tweak):
+            raise RuntimeError("The native Sculpt modifier did not initialize one active layer.")
+        layer = "{}[{}]".format(tweaks, layers[0])
+        children = cmds.attributeQuery("tweaks", node=sculpt, listChildren=True) or []
+        if not {"enable", "lock"}.issubset(children):
+            raise RuntimeError("Cannot enable the sculpt layer. Installed tweak attributes: {}".format(children))
+
         converter = cmds.createNode("xgmCurveToSpline", name=name + "_CurveToSpline")
-        cmds.connectAttr(source, converter + ".inSplineData")
-        cmds.connectAttr(base + ".outMeshData", converter + ".inMeshData")
-        for index, curve in enumerate(curves):
-            cmds.connectAttr(curve + ".worldSpace[0]", "{0}.inputCurves[{1}]".format(converter, index))
-        # Insert the converter before the default sculpt modifier so the
-        # imported groom can immediately be edited in the interactive editor.
-        cmds.connectAttr(converter + ".outSplineData", outlets[0], force=True)
-    except (AttributeError, RuntimeError, TypeError) as exc:
-        if converter:
-            cmds.delete(converter)
-        cmds.warning("AnyHair: {0}. Add a Curve to Spline modifier in the Interactive Groom Editor. "
-                     "Set Input From to Cache and choose {1}".format(exc, _path(CURVE_FILE)))
-    transform = cmds.listRelatives(description, parent=True, fullPath=True)[0]
-    return cmds.parent(transform, group)[0]
+        # Validate the installed xgenToolkit plugs before wiring the documented
+        # Curve to Spline cache mode. In this mode there are no curve DAG inputs.
+        file_plug, cache_plug, curves_plug, spline_in, spline_out, mesh_in = _plugs(
+            converter, "fileName", "useAlembicCurve", "useMayaCurve", "inSplineData", "outSplineData", "inMeshData")
+        mesh_out, = _plugs(base, "outMeshData")
+        source = cmds.connectionInfo(sculpt_in, sourceFromDestination=True)
+        cmds.connectAttr(mesh_out, mesh_in)
+        cmds.connectAttr(source, spline_in)
+        cmds.setAttr(curves_plug, False)
+        cmds.setAttr(cache_plug, True)
+        # The archive has one static sample. It needs no scene time connection.
+        cmds.setAttr(file_plug, path, type="string")
+        cmds.connectAttr(spline_out, sculpt_in, force=True)
+
+        active, width, taper = _plugs(description, "activeSculpt", "width", "widthTaper")
+        # The Alembic carries final diameters. Keep the description's width
+        # multiplier neutral and leave width sculpting in the normal DG stack.
+        cmds.setAttr(width, 1.0)
+        cmds.setAttr(taper, 0.0)
+        cmds.setAttr(mute, False)
+        cmds.setAttr(frozen, False)
+        cmds.setAttr(layer + ".enable", True)
+        cmds.setAttr(layer + ".lock", False)
+        sculpt_message = sculpt + ".message"
+        if not cmds.isConnected(sculpt_message, active):
+            cmds.connectAttr(sculpt_message, active, force=True)
+        count = cmds.xgmSplineQuery(splineCount=transform)
+        if count != EXPECTED_CURVES:
+            raise RuntimeError("Maya evaluated {} splines from a cache of {}."
+                               .format(count, EXPECTED_CURVES))
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        # Discard only this attempt's description and modifiers. Keep the scalp
+        # selected for Maya's documented UI workflow and never show default hair.
+        new_nodes = _ig_nodes() - before
+        cleanup = [_parent(node) if cmds.nodeType(node) == "xgmSplineDescription" else node for node in new_nodes]
+        if cleanup:
+            try:
+                cmds.delete(cleanup)
+            except RuntimeError as cleanup_error:
+                cmds.warning("AnyHair: remove these incomplete XGen nodes before retrying: {}. {}"
+                             .format(", ".join(cleanup), cleanup_error))
+        cmds.select(scalp_transform, replace=True)
+        raise RuntimeError(u"Interactive setup failed in Maya {}. {}\n\n"
+                           u"With the scalp selected, use Generate > Create Interactive Groom Splines. "
+                           u"In the Interactive Groom Editor add Curve to Spline below Sculpt. "
+                           u"In its Attribute Editor disable Curves, enable Cache, then browse to {}. "
+                           u"Set the description's Width Scale to 1 and Taper to 0 for baked widths. "
+                           u"Click Edit on the Sculpt layer to use the grooming brushes."
+                           .format(cmds.about(version=True), exc, path))
+    cmds.select(transform, replace=True)
+    return transform
 
 
-def main(scalp=None):
-    """Import this groom. If the scalp sidecar was omitted, select a matching mesh first."""
-    if cmds.upAxis(query=True, axis=True).lower() != "y":
-        raise RuntimeError("Import this groom into a Y-up Maya scene")
-    if not SCALP_FILE:
-        selection = _shapes(scalp, "mesh") if scalp else (
-            cmds.ls(selection=True, dag=True, type="mesh", noIntermediate=True, long=True) or [])
-        if len(selection) != 1:
-            raise RuntimeError("Select the matching binding scalp mesh before running the loader")
-        scalp = selection[0]
-    _load_plugin("AbcImport")
-    _load_plugin("xgenToolkit")
-    group = cmds.ls(cmds.group(empty=True, world=True, name=GROUP_NAME), long=True)[0]
-    name = group.rsplit("|", 1)[-1]
-    if SCALP_FILE:
-        scalp, = _import(SCALP_FILE, group, "mesh")
-    curves = _import(CURVE_FILE, group, "nurbsCurve")
-    if PROFILE == "XGEN_GUIDES":
-        return _classic(scalp, curves, name)
-    return _interactive(scalp, curves, group, name)
+def main(scalp=None, directory=None):
+    """Import the bundle or bind to a user-supplied matching mesh."""
+    try:
+        if cmds.upAxis(query=True, axis=True).lower() != "y":
+            raise RuntimeError("Use a Y-up Maya scene. AnyHair Alembic positions are in centimetres.")
+        include_scalp = bool(SCALP_FILE and scalp is None)
+        directory = _bundle_dir(directory, include_scalp)
+        curve_path = _path(directory, CURVE_FILE)
+        _warn_paths(curve_path)
+        if not include_scalp:
+            meshes = _shapes(scalp, "mesh") if scalp else (
+                cmds.ls(selection=True, dag=True, type="mesh", noIntermediate=True, long=True) or [])
+            if len(meshes) != 1:
+                raise RuntimeError("Select the matching binding scalp mesh before running the loader.")
+            scalp = meshes[0]
+
+        classic = PROFILE == "XGEN_GUIDES"
+        arnold = False
+        if classic:
+            _ensure_classic_scene()
+            arnold = _load_classic_renderer()
+        _load_plugin("xgenToolkit")
+        if include_scalp or classic:
+            _load_plugin("AbcImport")
+            group = cmds.ls(cmds.group(empty=True, world=True, name=":" + GROUP_NAME), long=True)[0]
+            name = group.rsplit("|", 1)[-1]
+            if include_scalp:
+                meshes = _import(_path(directory, SCALP_FILE), group, "mesh")
+                if len(meshes) != 1:
+                    raise RuntimeError("Expected one mesh shape from the binding scalp archive.")
+                # Classic patches are named after the bound geometry. Give
+                # this imported scalp a unique name for repeat imports.
+                if classic:
+                    cmds.rename(_parent(meshes[0]), ":" + name + "_Scalp")
+                    meshes = _shapes(group, "mesh")
+                scalp, = meshes
+        else:
+            name = GROUP_NAME
+        if not cmds.polyEvaluate(scalp, uvcoord=True):
+            raise RuntimeError("Make the matching, populated UV set current on the binding scalp.")
+        if classic:
+            return _classic(scalp, _import(curve_path, group, "nurbsCurve"), name, arnold)
+        return _interactive(scalp, curve_path, name)
+    except _Cancelled:
+        cmds.warning("AnyHair: Import canceled.")
+        return None
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        if not cmds.about(batch=True):
+            cmds.confirmDialog(title="AnyHair XGen import", message=u"{}".format(exc), button=["OK"])
+        raise
 
 
-if __name__ == "__main__":
+def onMayaDroppedPythonFile(*args, **kwargs):
+    main()
+
+
+if not globals().get("__file__") or globals().get("__name__") == "__main__":
     main()
 '''
 
 
-def _maya_loader_script(path: Path, *, profile: str, scalp_path: Path | None, group_name: str) -> str:
+def _maya_loader_script(path: Path, *, profile: str, scalp_path: Path | None, group_name: str,
+                        curve_count: int) -> str:
+    def py_literal(value: str | None) -> str:
+        # Unicode literals also work in Maya 2020's Python 2.7 Script Editor.
+        return "None" if value is None else "u" + ascii(value)
+
     return (
-        '"""Import an AnyHair groom in Maya with runpy.run_path(path, run_name="__main__").\n\n'
-        "Keep this script beside the Alembic archives. For direct Interactive Groom cache\n"
-        "input, use the curve archive in a Curve to Spline modifier on the bound scalp.\n"
-        '"""\n\n'
-        f"PROFILE = {profile!r}\nCURVE_FILE = {path.name!r}\n"
-        f"SCALP_FILE = {None if scalp_path is None else scalp_path.name!r}\nGROUP_NAME = {group_name!r}\n"
+        f'"""{_MAYA_LOADER_DOC}"""\n\n'
+        f"PROFILE = {py_literal(profile)}\nCURVE_FILE = {py_literal(path.name)}\n"
+        f"SCALP_FILE = {py_literal(None if scalp_path is None else scalp_path.name)}\n"
+        f"GROUP_NAME = {py_literal(group_name)}\nEXPORT_DIR_HINT = {py_literal(path.parent.as_posix())}\n"
+        f"EXPECTED_CURVES = {curve_count}\n"
         + _MAYA_LOADER
     )
 
@@ -763,23 +1187,35 @@ def export_xgen_groom(
     export_maya_script: bool = True,
     scale_cm: float = 100.0,
     evaluate_modifiers: bool = True,
-    max_curves: int = 0,
+    max_curves: int | None = None,
+    guide_cv_count: int = DEFAULT_GUIDE_CV_COUNT,
 ) -> XGenExportResult:
     """Export curves and optional companions. Scale is cm per Blender world unit.
 
     Guides uses the companion groom when available, or the authored base of
     the render groom as a fallback. Interactive uses the evaluated viewport
-    strands, including Finish, when evaluate_modifiers is enabled. A positive
-    max_curves caps either profile with deterministic coverage of the curves.
+    strands, including Finish, when evaluate_modifiers is enabled. The default
+    Classic budget is 320 guides with at most 10 CVs each. A positive guide_cv_count
+    must exceed the curve degree and only applies to Classic. Set max_curves=0 to keep
+    every strand and guide_cv_count=0 to keep every original CV on exported guides.
+    Count reduction selects at most one guide per exact root. CV reduction samples
+    cumulative distance along the source control polygon. It retains both endpoints
+    and the spline degree, while approximating the original curve between endpoints.
+    Interactive keeps all strands by default and accepts an explicit max_curves.
     """
     import bpy
 
+    if max_curves is None:
+        max_curves = DEFAULT_GUIDE_CAP if profile == XGEN_GUIDES else 0
     try:
         cap = operator.index(max_curves)
+        cv_limit = operator.index(guide_cv_count)
     except TypeError as exc:
-        raise ValueError("max_curves must be zero or a positive integer") from exc
+        raise ValueError("max_curves and guide_cv_count must be integers") from exc
     if cap < 0:
         raise ValueError("max_curves must be zero or a positive integer")
+    if cv_limit < 0 or cv_limit == 1:
+        raise ValueError("guide_cv_count must be zero or at least two")
     if groom_obj is None or groom_obj.type != "CURVES":
         raise ValueError("XGen export requires a Blender hair Curves groom")
     scale_cm = _scale_cm(scale_cm)
@@ -794,7 +1230,8 @@ def export_xgen_groom(
     with _evaluation(context, source, surface) as depsgraph:
         use_evaluated = evaluate_modifiers and not guide_fallback
         evaluated = source.evaluated_get(depsgraph) if use_evaluated else source
-        curves = _extract_curves(evaluated, scale_cm, cap, guides=profile == XGEN_GUIDES)
+        authored = _extract_curves(evaluated, scale_cm, guides=profile == XGEN_GUIDES)
+        curves = _limit_curves(authored, profile, cap, cv_limit)
         if surface is not None:
             evaluated_scalp = surface.evaluated_get(depsgraph) if use_evaluated else surface
             scalp = _extract_scalp(evaluated_scalp, scale_cm, source.data.surface_uv_map)
@@ -809,7 +1246,8 @@ def export_xgen_groom(
     if scalp_path is not None:
         outputs.append((scalp_path, lambda stream: _write_archive(stream, None, scalp, profile, group_name + "_scalp")))
     if script_path is not None:
-        script = _maya_loader_script(path, profile=profile, scalp_path=scalp_path, group_name=group_name).encode("utf-8")
+        script = _maya_loader_script(path, profile=profile, scalp_path=scalp_path, group_name=group_name,
+                                     curve_count=len(curves.n_vertices)).encode("utf-8")
 
         def write_script(stream: BinaryIO) -> None:
             stream.write(script)
@@ -822,6 +1260,7 @@ def export_xgen_groom(
 
 
 __all__ = [
-    "MAYA_BASIS", "XGEN_GUIDES", "XGEN_INTERACTIVE", "XGenCurveData", "XGenExportResult", "XGenScalpData",
+    "DEFAULT_GUIDE_CAP", "DEFAULT_GUIDE_CV_COUNT", "MAYA_BASIS", "XGEN_GUIDES", "XGEN_INTERACTIVE",
+    "XGenCurveData", "XGenExportResult", "XGenScalpData",
     "blender_to_maya_cm", "export_xgen_groom", "write_xgen_alembic",
 ]

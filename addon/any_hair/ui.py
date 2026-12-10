@@ -5,7 +5,7 @@ import bpy
 from .operators import groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh
 from .core.groom_setup import find_groom_guides
 from .core.ue_groom_export import UE_GUIDES_ONLY
-from .core.xgen_export import XGEN_INTERACTIVE
+from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
 
 
 def _iter_gn_input_sockets(mod: bpy.types.NodesModifier):
@@ -45,41 +45,34 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
             sub.alert = True
             sub.label(text="请选中或导入一个发片网格物体", icon="INFO")
 
-        if s.output_mode == "CURVES":
-            box.prop(s, "head_mesh")
-            box.prop(s, "scalp_mode")
-            row = box.row(align=True)
-            row.prop(s, "prefab_scalp_preset", text="")
-            row.operator("any_hair.fit_prefab_scalp", icon="MOD_SHRINKWRAP")
-            if s.scalp_mode == "SCALP_OBJECT":
-                box.prop(s, "scalp_mesh")
-                box.prop(s, "scalp_flip_normals")
-            elif s.scalp_mode == "HEAD_VERTEX_GROUP" and s.head_mesh is not None:
-                box.prop_search(s, "scalp_vertex_group", s.head_mesh, "vertex_groups", text="头皮顶点组")
-                box.prop(s, "scalp_flip_normals")
-            try:
-                groom_scalp_kwargs(s, src)
-            except ValueError as exc:
-                sub = box.row()
-                sub.alert = True
-                sub.label(text=str(exc), icon="ERROR")
-        else:
-            box.prop(s, "head_mesh", text="角色头模")
+        box.prop(s, "head_mesh")
+        box.prop(s, "scalp_mode")
+        row = box.row(align=True)
+        row.prop(s, "prefab_scalp_preset", text="")
+        row.operator("any_hair.fit_prefab_scalp", icon="MOD_SHRINKWRAP")
+        if s.scalp_mode == "SCALP_OBJECT":
+            box.prop(s, "scalp_mesh")
+            box.prop(s, "scalp_flip_normals")
+        elif s.scalp_mode == "HEAD_VERTEX_GROUP" and s.head_mesh is not None:
+            box.prop_search(s, "scalp_vertex_group", s.head_mesh, "vertex_groups", text="头皮顶点组")
+            box.prop(s, "scalp_flip_normals")
+        try:
+            groom_scalp_kwargs(s, src)
+        except ValueError as exc:
+            sub = box.row()
+            sub.alert = True
+            sub.label(text=str(exc), icon="ERROR")
         box.prop(s, "front_axis")
         box.prop(s, "parting_mode")
         box.prop(s, "flow_precision")
 
-        mode_box = layout.box()
-        mode_box.label(text="输出模式", icon="MOD_BUILD")
-        row = mode_box.row(align=True)
-        row.prop(s, "output_mode", expand=True)
-
         col = layout.column(align=True)
         col.scale_y = 1.45
-        if s.output_mode == "CARDS":
-            col.operator("any_hair.generate_cards", icon="MESH_GRID")
-        else:
-            col.operator("any_hair.generate", icon="CURVES")
+        col.operator("any_hair.generate", icon="CURVES")
+
+        status = layout.row()
+        status.enabled = False
+        status.label(text="发片头发 (Hair Cards)：待开发中", icon="TIME")
 
         if s.last_summary:
             info = layout.box()
@@ -308,7 +301,11 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
         xgen_box.prop(settings, "xgen_export_profile", expand=True)
         xgen_box.prop(settings, "xgen_export_scalp")
         xgen_box.prop(settings, "xgen_export_maya_script")
-        if settings.xgen_export_profile == XGEN_INTERACTIVE:
+        if settings.xgen_export_profile == XGEN_GUIDES:
+            grow = xgen_box.row(align=True)
+            grow.prop(settings, "xgen_guide_count")
+            grow.prop(settings, "xgen_guide_cv_count")
+        elif settings.xgen_export_profile == XGEN_INTERACTIVE:
             xgen_box.prop(settings, "xgen_evaluate_modifiers")
         xrow = xgen_box.row()
         xrow.enabled = groom is not None
@@ -317,11 +314,12 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
         xop.export_scalp = settings.xgen_export_scalp
         xop.export_maya_script = settings.xgen_export_maya_script
         xop.evaluate_modifiers = settings.xgen_evaluate_modifiers
+        xop.guide_count = settings.xgen_guide_count
+        xop.guide_cv_count = settings.xgen_guide_cv_count
 
 
 CLASSES = (
     VIEW3D_PT_any_hair_main,
-    VIEW3D_PT_any_hair_cards,
     VIEW3D_PT_any_hair_volume,
     VIEW3D_PT_any_hair_shader,
     VIEW3D_PT_any_hair_live,

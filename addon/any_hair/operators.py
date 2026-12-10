@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from .core import (
@@ -22,7 +22,13 @@ from .core.card_setup import is_hair_cards
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
 from .core.types import GroomConfig
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
-from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE, export_xgen_groom
+from .core.xgen_export import (
+    DEFAULT_GUIDE_CAP,
+    DEFAULT_GUIDE_CV_COUNT,
+    XGEN_GUIDES,
+    XGEN_INTERACTIVE,
+    export_xgen_groom,
+)
 from .properties import UE_EXPORT_PROFILES, XGEN_EXPORT_PROFILES
 
 
@@ -435,6 +441,8 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
     export_scalp: BoolProperty(name="导出绑定头皮 (_scalp.abc)", default=True)
     export_maya_script: BoolProperty(name="生成 Maya 导入脚本 (.py)", default=True)
     evaluate_modifiers: BoolProperty(name="包含 Finish 修改器展开", default=True)
+    guide_count: IntProperty(name="Classic 导发数量", default=DEFAULT_GUIDE_CAP, min=0, max=2000)
+    guide_cv_count: IntProperty(name="导发控制点数 (CV)", default=DEFAULT_GUIDE_CV_COUNT, min=4, max=32)
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -450,13 +458,20 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
             self.export_maya_script = settings.xgen_export_maya_script
         if not self.properties.is_property_set("evaluate_modifiers"):
             self.evaluate_modifiers = settings.xgen_evaluate_modifiers
+        if not self.properties.is_property_set("guide_count"):
+            self.guide_count = settings.xgen_guide_count
+        if not self.properties.is_property_set("guide_cv_count"):
+            self.guide_cv_count = settings.xgen_guide_cv_count
         return ExportHelper.invoke(self, context, event)
 
     def draw(self, _context):
         self.layout.prop(self, "profile", expand=True)
         self.layout.prop(self, "export_scalp")
         self.layout.prop(self, "export_maya_script")
-        if self.profile == XGEN_INTERACTIVE:
+        if self.profile == XGEN_GUIDES:
+            self.layout.prop(self, "guide_count")
+            self.layout.prop(self, "guide_cv_count")
+        elif self.profile == XGEN_INTERACTIVE:
             self.layout.prop(self, "evaluate_modifiers")
 
     def execute(self, context: bpy.types.Context):
@@ -476,6 +491,12 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
             if self.properties.is_property_set("evaluate_modifiers")
             else settings.xgen_evaluate_modifiers
         )
+        guide_count = (
+            self.guide_count if self.properties.is_property_set("guide_count") else settings.xgen_guide_count
+        )
+        guide_cv_count = (
+            self.guide_cv_count if self.properties.is_property_set("guide_cv_count") else settings.xgen_guide_cv_count
+        )
         try:
             result = export_xgen_groom(
                 context,
@@ -485,6 +506,8 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
                 export_scalp=export_scalp,
                 export_maya_script=export_script,
                 evaluate_modifiers=eval_mods,
+                max_curves=guide_count if profile == XGEN_GUIDES else 0,
+                guide_cv_count=guide_cv_count,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             self.report({"ERROR"}, f"Maya XGen 导出失败: {exc}")

@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "any_hair"
-version = "1.0.0"
+version = "1.0.1"
 name = "AnyHair"
 tagline = "Convert hair meshes to Blender Hair Curves or Hair Cards"
 maintainer = "DSH Studio"
