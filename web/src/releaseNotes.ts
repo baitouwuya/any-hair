@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.0.0';
+export const CORE_VERSION = '1.0.1';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.10-2045';
+export const WEB_VERSION = '2026.12.11-0001';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -114,27 +114,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次核心升级同步最新原生 C++20 求解引擎，并带来实时 3D Self-AO 与 Maya XGen 一键导出：',
+    subtitle: '本次升级同步原生 C++20 v1.0.1 解算内核，重点修复外部上传模型的自动朝向、头顶/呆毛细节及 Maya XGen 可编辑导出：',
     items: [
       {
-        badge: '内核',
-        title: '原生内核升级 · BVH4 SIMD128 提速与发丝算法优化',
-        desc: '同步最新 C++20 核心并开启 4 路 WASM SIMD128 加速，优化发梢弧度与发顶呆毛表现，471 万面 H3.5 模型解算缩短至 ~12s。',
+        badge: '朝向',
+        title: '修复 FRONT_AUTO 自动朝向 BVH4 漏重建问题',
+        desc: '外部上传的标准 +Z 正脸 glTF / OBJ 模型在默认 Auto 朝向下与手动指定正脸逐比特一致，彻底消除误判导致的空解算与稀疏残丝。',
       },
       {
-        badge: '质感',
-        title: '新增实时 3D 体积发丝自遮蔽（Self-AO）',
-        desc: '基于 64³ 实时体素密度场与有色多重散射吸收，大幅提升发束夹缝与发根层次感，浅色头发也保持通透不发灰。',
+        badge: '发丝',
+        title: '悬垂低位颅顶采样与呆毛发梢双间隙修复',
+        desc: '同步 v1.0.1 原生内核，改善悬垂发束下方的头顶露头皮空洞与宽跨度呆毛回卷变拱桥问题。',
       },
       {
         badge: '导出',
-        title: '新增 Maya XGen 一键导出 (.zip)',
-        desc: '支持导出 XGen 导发与交互毛发包，自动打包 Maya Y-up 厘米 .abc、绑定头皮 .abc 及一键绑定脚本 .py。',
+        title: '重构 Maya XGen 可编辑导出 (.zip)',
+        desc: 'Classic 输出 320 根独立 NURBS 导发（10 CV 可直接塑形）；Interactive 直连 Alembic 缓存并保留原生 Sculpt 笔刷层，内置双语指引。',
       },
       {
-        badge: '修复',
-        title: '上传模型自动修复与全链路中文报错指引',
-        desc: '自动焊接微缝顶点、统一法线与透明黑边，新增一键 ↻90° 扶正与中英文报错排查提示。',
+        badge: '优化',
+        title: 'OBJ 6× 顶点压缩与智能朝向排查引导',
+        desc: '非索引 OBJ 传入 WASM 前自动执行无损顶点去重并剥离冗余属性，新增极稀疏发丝告警与 ↻90° 朝向状态提示。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -147,27 +147,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'This core release syncs the latest native C++20 solver with real-time 3D Self-AO and Maya XGen export:',
+    subtitle: 'Synced with native C++20 v1.0.1, fixing Auto front-axis solving, crown/ahoge coverage, and editable Maya XGen export:',
     items: [
       {
-        badge: 'CORE',
-        title: 'Native C++20 Core · BVH4 SIMD128 & Strand Fixes',
-        desc: 'Synced the latest C++20 solver with 4-wide WASM SIMD128 acceleration, Auto C-curl & crown ahoge fixes, cutting 4.71M-tri solves to ~12s.',
+        badge: 'AUTO',
+        title: 'Fixed FRONT_AUTO BVH4 Rebuild & Leaf Cache',
+        desc: 'Standard +Z-front glTF / OBJ uploads now match explicit front-axis results bit-for-bit under default Auto, eliminating empty or sparse solves.',
       },
       {
-        badge: 'LOOK',
-        title: 'Real-Time 3D Volumetric Hair Self-AO',
-        desc: '64³ voxel density AO with colored multi-bounce absorption deepens lock crevices and root contact without muddying pastel or blonde hair.',
+        badge: 'HAIR',
+        title: 'Lower Crown Bed Sampling & Dual-Clearance Ahoge Fix',
+        desc: 'Synced v1.0.1 native solver fixes for crown bald patches beneath overhangs and arched ahoge tips.',
       },
       {
         badge: 'XGEN',
-        title: 'Maya XGen Export Bundles (.zip)',
-        desc: 'Export Classic XGen Guides or Interactive Groom bundles with Maya Y-up cm .abc curves, binding scalp PolyMesh, and Maya loader .py.',
+        title: 'Refactored Editable Maya XGen Bundles (.zip)',
+        desc: 'Classic exports 320 individual NURBS guide curves (10 CVs); Interactive wires directly to Alembic cache under Maya Sculpt layers with bilingual README.',
       },
       {
-        badge: 'FIX',
-        title: 'Mesh Auto-Repair & Friendly Error Guidance',
-        desc: 'Auto-welds seams, fixes winding & alpha-black textures, adds ↻90° orientation fix, and provides actionable troubleshooting prompts.',
+        badge: 'PERF',
+        title: '6× OBJ Vertex Compaction & Front-Axis Guidance',
+        desc: 'Deduplicates non-indexed OBJ vertices before WASM solving, adds sparse-strand warnings, and clarifies ↻90° orientation behavior.',
       },
     ],
     noticeLabel: 'Note',
@@ -182,12 +182,12 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已更新：重构 Maya XGen 可编辑导出、优化 OBJ 顶点压缩与正脸朝向提示',
+    summary: 'AnyHair v1.0.1 已上线：同步 Auto 朝向 BVH4 修复、头顶/呆毛算法优化与可编辑 XGen 导出',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated: editable Maya XGen export, OBJ vertex compaction & front-axis guidance',
+    summary: 'AnyHair v1.0.1 live: Auto-front BVH4 fix, crown/ahoge polish & editable XGen export',
     closeAria: 'Dismiss web update notice',
   },
 };
