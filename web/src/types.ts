@@ -1,15 +1,28 @@
 export type MeshWarningKind = 'hair_cards' | 'open_sheets' | 'low_poly' | 'full_body' | null;
 
 export interface MeshDiagnostics {
-  boundaryRatio: number;
-  componentCount: number;
+  boundaryRatio: number | null;
+  componentCount: number | null;
   alphaCutoutRatio: number;
   repairedSeams: number;
   repairedWindingTris: number;
   warningKind: MeshWarningKind;
 }
 
+/** Contiguous visible glTF node in the merged, world-space vertex/index streams. */
+export interface MeshPart {
+  name: string;
+  firstVertex: number;
+  vertexCount: number;
+  firstTriangle: number;
+  triangleCount: number;
+  hasUv: boolean;
+  hasColor: boolean;
+  material: Pick<LoadedMesh, 'baseColorLinear' | 'baseColorTex' | 'normalTex'>;
+}
+
 export interface LoadedMesh {
+  parts?: MeshPart[];
   name: string;
   vertexCount: number;
   triangleCount: number;
@@ -33,17 +46,58 @@ export interface LoadedMesh {
   diagnostics?: MeshDiagnostics;
 }
 
+export interface SolverMeshPayload {
+  vertexCount: number;
+  triangleCount: number;
+  positions: Float32Array;
+  indices: Int32Array;
+  triangleUv: Float32Array | null;
+  vertexColors: Float32Array | null;
+  baseColorTex: { width: number; height: number; rgba8: Uint8Array } | null;
+  normalTex: { width: number; height: number; rgba8: Uint8Array } | null;
+  baseColorLinear: [number, number, number];
+  /** Original vertex count before solver-only position deduplication */
+  originalVertexCount: number;
+}
+
+export interface SolverHeadPayload {
+  vertexCount: number;
+  triangleCount: number;
+  positions: Float32Array;
+  indices: Int32Array;
+  originalVertexCount: number;
+}
+
 export type ThreadMode = 'auto' | 'max' | 'half' | 'single';
 
+export interface FacialParams {
+  preset: number;
+  flags: number;
+  guideCount: number;
+  upAxis: number;
+  autoScaleNormalize: boolean;
+  lengthScale: number;
+  densityScale: number;
+  widthScale: number;
+  launchAngleDeg: number;
+  clumpStrength: number;
+  frizzStrength: number;
+  curlStrength: number;
+  edgeFeather: number;
+  mouthSetback: number;
+  manualScaleMult: number;
+}
+
 export interface SolveParams {
-  frontAxis: number;     // 0=Auto, 1=+X, 2=-X, 3=+Y, 4=-Y
+  /** Absent for the original head-hair solver. Facial counts of zero use preset budgets. */
+  facial?: FacialParams;
+  frontAxis: number;     // 0=Auto, 1=+X, 2=-X, 3=+Y, 4=-Y, facial only: 5=+Z, 6=-Z
   partingMode: number;   // 0=Auto, 1=Center, 2=Left, 3=Right, 4=Whorl
   seed: number;
   strandCount: number;
   pointsPerCurve: number;
   flowPrecision: number; // 0=Auto, 1=Coarse, 2=Standard, 3=Fine
   threadMode: ThreadMode;
-  maxLosslessPts: number;
   rootRadiusMm: number;
   tipRadiusMm: number;
   volumeLoft: number;
@@ -83,6 +137,11 @@ export interface XpbdParams {
   wind: number;          // 0.0..1.5 (default 0.0)
 }
 
+export interface PreviewBudget {
+  maxPoints: number;
+  maxPackedBytes: number;
+}
+
 export interface GpuPrepacked {
   pointCount: number;
   curveCount: number;
@@ -105,22 +164,15 @@ export interface GpuPrepacked {
   xpbdGuideCount: number;
   /** 16 particles * 8 floats per fine lock guide */
   xpbdGuides: Float32Array;
-  /** number of macro hairstyle 16-particle XPBD guides (<= 48) */
-  xpbdMacroCount: number;
-  /** 16 particles * 8 floats per macro hairstyle guide */
-  xpbdMacroGuides: Float32Array;
-  /** 8 floats per fine lock guide (4 macro indices + 4 normalized Gaussian weights) */
-  xpbdMacroBinds: Float32Array;
   /** 8 floats per parent point for parallel-transport XPBD skinning */
   xpbdSkinBinds: Float32Array;
 }
 
 export interface GroomBuffers {
+  facial: boolean;
   /** Total curves = guideCount + renderCount */
   guideCount: number;
   renderCount: number;
-  /** Pre-packed GPU-ready viewport buffers built in C++20 WASM */
-  gpu: GpuPrepacked;
   /** Lossless render curves (for Alembic export) */
   renderOffsets: Int32Array;        // length = renderCount + 1 (0-based into renderPoints)
   renderPointCount: number;
@@ -156,4 +208,9 @@ export interface GroomBuffers {
   elapsedMs: number;
   threadsUsed: number;
   stats: Record<string, unknown>;
+}
+
+/** The worker payload owns packed arrays only through the viewport upload. */
+export interface GroomWithPreview extends GroomBuffers {
+  gpu: GpuPrepacked;
 }

@@ -4,6 +4,44 @@ const STORAGE_KEY = 'anyhair_lang';
 
 const STRINGS = {
   zh: {
+    'facial.trigger': '胡须解算',
+    'facial.mode': '梳理模式',
+    'facial.head': '头发',
+    'facial.beard': '胡须 / 面部毛发',
+    'facial.source': '毛发来源部件',
+    'facial.all': '全部可见部件',
+    'facial.base': '生长皮肤（可选）',
+    'facial.none': '从来源推断',
+    'facial.external': '已导入的头模',
+    'facial.colliders': '碰撞部件（可多选）',
+    'facial.pick': '选择单个来源部件后，可将其他部件用于碰撞。',
+    'facial.preset': '胡须预设',
+    'facial.stubble': '胡茬',
+    'facial.short': '短胡须',
+    'facial.full': '浓密胡须',
+    'facial.long': '长胡须',
+    'facial.autoScale': '自动归一化比例',
+    'facial.scale': '比例倍数',
+    'facial.forward': '正面轴',
+    'facial.up': '上方轴',
+    'facial.topology': '拓扑模式',
+    'facial.open': '开放薄壳',
+    'facial.closed': '闭合体积',
+    'facial.length': '长度倍数',
+    'facial.density': '密度倍数',
+    'facial.width': '粗细倍数',
+    'facial.launch': '出射角 (°)',
+    'facial.clump': '聚束',
+    'facial.frizz': '毛躁',
+    'facial.curl': '卷曲',
+    'facial.feather': '边缘羽化',
+    'facial.mouth': '嘴部退距 (mm)',
+    'facial.guides': '引导线',
+    'facial.count': '渲染毛发',
+    'facial.points': '每根控制点',
+    'facial.solving': '正在解算面部毛发',
+    'facial.missing': '当前 WASM 不支持面部毛发。请用 python build_wasm.py 重新构建并强制刷新。',
+    'facial.preview': '原生曲线 · 无子发或晃动',
     // Document & Start Screen
     'landing.aria': '开始界面',
     'landing.hubTitle': '点击导入本地模型，或拖动/点击任意参考案例开始',
@@ -161,6 +199,44 @@ const STRINGS = {
     'tripo.title': '使用 Tripo 生成 AI 3D 发块模型（创作者邀请）',
   },
   en: {
+    'facial.trigger': 'Solve Beard',
+    'facial.mode': 'Groom Mode',
+    'facial.head': 'Head Hair',
+    'facial.beard': 'Beard / Facial Hair',
+    'facial.source': 'Source part',
+    'facial.all': 'All visible parts',
+    'facial.base': 'Root skin (optional)',
+    'facial.none': 'Infer from source',
+    'facial.external': 'Imported head mesh',
+    'facial.colliders': 'Collision parts (optional)',
+    'facial.pick': 'Choose one source to use other parts for collision.',
+    'facial.preset': 'Facial Preset',
+    'facial.stubble': 'Stubble',
+    'facial.short': 'Short Beard',
+    'facial.full': 'Full Beard',
+    'facial.long': 'Long Beard',
+    'facial.autoScale': 'Auto Scale',
+    'facial.scale': 'Scale Multiplier',
+    'facial.forward': 'Forward Axis',
+    'facial.up': 'Up Axis',
+    'facial.topology': 'Topology Mode',
+    'facial.open': 'Open Shell',
+    'facial.closed': 'Closed Volume',
+    'facial.length': 'Length ×',
+    'facial.density': 'Density ×',
+    'facial.width': 'Width ×',
+    'facial.launch': 'Launch Angle (°)',
+    'facial.clump': 'Clump',
+    'facial.frizz': 'Frizz',
+    'facial.curl': 'Curl',
+    'facial.feather': 'Edge Feather',
+    'facial.mouth': 'Mouth Setback (mm)',
+    'facial.guides': 'Guides',
+    'facial.count': 'Render Strands',
+    'facial.points': 'CVs per Strand',
+    'facial.solving': 'Solving facial hair',
+    'facial.missing': 'This WASM bundle lacks facial hair support. Rebuild with python build_wasm.py and hard-refresh.',
+    'facial.preview': 'Native curves · No children or sway',
     // Document & Start Screen
     'landing.aria': 'Start Screen',
     'landing.hubTitle': 'Click to import a local mesh, or drag/click any sample to start',
@@ -403,6 +479,7 @@ export type AppErrorKind = 'solve' | 'load' | 'head' | 'gpu' | 'export';
 export interface AppErrorOptions {
   hasHeadMesh?: boolean;
   filename?: string;
+  frontAxis?: number;
 }
 
 function errorToText(rawError: unknown): string {
@@ -414,6 +491,18 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
   const msg = errorToText(rawError);
   const isEn = currentLang === 'en';
   const dismiss = isEn ? ' (Click to dismiss)' : '（点击关闭）';
+
+  if (msg.includes('Facial solver unavailable')) return t('facial.missing') + dismiss;
+
+  if (kind === 'solve' && /facial/i.test(msg) && !/facial aperture/i.test(msg)) {
+    if (/forward|axis/i.test(msg)) return (isEn
+      ? 'Choose a Forward Axis perpendicular to the Up Axis. Open shells may require an explicit direction.'
+      : '请选择与上方轴垂直的正面轴。开放薄壳可能需要手动指定正面方向。') + dismiss;
+    if (/render density|point budget/i.test(msg)) return (isEn
+      ? 'Reduce facial density, strand count or CVs. Limit: 500,000 render strands and 5 million points including guides.'
+      : '请降低胡须密度、数量或每根控制点数。上限为 50 万根渲染毛发和 500 万个控制点（含引导线）。') + dismiss;
+    return (isEn ? `Facial solve failed: ${msg}` : `面部毛发解算失败：${msg}`) + dismiss;
+  }
 
   if (kind === 'gpu') {
     if (/WebGPU is not supported|不支持 WebGPU/i.test(msg)) {
@@ -509,6 +598,15 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
   }
 
   // kind === 'solve'
+  const frontHintEn =
+    opts.frontAxis && opts.frontAxis !== 0
+      ? 'try another Front Axis (+X / -X / +Y / -Y or Auto) in bottom "Solve Hair"'
+      : 'manually try Front Axis (+X / -X / +Y / -Y) in bottom "Solve Hair" instead of Auto';
+  const frontHintZh =
+    opts.frontAxis && opts.frontAxis !== 0
+      ? '在底部「发丝解算」→「正脸朝向」切换其他方向（+X / -X / +Y / -Y 或 Auto）'
+      : '在底部「发丝解算」→「正脸朝向」手动尝试 +X / -X / +Y / -Y（不要仅依赖 Auto）';
+
   if (/No complete scalp-to-tip streams with cavity clearance/i.test(msg)) {
     if (isEn) {
       const headHint = opts.hasHeadMesh
@@ -516,7 +614,7 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
         : '';
       return (
         'No valid scalp-to-tip hair paths found (strands crossed the skull cavity or open boundaries).\n' +
-        'Check: 1) Upright pose (click ↻90° in Import if sideways); 2) Correct Front axis; ' +
+        `Check: 1) Upright pose (click ↻90° in Import if sideways); 2) ${frontHintEn}; ` +
         '3) Solid closed hair block (split hair & Voxel Remesh in Blender if hair cards/thin sheets/full body).' +
         headHint +
         dismiss
@@ -527,7 +625,7 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
       : '';
     return (
       '未能生成有效发丝路径（候选发丝穿过颅骨空腔或破面边界）。\n' +
-      '请检查：① 模型是否直立（躺倒请点导入区的 ↻90°）；② 正脸方向是否正确；' +
+      `请检查：① 模型是否直立（躺倒请点导入区的 ↻90°）；② ${frontHintZh}；` +
       '③ 是否为封闭实体发块（发片/薄片或含身体模型请先在 Blender 分离头发并做 Voxel Remesh）' +
       headHint +
       '。' +
@@ -543,14 +641,14 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
 
   if (/Explicit scalp/i.test(msg)) {
     return isEn
-      ? `The scalp region could not support valid hair roots (${msg}).\nCheck mesh topology or try solving with default auto-scalp.${dismiss}`
-      : `头皮区域未能生成足够的有效发根。\n请检查模型拓扑与朝向，或使用原生 Blender 插件手动指定头皮区域。${dismiss}`;
+      ? `The scalp region could not support valid hair roots (${msg}).\nTry checking pose / ${frontHintEn}, or use the native Blender add-on.${dismiss}`
+      : `头皮区域未能生成足够的有效发根。\n请检查模型直立姿态，并${frontHintZh}，或改用原生 Blender 插件手动指定头皮区域。${dismiss}`;
   }
 
   if (/No supported lanes on the hair exterior|No exterior source triangles|no exterior hair triangles/i.test(msg)) {
     return isEn
-      ? `No valid exterior hair surface or flow lanes detected.\nPlease upload a solid, outward-facing closed hair block (not thin hair cards or open sheets).${dismiss}`
-      : `未能识别有效的外表面发丝流场。\n请确认上传的是封闭实体发块（非发片/单面薄片/破面），且法线朝外、比例正常。${dismiss}`;
+      ? `No valid exterior hair surface or flow lanes detected.\nVerify the mesh is a solid closed hair block (not hair cards/open sheets), and ${frontHintEn}.${dismiss}`
+      : `未能识别有效的外表面发丝流场。\n请确认上传的是封闭实体发块（非发片/薄片/破面），并${frontHintZh}。${dismiss}`;
   }
 
   if (/Facial aperture is ambiguous|select the world front axis/i.test(msg)) {
@@ -608,8 +706,8 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
   }
 
   return isEn
-    ? `Solve failed: ${msg || 'Unknown error'}.\nCheck mesh orientation/topology or try the native Blender add-on.${dismiss}`
-    : `求解失败：${msg || '未知错误'}。\n请检查模型朝向与封闭性，或改用原生 Blender 插件解算。${dismiss}`;
+    ? `Solve failed: ${msg || 'Unknown error'}.\nCheck upright pose, ${frontHintEn}, or try the native Blender add-on.${dismiss}`
+    : `求解失败：${msg || '未知错误'}。\n请检查模型直立与封闭性、${frontHintZh}，或改用原生 Blender 插件解算。${dismiss}`;
 }
 
 export function formatSolveError(rawError: string, hasHeadMesh: boolean): string {

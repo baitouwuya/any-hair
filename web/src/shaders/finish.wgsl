@@ -32,12 +32,12 @@ struct FinishWork {
 };
 
 struct FinishUniforms {
-  pointCount: u32,
+  parentPointStride: u32,
   children: u32,
   blurPassIndex: u32,
-  curveCount: u32,
+  activeCurveCount: u32,
   radiusScale: f32,
-  density: f32,
+  activePointCount: u32,
   clump: f32,
   flyaways: f32,
   coreThreshold: f32,
@@ -87,7 +87,7 @@ fn safeNorm(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
 @compute @workgroup_size(256)
 fn prepare_parent(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
-  if (i >= u.pointCount) {
+  if (i >= u.activePointCount) {
     return;
   }
 
@@ -157,7 +157,7 @@ fn prepare_parent(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn blur_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
-  if (i >= u.pointCount) {
+  if (i >= u.activePointCount) {
     return;
   }
 
@@ -238,19 +238,10 @@ fn nearOffset(restOffset: vec3<f32>, maxMeters: f32) -> vec3<f32> {
 // and the collar hold without reintegrating their woven centerline.
 @compute @workgroup_size(64)
 fn eval_children(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= u.curveCount) { return; }
+  if (gid.x >= u.activeCurveCount) { return; }
   let curve = curves[gid.x];
   let first = u32(curve.start);
   let end = first + u32(curve.length);
-  if (curve.densityKey > u.density) {
-    // The precomputed draw bucket can include a fractional-density boundary.
-    for (var ch = 0u; ch < u.children; ch++) {
-      for (var i = first; i < end; i++) {
-        evalPtsOut[ch * u.pointCount + i] = vec4<f32>(0.0);
-      }
-    }
-    return;
-  }
   let rootBind = skinBinds[first];
   let useSkin = u.xpbdEnabled > 0.5 && rootBind.bindInfo.x >= 0.0;
   let sculpted = rootBind.bindInfo.w > 0.5;
@@ -343,7 +334,7 @@ fn eval_children(@builtin(global_invocation_id) gid: vec3<u32>) {
         offset *= min(1.0, fw.blurX.w / max(length(offset), 1e-7));
         outPos += quatRotate(u.headRotation, quatRotate(offsetSwing, offset));
       }
-      evalPtsOut[ch * u.pointCount + i] = vec4<f32>(outPos, radius * pattern.z);
+      evalPtsOut[ch * u.parentPointStride + i] = vec4<f32>(outPos, radius * pattern.z);
     }
   }
 }

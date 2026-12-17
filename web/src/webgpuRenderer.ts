@@ -1,4 +1,5 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
+import type { GpuDeviceSnapshot } from './diagnostics';
 import { getLang } from './i18n';
 import backdropWgsl from './shaders/backdrop.wgsl?raw';
 import finishWgsl from './shaders/finish.wgsl?raw';
@@ -7,9 +8,26 @@ import hairWgsl from './shaders/hair.wgsl?raw';
 import meshWgsl from './shaders/mesh.wgsl?raw';
 import shadowWgsl from './shaders/shadow.wgsl?raw';
 import xpbdWgsl from './shaders/xpbd.wgsl?raw';
-import type { FinishParams, GroomBuffers, LoadedMesh, ShaderParams, XpbdParams } from './types';
+import type { FinishParams, GroomWithPreview, LoadedMesh, PreviewBudget, ShaderParams, XpbdParams } from './types';
 
 const MAX_CHILDREN = 5;
+const PARENT_POINT_BYTES = 64;
+const SHADE_POINT_BYTES = 48;
+const LINK_BYTES = 16;
+const CURVE_BYTES = 16;
+const FINISH_WORK_BYTES = 48;
+const EVAL_POINT_BYTES = 16;
+const SKIN_BIND_BYTES = 32;
+const GUIDE_STATION_BYTES = 32;
+const DENSITY_BUCKETS = 101;
+
+function densityBucket(density: number): number {
+  return Math.max(0, Math.min(100, Math.round(density * 100)));
+}
+
+function mappedBufferSize(bytes: number, minBytes = 16): number {
+  return Math.max(minBytes, Math.ceil(bytes / 4) * 4);
+}
 const SHADOW_MAP_SIZE = 2048;
 const AO_GRID_SIZE = 64;
 const AO_VOXEL_COUNT = AO_GRID_SIZE * AO_GRID_SIZE * AO_GRID_SIZE;
@@ -87,10 +105,13 @@ function interleavePosNormal(positions: Float32Array, normals: Float32Array): Fl
   return out;
 }
 
+function wireTriangleStep(triangleCount: number): number {
+  return Math.max(1, Math.ceil(triangleCount / 100_000));
+}
+
 function buildWireIndices(indices: Int32Array): Uint32Array {
   const triCount = indices.length / 3;
-  const maxWireTris = 100_000;
-  const step = triCount > maxWireTris ? Math.ceil(triCount / maxWireTris) : 1;
+  const step = wireTriangleStep(triCount);
   const sampled = Math.ceil(triCount / step);
   const out = new Uint32Array(sampled * 6);
   let o = 0;
@@ -170,6 +191,8 @@ function frontAxisVector(axis: number): [number, number, number] {
     case 2: return [-1, 0, 0];
     case 3: return [0, 1, 0];
     case 4: return [0, -1, 0];
+    case 5: return [0, 0, 1];
+    case 6: return [0, 0, -1];
     default: return [0, -1, 0];
   }
 }
@@ -189,10 +212,13 @@ interface MeshGpu {
 }
 
 interface GroomGpu {
+  facial: boolean;
   pointCount: number;
-  curveCount: number;
   stripIndexCount: number;
   densityIndexCounts: Uint32Array;
+  densityPointCounts: Uint32Array;
+  densityCurveCounts: Uint32Array;
+  preparedPointCount: number;
   maxChildrenSupported: number;
   pointsInBuf: GPUBuffer;
   shadePtsBuf: GPUBuffer;
@@ -244,6 +270,7 @@ export class WebGPUGroomRenderer {
   private finishPreparePipeline!: GPUComputePipeline;
   private finishBlurPipeline!: GPUComputePipeline;
   private finishEvalPipeline!: GPUComputePipeline;
+  private facialEvalPipeline!: GPUComputePipeline;
   private finishUniformBuf0!: GPUBuffer;
   private finishUniformBuf1!: GPUBuffer;
   private xpbdStepPipeline!: GPUComputePipeline;
@@ -404,6 +431,19 @@ export class WebGPUGroomRenderer {
   private activeUntil = performance.now() + 2000;
   private isIdle = false;
   public currentFps = 0;
+  private adapterMeta: {
+    vendor: string;
+    architecture: string;
+    device: string;
+    description: string;
+    isFallbackAdapter: boolean;
+  } = {
+    vendor: '',
+    architecture: '',
+    device: '',
+    description: '',
+    isFallbackAdapter: false,
+  };
   public maxStorageBindingBytes = 128 * 1024 * 1024;
   public onFps?: (fps: number, idle: boolean) => void;
   public onGpuError?: (msg: string) => void;
@@ -548,15 +588,24 @@ export class WebGPUGroomRenderer {
       };
       try {
         device = await adapter.requestDevice({ requiredLimits });
-        break;
       } catch (err1) {
         lastErr = err1;
         try {
           device = await adapter.requestDevice();
-          break;
         } catch (err2) {
           lastErr = err2;
         }
+      }
+      if (device) {
+        const info = (adapter as GPUAdapter & { info?: Record<string, unknown> }).info;
+        this.adapterMeta = {
+          vendor: String(info?.vendor ?? ''),
+          architecture: String(info?.architecture ?? ''),
+          device: String(info?.device ?? ''),
+          description: String(info?.description ?? ''),
+          isFallbackAdapter: Boolean(opts.forceFallbackAdapter || info?.isFallbackAdapter),
+        };
+        break;
       }
     }
 
@@ -619,7 +668,16 @@ export class WebGPUGroomRenderer {
 
   private async createPipelines(): Promise<void> {
     const backdropModule = this.device.createShaderModule({ label: 'backdrop.wgsl', code: backdropWgsl });
-    const finishModule = this.device.createShaderModule({ label: 'finish.wgsl', code: finishWgsl });
+    // Facial strands have already been sculpted and tapered against skin/lip barriers.
+    // Reuse the Finish bindings, but bypass scalp blur, flyaways and satellite children.
+    const finishModule = this.device.createShaderModule({ label: 'finish.wgsl', code: finishWgsl + `
+      @compute @workgroup_size(256)
+      fn eval_facial(@builtin(global_invocation_id) gid: vec3<u32>) {
+        if (gid.x >= u.activePointCount) { return; }
+        let p = pointsIn[gid.x].posRad;
+        evalPtsOut[gid.x] = vec4<f32>(p.xyz, p.w * u.radiusScale);
+      }
+    ` });
     const hairAoModule = this.device.createShaderModule({ label: 'hairAo.wgsl', code: hairAoWgsl });
     const hairModule = this.device.createShaderModule({ label: 'hair.wgsl', code: hairWgsl });
     const meshModule = this.device.createShaderModule({ label: 'mesh.wgsl', code: meshWgsl });
@@ -748,6 +806,10 @@ export class WebGPUGroomRenderer {
     this.finishEvalPipeline = this.device.createComputePipeline({
       layout: computeLayout,
       compute: { module: finishModule, entryPoint: 'eval_children' },
+    });
+    this.facialEvalPipeline = this.device.createComputePipeline({
+      layout: computeLayout,
+      compute: { module: finishModule, entryPoint: 'eval_facial' },
     });
     this.finishUniformBuf0 = this.device.createBuffer({
       size: FINISH_UNIFORM_BYTES,
@@ -960,10 +1022,14 @@ export class WebGPUGroomRenderer {
     const g = mkMeshUbo(); this.guideUniformBuf = g.buf; this.guideBindGroup = g.bg;
   }
 
-  private createBufferFromData(data: ArrayBufferView, usage: GPUBufferUsageFlags): GPUBuffer {
-    const byteSize = Math.max(16, Math.ceil(data.byteLength / 4) * 4);
-    const buf = this.device.createBuffer({
-      size: byteSize,
+  private createBufferFromData(
+    data: ArrayBufferView,
+    usage: GPUBufferUsageFlags,
+    minBytes = 16,
+    allocate = (descriptor: GPUBufferDescriptor) => this.device.createBuffer(descriptor),
+  ): GPUBuffer {
+    const buf = allocate({
+      size: mappedBufferSize(data.byteLength, minBytes),
       usage: usage | GPUBufferUsage.COPY_DST,
       mappedAtCreation: true,
     });
@@ -979,20 +1045,20 @@ export class WebGPUGroomRenderer {
     indices: Int32Array,
     baseColor: [number, number, number],
     authoredNormals?: Float32Array | null,
+    upload = this.createBufferFromData.bind(this),
   ): MeshGpu {
     const normals =
       authoredNormals && authoredNormals.length === positions.length
         ? authoredNormals
         : computeVertexNormals(positions, indices);
     const interleaved = interleavePosNormal(positions, normals);
-    const u32Idx = new Uint32Array(indices.length);
-    for (let i = 0; i < indices.length; i++) u32Idx[i] = indices[i];
+    const u32Idx = new Uint32Array(indices.buffer, indices.byteOffset, indices.length);
     const wireIdx = buildWireIndices(indices);
     return {
-      vertexBuffer: this.createBufferFromData(interleaved, GPUBufferUsage.VERTEX),
-      indexBuffer: this.createBufferFromData(u32Idx, GPUBufferUsage.INDEX),
+      vertexBuffer: upload(interleaved, GPUBufferUsage.VERTEX),
+      indexBuffer: upload(u32Idx, GPUBufferUsage.INDEX),
       indexCount: u32Idx.length,
-      wireIndexBuffer: this.createBufferFromData(wireIdx, GPUBufferUsage.INDEX),
+      wireIndexBuffer: upload(wireIdx, GPUBufferUsage.INDEX),
       wireIndexCount: wireIdx.length,
       baseColor,
     };
@@ -1009,22 +1075,26 @@ export class WebGPUGroomRenderer {
     }
   }
 
+  private destroyGroomGpu(groom: GroomGpu): void {
+    groom.pointsInBuf.destroy();
+    groom.shadePtsBuf.destroy();
+    groom.linksBuf.destroy();
+    groom.curvesBuf.destroy();
+    groom.workBufA.destroy();
+    groom.workBufB.destroy();
+    groom.evalPtsBuf.destroy();
+    groom.stripIndexBuf.destroy();
+    groom.guideRestBuf.destroy();
+    groom.guideStateBuf.destroy();
+    groom.guidePoseBuf.destroy();
+    groom.skinBindBuf.destroy();
+    groom.guideLineBuf.destroy();
+    this.destroyMeshGpu(groom.scalp);
+  }
+
   clearGroom(): void {
     if (!this.groomGpu) return;
-    this.groomGpu.pointsInBuf.destroy();
-    this.groomGpu.shadePtsBuf.destroy();
-    this.groomGpu.linksBuf.destroy();
-    this.groomGpu.curvesBuf.destroy();
-    this.groomGpu.workBufA.destroy();
-    this.groomGpu.workBufB.destroy();
-    this.groomGpu.evalPtsBuf.destroy();
-    this.groomGpu.stripIndexBuf.destroy();
-    this.groomGpu.guideRestBuf.destroy();
-    this.groomGpu.guideStateBuf.destroy();
-    this.groomGpu.guidePoseBuf.destroy();
-    this.groomGpu.skinBindBuf.destroy();
-    this.groomGpu.guideLineBuf.destroy();
-    this.destroyMeshGpu(this.groomGpu.scalp);
+    this.destroyGroomGpu(this.groomGpu);
     this.groomGpu = null;
     this.markActive(1200);
   }
@@ -1104,32 +1174,170 @@ export class WebGPUGroomRenderer {
     this.markActive(1500);
   }
 
-  setGroom(groom: GroomBuffers): void {
-    this.solveVisActive = false;
-    this.clearGroom();
+  getPreviewBudget(): PreviewBudget {
+    const { maxBufferSize, maxStorageBufferBindingSize, maxComputeWorkgroupsPerDimension } = this.device.limits;
+    const perBindingBytes = Math.min(maxBufferSize, maxStorageBufferBindingSize);
+    const maxPoints = Math.min(
+      2_400_000,
+      Math.floor(perBindingBytes / Math.max(PARENT_POINT_BYTES, MAX_CHILDREN * EVAL_POINT_BYTES)),
+      // Each curve has at least two points. Finish dispatches 64 curves per group.
+      maxComputeWorkgroupsPerDimension * 64 * 2,
+    );
+    const mib = 1024 * 1024;
+    return { maxPoints, maxPackedBytes: Math.min(384 * mib, maxPoints * 192 + 3 * mib) };
+  }
 
-    // All GPU packing & density sorting already ran in C++20 SIMD inside WASM!
+  async setGroom(groom: GroomWithPreview, isCurrent: () => boolean): Promise<boolean> {
+    const device = this.device;
+    const stagedBuffers: GPUBuffer[] = [];
+    const allocate = (descriptor: GPUBufferDescriptor): GPUBuffer => {
+      const buffer = device.createBuffer(descriptor);
+      stagedBuffers.push(buffer);
+      return buffer;
+    };
+    const filters = ['validation', 'out-of-memory', 'internal'] as const;
+    for (const filter of filters) device.pushErrorScope(filter);
+    let next: GroomGpu | undefined;
+    let stagingError: unknown;
+    try {
+      next = this.stageGroom(groom, allocate);
+    } catch (error) {
+      stagingError = error;
+    }
+    let committed = false;
+    try {
+      // Pop synchronously so frame rendering cannot submit into these scopes.
+      const errors = await Promise.all(filters.map(() => device.popErrorScope()));
+      if (!isCurrent()) return false;
+      const error = errors.find((candidate) => candidate !== null);
+      if (error) throw new Error(`WebGPU preview allocation failed: ${error.message}`);
+      if (stagingError) throw stagingError;
+      if (!next) throw new Error('WebGPU preview staging failed.');
+      const previous = this.groomGpu;
+      this.groomGpu = next;
+      committed = true;
+      if (previous) this.destroyGroomGpu(previous);
+    } finally {
+      if (!committed) for (const buffer of stagedBuffers) buffer.destroy();
+    }
+
+    this.solveVisActive = false;
+    const f = next.frontDir;
+    this.camAzimuth = Math.atan2(f[1], f[0]) + 0.42;
+    this.camElevation = next.facial && f[2] ? 1.32 * f[2] : 0.16;
+    if (next.facial) {
+      // Facial geometry can be a tiny patch of a large asset in arbitrary world units.
+      this.camTarget = [...next.boundsCenter];
+      this.camDistance = next.boundsRadius * 1.06 / Math.sin(this.fovY * 0.5);
+      this.baseCamTarget = [...this.camTarget];
+      this.baseCamDistance = this.camDistance;
+      this.targetCamTarget = [...this.camTarget];
+      this.targetCamDistance = this.camDistance;
+      this.targetCamAzimuth = this.camAzimuth;
+      this.targetCamElevation = this.camElevation;
+    }
+    this.baseCamAzimuth = this.camAzimuth;
+    this.baseCamElevation = this.camElevation;
+    this.headPivot.fromArray(groom.headCenter);
+    this.headForward.fromArray(f);
+    this.headSide.crossVectors(this.up, this.headForward);
+    this.resetMotion();
+    this.dispatchXpbdResetAndFinish(true);
+    this.shadowDirty = true;
+    this.aoDirty = true;
+    this.emitCamera();
+    this.markActive(1800);
+    return true;
+  }
+
+  private stageGroom(groom: GroomWithPreview, allocate: (desc: GPUBufferDescriptor) => GPUBuffer): GroomGpu {
     const gp = groom.gpu;
     const ptCount = gp.pointCount;
-    const pointsInBuf = this.createBufferFromData(gp.parentPts, GPUBufferUsage.STORAGE);
-    const shadePtsBuf = this.createBufferFromData(gp.shadePts, GPUBufferUsage.STORAGE);
-    const linksBuf = this.createBufferFromData(gp.links, GPUBufferUsage.STORAGE);
-    const curvesBuf = this.createBufferFromData(gp.curvesMeta, GPUBufferUsage.STORAGE);
-    const stripIndexBuf = this.createBufferFromData(gp.stripIndices, GPUBufferUsage.INDEX);
-
     const xpbdGuideCount = gp.xpbdGuideCount;
-    const guideRestBuf = gp.xpbdGuides.byteLength > 0
-      ? this.createBufferFromData(gp.xpbdGuides, GPUBufferUsage.STORAGE)
-      : this.device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE });
-    const guideStateBuf = this.device.createBuffer({
-      size: Math.max(32, xpbdGuideCount * GUIDE_KNOTS * 32),
-      usage: GPUBufferUsage.STORAGE,
-    });
-    const guidePoseBuf = this.device.createBuffer({
-      size: Math.max(32, xpbdGuideCount * (GUIDE_KNOTS + 1) * 32),
-      usage: GPUBufferUsage.STORAGE,
-    });
-    const skinBindBuf = this.createBufferFromData(gp.xpbdSkinBinds, GPUBufferUsage.STORAGE);
+    const { maxBufferSize, maxStorageBufferBindingSize, maxComputeWorkgroupsPerDimension } = this.device.limits;
+    const storageLimit = Math.min(maxBufferSize, maxStorageBufferBindingSize);
+    const parentBytes = ptCount * PARENT_POINT_BYTES;
+    const shadeBytes = ptCount * SHADE_POINT_BYTES;
+    const linkBytes = ptCount * LINK_BYTES;
+    const curveBytes = gp.curveCount * CURVE_BYTES;
+    const skinBytes = ptCount * SKIN_BIND_BYTES;
+    const guideBytes = xpbdGuideCount * GUIDE_KNOTS * GUIDE_STATION_BYTES;
+    const guideStateBytes = Math.max(GUIDE_STATION_BYTES, guideBytes);
+    const guidePoseBytes = Math.max(GUIDE_STATION_BYTES, xpbdGuideCount * (GUIDE_KNOTS + 1) * GUIDE_STATION_BYTES);
+    const workBytes = groom.facial ? FINISH_WORK_BYTES : Math.max(FINISH_WORK_BYTES, ptCount * FINISH_WORK_BYTES);
+    const maxChildrenSupported = Math.min(groom.facial ? 1 : MAX_CHILDREN,
+      Math.floor(storageLimit / Math.max(EVAL_POINT_BYTES, ptCount * EVAL_POINT_BYTES)));
+    const evalBytes = Math.max(EVAL_POINT_BYTES, ptCount * maxChildrenSupported * EVAL_POINT_BYTES);
+    if (maxChildrenSupported < 1 || Math.ceil(ptCount / 256) > maxComputeWorkgroupsPerDimension ||
+        Math.ceil(gp.curveCount / 64) > maxComputeWorkgroupsPerDimension ||
+        Math.ceil(xpbdGuideCount / GUIDE_GROUP_SIZE) > maxComputeWorkgroupsPerDimension) {
+      throw new Error('Groom preview exceeds the WebGPU compute or evaluated point limits.');
+    }
+    if (gp.parentPts.byteLength !== parentBytes || gp.shadePts.byteLength !== shadeBytes ||
+        gp.links.byteLength !== linkBytes || gp.curvesMeta.byteLength !== curveBytes ||
+        gp.xpbdSkinBinds.byteLength !== skinBytes || gp.xpbdGuides.byteLength !== guideBytes ||
+        gp.stripIndices.length !== gp.stripIndexCount || gp.guideLines.length % 6 !== 0 ||
+        gp.densityIndexCounts.length !== DENSITY_BUCKETS ||
+        groom.scalpPositions.length !== groom.scalpVertexCount * 3 ||
+        groom.scalpIndices.length !== groom.scalpTriangleCount * 3) {
+      throw new Error('Groom preview payload does not match the WebGPU buffer layout.');
+    }
+    const wireCount = Math.ceil(groom.scalpTriangleCount / wireTriangleStep(groom.scalpTriangleCount)) * 6;
+    const storageSizes = {
+      parent: mappedBufferSize(parentBytes, PARENT_POINT_BYTES), shade: mappedBufferSize(shadeBytes, SHADE_POINT_BYTES),
+      links: mappedBufferSize(linkBytes, LINK_BYTES), curves: mappedBufferSize(curveBytes, CURVE_BYTES),
+      skin: mappedBufferSize(skinBytes, SKIN_BIND_BYTES), guideRest: guideStateBytes,
+      guideState: guideStateBytes, guidePose: guidePoseBytes, workA: workBytes, workB: workBytes, evaluated: evalBytes,
+    };
+    const otherSizes = {
+      strip: mappedBufferSize(gp.stripIndices.byteLength), guideLines: mappedBufferSize(gp.guideLines.byteLength),
+      scalpVertices: mappedBufferSize(groom.scalpVertexCount * 24),
+      scalpIndices: mappedBufferSize(groom.scalpIndices.byteLength), scalpWire: mappedBufferSize(wireCount * 4),
+    };
+    const checkSizes = (sizes: Record<string, number>, limit: number) => {
+      for (const [label, bytes] of Object.entries(sizes)) {
+        if (!Number.isSafeInteger(bytes) || bytes > limit) {
+          throw new Error(`WebGPU preview buffer ${label} needs ${bytes} bytes, device limit is ${limit} bytes.`);
+        }
+      }
+    };
+    checkSizes(storageSizes, storageLimit);
+    checkSizes(otherSizes, maxBufferSize);
+
+    const densityPointCounts = new Uint32Array(DENSITY_BUCKETS);
+    const densityCurveCounts = new Uint32Array(DENSITY_BUCKETS);
+    let nextBucket = 0;
+    let nextPoint = 0;
+    let lastKey = 0;
+    for (let ci = 0; ci < gp.curveCount; ci++) {
+      const offset = ci * 4;
+      const key = gp.curvesMeta[offset], start = gp.curvesMeta[offset + 2], length = gp.curvesMeta[offset + 3];
+      if (!Number.isFinite(key) || key < lastKey || key >= 1 || start !== nextPoint ||
+          !Number.isInteger(length) || length < 2) throw new Error('Invalid density-sorted groom curve metadata.');
+      // Match the native f32(bucket) * .01f threshold used for the strip index table.
+      while (nextBucket < DENSITY_BUCKETS && key > Math.fround(nextBucket * Math.fround(0.01))) {
+        densityPointCounts[nextBucket] = nextPoint;
+        densityCurveCounts[nextBucket++] = ci;
+      }
+      nextPoint += length;
+      lastKey = key;
+    }
+    if (nextPoint !== ptCount) throw new Error('Groom curve metadata does not cover the packed points.');
+    densityPointCounts.fill(ptCount, nextBucket);
+    densityCurveCounts.fill(gp.curveCount, nextBucket);
+
+    const upload = (data: ArrayBufferView, usage: GPUBufferUsageFlags, minBytes = 16) =>
+      this.createBufferFromData(data, usage, minBytes, allocate);
+    const storage = (size: number) => allocate({ size, usage: GPUBufferUsage.STORAGE });
+    const pointsInBuf = upload(gp.parentPts, GPUBufferUsage.STORAGE, PARENT_POINT_BYTES);
+    const shadePtsBuf = upload(gp.shadePts, GPUBufferUsage.STORAGE, SHADE_POINT_BYTES);
+    const linksBuf = upload(gp.links, GPUBufferUsage.STORAGE, LINK_BYTES);
+    const curvesBuf = upload(gp.curvesMeta, GPUBufferUsage.STORAGE, CURVE_BYTES);
+    const stripIndexBuf = upload(gp.stripIndices, GPUBufferUsage.INDEX);
+    const guideRestBuf = upload(gp.xpbdGuides, GPUBufferUsage.STORAGE, GUIDE_STATION_BYTES);
+    const guideStateBuf = storage(guideStateBytes);
+    const guidePoseBuf = storage(guidePoseBytes);
+    const skinBindBuf = upload(gp.xpbdSkinBinds, GPUBufferUsage.STORAGE, SKIN_BIND_BYTES);
     const xpbdBindGroup = this.device.createBindGroup({
       layout: this.xpbdStepPipeline.getBindGroupLayout(0),
       entries: [
@@ -1140,13 +1348,9 @@ export class WebGPUGroomRenderer {
       ],
     });
 
-    const workBytes = Math.max(48, ptCount * 48);
-    const workBufA = this.device.createBuffer({ size: workBytes, usage: GPUBufferUsage.STORAGE });
-    const workBufB = this.device.createBuffer({ size: workBytes, usage: GPUBufferUsage.STORAGE });
-    const maxBindBytes = this.device.limits.maxStorageBufferBindingSize;
-    const maxChildrenSupported = Math.max(1, Math.min(MAX_CHILDREN, Math.floor(maxBindBytes / Math.max(16, ptCount * 16))));
-    const evalBytes = Math.max(64, ptCount * maxChildrenSupported * 16);
-    const evalPtsBuf = this.device.createBuffer({ size: evalBytes, usage: GPUBufferUsage.STORAGE });
+    const workBufA = storage(workBytes);
+    const workBufB = storage(workBytes);
+    const evalPtsBuf = storage(evalBytes);
 
     const computeBgl = this.finishPreparePipeline.getBindGroupLayout(0);
     const mkComputeBg = (ubo: GPUBuffer, workIn: GPUBuffer, workOut: GPUBuffer) =>
@@ -1206,7 +1410,7 @@ export class WebGPUGroomRenderer {
     // Compute tight world bounds for the shadow orthographic frustum (sampled stride for instant speed)
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-    const pStride = Math.max(1, Math.floor(ptCount / 8192));
+    const pStride = groom.facial ? 1 : Math.max(1, Math.floor(ptCount / 8192));
     for (let p = 0; p < ptCount; p += pStride) {
       const b = p * 16;
       const x = gp.parentPts[b], y = gp.parentPts[b + 1], z = gp.parentPts[b + 2];
@@ -1214,20 +1418,23 @@ export class WebGPUGroomRenderer {
       if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
     }
     const boundsCenter: [number, number, number] = [
-      (minX + maxX) * 0.5,
-      (minY + maxY) * 0.5,
-      (minZ + maxZ) * 0.5,
+      ptCount ? (minX + maxX) * 0.5 : groom.headCenter[0],
+      ptCount ? (minY + maxY) * 0.5 : groom.headCenter[1],
+      ptCount ? (minZ + maxZ) * 0.5 : groom.headCenter[2],
     ];
-    const boundsRadius = Math.max(0.08, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54);
+    const boundsRadius = ptCount ? Math.max(groom.facial ? 1e-7 : 0.08, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54) : groom.headRadius;
 
-    const guideLineBuf = this.createBufferFromData(gp.guideLines, GPUBufferUsage.VERTEX);
-    const scalp = this.uploadMeshGpu(groom.scalpPositions, groom.scalpIndices, groom.referenceColor);
+    const guideLineBuf = upload(gp.guideLines, GPUBufferUsage.VERTEX);
+    const scalp = this.uploadMeshGpu(groom.scalpPositions, groom.scalpIndices, groom.referenceColor, null, upload);
 
-    this.groomGpu = {
+    return {
+      facial: groom.facial,
       pointCount: ptCount,
-      curveCount: gp.curveCount,
       stripIndexCount: gp.stripIndexCount,
       densityIndexCounts: gp.densityIndexCounts,
+      densityPointCounts,
+      densityCurveCounts,
+      preparedPointCount: 0,
       maxChildrenSupported,
       pointsInBuf,
       shadePtsBuf,
@@ -1255,29 +1462,22 @@ export class WebGPUGroomRenderer {
       guideVertexCount: gp.guideLines.length / 3,
       frontDir: frontAxisVector(groom.frontAxis),
       headCenter: groom.headCenter,
-      headRadius: groom.headRadius,
-      worldUnitsPerMeter: typeof groom.stats.groom_mm_world === 'number' && groom.stats.groom_mm_world > 0
-        ? 1000 * groom.stats.groom_mm_world : 1,
+      headRadius: groom.facial ? boundsRadius : groom.headRadius,
+      worldUnitsPerMeter: groom.facial ? 1000 * groom.frameScale
+        : typeof groom.stats.groom_mm_world === 'number' && groom.stats.groom_mm_world > 0
+          ? 1000 * groom.stats.groom_mm_world : 1,
       boundsCenter,
       boundsRadius,
       coreThreshold: groom.tipRadiusWorld * 0.01,
       referenceColor: groom.referenceColor,
     };
+  }
 
-    const f = this.groomGpu.frontDir;
-    this.camAzimuth = Math.atan2(f[1], f[0]) + 0.42;
-    this.camElevation = 0.16;
-    this.baseCamAzimuth = this.camAzimuth;
-    this.baseCamElevation = this.camElevation;
-    this.headPivot.fromArray(groom.headCenter);
-    this.headForward.fromArray(f);
-    this.headSide.crossVectors(this.up, this.headForward);
-    this.resetMotion();
-    this.dispatchXpbdResetAndFinish(true);
-    this.shadowDirty = true;
-    this.aoDirty = true;
-    this.emitCamera();
-    this.markActive(1800);
+  getVisibleFiberCount(): number {
+    const g = this.groomGpu;
+    if (!g) return 0;
+    const children = Math.max(1, Math.min(g.maxChildrenSupported, Math.round(this.finishParams.children)));
+    return g.densityCurveCounts[densityBucket(this.finishParams.density)] * children;
   }
 
   updateXpbd(params: XpbdParams): void {
@@ -1293,7 +1493,7 @@ export class WebGPUGroomRenderer {
   }
 
   triggerHeadShake(): void {
-    if (!this.groomGpu || this.shakeTime < SHAKE_DURATION) return;
+    if (!this.groomGpu || this.groomGpu.facial || this.shakeTime < SHAKE_DURATION) return;
     this.xpbdParams.enabled = true;
     this.shakeTime = 0;
     this.orbitAccel.set(0, 0, 0);
@@ -1365,9 +1565,10 @@ export class WebGPUGroomRenderer {
     u32[0] = g.pointCount;
     u32[1] = Math.max(1, Math.min(g.maxChildrenSupported, Math.round(this.finishParams.children)));
     u32[2] = blurPassIndex;
-    u32[3] = g.curveCount;
+    const bucket = densityBucket(this.finishParams.density);
+    u32[3] = g.densityCurveCounts[bucket];
     f32[4] = this.finishParams.radiusScale;
-    f32[5] = this.finishParams.density;
+    u32[5] = g.densityPointCounts[bucket];
     f32[6] = this.finishParams.clump;
     f32[7] = this.finishParams.flyaways;
     f32[8] = g.coreThreshold;
@@ -1423,7 +1624,8 @@ export class WebGPUGroomRenderer {
 
   private encodeHairAo(enc: GPUCommandEncoder, g: GroomGpu): void {
     const children = Math.max(1, Math.min(g.maxChildrenSupported, Math.round(this.finishParams.children)));
-    const totalEvalPts = g.pointCount * children;
+    const activePoints = g.densityPointCounts[densityBucket(this.finishParams.density)];
+    const totalEvalPts = activePoints * children;
     const half = g.boundsRadius * 1.18;
     const span = Math.max(half * 2.0, 1e-4);
     const invSpan = 1.0 / span;
@@ -1440,10 +1642,10 @@ export class WebGPUGroomRenderer {
 
     const u32 = new Uint32Array(this.aoUboRaw);
     const f32 = new Float32Array(this.aoUboRaw);
-    u32[0] = totalEvalPts;
+    u32[0] = activePoints;
     u32[1] = AO_GRID_SIZE;
     u32[2] = this.shaderParams.showScalp ? 1 : 0;
-    u32[3] = 0;
+    u32[3] = g.pointCount;
     f32[4] = this.aoBoundsMin[0];
     f32[5] = this.aoBoundsMin[1];
     f32[6] = this.aoBoundsMin[2];
@@ -1459,10 +1661,10 @@ export class WebGPUGroomRenderer {
     this.device.queue.writeBuffer(this.aoUniformBuf, 0, this.aoUboRaw);
 
     const clearGroups = Math.ceil(AO_VOXEL_COUNT / 256);
-    const splatGroups = Math.min(32768, Math.ceil(totalEvalPts / 256));
+    const splatGroups = Math.min(this.device.limits.maxComputeWorkgroupsPerDimension, Math.ceil(activePoints / 256));
     const gridGroups = AO_GRID_SIZE / 4; // 16x16x16 workgroups of 4x4x4
     this.encodeCompute(enc, this.aoClearPipeline, g.aoBindGroup, clearGroups);
-    this.encodeCompute(enc, this.aoSplatPipeline, g.aoBindGroup, splatGroups);
+    this.encodeCompute(enc, this.aoSplatPipeline, g.aoBindGroup, splatGroups, children);
     this.encodeCompute(enc, this.aoBlurXPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
     this.encodeCompute(enc, this.aoBlurYPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
     this.encodeCompute(enc, this.aoBlurZPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
@@ -1470,15 +1672,26 @@ export class WebGPUGroomRenderer {
   }
 
   private encodeFinish(enc: GPUCommandEncoder, g: GroomGpu, includeParentBlur: boolean): void {
+    const bucket = densityBucket(this.finishParams.density);
+    const activePoints = g.densityPointCounts[bucket];
+    if (includeParentBlur) g.preparedPointCount = 0;
+    if (activePoints === 0) return;
     this.writeFinishUbo(this.finishUboRaw0, this.finishUniformBuf0, 0);
-    if (includeParentBlur) {
+    if (g.facial) {
+      this.encodeCompute(enc, this.facialEvalPipeline, g.evalBindGroup, Math.ceil(activePoints / 256));
+      return;
+    }
+    // Parent work is pose-independent. Refresh it before eval whenever density
+    // exposes a prefix that hasn't been prepared for the current radius/children.
+    if (activePoints > g.preparedPointCount) {
       this.writeFinishUbo(this.finishUboRaw1, this.finishUniformBuf1, 1);
-      const groups = Math.ceil(g.pointCount / 256);
+      const groups = Math.ceil(activePoints / 256);
       this.encodeCompute(enc, this.finishPreparePipeline, g.prepareBindGroup, groups);
       this.encodeCompute(enc, this.finishBlurPipeline, g.blurBindGroupAtoB, groups);
       this.encodeCompute(enc, this.finishBlurPipeline, g.blurBindGroupBtoA, groups);
+      g.preparedPointCount = activePoints;
     }
-    this.encodeCompute(enc, this.finishEvalPipeline, g.evalBindGroup, Math.ceil(g.curveCount / 64));
+    this.encodeCompute(enc, this.finishEvalPipeline, g.evalBindGroup, Math.ceil(g.densityCurveCounts[bucket] / 64));
   }
 
   private dispatchXpbdResetAndFinish(includeParentBlur: boolean): void {
@@ -1604,6 +1817,13 @@ export class WebGPUGroomRenderer {
     }
   }
 
+  private clampZoom(distance: number): number {
+    if (this.groomGpu?.facial) {
+      return Math.max(this.baseCamDistance * 0.035, Math.min(this.baseCamDistance * 20, distance));
+    }
+    return Math.max(0.08, Math.min(50, distance));
+  }
+
   private frameBounds(bmin: [number, number, number], bmax: [number, number, number], frontAxis: number): void {
     this.camTarget = [
       (bmin[0] + bmax[0]) * 0.5,
@@ -1692,21 +1912,30 @@ export class WebGPUGroomRenderer {
     this.activeUntil = Math.max(this.activeUntil, nowMs + 160);
   }
 
-  private renderFrame = (): void => {
-    this.rafId = 0;
-    if (this.paused || document.hidden) return;
-    const nowStart = performance.now();
-    this.resizeIfNeeded();
-    if (!this.msaaView || !this.depthView) return;
-    this.stepCameraSmoothing(nowStart);
+  private renderSceneAtCurrentCamera(
+    nowStart: number,
+    skipAnim: boolean,
+    offscreen?: {
+      width: number;
+      height: number;
+      msaaView: GPUTextureView;
+      depthView: GPUTextureView;
+      resolveView: GPUTextureView;
+    },
+  ): void {
+    const msaaView = offscreen ? offscreen.msaaView : this.msaaView;
+    const depthView = offscreen ? offscreen.depthView : this.depthView;
+    const targetW = offscreen ? offscreen.width : this.texW;
+    const targetH = offscreen ? offscreen.height : this.texH;
+    if (!msaaView || !depthView || targetW <= 0 || targetH <= 0) return;
 
     const cosEl = Math.cos(this.camElevation);
     const ex = this.camTarget[0] + this.camDistance * cosEl * Math.cos(this.camAzimuth);
     const ey = this.camTarget[1] + this.camDistance * cosEl * Math.sin(this.camAzimuth);
     const ez = this.camTarget[2] + this.camDistance * Math.sin(this.camElevation);
 
-    const aspect = this.texW / Math.max(1, this.texH);
-    const near = Math.max(0.002, this.camDistance * 0.01);
+    const aspect = targetW / Math.max(1, targetH);
+    const near = Math.max(this.groomGpu?.facial ? 1e-8 : 0.002, this.camDistance * 0.01);
     const far = Math.max(20.0, this.camDistance * 20.0);
     writePerspective(this.projMat, this.fovY, aspect, near, far);
     writeLookAt(this.viewMat, ex, ey, ez, this.camTarget[0], this.camTarget[1], this.camTarget[2]);
@@ -1725,7 +1954,7 @@ export class WebGPUGroomRenderer {
 
     const solvePreviewing = Boolean(this.solveVisActive && this.sourceGpu);
     const solveAnimSec = this.solveVisActive ? (nowStart - this.solveVisStartMs) * 0.001 : 0;
-    if (solvePreviewing) {
+    if (solvePreviewing && !skipAnim) {
       this.activeUntil = Math.max(this.activeUntil, nowStart + 250);
     }
 
@@ -1762,7 +1991,7 @@ export class WebGPUGroomRenderer {
     const enc = this.device.createCommandEncoder();
     if (this.groomGpu) {
       const g = this.groomGpu;
-      this.animateGroom(enc, g, nowStart);
+      if (!skipAnim && !g.facial) this.animateGroom(enc, g, nowStart);
       writeMat4Mul(this.headMeshVp, this.vpMat, this.headMatrixRaw);
       this.headCamera.set(ex, ey, ez).applyMatrix4(this.headMatrixInverse);
       this.headLight.set(lx, ly, lz).transformDirection(this.headMatrixInverse);
@@ -1822,13 +2051,15 @@ export class WebGPUGroomRenderer {
 
       if (this.aoDirty) {
         this.aoDirty = false;
-        this.encodeHairAo(enc, g);
+        // The cranial AO volume seeds an opaque skull sphere. Use the solver's
+        // per-CV inner AO and true shadow map only for a facial binding patch.
+        if (!g.facial) this.encodeHairAo(enc, g);
       }
 
       const u = this.hairUboArr;
       u.set(this.vpMat, 0);
       u.set(this.lightVpMat, 16);
-      u[32] = ex; u[33] = ey; u[34] = ez; u[35] = this.texH;
+      u[32] = ex; u[33] = ey; u[34] = ez; u[35] = targetH;
       this.posedFront.copy(this.headForward).applyQuaternion(this.headRotation);
       u[36] = g.headCenter[0] + this.headMove.x;
       u[37] = g.headCenter[1] + this.headMove.y;
@@ -1841,9 +2072,9 @@ export class WebGPUGroomRenderer {
       u[56] = this.lastLightFrustumDepth; u[57] = SHADOW_MAP_SIZE; u[58] = g.headRadius; u[59] = 0;
       u[60] = this.shaderParams.rootColor[0]; u[61] = this.shaderParams.rootColor[1]; u[62] = this.shaderParams.rootColor[2]; u[63] = this.shaderParams.enableAo ? 1 : 0;
       const midSrc = this.shaderParams.mode === 3 ? this.shaderParams.midColor : g.referenceColor;
-      u[64] = midSrc[0]; u[65] = midSrc[1]; u[66] = midSrc[2]; u[67] = this.shaderParams.enableCavity ? 1 : 0;
+      u[64] = midSrc[0]; u[65] = midSrc[1]; u[66] = midSrc[2]; u[67] = !g.facial && this.shaderParams.enableCavity ? 1 : 0;
       u[68] = this.shaderParams.tipColor[0]; u[69] = this.shaderParams.tipColor[1]; u[70] = this.shaderParams.tipColor[2]; u[71] = 1.0 / Math.tan(this.fovY * 0.5);
-      u[72] = this.aoBoundsMin[0]; u[73] = this.aoBoundsMin[1]; u[74] = this.aoBoundsMin[2]; u[75] = this.shaderParams.selfAoStrength;
+      u[72] = this.aoBoundsMin[0]; u[73] = this.aoBoundsMin[1]; u[74] = this.aoBoundsMin[2]; u[75] = g.facial ? 0 : this.shaderParams.selfAoStrength;
       u[76] = this.aoBoundsInvSpan[0]; u[77] = this.aoBoundsInvSpan[1]; u[78] = this.aoBoundsInvSpan[2]; u[79] = this.aoVoxelSize;
       this.device.queue.writeBuffer(this.hairUniformBuf, 0, u);
 
@@ -1887,10 +2118,10 @@ export class WebGPUGroomRenderer {
       }
     }
 
-    const viewTex = this.ctx.getCurrentTexture().createView();
+    const viewTex = offscreen ? offscreen.resolveView : this.ctx.getCurrentTexture().createView();
     const pass = enc.beginRenderPass({
       colorAttachments: [{
-        view: this.msaaView,
+        view: msaaView,
         resolveTarget: viewTex,
         // Transparent premultiplied clear so the 3D hair & scalp composite cleanly over the
         // studio grey backdrop AND physically occlude the floating 3D spatial frosted-glass UI!
@@ -1899,7 +2130,7 @@ export class WebGPUGroomRenderer {
         storeOp: 'discard',
       }],
       depthStencilAttachment: {
-        view: this.depthView,
+        view: depthView,
         depthClearValue: 1.0,
         depthLoadOp: 'clear',
         depthStoreOp: 'store',
@@ -1967,6 +2198,17 @@ export class WebGPUGroomRenderer {
 
     pass.end();
     this.device.queue.submit([enc.finish()]);
+  }
+
+  private renderFrame = (): void => {
+    this.rafId = 0;
+    if (this.paused || document.hidden) return;
+    const nowStart = performance.now();
+    this.resizeIfNeeded();
+    if (!this.msaaView || !this.depthView) return;
+    this.stepCameraSmoothing(nowStart);
+
+    this.renderSceneAtCurrentCamera(nowStart, false);
 
     this.frameCounter++;
     const now = performance.now();
@@ -1984,6 +2226,186 @@ export class WebGPUGroomRenderer {
       this.onFps?.(this.currentFps, true);
     }
   };
+
+  public getDeviceInfo(): GpuDeviceSnapshot {
+    return {
+      vendor: this.adapterMeta.vendor,
+      architecture: this.adapterMeta.architecture,
+      device: this.adapterMeta.device,
+      description: this.adapterMeta.description,
+      isFallbackAdapter: this.adapterMeta.isFallbackAdapter,
+      maxBufferSize: this.device?.limits?.maxBufferSize ?? 0,
+      maxStorageBufferBindingSize: this.maxStorageBindingBytes,
+      canvasSize: [this.texW, this.texH],
+      currentFps: this.currentFps,
+    };
+  }
+
+  /** Renders a 3×2 6-view contact sheet completely offscreen (zero swapchain flicker / zero deadlock). */
+  public async captureRenderCanvas(tileSize = 512): Promise<HTMLCanvasElement | null> {
+    if (!this.device || this.paused) return null;
+    const cols = 3;
+    const rows = 2;
+    // Align tile width to 64px so bytesPerRow = tile * 4 is always a multiple of 256 for copyTextureToBuffer
+    const tile = Math.max(256, Math.min(640, Math.round(tileSize / 64) * 64));
+    const bytesPerRow = tile * 4;
+    const bufSize = bytesPerRow * tile;
+
+    const msaaTex = this.device.createTexture({
+      size: [tile, tile],
+      sampleCount: 4,
+      format: this.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const depthTex = this.device.createTexture({
+      size: [tile, tile],
+      sampleCount: 4,
+      format: 'depth24plus',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const resolveTex = this.device.createTexture({
+      size: [tile, tile],
+      format: this.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const readBuf = this.device.createBuffer({
+      size: bufSize,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    const offscreen = {
+      width: tile,
+      height: tile,
+      msaaView: msaaTex.createView(),
+      depthView: depthTex.createView(),
+      resolveView: resolveTex.createView(),
+    };
+
+    const sheet = document.createElement('canvas');
+    sheet.width = cols * tile;
+    sheet.height = rows * tile;
+    const ctx2d = sheet.getContext('2d');
+    const tileCanvas = document.createElement('canvas');
+    tileCanvas.width = tile;
+    tileCanvas.height = tile;
+    const tileCtx = tileCanvas.getContext('2d');
+
+    const savedAz = this.camAzimuth;
+    const savedEl = this.camElevation;
+    const savedDist = this.camDistance;
+    const savedTarget: [number, number, number] = [...this.camTarget];
+
+    try {
+      if (!ctx2d || !tileCtx) return null;
+      const front = this.groomGpu ? this.groomGpu.frontDir : [0, -1, 0];
+      const frontAngle = Math.atan2(front[1], front[0]);
+      const views: Array<{ label: string; az: number; el: number }> = [
+        { label: 'FRONT', az: frontAngle, el: 0.08 },
+        { label: '3/4', az: frontAngle + 0.55, el: 0.16 },
+        { label: 'LEFT', az: frontAngle + Math.PI * 0.5, el: 0.08 },
+        { label: 'BACK', az: frontAngle + Math.PI, el: 0.08 },
+        { label: 'RIGHT', az: frontAngle - Math.PI * 0.5, el: 0.08 },
+        { label: 'TOP', az: frontAngle, el: 1.38 },
+      ];
+
+      const isBgra = this.format === 'bgra8unorm';
+      const now = performance.now();
+      const rgba = new Uint8ClampedArray(tile * tile * 4);
+
+      this.camDistance = this.baseCamDistance * 0.98;
+      this.camTarget = [...this.baseCamTarget];
+
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i];
+        this.camAzimuth = v.az;
+        this.camElevation = v.el;
+        this.renderSceneAtCurrentCamera(now, true, offscreen);
+
+        const copyEnc = this.device.createCommandEncoder();
+        copyEnc.copyTextureToBuffer(
+          { texture: resolveTex },
+          { buffer: readBuf, bytesPerRow, rowsPerImage: tile },
+          [tile, tile, 1],
+        );
+        this.device.queue.submit([copyEnc.finish()]);
+
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const mapped = new Uint8Array(readBuf.getMappedRange());
+        // Un-premultiply alpha and swizzle BGRA -> RGBA when needed
+        for (let p = 0; p < mapped.length; p += 4) {
+          const a = mapped[p + 3];
+          const b0 = mapped[p];
+          const g0 = mapped[p + 1];
+          const r0 = mapped[p + 2];
+          const r = isBgra ? r0 : b0;
+          const g = g0;
+          const b = isBgra ? b0 : r0;
+          if (a > 0 && a < 255) {
+            const inv = 255 / a;
+            rgba[p] = Math.min(255, Math.round(r * inv));
+            rgba[p + 1] = Math.min(255, Math.round(g * inv));
+            rgba[p + 2] = Math.min(255, Math.round(b * inv));
+          } else {
+            rgba[p] = r;
+            rgba[p + 1] = g;
+            rgba[p + 2] = b;
+          }
+          rgba[p + 3] = a;
+        }
+        readBuf.unmap();
+
+        tileCtx.putImageData(new ImageData(rgba, tile, tile), 0, 0);
+
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const dx = col * tile;
+        const dy = row * tile;
+
+        const grad = ctx2d.createRadialGradient(
+          dx + tile * 0.5, dy + tile * 0.46, 0,
+          dx + tile * 0.5, dy + tile * 0.5, tile * 0.72,
+        );
+        grad.addColorStop(0, '#b2b9c4');
+        grad.addColorStop(1, '#8c94a1');
+        ctx2d.fillStyle = grad;
+        ctx2d.fillRect(dx, dy, tile, tile);
+        ctx2d.drawImage(tileCanvas, dx, dy);
+
+        ctx2d.fillStyle = 'rgba(15, 23, 42, 0.54)';
+        ctx2d.fillRect(dx + 10, dy + 10, 56, 20);
+        ctx2d.fillStyle = '#f8fafc';
+        ctx2d.font = '600 11px system-ui, -apple-system, sans-serif';
+        ctx2d.textBaseline = 'middle';
+        ctx2d.fillText(v.label, dx + 18, dy + 20);
+      }
+
+      ctx2d.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx2d.lineWidth = 1;
+      for (let c = 1; c < cols; c++) {
+        ctx2d.beginPath();
+        ctx2d.moveTo(c * tile + 0.5, 0);
+        ctx2d.lineTo(c * tile + 0.5, sheet.height);
+        ctx2d.stroke();
+      }
+      ctx2d.beginPath();
+      ctx2d.moveTo(0, tile + 0.5);
+      ctx2d.lineTo(sheet.width, tile + 0.5);
+      ctx2d.stroke();
+
+      return sheet;
+    } finally {
+      this.camAzimuth = savedAz;
+      this.camElevation = savedEl;
+      this.camDistance = savedDist;
+      this.camTarget = savedTarget;
+      tileCanvas.width = 0;
+      tileCanvas.height = 0;
+      readBuf.destroy();
+      resolveTex.destroy();
+      depthTex.destroy();
+      msaaTex.destroy();
+    }
+  }
 
   private startLoop(): void {
     this.markActive(1500);
@@ -2055,7 +2477,7 @@ export class WebGPUGroomRenderer {
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         if (pinchLastDist > 8 && dist > 8) {
           const zoomRatio = pinchLastDist / dist;
-          this.targetCamDistance = Math.max(0.08, Math.min(50, this.targetCamDistance * zoomRatio));
+          this.targetCamDistance = this.clampZoom(this.targetCamDistance * zoomRatio);
         }
         pinchLastDist = dist;
         this.markActive(800);
@@ -2099,7 +2521,7 @@ export class WebGPUGroomRenderer {
         if (this.paused) return;
         const clampedDy = Math.max(-60, Math.min(60, e.deltaY));
         const factor = Math.exp(clampedDy * 0.0085);
-        this.targetCamDistance = Math.max(0.08, Math.min(50, this.targetCamDistance * factor));
+        this.targetCamDistance = this.clampZoom(this.targetCamDistance * factor);
         lastTrackpadMs = performance.now();
         this.markActive(800);
         return;
@@ -2130,7 +2552,7 @@ export class WebGPUGroomRenderer {
       } else {
         const lineScale = e.deltaMode === 1 ? 24 : 1;
         const factor = Math.exp(e.deltaY * lineScale * 0.0011);
-        this.targetCamDistance = Math.max(0.08, Math.min(50, this.targetCamDistance * factor));
+        this.targetCamDistance = this.clampZoom(this.targetCamDistance * factor);
       }
       this.markActive(800);
     };
@@ -2150,7 +2572,7 @@ export class WebGPUGroomRenderer {
       if (this.paused) return;
       const scale = (e as unknown as { scale?: number }).scale ?? 1;
       if (scale > 0.05) {
-        this.targetCamDistance = Math.max(0.08, Math.min(50, safariGestureBaseDist / scale));
+        this.targetCamDistance = this.clampZoom(safariGestureBaseDist / scale);
         this.markActive(800);
       }
     };

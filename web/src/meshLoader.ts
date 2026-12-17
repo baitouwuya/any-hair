@@ -4,7 +4,14 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { getLang } from './i18n';
-import type { LoadedMesh, MeshDiagnostics, MeshWarningKind } from './types';
+import type {
+  LoadedMesh,
+  MeshDiagnostics,
+  MeshPart,
+  MeshWarningKind,
+  SolverHeadPayload,
+  SolverMeshPayload,
+} from './types';
 
 let sharedDracoLoader: DRACOLoader | null = null;
 let dracoIdleTimer: number | null = null;
@@ -227,14 +234,14 @@ function repairAndDiagnoseUserMesh(
   const bboxVol = Math.max(dx * dy * dz, 1e-12);
   const aspectTallRatio = dz / Math.max(dx, dy, 1e-6);
 
-  // Skip heavy topology passes on ultra-dense (>500k tri) uploads to stay instant & memory-safe
+  // Leave dense topology to the native solver; unknown is not evidence of a closed shell.
   if (tCount > 500_000 || diag <= 1e-9) {
     const warningKind: MeshWarningKind =
       alphaCutoutRatio > 0.14 ? 'hair_cards' : aspectTallRatio > 2.65 ? 'full_body' : null;
     return {
       diagnostics: {
-        boundaryRatio: 0,
-        componentCount: 1,
+        boundaryRatio: null,
+        componentCount: null,
         alphaCutoutRatio,
         repairedSeams: 0,
         repairedWindingTris: 0,
@@ -567,10 +574,268 @@ export function rotateMeshUpAxis(mesh: LoadedMesh): LoadedMesh {
   };
 }
 
-function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repairUserMesh = false): LoadedMesh {
+function nextPow2(n: number): number {
+  let p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+function hashPosBits(ux: number, uy: number, uz: number): number {
+  let h = Math.imul(ux ^ 0x9e3779b9, 0x85ebca6b);
+  h = Math.imul((h ^ uy) ^ (h >>> 13), 0xc2b2ae35);
+  h = Math.imul((h ^ uz) ^ (h >>> 16), 0x27d4eb2d);
+  return h ^ (h >>> 15);
+}
+
+/**
+ * Deduplicate bit-identical float32 vertex positions for the WASM solver without touching
+ * rendering attributes (per-corner UVs or split normals). OBJLoader always emits non-indexed
+ * meshes (3 * T vertices), so this typically shrinks vertex memory & Worker copy overhead by ~6x.
+ */
+function compactPositionsForSolver(
+  positions: Float32Array,
+  indices: Int32Array,
+  vertexColors: Float32Array | null,
+  forceCheck: boolean,
+): {
+  vertexCount: number;
+  positions: Float32Array;
+  indices: Int32Array;
+  vertexColors: Float32Array | null;
+} {
+  const vCount = Math.floor(positions.length / 3);
+  const tCount = Math.floor(indices.length / 3);
+  if (vCount <= 3 || tCount === 0 || (!forceCheck && vCount <= tCount * 0.75)) {
+    return { vertexCount: vCount, positions, indices, vertexColors };
+  }
+
+  const posU32 = new Uint32Array(positions.buffer, positions.byteOffset, vCount * 3);
+  const remap = new Int32Array(vCount);
+  const uniqueOrig = new Int32Array(vCount);
+  const canonical = (u: number) => (u === 0x80000000 ? 0 : u);
+
+  let tableSize = nextPow2(Math.max(1024, Math.min(vCount * 2, Math.max(tCount * 2, 1024))));
+  let mask = tableSize - 1;
+  let table = new Int32Array(tableSize);
+  let uniqueCount = 0;
+
+  const growTable = () => {
+    tableSize <<= 1;
+    mask = tableSize - 1;
+    table = new Int32Array(tableSize);
+    for (let u = 0; u < uniqueCount; u++) {
+      const o3 = uniqueOrig[u] * 3;
+      const ux = canonical(posU32[o3]);
+      const uy = canonical(posU32[o3 + 1]);
+      const uz = canonical(posU32[o3 + 2]);
+      let slot = hashPosBits(ux, uy, uz) & mask;
+      while (table[slot] !== 0) {
+        slot = (slot + 1) & mask;
+      }
+      table[slot] = u + 1;
+    }
+  };
+
+  for (let i = 0; i < vCount; i++) {
+    const i3 = i * 3;
+    const ux = canonical(posU32[i3]);
+    const uy = canonical(posU32[i3 + 1]);
+    const uz = canonical(posU32[i3 + 2]);
+    let slot = hashPosBits(ux, uy, uz) & mask;
+    let matched = -1;
+    while (true) {
+      const entry = table[slot];
+      if (entry === 0) break;
+      const u = entry - 1;
+      const o3 = uniqueOrig[u] * 3;
+      if (
+        canonical(posU32[o3]) === ux &&
+        canonical(posU32[o3 + 1]) === uy &&
+        canonical(posU32[o3 + 2]) === uz
+      ) {
+        matched = u;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+
+    if (matched >= 0) {
+      remap[i] = matched;
+    } else {
+      if (uniqueCount * 10 >= tableSize * 7) {
+        growTable();
+        slot = hashPosBits(ux, uy, uz) & mask;
+        while (table[slot] !== 0) {
+          slot = (slot + 1) & mask;
+        }
+      }
+      const u = uniqueCount++;
+      uniqueOrig[u] = i;
+      remap[i] = u;
+      table[slot] = u + 1;
+    }
+  }
+
+  // Only allocate compacted buffers when deduplication saves at least 5% of vertices
+  if (uniqueCount >= vCount * 0.95) {
+    return { vertexCount: vCount, positions, indices, vertexColors };
+  }
+
+  const outPositions = new Float32Array(uniqueCount * 3);
+  for (let u = 0; u < uniqueCount; u++) {
+    const src3 = uniqueOrig[u] * 3;
+    const dst3 = u * 3;
+    outPositions[dst3] = positions[src3];
+    outPositions[dst3 + 1] = positions[src3 + 1];
+    outPositions[dst3 + 2] = positions[src3 + 2];
+  }
+
+  const outIndices = new Int32Array(indices.length);
+  for (let k = 0; k < indices.length; k++) {
+    outIndices[k] = remap[indices[k]];
+  }
+
+  let outColors: Float32Array | null = null;
+  if (vertexColors && vertexColors.length >= vCount * 4) {
+    outColors = new Float32Array(uniqueCount * 4);
+    const counts = new Uint32Array(uniqueCount);
+    for (let i = 0; i < vCount; i++) {
+      const u = remap[i];
+      const s4 = i * 4;
+      const d4 = u * 4;
+      outColors[d4] += vertexColors[s4];
+      outColors[d4 + 1] += vertexColors[s4 + 1];
+      outColors[d4 + 2] += vertexColors[s4 + 2];
+      outColors[d4 + 3] += vertexColors[s4 + 3];
+      counts[u]++;
+    }
+    for (let u = 0; u < uniqueCount; u++) {
+      const c = counts[u];
+      if (c > 1) {
+        const inv = 1 / c;
+        const d4 = u * 4;
+        outColors[d4] *= inv;
+        outColors[d4 + 1] *= inv;
+        outColors[d4 + 2] *= inv;
+        outColors[d4 + 3] *= inv;
+      }
+    }
+  }
+
+  return {
+    vertexCount: uniqueCount,
+    positions: outPositions,
+    indices: outIndices,
+    vertexColors: outColors,
+  };
+}
+
+const solverMeshCache = new WeakMap<LoadedMesh, SolverMeshPayload>();
+const solverHeadCache = new WeakMap<LoadedMesh, SolverHeadPayload>();
+
+export function prepareMeshForSolver(mesh: LoadedMesh): SolverMeshPayload {
+  const cached = solverMeshCache.get(mesh);
+  if (cached) return cached;
+  const compacted = compactPositionsForSolver(
+    mesh.positions,
+    mesh.indices,
+    mesh.vertexColors,
+    (mesh.diagnostics?.repairedSeams ?? 0) > 0,
+  );
+  const payload: SolverMeshPayload = {
+    vertexCount: compacted.vertexCount,
+    triangleCount: mesh.triangleCount,
+    positions: compacted.positions,
+    indices: compacted.indices,
+    triangleUv: mesh.triangleUv,
+    vertexColors: compacted.vertexColors,
+    baseColorTex: mesh.baseColorTex,
+    normalTex: mesh.normalTex,
+    baseColorLinear: mesh.baseColorLinear,
+    originalVertexCount: mesh.vertexCount,
+  };
+  solverMeshCache.set(mesh, payload);
+  return payload;
+}
+
+export function prepareHeadMeshForSolver(mesh: LoadedMesh): SolverHeadPayload {
+  const cached = solverHeadCache.get(mesh);
+  if (cached) return cached;
+  const compacted = compactPositionsForSolver(
+    mesh.positions,
+    mesh.indices,
+    null,
+    (mesh.diagnostics?.repairedSeams ?? 0) > 0,
+  );
+  const payload: SolverHeadPayload = {
+    vertexCount: compacted.vertexCount,
+    triangleCount: mesh.triangleCount,
+    positions: compacted.positions,
+    indices: compacted.indices,
+    originalVertexCount: mesh.vertexCount,
+  };
+  solverHeadCache.set(mesh, payload);
+  return payload;
+}
+
+// Copy only the chosen node. Subarrays would clone the entire GLB backing
+// buffers when posted to the solver worker. Indices are global in the preview.
+export function selectMeshPart(mesh: LoadedMesh, id: number): LoadedMesh {
+  const part = mesh.parts?.[id];
+  if (!part) return mesh;
+  const { firstVertex: v, vertexCount, firstTriangle: t, triangleCount } = part;
+  const positions = mesh.positions.slice(3 * v, 3 * (v + vertexCount));
+  const indices = mesh.indices.slice(3 * t, 3 * (t + triangleCount));
+  for (let i = 0; i < indices.length; i++) indices[i] -= v;
+  const boundsMin: LoadedMesh['boundsMin'] = [Infinity, Infinity, Infinity];
+  const boundsMax: LoadedMesh['boundsMax'] = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < positions.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      boundsMin[k] = Math.min(boundsMin[k], positions[i + k]);
+      boundsMax[k] = Math.max(boundsMax[k], positions[i + k]);
+    }
+  }
+  return {
+    name: `${mesh.name.replace(/\.gl(?:b|tf)$/i, '')}_${part.name.replace(/[\\/:*?"<>|]/g, '_')}.${mesh.name.split('.').pop()}`,
+    vertexCount, triangleCount, positions, indices, boundsMin, boundsMax, ...part.material,
+    normals: mesh.normals?.slice(3 * v, 3 * (v + vertexCount)),
+    vertexUv: part.hasUv ? mesh.vertexUv?.slice(2 * v, 2 * (v + vertexCount)) : null,
+    triangleUv: part.hasUv ? mesh.triangleUv?.slice(6 * t, 6 * (t + triangleCount)) ?? null : null,
+    vertexColors: part.hasColor ? mesh.vertexColors?.slice(4 * v, 4 * (v + vertexCount)) ?? null : null,
+  };
+}
+
+/** Merge geometry only, without allocating a textured mesh for every barrier. */
+export function prepareColliders(mesh: LoadedMesh, ids: number[], external: LoadedMesh | null): SolverHeadPayload | null {
+  const head = external ? prepareHeadMeshForSolver(external) : null;
+  if (!ids.length) return head;
+  const parts = ids.map((i) => mesh.parts![i]);
+  const vertexCount = parts.reduce((n, p) => n + p.vertexCount, head?.vertexCount ?? 0);
+  const triangleCount = parts.reduce((n, p) => n + p.triangleCount, head?.triangleCount ?? 0);
+  const positions = new Float32Array(vertexCount * 3);
+  const indices = new Int32Array(triangleCount * 3);
+  if (head) {
+    positions.set(head.positions);
+    indices.set(head.indices);
+  }
+  let v = head?.vertexCount ?? 0, offset = head?.indices.length ?? 0;
+  for (const part of parts) {
+    const start = part.firstVertex;
+    positions.set(mesh.positions.subarray(3 * start, 3 * (start + part.vertexCount)), 3 * v);
+    const end = 3 * (part.firstTriangle + part.triangleCount);
+    for (let i = 3 * part.firstTriangle; i < end; i++) indices[offset++] = mesh.indices[i] - start + v;
+    v += part.vertexCount;
+  }
+  return { vertexCount, triangleCount, positions, indices, originalVertexCount: vertexCount };
+}
+
+async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repairUserMesh = false,
+  nodeFor?: (mesh: THREE.Mesh) => THREE.Object3D): Promise<LoadedMesh> {
   root.updateMatrixWorld(true);
 
   const meshNodes: THREE.Mesh[] = [];
+  // GLTFLoader may split a single named node into several material primitives.
+  const spans: (Omit<MeshPart, 'material'> & { node: THREE.Object3D; mat: THREE.Material; weight: number })[] = [];
   let totalVerts = 0;
   let totalTris = 0;
   let hasAllNormals = true;
@@ -607,6 +872,21 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
       }
     }
 
+    if (nodeFor) {
+      const node = nodeFor(obj);
+      let span = spans[spans.length - 1];
+      if (!span || span.node !== node) {
+        span = { node, name: String(node.userData.name || node.name || obj.name || `Mesh ${spans.length + 1}`),
+          firstVertex: totalVerts, firstTriangle: totalTris, vertexCount: 0, triangleCount: 0,
+          hasUv: false, hasColor: false, mat, weight: 0 };
+        spans.push(span);
+      }
+      span.vertexCount += posAttr.count;
+      span.triangleCount += triCount;
+      span.hasUv ||= Boolean(geom.getAttribute('uv'));
+      span.hasColor ||= Boolean(geom.getAttribute('color'));
+      if (triCount > span.weight) { span.mat = mat; span.weight = triCount; }
+    }
     totalVerts += posAttr.count;
     totalTris += triCount;
     meshNodes.push(obj);
@@ -636,6 +916,14 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
   const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
   const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
 
+  // Avoid a single long main-thread task on million-triangle scans. Check the
+  // clock only at chunk boundaries, and keep the Three.js resources alive until done.
+  const dense = totalTris > 500_000;
+  let deadline = performance.now() + 12;
+  const yieldForPaint = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    deadline = performance.now() + 12;
+  };
   for (const obj of meshNodes) {
     const geom = obj.geometry as THREE.BufferGeometry;
     const posAttr = geom.getAttribute('position');
@@ -652,6 +940,7 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
 
     const vCount = posAttr.count;
     for (let i = 0; i < vCount; i++) {
+      if (dense && i % 65536 === 0 && performance.now() >= deadline) await yieldForPaint();
       v.fromBufferAttribute(posAttr, i).applyMatrix4(world);
       const o3 = (baseVertex + i) * 3;
       positions[o3] = v.x;
@@ -696,7 +985,8 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
     const indexAttr = geom.getIndex();
     const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(vCount / 3);
     for (let t = 0; t < triCount; t++) {
-      let i0 = indexAttr ? indexAttr.getX(3 * t) : 3 * t;
+      if (dense && t % 65536 === 0 && performance.now() >= deadline) await yieldForPaint();
+      const i0 = indexAttr ? indexAttr.getX(3 * t) : 3 * t;
       let i1 = indexAttr ? indexAttr.getX(3 * t + 1) : 3 * t + 1;
       let i2 = indexAttr ? indexAttr.getX(3 * t + 2) : 3 * t + 2;
       if (flipped) {
@@ -726,28 +1016,27 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
     triOffset += triCount;
   }
 
-  let baseColorLinear: [number, number, number] = [0.08, 0.06, 0.05];
-  let baseColorTex: LoadedMesh['baseColorTex'] = null;
-  let normalTex: LoadedMesh['normalTex'] = null;
-  let alphaCutoutRatio = 0;
-
-  if (dominantMat) {
-    const m = dominantMat as THREE.MeshStandardMaterial;
-    if (m.color) {
-      baseColorLinear = [m.color.r, m.color.g, m.color.b];
-    }
-    if (m.map) {
-      const extracted = extractTextureRgba8(m.map, 1024, repairUserMesh);
-      if (extracted) {
-        baseColorTex = { width: extracted.width, height: extracted.height, rgba8: extracted.rgba8 };
-        alphaCutoutRatio = extracted.alphaCutoutRatio;
-      }
-    }
-    if (m.normalMap) {
-      const extracted = extractTextureRgba8(m.normalMap, 1024, false);
-      if (extracted) {
-        normalTex = { width: extracted.width, height: extracted.height, rgba8: extracted.rgba8 };
-      }
+  // Capture materials before disposing Three.js resources. Shared maps are decoded once.
+  const maps = new Map<THREE.Texture, ReturnType<typeof extractTextureRgba8>>();
+  const texture = (map: THREE.Texture | null, bleed: boolean) => {
+    if (!map) return null;
+    if (!maps.has(map)) maps.set(map, extractTextureRgba8(map, 1024, bleed));
+    return maps.get(map) ?? null;
+  };
+  const materialFor = (material: THREE.Material | null) => {
+    const m = material as THREE.MeshStandardMaterial | null;
+    const baseColorLinear: LoadedMesh['baseColorLinear'] = m?.color
+      ? [m.color.r, m.color.g, m.color.b] : [0.08, 0.06, 0.05];
+    return { baseColorLinear, baseColorTex: texture(m?.map ?? null, repairUserMesh),
+      normalTex: texture(m?.normalMap ?? null, false) };
+  };
+  const { baseColorLinear, baseColorTex, normalTex } = materialFor(dominantMat);
+  const alphaCutoutRatio = baseColorTex?.alphaCutoutRatio ?? 0;
+  const parts: MeshPart[] | undefined = spans.length > 1 ? [] : undefined;
+  if (parts) {
+    for (const { node, mat, weight, ...span } of spans) {
+      if (dense && performance.now() >= deadline) await yieldForPaint();
+      parts.push({ ...span, material: materialFor(mat) });
     }
   }
 
@@ -771,6 +1060,7 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
 
   return {
     name,
+    parts,
     vertexCount: totalVerts,
     triangleCount: totalTris,
     positions,
@@ -808,7 +1098,7 @@ export async function loadMeshFromArrayBuffer(
     const group = loader.parse(text);
     try {
       // OBJ files from Maya/ZBrush/Blender default OBJ exporter are +Y up; convert to +Z up
-      return parseObject3D(group, filename, true, repairUserMesh);
+      return await parseObject3D(group, filename, true, repairUserMesh);
     } finally {
       disposeObject3D(group);
     }
@@ -820,7 +1110,12 @@ export async function loadMeshFromArrayBuffer(
   try {
     const gltf = await loader.parseAsync(buffer, '');
     try {
-      return parseObject3D(gltf.scene, filename, true, repairUserMesh);
+      return await parseObject3D(gltf.scene, filename, true, repairUserMesh, (mesh) => {
+        for (let node: THREE.Object3D | null = mesh; node; node = node.parent) {
+          if (gltf.parser.associations.get(node)?.nodes !== undefined) return node;
+        }
+        return mesh;
+      });
     } finally {
       disposeObject3D(gltf.scene);
     }
@@ -836,15 +1131,19 @@ const MAX_MESH_CACHE = 3;
 const MAX_MESH_CACHE_BYTES = 120 * 1024 * 1024;
 
 function estimateMeshBytes(m: LoadedMesh): number {
+  const textures = new Set([m.baseColorTex, m.normalTex]);
+  for (const { material } of m.parts ?? []) {
+    textures.add(material.baseColorTex);
+    textures.add(material.normalTex);
+  }
   return (
+    Array.from(textures).reduce((n, tex) => n + (tex?.rgba8.byteLength ?? 0), 0) +
     m.positions.byteLength +
     (m.normals?.byteLength ?? 0) +
     m.indices.byteLength +
     (m.vertexUv?.byteLength ?? 0) +
     (m.triangleUv?.byteLength ?? 0) +
-    (m.vertexColors?.byteLength ?? 0) +
-    (m.baseColorTex?.rgba8.byteLength ?? 0) +
-    (m.normalTex?.rgba8.byteLength ?? 0)
+    (m.vertexColors?.byteLength ?? 0)
   );
 }
 

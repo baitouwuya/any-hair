@@ -2,10 +2,10 @@
 // Produces true lock-to-lock crevice occlusion, scalp-contact grounding, and upper-hemisphere sky visibility.
 
 struct AoUniforms {
-  totalEvalPts: u32,
+  activePointCount: u32,
   gridSize: u32,
   showScalp: u32,
-  pad0: u32,
+  parentPointStride: u32,
   boundsMin: vec4<f32>,     // xyz = cubic grid min, w = invRefRadius (1 / nominalStrandRadius)
   boundsInvSpan: vec4<f32>, // xyz = 1 / span, w = densityNormScale
   headCenterRad: vec4<f32>, // xyz = posed head center, w = head radius
@@ -59,12 +59,13 @@ fn splat_strands(
   let nF = f32(u.gridSize);
   let nI = i32(u.gridSize);
   let maxI = nI - 1;
+  let childBase = gid.y * u.parentPointStride;
   var i = gid.x;
   loop {
-    if (i >= u.totalEvalPts) {
+    if (i >= u.activePointCount) {
       break;
     }
-    let pt = evalPts[i];
+    let pt = evalPts[childBase + i];
     if (pt.w > 0.0) {
       let uvw = (pt.xyz - u.boundsMin.xyz) * u.boundsInvSpan.xyz;
       if (all(uvw >= vec3<f32>(0.0)) && all(uvw < vec3<f32>(1.0))) {

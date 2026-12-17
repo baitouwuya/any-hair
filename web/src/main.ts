@@ -1,10 +1,12 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
+import { initRuntimeDiagnostics, recordLog } from './diagnostics';
 import { exportXGenBundleZip } from './xgenExport';
+import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
 import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangChange, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
-import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, rotateMeshUpAxis } from './meshLoader';
+import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareColliders, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
-import type { FinishParams, GroomBuffers, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
+import type { FinishParams, GroomBuffers, GroomWithPreview, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
 import { WebGPUGroomRenderer } from './webgpuRenderer';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -18,9 +20,10 @@ function hexToLinearRgb(hex: string): [number, number, number] {
   return [toLin((n >> 16) & 255), toLin((n >> 8) & 255), toLin(n & 255)];
 }
 
-const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y' };
+const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y', 5: '+Z', 6: '-Z' };
 
 async function bootstrap() {
+  initRuntimeDiagnostics();
   applyDomTranslations();
   document.querySelectorAll<HTMLButtonElement>('[data-lang-btn]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -44,6 +47,8 @@ async function bootstrap() {
   const btnRotateUp = document.getElementById('btn-rotate-up') as HTMLButtonElement | null;
   const btnSolve = $<HTMLButtonElement>('btn-solve');
   const btnDockSolve = document.getElementById('btn-dock-solve') as HTMLButtonElement | null;
+  const groomMode = $<HTMLSelectElement>('sel-groom-mode');
+  const isFacial = () => groomMode.value === 'facial';
   const bottomSolverModule = document.getElementById('bottom-solver-module');
   const solverBottomLabel = document.getElementById('solver-bottom-label');
   const btnExportAbc = $<HTMLButtonElement>('btn-export-abc');
@@ -161,16 +166,19 @@ async function bootstrap() {
   let solverSettingsPending = false;
   const setDockSolveLabel = (busyText: string | null) => {
     const isBusy = busyText !== null;
+    const triggerText = t(isFacial() ? 'facial.trigger' : 'solver.trigger');
+    const settings = bottomSolverModule?.querySelector<HTMLElement>('.bento-body');
+    if (settings) settings.inert = isBusy;
     const idleBtn = solverSettingsPending ? t('solver.regen') : t('solver.confirm');
     if (btnDockSolve) {
       const span = btnDockSolve.querySelector('span');
-      const dockText = isBusy ? busyText : t('solver.trigger');
+      const dockText = isBusy ? busyText : triggerText;
       if (span) span.textContent = dockText;
       else btnDockSolve.textContent = dockText;
     }
     btnSolve.textContent = isBusy ? busyText : idleBtn;
     if (solverBottomLabel) {
-      solverBottomLabel.textContent = isBusy ? busyText : t('solver.trigger');
+      solverBottomLabel.textContent = isBusy ? busyText : triggerText;
     }
   };
 
@@ -187,11 +195,12 @@ async function bootstrap() {
 
   const setStatus = (
     msg: string | null,
-    isError: boolean | 'warn' = false,
+    isError: boolean | 'warn' | 'info' = false,
     progressPct: number | null = null,
     stageIdx?: number,
   ) => {
     const isWarn = isError === 'warn';
+    const isInfo = isError === 'info';
     const isErr = isError === true;
     if (!isWarn) activeWarnKind = null;
     if (!msg) {
@@ -206,7 +215,7 @@ async function bootstrap() {
       return;
     }
 
-    if (progressPct !== null && !isErr && !isWarn) {
+    if (progressPct !== null && !isErr && !isWarn && !isInfo) {
       const clamped = Math.max(0, Math.min(100, Math.round(progressPct)));
       solveCurrentPct = Math.max(solveCurrentPct, clamped);
       const displayPct = clamped === 100 ? 100 : solveCurrentPct;
@@ -228,13 +237,13 @@ async function bootstrap() {
 
     // Errors, advisories, or brief non-solve status messages use compact top pill
     updateBottomProgress(false, 1, '', 0, 0);
-    if (isErr) renderer?.setSolveVisual(false);
+    if (isErr || isWarn || isInfo) renderer?.setSolveVisual(false);
     statusText.textContent = msg;
     statusPill.classList.remove('hidden');
     statusPill.classList.toggle('error', isErr);
     statusPill.classList.toggle('warn', isWarn);
     const spinner = statusPill.querySelector('.spinner') as HTMLElement | null;
-    if (spinner) spinner.style.display = (isErr || isWarn) ? 'none' : 'inline-block';
+    if (spinner) spinner.style.display = (isErr || isWarn || isInfo) ? 'none' : 'inline-block';
     statusPct.classList.add('hidden');
     statusTime.classList.add('hidden');
     statusProgressWrap.classList.add('hidden');
@@ -273,7 +282,7 @@ async function bootstrap() {
           break;
         }
       }
-      setStatus(`${t(phaseKey)} (${threadCount}T)`, false, pct, phaseIdx);
+      setStatus(`${t(isFacial() ? 'facial.solving' : phaseKey)} (${threadCount}T)`, false, pct, phaseIdx);
     }, 90);
   };
 
@@ -296,11 +305,52 @@ async function bootstrap() {
     }
   });
 
+  const sourcePart = $<HTMLSelectElement>('sel-source-part');
+  const basePart = $<HTMLSelectElement>('sel-base-part');
+  const collisionOptions = $('collision-options');
+  const checkedParts = () => Array.from(collisionOptions.querySelectorAll<HTMLInputElement>('input:checked'),
+    (input) => Number(input.value));
+  let sourceAsset: LoadedMesh | null = null;
+  let sourceMesh: LoadedMesh | null = null;
+  let loadRevision = 0;
+  let lastLocalModelFile: File | null = null;
+  let headMesh: LoadedMesh | null = null;
+  let currentGroom: GroomBuffers | null = null;
+  let activeSampleIdRef = '';
+  let gpuInitialized = false;
+
   const renderer = new WebGPUGroomRenderer(canvas, viewportHit);
   renderer.onGpuError = (msg) => showAppError('gpu', msg);
   btnDockResetCam?.addEventListener('click', () => renderer.resetView());
+
+  const suggestFeedbackCategory = (): FeedbackCategory => {
+    if (lastActiveError?.kind === 'gpu') return 'gpu_compat';
+    if (lastActiveError?.kind === 'export') return 'export_issue';
+    if (lastActiveError?.kind === 'solve' || lastActiveError?.kind === 'load' || lastActiveError?.kind === 'head') return 'solve_error';
+    return 'solve_error';
+  };
+
+  initFeedbackModal(() => ({
+    stage: app.dataset.stage === 'studio' ? 'studio' : 'landing',
+    suggestedCategory: suggestFeedbackCategory(),
+    sourceMesh,
+    lastLocalFile: lastLocalModelFile,
+    hasSolvedGroom: Boolean(currentGroom),
+    activeSampleId: activeSampleIdRef || null,
+    lastErrorKind: lastActiveError?.kind ?? null,
+    lastErrorRaw: lastActiveError ? (lastActiveError.raw instanceof Error ? lastActiveError.raw.message : String(lastActiveError.raw ?? '')) : null,
+    gpuInfo: gpuInitialized ? renderer.getDeviceInfo() : null,
+    solveParams: sourceMesh
+      ? { ...readSolveParams(), hasHeadMesh: Boolean(headMesh || checkedParts().length) }
+      : null,
+    captureRenderCanvas: () => (gpuInitialized ? renderer.captureRenderCanvas(512) : Promise.resolve(null)),
+  }));
+
   try {
     await renderer.init();
+    gpuInitialized = true;
+    const gInfo = renderer.getDeviceInfo();
+    recordLog('webgpu', `Ready: ${gInfo.vendor || 'unknown'} ${gInfo.description || gInfo.architecture || ''} (maxStorage=${Math.round(gInfo.maxStorageBufferBindingSize / 1048576)}MB)`);
   } catch (err) {
     document.getElementById('landing-stage')?.classList.add('webgpu-unavailable');
     showAppError('gpu', err, undefined, true);
@@ -312,13 +362,11 @@ async function bootstrap() {
     return;
   }
 
-  let sourceMesh: LoadedMesh | null = null;
-  let headMesh: LoadedMesh | null = null;
-  let currentGroom: GroomBuffers | null = null;
   let pendingPresetChildren: number | null = null;
   let solving = false;
   let autoFrontRetried = false;
   let lastSolveFrontAxis = 0;
+  let lastSolveTargetStrands = 20000;
   let autoFrontNoticeAxis: number | null = null;
   let reqId = 0;
   let workerAckTimer: number | null = null;
@@ -369,7 +417,7 @@ async function bootstrap() {
     btnSolve.disabled = !sourceMesh;
     if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
     setDockSolveLabel(null);
-    showAppError('solve', rawError, { hasHeadMesh: Boolean(headMesh) });
+    showAppError('solve', rawError, { hasHeadMesh: Boolean(headMesh), frontAxis: lastSolveFrontAxis });
     if (recreateWorker) {
       releaseSolverWorker();
     } else {
@@ -377,14 +425,14 @@ async function bootstrap() {
     }
   };
 
-  const localizeWorkerStage = (data: { stage?: string; message?: string; strandCount?: number; threadCount?: number }): string => {
+  const localizeWorkerStage = (data: { stage?: string; message?: string; strandCount?: number; threadCount?: number; is64?: boolean }): string => {
     if (getLang() === 'zh') return data.message ?? t('solver.solving');
     switch (data.stage) {
       case 'init':
       case 'wasm_load':
         return 'Loading multi-threaded WASM engine...';
       case 'wasm_init':
-        return 'Initializing worker pool & memory...';
+        return data.is64 ? 'Initializing 64-bit worker pool & memory (16GB)...' : 'Initializing worker pool & memory...';
       case 'solving':
         return `Solving ${(data.strandCount ?? 20000).toLocaleString()} strands (${data.threadCount ?? 16}T)...`;
       case 'pack_gpu':
@@ -408,7 +456,7 @@ async function bootstrap() {
     }
   };
 
-  const handleWorkerMessage = (ev: MessageEvent) => {
+  const handleWorkerMessage = async (ev: MessageEvent) => {
     const data = ev.data;
     if (!data) return;
     if (data.type === 'boot' || data.type === 'pong') {
@@ -438,66 +486,91 @@ async function bootstrap() {
       }
     } else if (data.type === 'done') {
       stopProgressTimers();
+      const next = data.groom as GroomWithPreview;
+      if (typeof next.stats?.wasm_mode === 'string') {
+        document.documentElement.dataset.wasmMode = next.stats.wasm_mode;
+      }
+      try {
+        if (!await renderer.setGroom(next, () => solving && data.id === reqId)) return;
+      } catch (error) {
+        if (data.id !== reqId || !solving) return;
+        solving = false;
+        btnSolve.disabled = !sourceMesh;
+        if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
+        setDockSolveLabel(null);
+        showAppError('gpu', error);
+        scheduleWorkerReclaim(12000);
+        return;
+      }
+      // Exporters retain the lossless arrays. The staging payload can now be collected.
+      const { gpu: _uploadedPreview, ...exportGroom } = next;
+      currentGroom = exportGroom;
       solving = false;
       solverSettingsPending = false;
       btnSolve.disabled = false;
       if (btnDockSolve) btnDockSolve.disabled = false;
       setDockSolveLabel(null);
-      currentGroom = data.groom as GroomBuffers;
-      if (pendingPresetChildren !== null) {
+      if (!next.facial && pendingPresetChildren !== null) {
         $<HTMLInputElement>('inp-children').value = String(pendingPresetChildren);
         pendingPresetChildren = null;
         $('val-children').textContent = $<HTMLInputElement>('inp-children').value;
-        const fpSync = readFinishParams();
-        $('sum-finish').textContent = getLang() === 'en'
-          ? `×${fpSync.children} · Den ${Math.round(fpSync.density * 100)}% · Clump ${fpSync.clump.toFixed(2)}`
-          : `×${fpSync.children} · 密度 ${Math.round(fpSync.density * 100)}% · 聚束 ${fpSync.clump.toFixed(2)}`;
       }
-      try {
-        renderer.updateFinish(readFinishParams());
-        renderer.updateShader(readShaderParams());
-        renderer.updateXpbd(readXpbdParams());
-        renderer.setGroom(currentGroom);
-      } catch (err) {
-        showAppError('gpu', err);
-        return;
-      }
+      syncPreviewMode();
+      renderer.updateShader(readShaderParams());
       btnExportAbc.disabled = false;
       btnExportGuides.disabled = false;
       btnExportScalp.disabled = false;
       btnExportXgenGuides.disabled = false;
       btnExportXgenInteractive.disabled = false;
-      btnHeadShake.disabled = false;
-      if (btnDockShake) btnDockShake.disabled = false;
-      btnXpbdReset.disabled = false;
+      btnHeadShake.disabled = next.facial;
+      if (btnDockShake) btnDockShake.disabled = next.facial;
+      btnXpbdReset.disabled = next.facial;
       syncExportSummary();
       const fallbackAxisLabel = autoFrontNoticeAxis !== null ? (FRONT_LABELS[autoFrontNoticeAxis] ?? '+X') : null;
-      const doneMsg = fallbackAxisLabel
+      const sparseThreshold = Math.max(200, Math.round(lastSolveTargetStrands * 0.15));
+      const isSeverelySparse = !next.facial && currentGroom.renderCount < sparseThreshold;
+      const doneMsg = isSeverelySparse
         ? (getLang() === 'en'
-          ? `Done · ${currentGroom.renderCount.toLocaleString()} strands (view front ${fallbackAxisLabel})`
-          : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝（已按视角正脸 ${fallbackAxisLabel}）`)
-        : (getLang() === 'en'
-          ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
-          : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`);
+          ? `Only ${currentGroom.renderCount.toLocaleString()} strands generated (target ${lastSolveTargetStrands.toLocaleString()}).\nTry switching Front Axis (+X / -X / +Y / -Y) in bottom "Solve Hair", or click ↻90° if sideways. (Click to dismiss)`
+          : `仅生成 ${currentGroom.renderCount.toLocaleString()} 根发丝（远低于目标 ${lastSolveTargetStrands.toLocaleString()} 根）。\n请在底部「发丝解算」→「正脸朝向」手动切换 +X / -X / +Y / -Y 重试，若模型躺倒请先点 ↻90°。（点击关闭）`)
+        : fallbackAxisLabel
+          ? (getLang() === 'en'
+            ? `Done · ${currentGroom.renderCount.toLocaleString()} strands (view front ${fallbackAxisLabel})`
+            : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝（已按视角正脸 ${fallbackAxisLabel}）`)
+          : (getLang() === 'en'
+            ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
+            : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`);
       const doneHideDelay = fallbackAxisLabel ? 2600 : 650;
+      const elapsedSec = solveStartMs > 0 ? (performance.now() - solveStartMs) / 1000 : 0;
+      recordLog(
+        'solve_done',
+        `${sourceMesh?.name ?? 'unknown'}: ${currentGroom.renderCount} strands (${currentGroom.guideCount} guides) in ${elapsedSec.toFixed(2)}s${fallbackAxisLabel ? ` [fallbackFront=${fallbackAxisLabel}]` : ''}${isSeverelySparse ? ' [sparse]' : ''}`,
+        isSeverelySparse ? 'warn' : 'info',
+      );
       autoFrontNoticeAxis = null;
-      setStatus(doneMsg, false, 100);
-      solveDoneHideTimer = window.setTimeout(() => {
-        if (!solving) setStatus(null);
-      }, doneHideDelay);
+      if (isSeverelySparse) {
+        activeWarnKind = null;
+        setStatus(doneMsg, 'warn');
+      } else {
+        setStatus(doneMsg, false, 100);
+        solveDoneHideTimer = window.setTimeout(() => {
+          if (!solving) setStatus(null);
+        }, doneHideDelay);
+      }
       updateHud();
       // Reclaim multi-GB WASM heap + 24 pthreads after 15s idle (GPU rendering & export keep working!)
       scheduleWorkerReclaim(15000);
     } else if (data.type === 'error') {
       const errText = String(data.error ?? '');
       if (
-        !autoFrontRetried &&
+        !isFacial() && !autoFrontRetried &&
         lastSolveFrontAxis === 0 &&
         /Facial aperture is ambiguous|select the world front axis/i.test(errText)
       ) {
         autoFrontRetried = true;
         const fallbackAxis = renderer.getCameraFrontAxis();
         autoFrontNoticeAxis = fallbackAxis;
+        recordLog('solve_retry', `Ambiguous front axis, retrying with camera front ${FRONT_LABELS[fallbackAxis] ?? fallbackAxis}`, 'warn');
         $<HTMLSelectElement>('sel-front').value = String(fallbackAxis);
         stopProgressTimers();
         solving = false;
@@ -511,8 +584,7 @@ async function bootstrap() {
   const createSolverWorker = (): Worker => {
     workerBooted = false;
     workerBootError = null;
-    const workerUrl = new URL('./wasm/solver-worker.js?v=v480_20261207_0317', window.location.href).href;
-    const w = new Worker(workerUrl, { type: 'module' });
+    const w = new Worker(new URL('./solver.worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = handleWorkerMessage;
     w.onerror = (ev: ErrorEvent) => {
       const loc = ev.filename ? ` (${ev.filename.split('/').pop()}:${ev.lineno})` : '';
@@ -562,22 +634,28 @@ async function bootstrap() {
   };
   syncThreadOptions();
 
-  // Scale lossless viewport point budget to GPU's actual storage binding limit
-  const gpuMaxLossless = renderer.maxStorageBindingBytes >= 256 * 1024 * 1024 ? 2_400_000 : 1_600_000;
-
+  const facialValue = (field: string) => Number($<HTMLInputElement | HTMLSelectElement>(`facial-${field}`).value);
   const readSolveParams = (): SolveParams => ({
-    frontAxis: Number($<HTMLSelectElement>('sel-front').value),
+    frontAxis: isFacial() ? facialValue('forward') : Number($<HTMLSelectElement>('sel-front').value),
     partingMode: Number($<HTMLSelectElement>('sel-parting').value),
     seed: 519201,
-    strandCount: Number($<HTMLInputElement>('inp-strands').value),
-    pointsPerCurve: Number($<HTMLInputElement>('inp-points').value),
+    strandCount: isFacial() ? facialValue('count') : Number($<HTMLInputElement>('inp-strands').value),
+    pointsPerCurve: isFacial() ? facialValue('points') : Number($<HTMLInputElement>('inp-points').value),
     flowPrecision: Number($<HTMLSelectElement>('sel-flow').value),
     threadMode: selThreads.value as ThreadMode,
-    maxLosslessPts: gpuMaxLossless,
     rootRadiusMm: 0.108,
     tipRadiusMm: 0.028,
     volumeLoft: Number($<HTMLInputElement>('inp-loft').value),
     headClearanceMm: 1.5,
+    facial: isFacial() ? {
+      preset: facialValue('preset'), flags: facialValue('topology'), guideCount: facialValue('guides'),
+      upAxis: facialValue('up'), autoScaleNormalize: $<HTMLInputElement>('facial-autoScale').checked,
+      manualScaleMult: facialValue('scale'), lengthScale: facialValue('length'),
+      densityScale: facialValue('density'), widthScale: facialValue('width'),
+      launchAngleDeg: facialValue('launch'), clumpStrength: facialValue('clump'),
+      frizzStrength: facialValue('frizz'), curlStrength: facialValue('curl'),
+      edgeFeather: facialValue('feather'), mouthSetback: facialValue('mouth'),
+    } : undefined,
   });
 
   const readFinishParams = (): FinishParams => ({
@@ -646,8 +724,7 @@ async function bootstrap() {
       }
       return;
     }
-    const fp = readFinishParams();
-    const visibleFibers = Math.round(currentGroom.renderCount * fp.density * fp.children);
+    const visibleFibers = renderer.getVisibleFiberCount();
     if (sumStatsMain) {
       sumStatsMain.textContent = isEn
         ? `${visibleFibers.toLocaleString()} strands · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`
@@ -655,9 +732,9 @@ async function bootstrap() {
     }
     if (detailsOpen) {
       statsBar.innerHTML =
-        `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()} (${(currentGroom.renderCount / 1000).toFixed(0)}k×${fp.children})</strong></span>` +
+        `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()}</strong></span>` +
         `<span class="stats-kv"><em>${t('status.guidesLabel')}</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
-        `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T)</strong></span>` +
+        `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T${currentGroom.stats?.wasm_mode === 'wasm64' ? ' · 64b' : ''})</strong></span>` +
         `<span class="stats-kv"><em>${t('status.frontFpsLabel')}</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
     }
   };
@@ -697,6 +774,40 @@ async function bootstrap() {
     $('sum-input').textContent = `${shortName} · ${triBadge}`;
   };
 
+  // Rebuild localized options by stable index, never by (possibly duplicate) node name.
+  const syncPartPicker = (reset = false) => {
+    const parts = sourceAsset?.parts ?? [];
+    const selected = reset ? '-1' : sourcePart.value || '-1';
+    const skin = reset ? '' : basePart.value;
+    const checked = new Set(reset ? [] : checkedParts());
+    sourcePart.replaceChildren(new Option(t('facial.all'), '-1'));
+    basePart.replaceChildren(new Option(t('facial.none'), ''));
+    if (headMesh) basePart.add(new Option(`${t('facial.external')} · ${headMesh.name}`, 'external'));
+    collisionOptions.replaceChildren();
+    parts.forEach((part, i) => {
+      const text = `${part.name} · ${formatTriCount(part.triangleCount)}`;
+      sourcePart.add(new Option(text, String(i)));
+      if (selected === '-1' || selected === String(i)) return;
+      basePart.add(new Option(text, String(i)));
+      if (isFacial() && skin === String(i)) return;
+      const label = document.createElement('label');
+      label.className = 'chk';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = String(i);
+      box.checked = checked.has(i);
+      label.append(box, text);
+      collisionOptions.append(label);
+    });
+    sourcePart.value = selected;
+    basePart.value = skin;
+    if (basePart.selectedIndex < 0) basePart.selectedIndex = 0;
+    $('part-picker').classList.toggle('hidden', parts.length < 2);
+    $('skin-picker').classList.toggle('hidden', basePart.options.length < 2);
+    $('part-hint').classList.toggle('hidden', selected !== '-1');
+    $('collision-parts').classList.toggle('hidden', !collisionOptions.childElementCount);
+  };
+
   const runSolve = (isAutoFrontRetry = false) => {
     if (!sourceMesh || solving) return;
     if (workerBootError) {
@@ -707,8 +818,17 @@ async function bootstrap() {
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
     }
+    if (isFacial()) {
+      const invalid = $('facial-settings').querySelector<HTMLInputElement>('input:invalid');
+      if (invalid) {
+        if (bottomSolverModule) setModuleExpanded(bottomSolverModule, true);
+        invalid.reportValidity();
+        return;
+      }
+    }
     const params = readSolveParams();
     lastSolveFrontAxis = params.frontAxis;
+    lastSolveTargetStrands = params.strandCount;
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
     solving = true;
     lastActiveError = null;
@@ -724,7 +844,7 @@ async function bootstrap() {
       ? (getLang() === 'en'
         ? `Symmetric hair · retrying with view front (${retryAxisLabel})`
         : `模型轮廓对称 · 已按当前视角正脸 (${retryAxisLabel}) 自动求解`)
-      : t('solver.stage1');
+      : t(params.facial ? 'facial.solving' : 'solver.stage1');
     setStatus(initialStageMsg, false, 2, 1);
     const id = ++reqId;
     clearWorkerAckTimer();
@@ -737,35 +857,72 @@ async function bootstrap() {
       }
     }, 10000);
     try {
+      const solverMesh = prepareMeshForSolver(sourceMesh);
+      const asset = sourceAsset ?? sourceMesh;
+      const skin = params.facial ? basePart.value : '';
+      const base = skin === 'external' ? headMesh : skin ? selectMeshPart(asset, Number(skin)) : null;
+      const baseMesh = base ? { ...prepareHeadMeshForSolver(base), triangleUv: base.triangleUv } : undefined;
+      const collisionIds = checkedParts();
+      const solverHead = prepareColliders(asset, collisionIds, skin === 'external' ? null : headMesh);
+      const compactNote =
+        solverMesh.vertexCount < solverMesh.originalVertexCount
+          ? `, compact=${solverMesh.originalVertexCount}v->${solverMesh.vertexCount}v`
+          : '';
+      recordLog(
+        'solve_start',
+        `#${id} ${sourceMesh.name} (${sourceMesh.triangleCount}t${compactNote}, strands=${params.strandCount}, pts=${params.pointsPerCurve}, loft=${params.volumeLoft.toFixed(2)}, front=${params.frontAxis}${solverHead ? ', collider=1' : ''}${params.facial ? ', facial=1' : ''}${isAutoFrontRetry ? ', retry=1' : ''})`,
+      );
+      // Only transfer freshly extracted geometry. Cached assets must stay usable
+      // for retries, part switches, rotation and the next solve.
+      const transfer: Transferable[] = [];
+      if (solverHead && collisionIds.length) transfer.push(solverHead.positions.buffer, solverHead.indices.buffer);
+      if (baseMesh && skin !== 'external') {
+        transfer.push(baseMesh.positions.buffer, baseMesh.indices.buffer);
+        if (baseMesh.triangleUv) transfer.push(baseMesh.triangleUv.buffer);
+      }
       const w = ensureSolverWorker();
       w.postMessage({
         id,
-        mesh: sourceMesh,
-        headMesh,
+        mesh: solverMesh,
+        headMesh: solverHead,
+        baseMesh,
         params,
-      });
+        wasmBaseUrl: new URL(`${import.meta.env.BASE_URL}wasm/`, document.baseURI).href,
+        previewBudget: renderer.getPreviewBudget(),
+      }, transfer);
     } catch (err) {
       failSolve(err, true);
     }
   };
 
-  const loadSource = async (loader: Promise<LoadedMesh>, autoSolve = false, filename?: string) => {
+  const cancelActiveSolve = () => {
+    if (!solving) return;
+    ++reqId;
+    clearWorkerAckTimer();
+    stopProgressTimers();
+    solving = false;
+    setDockSolveLabel(null);
+    releaseSolverWorker();
+  };
+
+  const loadSource = async (loader: Promise<LoadedMesh>, autoSolve = false, filename?: string, switchingPart = false) => {
+    const revision = ++loadRevision;
     lastActiveError = null;
     try {
-      if (solving) {
-        ++reqId;
-        clearWorkerAckTimer();
-        stopProgressTimers();
-        solving = false;
-        setDockSolveLabel(null);
-        releaseSolverWorker();
-      }
+      cancelActiveSolve();
       const fromLanding = app.dataset.stage === 'landing';
       if (!fromLanding) {
         setStatus(getLang() === 'en' ? 'Parsing 3D hair mesh...' : '解析三维发模中...');
       }
-      sourceMesh = await loader;
+      const loaded = await loader;
+      if (revision !== loadRevision) return;
+      // A new solve may have started while a dense file was decoding.
+      cancelActiveSolve();
+      if (!switchingPart) sourceAsset = loaded;
+      sourceMesh = loaded;
+      syncPartPicker(!switchingPart);
       currentGroom = null;
+      syncPreviewMode();
       solverSettingsPending = false;
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
@@ -797,7 +954,21 @@ async function bootstrap() {
       if (btnRotateUp) btnRotateUp.disabled = false;
       updateMeshMeta();
       updateHud();
-      const warnKind = sourceMesh.diagnostics?.warningKind ?? null;
+      const warnKind = isFacial() || sourceMesh.parts ? null : sourceMesh.diagnostics?.warningKind ?? null;
+      const texTags: string[] = [];
+      if (sourceMesh.baseColorTex) texTags.push(`baseColor(${sourceMesh.baseColorTex.width}x${sourceMesh.baseColorTex.height})`);
+      if (sourceMesh.normalTex) texTags.push(`normal(${sourceMesh.normalTex.width}x${sourceMesh.normalTex.height})`);
+      if (sourceMesh.vertexColors) texTags.push('vcol');
+      const srcOrigin = activeSampleIdRef && !lastLocalModelFile
+        ? `sample:${activeSampleIdRef}`
+        : `local(${lastLocalModelFile ? `${(lastLocalModelFile.size / (1024 * 1024)).toFixed(2)}MB` : 'buf'})`;
+      recordLog(
+        'mesh_load',
+        `${srcOrigin} ${sourceMesh.name} (${sourceMesh.vertexCount}v, ${sourceMesh.triangleCount}t${texTags.length ? `, tex=${texTags.join('+')}` : ''})`,
+      );
+      if (warnKind) {
+        recordLog('mesh_warn', `${sourceMesh.name}: ${warnKind}`, 'warn');
+      }
       const warnKey = meshWarnKey(warnKind);
       if (autoSolve) {
         runSolve();
@@ -808,7 +979,11 @@ async function bootstrap() {
         setStatus(null);
       }
     } catch (err) {
-      showAppError('load', err, { filename });
+      if (revision === loadRevision) {
+        btnSolve.disabled = !sourceMesh;
+        if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
+        showAppError('load', err, { filename });
+      }
     }
   };
 
@@ -818,6 +993,8 @@ async function bootstrap() {
     const f = (e.target as HTMLInputElement).files?.[0];
     if (!f) return;
     fileSourceInput.value = '';
+    lastLocalModelFile = f;
+    activeSampleIdRef = '';
     if (app.dataset.stage === 'landing') {
       await landing.triggerFileTransition(f);
     } else {
@@ -833,6 +1010,9 @@ async function bootstrap() {
     try {
       setStatus(getLang() === 'en' ? 'Parsing head collision mesh...' : '解析头模网格...');
       headMesh = await loadMeshFromArrayBuffer(await f.arrayBuffer(), f.name);
+      syncPartPicker();
+      markSolverSettingsPending();
+      recordLog('head_load', `${headMesh.name} (${headMesh.vertexCount}v, ${headMesh.triangleCount}t)`);
       updateMeshMeta();
       lastActiveError = null;
       setStatus(null);
@@ -843,19 +1023,31 @@ async function bootstrap() {
 
   $('btn-clear-head').addEventListener('click', () => {
     headMesh = null;
+    syncPartPicker();
+    markSolverSettingsPending();
     updateMeshMeta();
   });
 
   btnRotateUp?.addEventListener('click', () => {
     if (!sourceMesh || solving) return;
     try {
-      sourceMesh = rotateMeshUpAxis(sourceMesh);
+      // Keep every selectable node (including skin and barriers) in the same frame.
+      sourceAsset = rotateMeshUpAxis(sourceAsset ?? sourceMesh);
+      sourceMesh = selectMeshPart(sourceAsset, Number(sourcePart.value));
       currentGroom = null;
+      syncPreviewMode();
       solverSettingsPending = false;
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
       lastActiveError = null;
-      $<HTMLSelectElement>('sel-front').value = '0';
+      const selFront = $<HTMLSelectElement>('sel-front');
+      const prevFront = selFront.value;
+      // Rotation around X maps +-Y onto vertical -/+Z, so reset +-Y front to Auto; preserve +-X
+      const frontReset = prevFront === '3' || prevFront === '4';
+      if (frontReset) {
+        selFront.value = '0';
+      }
+      recordLog('rotate_up', `Rotated up-axis for ${sourceMesh.name} (front=${prevFront}->${selFront.value})`);
       btnExportAbc.disabled = true;
       btnExportGuides.disabled = true;
       btnExportScalp.disabled = true;
@@ -867,6 +1059,27 @@ async function bootstrap() {
       syncExportSummary();
       renderer.setSourceMesh(sourceMesh);
       updateHud();
+      if (solveDoneHideTimer !== null) {
+        window.clearTimeout(solveDoneHideTimer);
+        solveDoneHideTimer = null;
+      }
+      const isEn = getLang() === 'en';
+      const curFrontLabel = FRONT_LABELS[Number(selFront.value)];
+      const rotateHint = frontReset
+        ? (isEn
+          ? 'Rotated mesh 90° · Front Axis reset to Auto (set +X/-X/+Y/-Y in Solve Hair if needed)'
+          : '已旋转模型 90° · 正脸朝向已重置为 Auto（如解算异常请在底部「发丝解算」手动切换方向）')
+        : curFrontLabel
+          ? (isEn
+            ? `Rotated mesh 90° · Kept Front Axis ${curFrontLabel} (switch in Solve Hair if needed)`
+            : `已旋转模型 90° · 保持正脸朝向 ${curFrontLabel}（如解算异常请在底部「发丝解算」切换方向）`)
+          : (isEn
+            ? 'Rotated mesh 90° · If solving fails, try manually setting Front Axis (+X/-X/+Y/-Y) in Solve Hair'
+            : '已旋转模型 90° · 若解算失败请在底部「发丝解算」→「正脸朝向」手动切换 +X/-X/+Y/-Y');
+      setStatus(isFacial() ? (isEn ? 'Rotated mesh 90° · Check Forward and Up axes' : '已旋转模型 90° · 请检查正面轴和上方轴') : rotateHint, 'info');
+      solveDoneHideTimer = window.setTimeout(() => {
+        if (!solving && !lastActiveError) setStatus(null);
+      }, 3600);
     } catch (err) {
       showAppError('gpu', err);
     }
@@ -891,6 +1104,8 @@ async function bootstrap() {
 
   const selectSample = async (sample: SampleItem) => {
     activeSampleId = sample.id;
+    activeSampleIdRef = sample.id;
+    lastLocalModelFile = null;
     syncSampleGridActive();
     const filename = sample.model.split('/').pop() || `${sample.id}.glb`;
     await loadSource(loadMeshFromUrl(sample.model, filename), false);
@@ -933,12 +1148,19 @@ async function bootstrap() {
     $('landing-hub'),
     $('landing-liquid-layer'),
     {
-      onSelectSample: (sample) => selectSample(sample),
+      onSelectSample: (sample) => {
+        lastLocalModelFile = null;
+        activeSampleIdRef = sample.id;
+        return selectSample(sample);
+      },
       onPrefetchSample: (sample) => {
         void prefetchMeshUrl(sample.model);
       },
-      onSelectLocalFile: (file) =>
-        loadSource(file.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, file.name)), false, file.name),
+      onSelectLocalFile: (file) => {
+        lastLocalModelFile = file;
+        activeSampleIdRef = '';
+        return loadSource(file.arrayBuffer().then((b) => loadMeshFromArrayBuffer(b, file.name)), false, file.name);
+      },
       onRequestFileDialog: () => fileSourceInput.click(),
       onStageChange: (stage) => renderer.setPaused(stage === 'landing'),
     },
@@ -972,6 +1194,8 @@ async function bootstrap() {
     dropOverlay.classList.add('hidden');
     const f = e.dataTransfer?.files?.[0];
     if (!f) return;
+    lastLocalModelFile = f;
+    activeSampleIdRef = '';
     if (app.dataset.stage === 'landing') {
       await landing.triggerFileTransition(f);
     } else {
@@ -987,6 +1211,44 @@ async function bootstrap() {
       btnSolve.textContent = t('solver.regen');
     }
   };
+  const syncAxes = () => {
+    const forward = $<HTMLSelectElement>('facial-forward');
+    const up = Math.ceil(facialValue('up') / 2);
+    for (const option of Array.from(forward.options)) {
+      option.disabled = Math.ceil(Number(option.value) / 2) === up;
+    }
+    if (forward.selectedOptions[0]?.disabled) forward.value = '0';
+  };
+  syncAxes();
+  bottomSolverModule?.classList.toggle('facial-mode', isFacial());
+  $('facial-up').addEventListener('change', syncAxes);
+  $('facial-preset').addEventListener('change', () => {
+    // Preset budgets, launch and clearance mirror facial_hair.cpp; keep styling overrides.
+    const defaults = [
+      [600, 38000, 5, 47, 0.72], [850, 32000, 9, 28, 1],
+      [950, 34000, 11, 32, 1.25], [1050, 34000, 15, 37, 1.55],
+    ][facialValue('preset') - 1];
+    ['guides', 'count', 'points', 'launch', 'mouth'].forEach((key, i) => {
+      $<HTMLInputElement>(`facial-${key}`).value = String(defaults[i]);
+    });
+  });
+  $('facial-settings').addEventListener('input', markSolverSettingsPending);
+  $('facial-settings').addEventListener('change', markSolverSettingsPending);
+  collisionOptions.addEventListener('change', markSolverSettingsPending);
+  basePart.addEventListener('change', () => syncPartPicker());
+  groomMode.addEventListener('change', () => {
+    bottomSolverModule?.classList.toggle('facial-mode', isFacial());
+    syncPartPicker();
+    if (isFacial() && activeWarnKind) setStatus(null);
+    markSolverSettingsPending();
+    setDockSolveLabel(null);
+  });
+  sourcePart.addEventListener('change', () => {
+    if (!sourceAsset || solving) return;
+    const asset = sourceAsset;
+    const id = Number(sourcePart.value);
+    void loadSource(Promise.resolve().then(() => selectMeshPart(asset, id)), false, asset.name, true);
+  });
   const syncSolverLabels = () => {
     const strands = Number($<HTMLInputElement>('inp-strands').value);
     const pts = $<HTMLInputElement>('inp-points').value;
@@ -1037,7 +1299,7 @@ async function bootstrap() {
     $('val-radius').textContent = fp.radiusScale.toFixed(2);
     $('val-clump').textContent = fp.clump.toFixed(2);
     $('val-flyaways').textContent = fp.flyaways.toFixed(2);
-    $('sum-finish').textContent = getLang() === 'en'
+    $('sum-finish').textContent = currentGroom?.facial ? t('facial.preview') : getLang() === 'en'
       ? `×${fp.children} · Den ${Math.round(fp.density * 100)}% · Clump ${fp.clump.toFixed(2)}`
       : `×${fp.children} · 密度 ${Math.round(fp.density * 100)}% · 聚束 ${fp.clump.toFixed(2)}`;
     renderer.updateFinish(fp);
@@ -1086,7 +1348,7 @@ async function bootstrap() {
     $('val-stiffness').textContent = xp.stiffness.toFixed(2);
     $('val-damping').textContent = xp.damping.toFixed(3);
     $('val-wind').textContent = xp.wind.toFixed(2);
-    $('sum-xpbd').textContent = xp.enabled
+    $('sum-xpbd').textContent = currentGroom?.facial ? t('physics.off') : xp.enabled
       ? (getLang() === 'en' ? `XPBD On · Inertia ${xp.inertia.toFixed(2)}` : `XPBD 开启 · 惯性 ${xp.inertia.toFixed(2)}`)
       : t('physics.off');
     renderer.updateXpbd(xp);
@@ -1095,6 +1357,16 @@ async function bootstrap() {
     $(id).addEventListener('input', syncXpbd);
     $(id).addEventListener('change', syncXpbd);
   });
+  // The committed preview, not the mode being edited, owns the live controls.
+  const syncPreviewMode = () => {
+    const facial = Boolean(currentGroom?.facial);
+    for (const id of ['inp-children', 'inp-clump', 'inp-flyaways', 'inp-self-ao', 'chk-cavity',
+      'chk-xpbd', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind']) {
+      $<HTMLInputElement>(id).disabled = facial;
+    }
+    syncFinish();
+    syncXpbd();
+  };
   const triggerShake = () => {
     $<HTMLInputElement>('chk-xpbd').checked = true;
     syncXpbd();
@@ -1107,38 +1379,47 @@ async function bootstrap() {
   });
 
   // Export buttons (guarded against browser Blob/ArrayBuffer OOM)
-  const runExport = (fn: () => void) => {
+  const runExport = (kind: string, fn: () => { filename: string; size: number }) => {
     if (!currentGroom) return;
     try {
-      fn();
+      const { filename, size } = fn();
+      recordLog('export', `${kind}: ${filename} (${(size / 1024).toFixed(1)} KB)`);
     } catch (err) {
       showAppError('export', err);
     }
   };
-  btnExportAbc.addEventListener('click', () => runExport(() => {
+  btnExportAbc.addEventListener('click', () => runExport('abc_groom', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const blob = exportGroomAlembic(currentGroom!, false);
-    triggerDownload(blob, `${base}_ue_groom.abc`);
+    const filename = `${base}_ue_groom.abc`;
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportGuides.addEventListener('click', () => runExport(() => {
+  btnExportGuides.addEventListener('click', () => runExport('abc_guides', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const blob = exportGroomAlembic(currentGroom!, true);
-    triggerDownload(blob, `${base}_guides.abc`);
+    const filename = `${base}_guides.abc`;
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportScalp.addEventListener('click', () => runExport(() => {
+  btnExportScalp.addEventListener('click', () => runExport('scalp_obj', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const blob = exportScalpObj(currentGroom!);
-    triggerDownload(blob, `${base}_scalp.obj`);
+    const filename = `${base}_scalp.obj`;
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportXgenGuides.addEventListener('click', () => runExport(() => {
+  btnExportXgenGuides.addEventListener('click', () => runExport('xgen_guides', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_GUIDES');
     triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
-  btnExportXgenInteractive.addEventListener('click', () => runExport(() => {
+  btnExportXgenInteractive.addEventListener('click', () => runExport('xgen_interactive', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_INTERACTIVE');
     triggerDownload(blob, filename);
+    return { filename, size: blob.size };
   }));
 
   window.addEventListener('unhandledrejection', (ev) => {
@@ -1181,6 +1462,7 @@ async function bootstrap() {
   updateMeshMeta();
   updateHud();
   onLangChange(() => {
+    syncPartPicker();
     syncThreadOptions();
     syncSampleCountSummary();
     syncFinish();
