@@ -6,7 +6,7 @@ import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangCh
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareColliders, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
-import type { FinishParams, GroomBuffers, GroomWithPreview, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
+import type { FinishParams, GroomBuffers, GroomWithPreview, HeadHairStyle, HeadHairStyleId, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
 import { WebGPUGroomRenderer } from './webgpuRenderer';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -21,6 +21,31 @@ function hexToLinearRgb(hex: string): [number, number, number] {
 }
 
 const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y', 5: '+Z', 6: '-Z' };
+
+const HEAD_STYLES: Record<HeadHairStyleId, HeadHairStyle> = {
+  default: {
+    rootRadiusMm: 0.108, tipRadiusMm: 0.028, gnChildren: 2, gnClump: 0.35, gnFlyaways: 0.25,
+    roughness: 0.28, radialRoughness: 0.32, coat: 0,
+    hairTipTaper: 0.50, hairFrizzWave: 0, hairRootShadow: 0.50,
+    hairColorContrast: 0.50, hairSaturation: 1, hairLockVariation: 0.25,
+  },
+  'realistic-fine': {
+    rootRadiusMm: 0.055, tipRadiusMm: 0.012, gnChildren: 3, gnClump: 0.28, gnFlyaways: 0.36,
+    roughness: 0.26, radialRoughness: 0.28, coat: 0.14,
+    hairTipTaper: 0.60, hairFrizzWave: 0.12, hairRootShadow: 0.58,
+    hairColorContrast: 0.56, hairSaturation: 1.06, hairLockVariation: 0.35,
+  },
+  tousled: {
+    rootRadiusMm: 0.060, tipRadiusMm: 0.013, gnChildren: 3, gnClump: 0.24, gnFlyaways: 0.48,
+    roughness: 0.26, radialRoughness: 0.30, coat: 0.12,
+    hairTipTaper: 0.68, hairFrizzWave: 0.38, hairRootShadow: 0.68,
+    hairColorContrast: 0.68, hairSaturation: 1.12, hairLockVariation: 0.55,
+  },
+};
+
+const HEAD_LOOK_KEYS = [
+  'hairTipTaper', 'hairFrizzWave', 'hairRootShadow', 'hairColorContrast', 'hairSaturation', 'hairLockVariation',
+] as const;
 
 async function bootstrap() {
   initRuntimeDiagnostics();
@@ -169,7 +194,8 @@ async function bootstrap() {
     const triggerText = t(isFacial() ? 'facial.trigger' : 'solver.trigger');
     const settings = bottomSolverModule?.querySelector<HTMLElement>('.bento-body');
     if (settings) settings.inert = isBusy;
-    const idleBtn = solverSettingsPending ? t('solver.regen') : t('solver.confirm');
+    const stylePending = currentGroom && !currentGroom.facial && !isFacial() && committedStyle !== headStyle();
+    const idleBtn = solverSettingsPending || stylePending ? t('solver.regen') : t('solver.confirm');
     if (btnDockSolve) {
       const span = btnDockSolve.querySelector('span');
       const dockText = isBusy ? busyText : triggerText;
@@ -362,6 +388,15 @@ async function bootstrap() {
     return;
   }
 
+  const styleSelect = $<HTMLSelectElement>('hair-style');
+  const headStyle = () => HEAD_STYLES[styleSelect.value as HeadHairStyleId];
+  let solvingStyle = HEAD_STYLES.default;
+  let committedStyle = HEAD_STYLES.default;
+  // Split the shared slider only once a head preset overrides it. The preview may
+  // still be facial while the user is configuring the next head solve.
+  const roughnessInput = $<HTMLInputElement>('inp-roughness');
+  let styleRoughness: { head: string; facial: string } | undefined;
+  const previewMode = () => (currentGroom?.facial ?? isFacial()) ? 'facial' : 'head';
   let pendingPresetChildren: number | null = null;
   let solving = false;
   let autoFrontRetried = false;
@@ -505,6 +540,7 @@ async function bootstrap() {
       // Exporters retain the lossless arrays. The staging payload can now be collected.
       const { gpu: _uploadedPreview, ...exportGroom } = next;
       currentGroom = exportGroom;
+      committedStyle = solvingStyle;
       solving = false;
       solverSettingsPending = false;
       btnSolve.disabled = false;
@@ -516,7 +552,6 @@ async function bootstrap() {
         $('val-children').textContent = $<HTMLInputElement>('inp-children').value;
       }
       syncPreviewMode();
-      renderer.updateShader(readShaderParams());
       btnExportAbc.disabled = false;
       btnExportGuides.disabled = false;
       btnExportScalp.disabled = false;
@@ -643,8 +678,8 @@ async function bootstrap() {
     pointsPerCurve: isFacial() ? facialValue('points') : Number($<HTMLInputElement>('inp-points').value),
     flowPrecision: Number($<HTMLSelectElement>('sel-flow').value),
     threadMode: selThreads.value as ThreadMode,
-    rootRadiusMm: 0.108,
-    tipRadiusMm: 0.028,
+    rootRadiusMm: isFacial() ? HEAD_STYLES.default.rootRadiusMm : headStyle().rootRadiusMm,
+    tipRadiusMm: isFacial() ? HEAD_STYLES.default.tipRadiusMm : headStyle().tipRadiusMm,
     volumeLoft: Number($<HTMLInputElement>('inp-loft').value),
     headClearanceMm: 1.5,
     facial: isFacial() ? {
@@ -661,6 +696,11 @@ async function bootstrap() {
   });
 
   const readFinishParams = (): FinishParams => ({
+    hairTipTaper: $<HTMLInputElement>('hairTipTaper').valueAsNumber,
+    hairFrizzWave: $<HTMLInputElement>('hairFrizzWave').valueAsNumber,
+    // Preview a different style on already-solved hair without baking the change twice.
+    rootRadiusRatio: headStyle().rootRadiusMm / committedStyle.rootRadiusMm,
+    tipRadiusRatio: headStyle().tipRadiusMm / committedStyle.tipRadiusMm,
     children: Number($<HTMLInputElement>('inp-children').value),
     density: Number($<HTMLInputElement>('inp-density').value),
     radiusScale: Number($<HTMLInputElement>('inp-radius').value),
@@ -682,7 +722,13 @@ async function bootstrap() {
     midColor: hexToLinearRgb($<HTMLInputElement>('col-mid').value),
     tipColor: hexToLinearRgb($<HTMLInputElement>('col-tip').value),
     lightAngleDeg: Number($<HTMLInputElement>('inp-light').value),
-    roughness: Number($<HTMLInputElement>('inp-roughness').value),
+    roughness: roughnessInput.valueAsNumber,
+    radialRoughness: headStyle().radialRoughness,
+    coat: headStyle().coat,
+    hairRootShadow: $<HTMLInputElement>('hairRootShadow').valueAsNumber,
+    hairColorContrast: $<HTMLInputElement>('hairColorContrast').valueAsNumber,
+    hairSaturation: $<HTMLInputElement>('hairSaturation').valueAsNumber,
+    hairLockVariation: $<HTMLInputElement>('hairLockVariation').valueAsNumber,
     shadowStrength: Number($<HTMLInputElement>('inp-shadow').value),
     selfAoStrength: Number($<HTMLInputElement>('inp-self-ao').value),
     enableAo: $<HTMLInputElement>('chk-ao').checked,
@@ -836,6 +882,7 @@ async function bootstrap() {
       }
     }
     const params = readSolveParams();
+    solvingStyle = params.facial ? HEAD_STYLES.default : headStyle();
     lastSolveFrontAxis = params.frontAxis;
     lastSolveTargetStrands = params.strandCount;
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
@@ -1254,6 +1301,10 @@ async function bootstrap() {
   basePart.addEventListener('change', () => syncPartPicker());
   groomMode.addEventListener('change', () => {
     bottomSolverModule?.classList.toggle('facial-mode', isFacial());
+    if (!currentGroom && styleRoughness) {
+      roughnessInput.value = styleRoughness[previewMode()];
+      syncShader();
+    }
     syncPartPicker();
     if (isFacial() && activeWarnKind) setStatus(null);
     markSolverSettingsPending();
@@ -1340,6 +1391,7 @@ async function bootstrap() {
     return t(keys[mode] ?? 'shader.short0');
   };
   const syncShader = () => {
+    if (styleRoughness) styleRoughness[previewMode()] = roughnessInput.value;
     const sp = readShaderParams();
     $('val-light').textContent = `${sp.lightAngleDeg}°`;
     $('val-roughness').textContent = sp.roughness.toFixed(2);
@@ -1355,6 +1407,35 @@ async function bootstrap() {
   ].forEach((id) => {
     $(id).addEventListener('input', syncShader);
     $(id).addEventListener('change', syncShader);
+  });
+
+  const syncHeadLookLabel = (input: HTMLInputElement) => {
+    $(`val-${input.id}`).textContent = input.valueAsNumber.toFixed(2);
+  };
+  $('hair-lookdev').addEventListener('input', (event) => {
+    const input = event.target as HTMLInputElement;
+    syncHeadLookLabel(input);
+    if (currentGroom?.facial) return;
+    if (input.id === 'hairTipTaper' || input.id === 'hairFrizzWave') syncFinish();
+    else syncShader();
+  });
+  styleSelect.addEventListener('change', () => {
+    const style = headStyle();
+    pendingPresetChildren = null;
+    $<HTMLInputElement>('inp-children').value = String(style.gnChildren);
+    $<HTMLInputElement>('inp-clump').value = String(style.gnClump);
+    $<HTMLInputElement>('inp-flyaways').value = String(style.gnFlyaways);
+    styleRoughness = { head: String(style.roughness), facial: styleRoughness?.facial ?? roughnessInput.value };
+    if (!currentGroom?.facial) roughnessInput.value = styleRoughness.head;
+    for (const key of HEAD_LOOK_KEYS) {
+      const input = $<HTMLInputElement>(key);
+      input.valueAsNumber = style[key];
+      syncHeadLookLabel(input);
+    }
+    syncFinish();
+    syncShader();
+    // The exact radii are also passed to the next explicit solve for export.
+    if (!solving) setDockSolveLabel(null);
   });
 
   // Real-time WebGPU XPBD physics controls
@@ -1380,7 +1461,9 @@ async function bootstrap() {
       'chk-xpbd', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind']) {
       $<HTMLInputElement>(id).disabled = facial;
     }
+    if (styleRoughness) roughnessInput.value = styleRoughness[previewMode()];
     syncFinish();
+    syncShader();
     syncXpbd();
   };
   const triggerShake = () => {

@@ -47,6 +47,7 @@ struct FinishUniforms {
   headRotation: vec4<f32>,
   headCenterUnit: vec4<f32>, // xyz = rest center, w = world units per physical metre
   headMove: vec4<f32>,
+  headShape: vec4<f32>, // byte 96: tip taper, frizz/wave, root and tip radius ratios
 };
 
 struct SkinBind {
@@ -129,7 +130,10 @@ fn prepare_parent(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let densityRad = pow(max(f32(u.children), 1.0), -0.305);
-  let width = pt.posRad.w * densityRad * u.radiusScale;
+  var width = pt.posRad.w * densityRad * u.radiusScale;
+  if (u.headShape.z != 1.0 || u.headShape.w != 1.0) {
+    width *= mix(u.headShape.z, u.headShape.w, pt.aux.x);
+  }
   let tip = smootherstep(0.74, 1.0, pt.aux.x);
   let tapered = width * (1.0 - 0.28 * tip);
 
@@ -320,14 +324,38 @@ fn eval_children(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fw = workIn[i];
     let worldPos = headToWorld(integrated);
     let visible = pt.posRad.w >= u.coreThreshold;
-    let radius = select(0.0, fw.blurY.w, visible);
+    let arc = pt.aux.x;
+    var radius = select(0.0, fw.blurY.w, visible);
+    if (u.headShape.x != 0.5) {
+      radius *= 1.0 - (u.headShape.x - 0.5) * 1.9 * smootherstep(0.45, 1.0, arc);
+    }
+
+    // One low-frequency, rest-space wave per curve. The root is pinned and the
+    // existing finish and turn budgets bound the whole displacement, not just frizz.
+    let waveOn = u.headShape.y > 0.0 && arc > 0.12 && pt.normalAllow.w > 0.0 && fw.blurX.w > 0.0;
+    var wave = vec3<f32>(0.0);
+    if (waveOn) {
+      let phase = TWO_PI * curve.flyawayKey;
+      let cycle = TWO_PI * arc * (1.45 + 0.85 * curve.flyawayKey);
+      let oscillation = sin(vec3<f32>(cycle + phase, 1.23 * cycle - phase, 0.81 * cycle + 2.0 * phase));
+      let amplitude = min(min(pt.normalAllow.w, fw.blurX.w), 0.003 * u.headCenterUnit.w);
+      wave = oscillation * (0.8 * amplitude * u.headShape.y * smootherstep(0.12, 0.52, arc));
+    }
     for (var ch = 0u; ch < u.children; ch++) {
       let pattern = childPattern[ch];
       var outPos = worldPos;
-      if (ch > 0u && visible) {
-        let desired = pattern.x * fw.blurX.xyz + pattern.y * fw.blurY.xyz + u.clump * fw.blurClump.xyz;
-        var offset = desired * min(1.0, pt.normalAllow.w / max(length(desired), 1e-7));
-        if (pt.clumpOut.w > 0.0 && u.flyaways > 0.0) {
+      if (visible && (ch > 0u || waveOn)) {
+        var offset = vec3<f32>(0.0);
+        if (ch > 0u) {
+          let desired = pattern.x * fw.blurX.xyz + pattern.y * fw.blurY.xyz + u.clump * fw.blurClump.xyz;
+          offset = desired * min(1.0, pt.normalAllow.w / max(length(desired), 1e-7));
+        }
+        if (waveOn) {
+          offset += wave * pattern.z;
+          offset *= min(1.0, pt.normalAllow.w / max(length(offset), 1e-7));
+        }
+        // Only the original outward-only flyaway has a separate clearance allowance.
+        if (ch > 0u && pt.clumpOut.w > 0.0 && u.flyaways > 0.0) {
           let outward = safeNorm(pt.normalAllow.xyz, vec3<f32>(0.0, 0.0, -1.0));
           offset += outward * (pt.clumpOut.w * pattern.w);
         }

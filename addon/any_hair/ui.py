@@ -74,6 +74,7 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
                 row.alert = True
                 row.label(text=str(exc), icon="ERROR")
         elif s.output_mode == "CURVES":
+            box.prop(s, "hair_style_preset")
             box.prop(s, "head_mesh")
             box.prop(s, "scalp_mode")
             row = box.row(align=True)
@@ -296,6 +297,24 @@ class VIEW3D_PT_any_hair_live(bpy.types.Panel):
         s = context.scene.any_hair
         facial = s.output_mode == "CURVES" and s.groom_mode == "FACIAL_HAIR"
         finish_mod = find_finish_modifier(groom)
+        head_hair = s.output_mode == "CURVES" and s.groom_mode == "HEAD_HAIR"
+        if head_hair:
+            box = layout.box()
+            box.label(text="实时头发微调 / Head Hair Look-Dev (Live)", icon="CURVES_DATA")
+            if groom is not None and groom.get(GROOM_MODE_KEY) == "FACIAL":
+                box.label(text="Select a head-hair groom for live updates", icon="INFO")
+            elif groom is not None and not any(item.name == "Tip Taper" for item in _iter_gn_input_sockets(finish_mod)):
+                box.label(text="Regenerate to add live head-hair Finish inputs", icon="INFO")
+            col = box.column(align=True)
+            col.prop(s, "hair_tip_taper", slider=True)
+            col.prop(s, "hair_frizz_wave", slider=True)
+            if s.shader_mode == "SOURCE_TEXTURE":
+                col.separator()
+                col.prop(s, "hair_root_shadow", slider=True)
+                col.prop(s, "hair_color_contrast", slider=True)
+                col.prop(s, "hair_saturation", slider=True)
+                col.prop(s, "hair_lock_variation", slider=True)
+
         if facial:
             box = layout.box()
             box.label(text="实时胡须微调 / Facial Look-Dev (Live)", icon="CURVES_DATA")
@@ -319,7 +338,7 @@ class VIEW3D_PT_any_hair_live(bpy.types.Panel):
                 col = box.column(align=True)
                 inputs_rna = getattr(getattr(finish_mod, "properties", None), "inputs", None)
                 for item in _iter_gn_input_sockets(finish_mod):
-                    if facial and item.name in {"Tip Taper", "Stray Amount"}:
+                    if (facial and item.name in {"Tip Taper", "Stray Amount"}) or (head_hair and item.name in {"Tip Taper", "Frizz / Wave"}):
                         continue
                     label = _GN_LABELS.get(item.name, item.name)
                     if inputs_rna is not None:

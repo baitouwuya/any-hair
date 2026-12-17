@@ -240,11 +240,11 @@
                 </div>
                 <div class="field compact">
                   <label><span data-i18n="finish.clump">聚束 Clump</span> <span id="val-clump">0.35</span></label>
-                  <input id="inp-clump" type="range" min="0.0" max="1.5" step="0.05" value="0.35" />
+                  <input id="inp-clump" type="range" min="0.0" max="1.5" step="0.01" value="0.35" />
                 </div>
                 <div class="field compact">
                   <label><span data-i18n="finish.flyaways">碎发 Flyaways</span> <span id="val-flyaways">0.25</span></label>
-                  <input id="inp-flyaways" type="range" min="0.0" max="2.0" step="0.05" value="0.25" />
+                  <input id="inp-flyaways" type="range" min="0.0" max="2.0" step="0.01" value="0.25" />
                 </div>
               </div>
             </div>
@@ -624,6 +624,45 @@
                   <label><span data-i18n="facial.lockVariation">毛簇色块对比</span><input id="facial-look-lock" type="range" min="0" max="1" step="0.01" value="0.65"></label>
                 </div>
               </details>
+            </div>
+            <div class="bento-tile span-2 head-only">
+              <div class="field compact">
+                <label for="hair-style" data-i18n="hair.style">头发风格预设</label>
+                <select id="hair-style">
+                  <option value="default" data-i18n="hair.default">默认 / 风格化</option>
+                  <option value="realistic-fine" data-i18n="hair.realisticFine">写实细丝</option>
+                  <option value="tousled" data-i18n="hair.tousled">沧桑凌乱</option>
+                </select>
+              </div>
+              <div class="tile-head">
+                <span class="tile-label" id="hair-lookdev-label" data-i18n="hair.lookdev">实时头发微调</span>
+              </div>
+              <div class="field-2col" id="hair-lookdev" role="group" aria-labelledby="hair-lookdev-label">
+                <div class="field compact">
+                  <label for="hairTipTaper"><span data-i18n="hair.tipTaper">发梢收尖</span> <span id="val-hairTipTaper">0.50</span></label>
+                  <input id="hairTipTaper" type="range" min="0" max="1" step="0.01" value="0.50" />
+                </div>
+                <div class="field compact">
+                  <label for="hairFrizzWave"><span data-i18n="hair.frizzWave">自然微卷/凌乱</span> <span id="val-hairFrizzWave">0.00</span></label>
+                  <input id="hairFrizzWave" type="range" min="0" max="1" step="0.01" value="0.00" />
+                </div>
+                <div class="field compact">
+                  <label for="hairRootShadow"><span data-i18n="hair.rootShadow">发根内层暗影</span> <span id="val-hairRootShadow">0.50</span></label>
+                  <input id="hairRootShadow" type="range" min="0" max="1" step="0.01" value="0.50" />
+                </div>
+                <div class="field compact">
+                  <label for="hairColorContrast"><span data-i18n="hair.colorContrast">明暗反差</span> <span id="val-hairColorContrast">0.50</span></label>
+                  <input id="hairColorContrast" type="range" min="0" max="1" step="0.01" value="0.50" />
+                </div>
+                <div class="field compact">
+                  <label for="hairSaturation"><span data-i18n="hair.saturation">饱和度</span> <span id="val-hairSaturation">1.00</span></label>
+                  <input id="hairSaturation" type="range" min="0.5" max="1.5" step="0.01" value="1.00" />
+                </div>
+                <div class="field compact">
+                  <label for="hairLockVariation"><span data-i18n="hair.lockVariation">发束色差层次</span> <span id="val-hairLockVariation">0.25</span></label>
+                  <input id="hairLockVariation" type="range" min="0" max="1" step="0.01" value="0.25" />
+                </div>
+              </div>
             </div>
             <div class="bento-tile span-2 head-only">
               <div class="tile-head">

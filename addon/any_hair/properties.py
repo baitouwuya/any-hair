@@ -16,6 +16,8 @@ from .core.types import (
     AUTO_BUDGET_DEFAULT,
     FACIAL_FORWARD_ITEMS,
     FACIAL_PRESET_ITEMS,
+    HAIR_STYLE_PRESET_ITEMS,
+    HAIR_STYLE_PRESET_DEFAULTS,
     FACIAL_TOPOLOGY_ITEMS,
     FACIAL_UP_ITEMS,
     GROOM_MODE_ITEMS,
@@ -64,6 +66,33 @@ def _update_facial_preset(self, _context):
         del self[backup]
 
 
+def _update_hair_style_preset(self, _context):
+    keys = set().union(*(values.keys() for values in HAIR_STYLE_PRESET_DEFAULTS.values()))
+    backup = "_before_hair_style_preset"
+    if self.hair_style_preset == "DEFAULT":
+        if backup in self:
+            for key, value in self[backup].items():
+                setattr(self, key, value)
+            del self[backup]
+        return
+    if backup not in self:
+        self[backup] = {key: getattr(self, key) for key in keys}
+    for key, value in HAIR_STYLE_PRESET_DEFAULTS[self.hair_style_preset].items():
+        setattr(self, key, value)
+
+
+def _live_head_finish(field, socket):
+    def update(self, context):
+        from .operators import update_head_hair_look
+        update_head_hair_look(self, context, socket=socket, value=getattr(self, field))
+    return update
+
+
+def _live_head_shader(self, context):
+    from .operators import update_head_hair_look
+    update_head_hair_look(self, context)
+
+
 def _live_finish(field, socket):
     def update(self, context):
         from .operators import update_facial_look
@@ -78,6 +107,14 @@ def _live_facial_shader(self, context):
 
 class AnyHairSettings(bpy.types.PropertyGroup):
     groom_mode: EnumProperty(name="Groom Type", items=GROOM_MODE_ITEMS, default=GroomConfig.groom_mode)
+    hair_style_preset: EnumProperty(name="头发风格 / Hair Style", items=HAIR_STYLE_PRESET_ITEMS,
+        default=GroomConfig.hair_style_preset, update=_update_hair_style_preset)
+    hair_tip_taper: FloatProperty(name="Tip Taper", default=.50, min=0., max=1., update=_live_head_finish("hair_tip_taper", "Tip Taper"))
+    hair_frizz_wave: FloatProperty(name="Frizz / Wave", default=0., min=0., max=1., update=_live_head_finish("hair_frizz_wave", "Frizz / Wave"))
+    hair_root_shadow: FloatProperty(name="Root Shadow", default=.50, min=0., max=1., update=_live_head_shader)
+    hair_color_contrast: FloatProperty(name="Color Contrast", default=.50, min=0., max=1., update=_live_head_shader)
+    hair_saturation: FloatProperty(name="Saturation", default=1., min=.5, max=1.5, update=_live_head_shader)
+    hair_lock_variation: FloatProperty(name="Lock Variation", default=.25, min=0., max=1., update=_live_head_shader)
     facial_preset: EnumProperty(name="Beard Preset", items=FACIAL_PRESET_ITEMS, default=GroomConfig.facial_preset,
         update=_update_facial_preset)
     facial_base_mesh: PointerProperty(name="Binding Skin", type=bpy.types.Object, poll=_poll_mesh_object,
@@ -591,6 +628,13 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     def to_config(self) -> GroomConfig:
         return GroomConfig(
             groom_mode=self.groom_mode,
+            hair_style_preset=self.hair_style_preset,
+            hair_tip_taper=self.hair_tip_taper,
+            hair_frizz_wave=self.hair_frizz_wave,
+            hair_root_shadow=self.hair_root_shadow,
+            hair_color_contrast=self.hair_color_contrast,
+            hair_saturation=self.hair_saturation,
+            hair_lock_variation=self.hair_lock_variation,
             facial_preset=self.facial_preset,
             facial_forward_axis=self.facial_forward_axis,
             facial_up_axis=self.facial_up_axis,

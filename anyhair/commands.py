@@ -39,6 +39,9 @@ _MAX_MACRO_LOCKS = 32768  # MTG_MAX_MACRO_LOCKS in mesh_to_groom_c_api.h.
 _GROOM_ALIASES = {"points_per_curve": "points_per_strand"}
 _SAMPLING_KEYS = {"strand_count", "points_per_strand", "auto_budget", "max_macro_locks"}
 GROOM_MODES = ("head", "facial", "beard")
+HAIR_STYLE_ALIASES = {"default": "DEFAULT", "realistic-fine": "REALISTIC_FINE", "realistic_fine": "REALISTIC_FINE",
+                      "realistic": "REALISTIC_FINE", "fine": "REALISTIC_FINE", "tousled": "TOUSLED", "weathered": "TOUSLED"}
+HAIR_STYLE_VALUES = ("default", "realistic-fine", "tousled", "realistic", "fine", "weathered")
 FACIAL_RANGES = {
     "facial_scale_mult": (.001, 1000), "facial_length_scale": (.05, 16),
     "facial_density_scale": (.01, 16), "facial_width_scale": (.05, 16),
@@ -46,7 +49,10 @@ FACIAL_RANGES = {
     "facial_curl": (0, 1), "facial_edge_feather": (0, 1), "facial_mouth_setback": (0, 25),
 }
 _GROOM_INPUT_KEYS = ("part", "base_part", "collider_part", "facial_base", "facial_collider")
-GROOM_MODE_FLAGS = ("groom_mode", "facial_auto_scale", *FACIAL_ENUMS, *FACIAL_RANGES, *_GROOM_INPUT_KEYS)
+GROOM_MODE_FLAGS = ("root_radius_mm", "tip_radius_mm", "gn_children", "gn_clump_factor", "gn_flyaway_strength",
+                    "roughness", "radial_roughness", "coat", "hair_style_preset", "hair_tip_taper",
+                    "hair_frizz_wave", "hair_root_shadow", "hair_color_contrast", "hair_saturation",
+                    "hair_lock_variation", "groom_mode", "facial_auto_scale", *FACIAL_ENUMS, *FACIAL_RANGES, *_GROOM_INPUT_KEYS)
 _GROOM_ONLY = {*_SAMPLING_KEYS, *GROOM_MODE_FLAGS}
 
 
@@ -173,6 +179,19 @@ def _groom_properties(*, sampling=True):
         "volume_loft": dict(type="number", minimum=.3, maximum=2.),
         "scalp_inset_ratio": dict(type="number", minimum=0., exclusiveMaximum=1.),
         "root_color": dict(type="array", minItems=3, maxItems=3, items=dict(type="number", minimum=0., maximum=1.)),
+        "hair_style_preset": dict(type="string", enum=["DEFAULT", "REALISTIC_FINE", "TOUSLED"]),
+        "hair_tip_taper": dict(type="number", minimum=0., maximum=1.),
+        "hair_frizz_wave": dict(type="number", minimum=0., maximum=1.),
+        "hair_root_shadow": dict(type="number", minimum=0., maximum=1.),
+        "hair_color_contrast": dict(type="number", minimum=0., maximum=1.),
+        "hair_saturation": dict(type="number", minimum=.5, maximum=1.5),
+        "hair_lock_variation": dict(type="number", minimum=0., maximum=1.),
+        "gn_children": dict(type="integer", minimum=1, maximum=5),
+        "gn_clump_factor": dict(type="number", minimum=0., maximum=1.5),
+        "gn_flyaway_strength": dict(type="number", minimum=0., maximum=2.),
+        "roughness": dict(type="number", minimum=.02, maximum=.80),
+        "radial_roughness": dict(type="number", minimum=.02, maximum=.90),
+        "coat": dict(type="number", minimum=0., maximum=1.),
     }
     for key in ("root_radius_mm", "tip_radius_mm", "depth_step_mm", "head_clearance_mm"):
         low = {"minimum" if key == "head_clearance_mm" else "exclusiveMinimum": 0.}
@@ -349,6 +368,14 @@ def _groom_target_config(params, preset):
     if mode == "head":
         if any(k.startswith("facial_") for k in values):
             raise _param_error("groom_mode", "facial options require --groom-mode facial or beard")
+        style = values.get("hair_style_preset", "DEFAULT")
+        style_key = HAIR_STYLE_ALIASES.get(str(style).lower())
+        if style_key is None:
+            raise _param_error("hair_style_preset", f"unknown head-hair style {style!r}")
+        values["hair_style_preset"] = style_key
+        if style_key != "DEFAULT":
+            types = import_addon_core("types")
+            values = {**types.HAIR_STYLE_PRESET_DEFAULTS[style_key], **values}
         inputs = {key: values.pop(key) for key in _GROOM_INPUT_KEYS if key in values}
         if inputs:
             inputs = _validated(inputs, _mode_properties(), apply_defaults=False)

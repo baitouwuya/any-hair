@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import ctypes as C
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, replace, fields
 from enum import IntEnum
 import json
 import math
@@ -553,9 +553,12 @@ def _solve_config(mesh, config, head, bridge, *, cards_v2=False, origin=None):
                 if "points_per_strand" in overrides:
                     raise _parameter_error("Use one of points_per_curve and points_per_strand.")
                 overrides["points_per_strand"] = overrides.pop("points_per_curve")
-            keys = {*enums, *integers, *reals, "auto_budget", "points_per_strand", "root_color"}
-            if overrides.keys() - keys:
-                raise _parameter_error(f"Unknown standalone groom options: {sorted(overrides.keys() - keys)}.")
+            # Look-dev values travel with CLI plans but never enter the fixed native ABI.
+            dataclass_keys = {item.name for item in fields(types.GroomConfig)}
+            if overrides.keys() - dataclass_keys:
+                raise _parameter_error(f"Unknown standalone groom options: {sorted(overrides.keys() - dataclass_keys)}.")
+            if "hair_style_preset" in overrides and overrides["hair_style_preset"] not in {"DEFAULT", "REALISTIC_FINE", "TOUSLED"}:
+                raise _parameter_error("Invalid hair_style_preset.")
             if "strand_count" in overrides:
                 overrides.setdefault("auto_budget", False)
             options = types.GroomConfig(**overrides)

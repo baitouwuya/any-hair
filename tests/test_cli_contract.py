@@ -463,6 +463,24 @@ class TestAnyHairCliContract(unittest.TestCase):
                                         raw.frizz_strength, raw.curl_strength, raw.edge_feather],
                                        [1.56, .44, 2.28, .52, 0., .32, .80])
 
+    def test_head_hair_style_cli_aliases_and_explicit_overrides(self):
+        from anyhair.cli import _dispatch, build_parser
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _write_minimal_glb(root / "hair.glb", np.eye(3), np.array([[0, 1, 2]]))
+            for style, expected in (("default", (.108, .028)), ("realistic-fine", (.055, .012)),
+                                    ("realistic", (.055, .012)), ("fine", (.055, .012)),
+                                    ("tousled", (.060, .013)), ("weathered", (.060, .013))):
+                args = parser.parse_args(["groom", str(path), str(root / "out"), "--dry-run", "--hair-style", style])
+                config = _dispatch(args)["plan"]["config"]["groom"]
+                self.assertEqual((config["root_radius_mm"], config["tip_radius_mm"]), expected)
+            args = parser.parse_args(["groom", str(path), str(root / "out"), "--dry-run", "--hair-style",
+                                     "realistic", "--root-radius-mm", ".07"])
+            config = _dispatch(args)["plan"]["config"]["groom"]
+            self.assertEqual(config["root_radius_mm"], .07)
+            self.assertEqual(config["hair_style_preset"], "REALISTIC_FINE")
+
     def test_facial_flags_schema_and_json_dry_run(self):
         from anyhair.cli import _dispatch, build_parser
         from anyhair.commands import get_schema

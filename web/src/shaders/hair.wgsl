@@ -26,6 +26,8 @@ struct RenderUniforms {
   aoBoundsInvSpan: vec4<f32>, // xyz = 1 / AO grid span, w = AO voxel world size
   facialLookDev: vec4<f32>, // x tip taper, y stray retention, z crevice shadow, w color contrast
   facialColor: vec4<f32>, // x macro lock variation; remaining lanes padded
+  headLook: vec4<f32>,     // byte 352: root shadow, contrast, saturation, lock variation
+  headMaterial: vec4<f32>, // byte 368: radial roughness, coat, padding, padding
 };
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -310,6 +312,25 @@ fn evalBaseAlbedo(in: VsOut) -> vec3<f32> {
   return contrasted * macroLock * (0.96 + 0.08 * seed2) * hueTint;
 }
 
+// Grade after source cleanup (or the selected dye) and before lighting. The
+// reference luminance anchors contrast so black and blond hair retain their hue.
+fn gradeHeadHair(base: vec3<f32>, seed: f32) -> vec3<f32> {
+  if (all(u.headLook.yzw == vec3<f32>(0.5, 1.0, 0.25))) { return base; }
+  let weights = vec3<f32>(0.2126, 0.7152, 0.0722);
+  let lum = dot(base, weights);
+  let pivot = select(0.18, dot(u.midColor.rgb, weights), u.lightDir.w == 0.0);
+  let relativeLum = (lum - pivot) / max(lum + pivot, 0.003);
+  let contrast = 1.0 + (u.headLook.y - 0.5) * 1.6 * relativeLum;
+  // Use the preview's stable fiber key, not an index into the differently
+  // ordered lossless export. At 0.25 the original melanin grain is unchanged.
+  let grain = fract(seed * 11.718 + 0.39) - 0.5;
+  let variation = 1.0 + (u.headLook.w - 0.25) * 0.32 * grain;
+  let chroma = base - vec3<f32>(lum);
+  let graded = max(vec3<f32>(0.0), vec3<f32>(lum) + chroma * u.headLook.z) * contrast * variation;
+  let peak = max(base.r, max(base.g, base.b));
+  return mix(graded, base, smoothstep(0.82, 0.98, peak));
+}
+
 fn evalCavityFactor(worldPos: vec3<f32>, viewDir: vec3<f32>, rear: f32, cheek: f32) -> f32 {
   if (u.midColor.w < 0.5) {
     return 1.0;
@@ -426,13 +447,17 @@ fn evalMarschner(
   let M_R = gauss(thetaH - alphaR, betaR);
   let N_R = 0.22 * cosHalfPhi;
   let tintR = mix(vec3<f32>(1.0), pow(max(albedo, vec3<f32>(0.005)), vec3<f32>(0.38)), 0.35);
-  let specR = tintR * (M_R * N_R * (0.05 + 0.95 * fresnel) * 0.88);
+  var specR = tintR * (M_R * N_R * (0.05 + 0.95 * fresnel) * 0.88);
+  if (u.headMaterial.y > 0.0) { specR *= 1.0 + u.headMaterial.y; }
 
   // 2. Secondary Specular TRT (smooth internal silk glow — broad glint eliminates sub-pixel sparkle noise)
   let alphaTRT = 0.155 + seedShift * 1.05;
   let betaTRT = max(0.17, seedRough * 0.88);
   let M_TRT = gauss(thetaH - alphaTRT, betaTRT);
-  let glint = exp(-9.0 * abs(cosPhi - 0.86)) * (0.55 + 0.45 * fiberSeed);
+  // 0.32 reproduces the original azimuthal falloff; smoother fibers narrow it.
+  var falloff = 9.0;
+  if (u.headMaterial.x != 0.32) { falloff *= 0.32 / u.headMaterial.x; }
+  let glint = exp(-falloff * abs(cosPhi - 0.86)) * (0.55 + 0.45 * fiberSeed);
   let N_TRT = 0.17 + 0.09 * glint;
   let tintTRT = pow(max(albedo, vec3<f32>(0.004)), vec3<f32>(0.84));
   let specTRT = tintTRT * (M_TRT * N_TRT * (1.0 - fresnel) * 1.85);
@@ -468,11 +493,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let V = toCam / max(camDist, 1e-4);
   let surfN = normalize(in.surfNormal + vec3<f32>(1e-6));
 
-  let albedo = evalBaseAlbedo(in);
+  let albedo = gradeHeadHair(evalBaseAlbedo(in), in.strandInfo.z);
   let ao = select(1.0, mix(0.24, 1.0, clamp(in.attrs.y, 0.0, 1.0)), u.rootColor.w > 0.5);
   let facialAo = mix(1.0, ao, u.facialLookDev.z);
   let cav = evalCavityFactor(in.worldPos, V, in.attrs.z, in.attrs.w);
-  let shadeMask = facialAo * cav;
+  var shadeMask = facialAo * cav;
+  if (u.headLook.x != 0.5) {
+    shadeMask = pow(ao, 2.0 * u.headLook.x) * cav;
+  }
 
   // Sub-pixel Specular AA: automatically broaden roughness when strands are <= 1px wide to eliminate pixel shimmer!
   let subpixelAa = (1.0 - smoothstep(0.15, 0.85, pixelRatio)) * 0.14;
@@ -493,7 +521,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aoSamplePos = in.worldPos + surfN * (u.aoBoundsInvSpan.w * 0.30);
     let aoUvw = clamp((aoSamplePos - u.aoBoundsMin.xyz) * u.aoBoundsInvSpan.xyz, vec3<f32>(0.01), vec3<f32>(0.99));
     let aoTex = textureSampleLevel(aoTex3D, aoSampler, aoUvw, 0.0);
-    let rootContact = mix(0.58, 1.0, smootherstep(0.0, 0.15, in.strandInfo.w));
+    var rootContact = mix(0.58, 1.0, smootherstep(0.0, 0.15, in.strandInfo.w));
+    if (u.headLook.x != 0.5) { rootContact = pow(rootContact, 2.0 * u.headLook.x); }
     omniVis = pow(clamp(aoTex.g * rootContact, 0.03, 1.0), selfAoStrength * 1.35);
     skyVis = pow(clamp(aoTex.b, 0.04, 1.0), selfAoStrength * 1.15);
   }

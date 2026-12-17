@@ -37,7 +37,7 @@ const GUIDE_GROUP_SIZE = 32;
 const SIM_STEP = 1 / 720; // V046.1: 24 substeps per 30 Hz source frame
 const MAX_SIM_STEPS = 16;
 const SHAKE_DURATION = 179 / 30;
-const FINISH_UNIFORM_BYTES = 96;
+const FINISH_UNIFORM_BYTES = 112; // original 96 bytes + head shape vec4
 const XPBD_UNIFORM_BYTES = 144;
 
 function smoother01(x: number): number {
@@ -341,7 +341,7 @@ export class WebGPUGroomRenderer {
   private lightProjMat = new Float32Array(16);
   private lightViewMat = new Float32Array(16);
   private lightVpMat = new Float32Array(16);
-  private hairUboArr = new Float32Array(88);
+  private hairUboArr = new Float32Array(96); // 2 mat4 + 16 vec4
   private shadowUboArr = new Float32Array(24);
   private meshUboArr = new Float32Array(36);
   private finishUboRaw0 = new ArrayBuffer(FINISH_UNIFORM_BYTES);
@@ -386,6 +386,8 @@ export class WebGPUGroomRenderer {
   private lastSimShadowMs = 0;
 
   private finishParams: FinishParams = {
+    hairTipTaper: 0.5, hairFrizzWave: 0,
+    rootRadiusRatio: 1, tipRadiusRatio: 1,
     children: 2,
     density: 1.0,
     radiusScale: 1.0,
@@ -393,6 +395,8 @@ export class WebGPUGroomRenderer {
     flyaways: 0.35,
   };
   private shaderParams: ShaderParams = {
+    hairRootShadow: 0.5, hairColorContrast: 0.5, hairSaturation: 1, hairLockVariation: 0.25,
+    radialRoughness: 0.32, coat: 0,
     mode: 0,
     rootColor: [0.02, 0.012, 0.01],
     midColor: [0.07, 0.032, 0.02],
@@ -910,7 +914,7 @@ export class WebGPUGroomRenderer {
       multisample: { count: 4 },
     });
     this.hairUniformBuf = this.device.createBuffer({
-      size: 352, // 2 * mat4 + 14 * vec4; facial controls occupy two aligned vec4 slots
+      size: this.hairUboArr.byteLength,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -1530,14 +1534,19 @@ export class WebGPUGroomRenderer {
   }
 
   updateFinish(params: FinishParams): void {
-    const needParentBlur =
-      params.children !== this.finishParams.children ||
-      params.radiusScale !== this.finishParams.radiusScale;
-    const needEval =
-      needParentBlur ||
-      params.density !== this.finishParams.density ||
-      params.clump !== this.finishParams.clump ||
-      params.flyaways !== this.finishParams.flyaways;
+    const prev = this.finishParams;
+    const head = !this.groomGpu?.facial;
+    const needParentBlur = params.radiusScale !== prev.radiusScale || (head && (
+      params.children !== prev.children ||
+      params.rootRadiusRatio !== prev.rootRadiusRatio ||
+      params.tipRadiusRatio !== prev.tipRadiusRatio
+    ));
+    const needEval = needParentBlur || params.density !== prev.density || (head && (
+      params.hairTipTaper !== prev.hairTipTaper ||
+      params.hairFrizzWave !== prev.hairFrizzWave ||
+      params.clump !== prev.clump ||
+      params.flyaways !== prev.flyaways
+    ));
     this.finishParams = { ...params };
     if (needEval && this.groomGpu) {
       this.dispatchFinishCompute(needParentBlur);
@@ -1578,6 +1587,11 @@ export class WebGPUGroomRenderer {
     this.headPivot.toArray(f32, 16);
     f32[19] = g.worldUnitsPerMeter;
     this.headMove.toArray(f32, 20);
+    // FinishUniforms.headShape at byte 96. eval_facial never reads this slot.
+    f32[24] = g.facial ? 0.5 : this.finishParams.hairTipTaper;
+    f32[25] = g.facial ? 0 : this.finishParams.hairFrizzWave;
+    f32[26] = g.facial ? 1 : this.finishParams.rootRadiusRatio;
+    f32[27] = g.facial ? 1 : this.finishParams.tipRadiusRatio;
     this.device.queue.writeBuffer(target, 0, raw);
   }
 
@@ -2083,6 +2097,15 @@ export class WebGPUGroomRenderer {
       u[82] = g.facial ? look.creviceShadow : 1;
       u[83] = g.facial ? look.colorContrast : 0;
       u[84] = g.facial ? look.lockVariation : 0; u[85] = 0; u[86] = 0; u[87] = 0;
+      // RenderUniforms.headLook at byte 352, headMaterial at 368. Never inherit
+      // a pending head style when the committed preview is facial.
+      u[88] = g.facial ? 0.5 : this.shaderParams.hairRootShadow;
+      u[89] = g.facial ? 0.5 : this.shaderParams.hairColorContrast;
+      u[90] = g.facial ? 1 : this.shaderParams.hairSaturation;
+      u[91] = g.facial ? 0.25 : this.shaderParams.hairLockVariation;
+      u[92] = g.facial ? 0.32 : this.shaderParams.radialRoughness;
+      u[93] = g.facial ? 0 : this.shaderParams.coat;
+      u[94] = 0; u[95] = 0;
       this.device.queue.writeBuffer(this.hairUniformBuf, 0, u);
 
       // Match groom_setup.py ensure_matte_scalp root-shadow color formula

@@ -60,6 +60,7 @@ NATIVE_SOLVE_FIELDS = frozenset({
 })
 
 FINISH_GN_FIELDS = frozenset({
+    "hair_style_preset", "hair_tip_taper", "hair_frizz_wave",
     "facial_tip_taper",
     "facial_stray_amount",
     "gn_children",
@@ -70,6 +71,7 @@ FINISH_GN_FIELDS = frozenset({
 })
 
 MATERIAL_FIELDS = frozenset({
+    "hair_root_shadow", "hair_color_contrast", "hair_saturation", "hair_lock_variation",
     "facial_crevice_shadow",
     "facial_color_contrast",
     "facial_lock_variation",
@@ -184,6 +186,26 @@ class GroomArchitectureContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'width'):
             abi.make_facial_config(dataclasses.replace(cfg, facial_width_scale=16.), 1.)
 
+    def test_head_hair_style_presets_and_live_control_defaults(self):
+        from any_hair.core.types import HAIR_STYLE_PRESET_DEFAULTS
+        cfg = GroomConfig()
+        self.assertEqual(cfg.hair_style_preset, "DEFAULT")
+        self.assertEqual((cfg.hair_tip_taper, cfg.hair_frizz_wave), (.5, 0.))
+        self.assertEqual((cfg.hair_root_shadow, cfg.hair_color_contrast, cfg.hair_saturation,
+                          cfg.hair_lock_variation), (.5, .5, 1., .25))
+        self.assertEqual(HAIR_STYLE_PRESET_DEFAULTS["REALISTIC_FINE"], {
+            "root_radius_mm": .055, "tip_radius_mm": .012, "gn_children": 3, "gn_clump_factor": .28,
+            "gn_flyaway_strength": .36, "roughness": .26, "radial_roughness": .28, "coat": .14,
+            "hair_tip_taper": .60, "hair_frizz_wave": .12, "hair_root_shadow": .58,
+            "hair_color_contrast": .56, "hair_saturation": 1.06, "hair_lock_variation": .35})
+        self.assertEqual(HAIR_STYLE_PRESET_DEFAULTS["TOUSLED"]["hair_frizz_wave"], .38)
+        source = (ADDON_DIR / "core" / "groom_setup.py").read_text(encoding="utf-8")
+        finish = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_modifiers")
+        self.assertIn("finish_allowance", ast.unparse(finish))
+        self.assertIn("turn_allowance", ast.unparse(finish))
+        self.assertIn("head_hair", ast.unparse(finish))
+        self.assertIn("if not facial", source)
+
     def test_facial_live_controls_are_non_solver_fields(self):
         cfg = GroomConfig(groom_mode='FACIAL_HAIR')
         defaults = dict(facial_tip_taper=.5, facial_stray_amount=1., facial_crevice_shadow=.55,
@@ -205,8 +227,9 @@ class GroomArchitectureContractTests(unittest.TestCase):
         funcs = {n.name: ast.unparse(n) for n in tree.body if isinstance(n, ast.FunctionDef)}
         for token in ('Tip Taper', 'Stray Amount', 'volume_layer', 'flyaway_key', 'GeometryNodeSplineParameter'):
             self.assertIn(token, funcs['_facial_finish'])
-        for token in ('Tip Taper', 'Stray Amount', *defaults):
-            self.assertNotIn(token, funcs['_modifiers'])
+        self.assertIn('Tip Taper', funcs['_modifiers'])
+        self.assertIn('Frizz / Wave', funcs['_modifiers'])
+        self.assertIn('if head_hair', funcs['_modifiers'])
 
     def test_live_facial_updates_are_targeted_and_do_not_solve(self):
         from unittest.mock import Mock
@@ -282,7 +305,9 @@ class GroomArchitectureContractTests(unittest.TestCase):
         self.assertIn('strand_random', facial_body)
         self.assertIn('config.color_variation', facial_body)
         self.assertIn('source_color_reference', ast.get_source_segment(source, build))
-        for token in ('lock_id', 'parent_lock_id', 'ShaderNodeTexWhiteNoise', 'config.radial_roughness',
+        for token in ('lock_id', 'ShaderNodeTexWhiteNoise'):
+            self.assertIn(token, facial_body)
+        for token in ('parent_lock_id', 'config.radial_roughness',
                       'config.coat', 'white_guard', 'macro_tone', 'pivot - width', 'pivot + width',
                       'facial_crevice_shadow', 'facial_color_contrast', 'facial_lock_variation'):
             self.assertIn(token, facial_body)
@@ -590,6 +615,67 @@ class BlenderGroomProcessingTests(unittest.TestCase):
                 self.assertEqual(ramp.interpolation_type, 'SMOOTHERSTEP')
                 source = ramp.inputs['Value'].links[0].from_node
                 self.assertEqual(source.operation, 'DOT_PRODUCT' if hashes else 'MULTIPLY_ADD')
+
+    def test_head_hair_shader_controls_are_identity_detented_and_facial_isolated(self):
+        from any_hair.core import groom_setup as setup
+
+        data = bpy.data.hair_curves.new("Live source controls")
+        data.add_curves([4])
+        data.attributes.new("inner_ao", "FLOAT", "POINT")
+        data.attributes.new("volume_depth", "FLOAT", "POINT")
+        data.attributes.new("source_color", "FLOAT_COLOR", "POINT")
+        data.attributes.new("lock_id", "INT", "CURVE")
+        groom = bpy.data.objects.new("Live source controls", data)
+        groom[setup.GROOM_MODE_KEY] = "HEAD_HAIR"
+        groom["detected_front_axis"] = "NEG_Y"
+        groom["groom_head_center"] = (0., 0., 0.)
+        groom["groom_head_radius"] = .1
+        defaults = GroomConfig(shader_mode="SOURCE_TEXTURE")
+        baseline = setup.build_or_update_hair_material(groom, defaults).node_tree.nodes
+        self.assertFalse(any(n.label in {"Live source hair saturation", "Stable head hair lock ID"} for n in baseline))
+        custom = GroomConfig(shader_mode="SOURCE_TEXTURE", hair_saturation=1.1, hair_color_contrast=.7,
+                             hair_root_shadow=.7, hair_lock_variation=.6)
+        nodes = setup.build_or_update_hair_material(groom, custom).node_tree.nodes
+        self.assertTrue(any(n.label == "Live source hair saturation" for n in nodes))
+        self.assertTrue(any(n.label == "Stable head hair lock ID" for n in nodes))
+        groom[setup.GROOM_MODE_KEY] = "FACIAL"
+        facial = setup.build_or_update_hair_material(groom, custom).node_tree.nodes
+        self.assertFalse(any(n.label in {"Live source hair saturation", "Stable head hair lock ID"} for n in facial))
+
+    def test_head_hair_finish_identity_and_distal_frizz_root_hold(self):
+        from any_hair.core import groom_setup as setup
+
+        data = bpy.data.hair_curves.new("Head finish wave")
+        data.add_curves([9])
+        data.set_types(type="POLY")
+        path = np.zeros((9, 3), np.float32)
+        path[:, 0] = np.arange(9) * .004
+        data.position_data.foreach_set("vector", path.ravel())
+        for name, values in (("surf_normal", np.tile((0., 0., 1.), (9, 1))),
+                             ("clump_offset", np.zeros((9, 3), np.float32)),
+                             ("finish_allowance", np.full(9, .01, np.float32)),
+                             ("radius", np.full(9, .0001, np.float32)),
+                             ("flyaway_key", np.full(9, .37, np.float32))):
+            values = np.asarray(values, np.float32)
+            abi._attribute(data, name, "POINT", "FLOAT_VECTOR" if values.ndim == 2 else "FLOAT", values)
+        groom = bpy.data.objects.new("Head finish wave", data)
+        bpy.context.collection.objects.link(groom)
+        groom[setup.GROOM_MODE_KEY] = "HEAD_HAIR"
+        mod = setup._modifiers(groom, GroomConfig(), 1., [], launch_distance=.008)
+        self.assertEqual(setup.get_finish_modifier_input(mod, "Tip Taper"), .5)
+        self.assertEqual(setup.get_finish_modifier_input(mod, "Frizz / Wave"), 0.)
+
+        def evaluated():
+            bpy.context.view_layer.update()
+            result = groom.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            return abi._read(result.position_data, "vector", 3, np.float32).reshape(-1, 9, 3)
+
+        identity = evaluated()
+        setup.set_finish_modifier_input(mod, "Frizz / Wave", .9)
+        waved = evaluated()
+        np.testing.assert_array_equal(waved[:, 0], identity[:, 0])
+        np.testing.assert_array_equal(waved[0], path)
+        self.assertGreater(float(np.max(np.abs(waved[1:, 2:] - identity[1:, 2:]))), 0.)
 
     def test_rebased_direct_binding_preserves_reflected_scalp_pins(self):
         from any_hair.core import groom_setup as setup

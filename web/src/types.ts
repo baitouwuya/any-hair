@@ -114,7 +114,33 @@ export interface SolveParams {
   headClearanceMm: number;
 }
 
+export type HeadHairStyleId = 'default' | 'realistic-fine' | 'tousled';
+
+interface HeadHairShading {
+  hairRootShadow: number;
+  hairColorContrast: number;
+  hairSaturation: number;
+  hairLockVariation: number;
+  radialRoughness: number;
+  coat: number;
+}
+
+export interface HeadHairStyle extends HeadHairShading {
+  rootRadiusMm: number;
+  tipRadiusMm: number;
+  gnChildren: number;
+  gnClump: number;
+  gnFlyaways: number;
+  roughness: number;
+  hairTipTaper: number;
+  hairFrizzWave: number;
+}
+
 export interface FinishParams {
+  hairTipTaper: number;
+  hairFrizzWave: number;
+  rootRadiusRatio: number; // preview relative to the last committed solve
+  tipRadiusRatio: number;
   children: number;      // 1..5
   density: number;       // 0.05..1.0
   radiusScale: number;   // 0.2..3.0
@@ -122,7 +148,7 @@ export interface FinishParams {
   flyaways: number;      // 0.0..2.0
 }
 
-export interface ShaderParams {
+export interface ShaderParams extends HeadHairShading {
   facialLookDev: FacialLookDevParams;
   mode: number;          // 0=Source, 1=DarkBrown, 2=Champagne, 3=Custom
   rootColor: [number, number, number];

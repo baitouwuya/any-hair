@@ -48,6 +48,15 @@ def _input_options(parser):
     parser.add_argument("--blender", metavar="PATH", help="Path to the Blender executable.")
 
 
+def _hair_style(value):
+    aliases = {"default": "DEFAULT", "realistic-fine": "REALISTIC_FINE", "realistic": "REALISTIC_FINE",
+               "fine": "REALISTIC_FINE", "tousled": "TOUSLED", "weathered": "TOUSLED"}
+    try:
+        return aliases[value.lower()]
+    except KeyError as exc:
+        raise argparse.ArgumentTypeError(f"unknown hair style {value!r}") from exc
+
+
 def _facial_preset(value):
     value = value.lower()
     return "scruffy" if value in ("heavy-stubble", "heavy_stubble") else value
@@ -61,6 +70,21 @@ def _groom_options(parser):
     for role in ("base", "collider"):
         parser.add_argument(f"--{role}-part", metavar="NAME[,NAME...]",
                             help=f"Select glTF {role} parts from the auxiliary file or, if omitted, INPUT.")
+    numeric_options = {
+        "root_radius_mm": (float, "MM"), "tip_radius_mm": (float, "MM"),
+        "gn_children": (int, "COUNT"), "gn_clump_factor": (float, "VALUE"),
+        "gn_flyaway_strength": (float, "VALUE"), "roughness": (float, "VALUE"),
+        "radial_roughness": (float, "VALUE"), "coat": (float, "VALUE"),
+        "hair_tip_taper": (float, "VALUE"), "hair_frizz_wave": (float, "VALUE"),
+        "hair_root_shadow": (float, "VALUE"), "hair_color_contrast": (float, "VALUE"),
+        "hair_saturation": (float, "VALUE"), "hair_lock_variation": (float, "VALUE"),
+    }
+    for key, (value_type, metavar) in numeric_options.items():
+        parser.add_argument("--" + key.replace("_", "-"), type=value_type, metavar=metavar,
+                            help=f"Override {key.replace('_', ' ')} after applying --hair-style.")
+    parser.add_argument("--hair-style", dest="hair_style_preset", type=_hair_style,
+                        choices=("DEFAULT", "REALISTIC_FINE", "TOUSLED"),
+                        help="Head-hair style defaults: default, realistic-fine (aliases realistic/fine), or tousled (weathered).")
     group = parser.add_argument_group("facial hair")
     group.add_argument("--facial-base", metavar="PATH", help="Authored binding skin; UVs optional.")
     group.add_argument("--facial-collider", metavar="PATH", help="Face or lip collision mesh.")

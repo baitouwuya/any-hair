@@ -10,6 +10,21 @@ GROOM_MODE_ITEMS = (
     ("FACIAL_HAIR", "Beard / Facial Hair", "Convert a sculpted beard, mustache, or sideburns"),
 )
 # Keep the RNA numbers stored in existing .blend files, independent of display order.
+HAIR_STYLE_PRESET_ITEMS = (
+    ("DEFAULT", "默认 / 风格化 · Stylized / Default", "Leave current settings unchanged"),
+    ("REALISTIC_FINE", "写实细丝 · Realistic Fine", "Fine, realistic head hair"),
+    ("TOUSLED", "沧桑凌乱 · Tousled / Weathered", "Tousled, weathered head hair"),
+)
+HAIR_STYLE_PRESET_DEFAULTS = {
+    "REALISTIC_FINE": dict(root_radius_mm=.055, tip_radius_mm=.012, gn_children=3,
+        gn_clump_factor=.28, gn_flyaway_strength=.36, roughness=.26, radial_roughness=.28,
+        coat=.14, hair_tip_taper=.60, hair_frizz_wave=.12, hair_root_shadow=.58,
+        hair_color_contrast=.56, hair_saturation=1.06, hair_lock_variation=.35),
+    "TOUSLED": dict(root_radius_mm=.060, tip_radius_mm=.013, gn_children=3,
+        gn_clump_factor=.24, gn_flyaway_strength=.48, roughness=.26, radial_roughness=.30,
+        coat=.12, hair_tip_taper=.68, hair_frizz_wave=.38, hair_root_shadow=.68,
+        hair_color_contrast=.68, hair_saturation=1.12, hair_lock_variation=.55),
+}
 FACIAL_PRESET_ITEMS = (
     ("STUBBLE", "Stubble", "Short, upright bristles", 0),
     ("SCRUFFY", "Heavy Stubble / Scruffy", "重胡茬 / 短杂须 · Coarse, irregular short beard", 4),
@@ -91,6 +106,14 @@ class GroomConfig:
     gn_radius_scale: float = 1.0
     gn_clump_factor: float = 0.35
     gn_flyaway_strength: float = 0.25
+
+    hair_style_preset: str = "DEFAULT"
+    hair_tip_taper: float = .50
+    hair_frizz_wave: float = 0.0
+    hair_root_shadow: float = .50
+    hair_color_contrast: float = .50
+    hair_saturation: float = 1.0
+    hair_lock_variation: float = .25
 
     # --- Hair Shader / Material Parameters (linear RGB; root_color also feeds native fallback) ---
     shader_mode: str = "SOURCE_TEXTURE"  # SOURCE_TEXTURE, SAPPHIRE_BLUE, GOLDEN_CHAMPAGNE, CUSTOM_GRADIENT, MELANIN, KEEP

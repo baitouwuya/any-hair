@@ -88,6 +88,26 @@ def update_facial_look(settings, context, *, socket=None, value=None):
             return
 
 
+def update_head_hair_look(settings, context, *, socket=None, value=None):
+    """Update only the active head-hair output; never invoke the solver."""
+    if (settings.output_mode != "CURVES" or settings.groom_mode != "HEAD_HAIR"
+            or getattr(context, "view_layer", None) is None):
+        return
+    groom = resolve_active_groom(context)
+    if groom is None or groom.get(GROOM_MODE_KEY) == "FACIAL":
+        return
+    if socket is None:
+        if settings.shader_mode == "SOURCE_TEXTURE":
+            apply_hair_shader(groom, settings.to_config())
+        return
+    mod = find_finish_modifier(groom)
+    if mod is not None and mod.node_group is not None:
+        try:
+            set_finish_modifier_input(mod, socket, value, context=context)
+        except KeyError:
+            return
+
+
 class MESH_TO_GROOM_OT_import_mesh(bpy.types.Operator, ImportHelper):
     bl_idname = "any_hair.import_mesh"
     bl_label = "导入发块模型 (.glb/.fbx/.obj)"

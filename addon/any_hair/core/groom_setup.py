@@ -205,6 +205,10 @@ def _modifiers(groom, config, scale, created, *, launch_distance):
         ("Clump", config.gn_clump_factor, 0., 1.5, "Draw fibers toward their measured clump lanes."),
         ("Flyaways", config.gn_flyaway_strength, 0., 2., "Add seeded, clearance-limited loose fibers."),
     )
+    head_hair = groom.get(GROOM_MODE_KEY) != "FACIAL"
+    if head_hair:
+        controls += (("Tip Taper", config.hair_tip_taper, 0., 1., "Live distal radius shaping; 0.5 preserves the solved radius."),
+                     ("Frizz / Wave", config.hair_frizz_wave, 0., 1., "Seeded distal wave, clamped to native clearance budgets."))
     for name, value, lo, hi, description in controls:
         socket = group.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocketFloat")
         socket.min_value, socket.max_value, socket.default_value = lo, hi, value
@@ -244,6 +248,19 @@ def _modifiers(groom, config, scale, created, *, launch_distance):
     width = g.math("MULTIPLY", 1790, 460, rad, g.math("MULTIPLY", 1570, 220, density_radius, inp["Radius Scale"]))
     tip = _smooth_factor(g, arc, .74, 1., 1340, -40)
     taper = g.math("MULTIPLY_ADD", 1790, 205, tip, -.28, 1.)
+    if head_hair:
+        taper_control = inp["Tip Taper"]
+        wide = g.math("MULTIPLY_ADD", 1790, 5, taper_control, -1.6, 1.8)
+        fine = g.math("MULTIPLY_ADD", 1790, -180, taper_control, -1.4, 1.7)
+        taper_gain = g.node("GeometryNodeSwitch", 2010, 5, "Identity-centered tip taper")
+        taper_gain.input_type = "FLOAT"
+        g.set(taper_gain.inputs["Switch"], g.math("GREATER_THAN", 1570, -170, taper_control, .5))
+        g.set(taper_gain.inputs["False"], wide)
+        g.set(taper_gain.inputs["True"], fine)
+        tip_profile = _smooth_factor(g, arc, .45, 1., 1570, -40)
+        tip_scale = g.math("MULTIPLY_ADD", 2240, 205, tip_profile,
+                           g.math("SUBTRACT", 2010, -180, taper_gain.outputs[0], 1.), 1.)
+        taper = g.math("MULTIPLY", 2360, 205, taper, tip_scale)
     variation = g.math("MULTIPLY_ADD", 1790, -40, fiber_seed, .12, .94)
     tapered = g.math("MULTIPLY", 2010, 460, width, taper)
     fiber_radius = g.math("MULTIPLY", 2240, 450, tapered, variation)
@@ -288,6 +305,19 @@ def _modifiers(groom, config, scale, created, *, launch_distance):
     g.set(smooth.inputs["Value"], spread)
     smooth.inputs["Iterations"].default_value = 2
     desired = smooth.outputs["Value"]
+    if head_hair:
+        # Seeded low-frequency world-space wave is zero at launch and bounded
+        # by finish_allowance before it reaches the turn and root-clearance clamps.
+        station = g.node("GeometryNodeSplineParameter", 1360, -1600, "Distal wave station").outputs["Factor"]
+        phase = g.math("MULTIPLY", 1580, -1660, seed, 2.39996323)
+        wave_x = g.math("SINE", 1800, -1630, g.math("MULTIPLY_ADD", 1580, -1470, station, 8.0, phase))
+        wave_y = g.math("SINE", 1800, -1830, g.math("MULTIPLY_ADD", 1580, -1840, station, 6.3, g.math("ADD", 1580, -2020, phase, 1.7)))
+        distal = _smooth_factor(g, station, .22, 1., 1580, -2220)
+        amp = g.math("MULTIPLY", 2020, -2140, gap, g.math("MULTIPLY", 1800, -2180, inp["Frizz / Wave"], distal))
+        wave = g.vector("ADD", 2240, -1750,
+                        g.vector("SCALE", 2020, -1630, (1., 0., 0.), wave_x),
+                        g.vector("SCALE", 2020, -1850, (0., 1., 0.), wave_y))
+        desired = g.vector("ADD", 2460, -1310, desired, g.vector("SCALE", 2240, -2140, wave, amp))
     length = g.vector("LENGTH", 1810, -1280, desired)
     offset = g.vector("SCALE", 2720, -930, desired, g.math("MINIMUM", 2490, -930, 1.,
                       g.math("DIVIDE", 2260, -920, gap, length)))
@@ -672,7 +702,24 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             material.diffuse_color = (*reference, 1.)
         else:
             variation = min(.44, config.color_variation)
-            brightness = g.math("MULTIPLY_ADD", -460, 70, strand_random, variation, 1. - .5 * variation)
+            tone = strand_random
+            if not facial:
+                lock_amount = float(np.clip(config.hair_lock_variation, 0., 1.))
+                if lock_amount < .25:
+                    variation *= lock_amount / .25
+                if lock_amount > .25 and "lock_id" in groom_obj.data.attributes:
+                    lock = g.node("ShaderNodeAttribute", -860, -105, "Stable head hair lock ID")
+                    lock.attribute_name = "lock_id"
+                    noise = g.node("ShaderNodeTexWhiteNoise", -650, -110, "Lock-level tone")
+                    noise.noise_dimensions = "1D"
+                    g.set(noise.inputs["W"], lock.outputs["Fac"])
+                    lock_mix = g.math("MULTIPLY_ADD", -430, -110, noise.outputs["Value"], .55,
+                                      g.math("MULTIPLY", -650, -280, strand_random, .45))
+                    blend = (lock_amount - .25) / .75
+                    variation = min(.58, variation * (1. + .65 * blend))
+                    tone = g.math("MULTIPLY_ADD", -210, -110, lock_mix, blend * .5,
+                                  g.math("MULTIPLY", -430, -280, strand_random, 1. - blend * .5))
+            brightness = g.math("MULTIPLY_ADD", -460, 70, tone, variation, 1. - .5 * variation)
             # Mesh albedo and Chiang's fiber reflectance are different quantities.
             # Modulate absorption without replacing the measured RGB or its gradients.
             ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
@@ -705,6 +752,9 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             bright_lift = float(np.clip((ref_lum - .08) / .36, 0., 1.))
             base_abs = .105 + .107 * bright_lift
             depth_gain = .140 + .224 * bright_lift
+            if not facial:
+                root_shadow_gain = 1. + (config.hair_root_shadow - .50) * .9
+                depth_gain *= root_shadow_gain
             cav_mask, height, head_radius, crown = ((0., 0., 1., 0.) if facial else
                                                    _native_cavity_mask(g, groom_obj))
             depth = 1.
@@ -732,6 +782,23 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             shade_cavity = g.math("MULTIPLY_ADD", 425, -1450, cav_mask, shadow, 1.)
             reflectance = g.math("MULTIPLY", 190, 35, brightness, absorption)
             tint = g.vector("SCALE", 635, 225, shade, g.math("MULTIPLY", 425, 35, reflectance, shade_cavity))
+            if not facial and config.hair_saturation != 1.0:
+                sat = g.node("ShaderNodeHueSaturation", 420, 460, "Live source hair saturation")
+                sat.inputs["Hue"].default_value = .5
+                sat.inputs["Saturation"].default_value = config.hair_saturation
+                sat.inputs["Value"].default_value = 1.
+                g.set(sat.inputs["Color"], tint)
+                tint = sat.outputs["Color"]
+            if not facial and config.hair_color_contrast != .50 and color_attr_name is not None:
+                pivot = float(np.dot(reference[:3], (.2126, .7152, .0722)))
+                guard = (ref_lum > .28 and warm_blonde) or pastel_pink_cool
+                if not guard:
+                    luma = g.vector("DOT_PRODUCT", 430, 700, shade, (.2126, .7152, .0722))
+                    gain = g.math("MAXIMUM", 755, 700,
+                                  g.math("MULTIPLY_ADD", 650, 700, luma, (config.hair_color_contrast - .5) * 1.6,
+                                         1. - pivot * (config.hair_color_contrast - .5) * 1.6),
+                                  .25)
+                    tint = g.vector("SCALE", 860, 440, tint, gain)
             g.set(bsdf.inputs["Color"], tint)
             material.diffuse_color = (*reference, 1.)
     elif mode == "OMBRE":

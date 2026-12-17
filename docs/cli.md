@@ -63,6 +63,16 @@ anyhair convert path/to/hair.glb -o out_dir \
 | `anyhair cards INPUT [OUTPUT \| -o OUTPUT]` | Solve hair cards (`ABI v2` or `--cards-abi 1`) and export standalone `glb`, `gltf`, `obj` (+ PNG atlases & motion rig) and/or `blend`. |
 | `anyhair convert INPUT [OUTPUT_DIR \| -o OUTPUT_DIR]` | Unified pipeline (`--target groom\|cards\|both`) writing deliverables and `manifest.json` with byte sizes and SHA-256 digests. |
 
+## Head hair style presets
+
+`groom` and `convert` accept `--hair-style default|realistic-fine|tousled` (aliases:
+`realistic` and `fine` for `realistic-fine`; `weathered` for `tousled`). `default`
+keeps the existing settings. A selected style fills its head-hair radius, Finish,
+roughness, coat, taper, wave, and source-texture look-dev values; explicit parameter
+values take precedence. `--root-radius-mm` and `--tip-radius-mm` are direct CLI overrides.
+The same settings can be supplied in `--params-json` with `hair_style_preset` and
+underscore field names.
+
 ## Facial hair and named glTF parts
 
 `groom` and `convert` default to `--groom-mode head`. Use `--groom-mode facial`
