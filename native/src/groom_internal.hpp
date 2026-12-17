@@ -10,9 +10,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#ifndef __EMSCRIPTEN__
 #include <functional>
-#endif
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -459,6 +457,14 @@ struct BraidGraph {
     std::vector<std::int32_t> section_by_face; // Absent when no braid evidence was retained.
 };
 
+struct NeuralFlowUsage {
+    std::uint32_t faces_used{};
+    std::uint32_t cut_edges_overridden{}; // Unique welded twin pairs with a valid prediction.
+};
+
+// Read a validated directed prediction, normalized after tangent projection.
+[[nodiscard]] Vec3f neural_tangent(const MtgNeuralFlowPriorV1&, std::size_t face, Vec3f normal) noexcept;
+
 struct FlowAndFeatures {
     std::vector<FaceFlow> flow;             // Native face domain, including excluded rows.
     std::vector<FeatureId> feature_by_face; // Dense feature IDs or -1 for excluded faces.
@@ -474,6 +480,7 @@ struct FlowAndFeatures {
     float updo_coil_reach{};
     bool has_updo_bun{};
     BraidGraph braids;
+    NeuralFlowUsage neural_usage;
 };
 
 [[nodiscard]] inline std::int32_t raised_region(const SourceAnalysis &a, const FlowAndFeatures &f,
@@ -490,6 +497,8 @@ struct FlowAndFeatures {
 // Group 1, spatial_and_manifold.cpp. Builders own their arrays. Const queries
 // can run concurrently. Use binned SAH with bounded depth and compact leaves.
 [[nodiscard]] TriangleBvh build_sah_bvh(const CanonicalMesh&, std::span<const FaceId> faces);
+// Use desktop parallel spatial construction. WASM reserves its pthreads for the solve range pool.
+[[nodiscard]] TriangleBvh build_sah_bvh(const CanonicalMesh&, std::span<const FaceId> faces, unsigned threads);
 [[nodiscard]] SurfaceCloud build_surface_cloud(std::vector<SurfaceSample> samples);
 [[nodiscard]] ManifoldTopology build_manifold_topology(const CanonicalMesh&, std::span<const FaceInfo>);
 [[nodiscard]] std::optional<SurfaceHit> ray_cast(const CanonicalMesh&, const TriangleBvh&,
@@ -519,7 +528,7 @@ inline constexpr float authored_roof_reach = .82f;
 [[nodiscard]] bool on_part(const SourceAnalysis&, Vec3f) noexcept;
 [[nodiscard]] bool crosses_part(const SourceAnalysis&, Vec3f, Vec3f) noexcept;
 [[nodiscard]] bool aperture_zone(const SourceAnalysis&, Vec3f) noexcept;
-[[nodiscard]] std::optional<ScalpPin> pin_to_scalp(const ScalpSurface&, Vec3f point);
+[[nodiscard]] std::optional<ScalpPin> pin_to_scalp(const ScalpSurface&, Vec3f point, float max_reach = INFINITY);
 [[nodiscard]] Vec3f scalp_pin_position(const ScalpSurface&, const ScalpPin&) noexcept;
 [[nodiscard]] Vec2f scalp_pin_uv(const ScalpSurface&, ScalpFaceId, Vec3f barycentric) noexcept;
 // Require a valid explicit pin. Uses the same original floats as MtgScalpBuffers.
@@ -559,7 +568,7 @@ inline constexpr float authored_roof_reach = .82f;
 // depth and normal breaks cut.
 [[nodiscard]] Vec3f hinge_transport(const SourceAnalysis&, HalfEdgeId from, Vec3f tangent) noexcept;
 [[nodiscard]] FlowAndFeatures build_flow_and_features(const MeshView&, const SourceAnalysis&,
-    const SolveOptions&, MtgSolveStats&, bool retain_braid_graph);
+    const SolveOptions&, MtgSolveStats&, bool retain_braid_graph, const MtgNeuralFlowPriorV1* prior = nullptr);
 // Shared by analysis/flow and final color bake. Sample using the native face
 // and its barycentrics. The caller supplies the fallback for a missing hit.
 [[nodiscard]] LinearRgb sample_base_color(const MeshView&, const SurfaceRef&, LinearRgb fallback) noexcept;
@@ -737,6 +746,13 @@ struct StructuralLockSet {
     std::vector<StructuralUpdoConnection> updo_connections;
 };
 
+// Solve-local diagnostics only; never part of the public MtgSolveStats layout.
+struct PostpassProfile {
+    double ahoge_ms{}, bang_rim_ms{}, crown_bridge_ms{}, root_groom_ms{};
+    double rooted_refinement_ms{}, cleanup_ms{};
+    std::size_t candidates_synthesized{}, candidates_surviving_rooting{};
+};
+
 struct GroomDraft {
     // Guide rows form the prefix. Render spans form a compact
     // suffix, including any additions from the postpasses. Every emitted point
@@ -750,6 +766,7 @@ struct GroomDraft {
     std::uint32_t undercoat_curves{};
     std::uint32_t thin_shell_curves{};
     std::uint32_t unresolved_sampling_curves{};
+    PostpassProfile postpass;
 };
 
 struct ExteriorLaneLimits {
@@ -774,7 +791,8 @@ struct ExteriorLaneRange {
 // transport. Use the potential to orient independently seeded streamlines.
 [[nodiscard]] GeodesicField solve_geodesic(const SourceAnalysis&, const FlowAndFeatures&,
     const SolveOptions&);
-void rectify_directed_flow(const SourceAnalysis&, FlowAndFeatures&, const GeodesicField&, const SolveOptions&);
+void rectify_directed_flow(const SourceAnalysis&, FlowAndFeatures&, const GeodesicField&, const SolveOptions&,
+    const MtgNeuralFlowPriorV1* prior = nullptr);
 // Legacy callers pass their render-budget sampling policy. Cards v2 uses
 // the same tracing algorithm with the geometry/precision cap as its count.
 [[nodiscard]] TraceSet trace_geodesic_paths(const SourceAnalysis&, const FlowAndFeatures&,
@@ -791,10 +809,11 @@ void root_groom(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicFie
 // The same radial footprint test used to mask the rooted V048 follicles.
 [[nodiscard]] std::optional<SurfaceHit> card_follicle_footprint(const SourceAnalysis&, Vec3f);
 
-#ifndef __EMSCRIPTEN__
+// Synchronous disjoint index ranges. Nested calls run on the calling thread.
 void parallel_ranges(std::size_t count, std::uint32_t threads, std::size_t grain,
     const std::function<void(std::size_t, std::size_t)> &work);
 
+#ifndef __EMSCRIPTEN__
 struct CardSolveOptions {
     std::uint32_t seed, triangle_budget, atlas_width, atlas_height, flags;
 };

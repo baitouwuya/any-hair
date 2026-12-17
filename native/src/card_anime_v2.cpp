@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <map>
+#include <string_view>
 #include <unordered_map>
 
 namespace mtg {
@@ -326,25 +328,25 @@ void anime_diamond_row(CardV2Row &row, Vec3f center, Vec3f lateral, Vec3f normal
                     center + edge, center - normal * (.035f * width)};
 }
 
-bool append_anime_blade_v2(const CardV2Context &ctx, std::span<const CardV2Row> rows,
-                           AhCardsV2CardRange range, CardV2Geometry &out) {
+static bool append_loft(const CardV2Context &ctx, std::span<const CardV2Row> rows, AhCardsV2CardRange range,
+                        CardV2Geometry &out, bool blunt) {
     constexpr U32 sides = 4;
-    if (rows.size() < 3)
+    if (rows.size() < 3u - U32(blunt))
         return false;
-    const U32 rings = U32(rows.size() - 1);
+    const U32 rings = U32(rows.size() - !blunt);
     const auto &frame = ctx.analysis.source.frame;
     range.first_vertex = U32(out.vertices.size());
     range.first_index = U32(out.indices.size());
     range.first_quad_index = U32(out.quad_indices.size());
     range.flags |= AH_CARD_V2_RANGE_LOFT_CAPS;
     range.is_closed_tube = 1;
-    range.tip_archetype = AH_CARD_V2_TIP_TAPERED;
+    range.tip_archetype = blunt ? AH_CARD_V2_TIP_BLUNT : AH_CARD_V2_TIP_TAPERED;
     const auto &tile = ctx.tiles[range.tile_index];
     const U32 root = range.first_vertex, apex = root + rings * sides;
     const auto center = [](const CardV2Row &row) { return (row.position[0] + row.position[2]) * .5f; };
     const auto pos = [&](U32 i) { return rows[(i - root) / sides].position[(i - root) % sides]; };
     std::vector<float> arc(rows.size());
-    for (U32 i = 1; i <= rings; ++i) {
+    for (U32 i = 1; i < rows.size(); ++i) {
         const auto next = i == rings ? rows[i].position[0] : center(rows[i]);
         arc[i] = arc[i - 1] + length(next - center(rows[i - 1]));
         if (!(arc[i] > arc[i - 1]))
@@ -362,6 +364,8 @@ bool append_anime_blade_v2(const CardV2Context &ctx, std::span<const CardV2Row> 
         for (U32 k = 0; k < sides; ++k) {
             const U32 next = (k + 1) % sides;
             if (i + 1 == rings) {
+                if (blunt)
+                    continue;
                 if (!valid(row + k, row + next, apex))
                     return false;
             } else if (!valid(row + k, row + next, row + sides + next) ||
@@ -393,28 +397,45 @@ bool append_anime_blade_v2(const CardV2Context &ctx, std::span<const CardV2Row> 
             tri({ids[0], ids[2], ids[3]}, {uv[0], uv[2], uv[3]});
         }
     }
-    for (U32 k = 1; k + 1 < sides; ++k) {
-        // Root cap uses a separate nondegenerate planar UV island within the tile.
-        const auto cap_uv = [sides](U32 side) {
-            const float angle = float(side) * tau / float(sides);
-            return Vec2f{.50f + .44f * std::cos(angle), .08f + .056f * std::sin(angle)};
+    if (blunt) {
+        auto cap = [&](U32 start, float v, std::array<U32, 3> face) {
+            std::array<Vec2f, 3> uv;
+            for (int i = 0; i < 3; ++i) {
+                float angle = tau * face[i] / 4;
+                uv[i] = {.5f + .44f * std::cos(angle), v + .056f * std::sin(angle)};
+                face[i] += start;
+            }
+            tri(face, uv);
         };
-        tri({root, root + k + 1, root + k}, {cap_uv(0), cap_uv(k + 1), cap_uv(k)});
+        cap(root, .08f, {3, 2, 1});
+        cap(root, .08f, {3, 1, 0});
+        cap(apex - sides, .92f, {0, 1, 2});
+        cap(apex - sides, .92f, {0, 2, 3});
+    } else {
+        for (U32 k = 1; k + 1 < sides; ++k) {
+            // Root cap uses a separate nondegenerate planar UV island within the tile.
+            const auto cap_uv = [sides](U32 side) {
+                const float angle = float(side) * tau / float(sides);
+                return Vec2f{.50f + .44f * std::cos(angle), .08f + .056f * std::sin(angle)};
+            };
+            tri({root, root + k + 1, root + k}, {cap_uv(0), cap_uv(k + 1), cap_uv(k)});
+        }
+        for (U32 k = 0; k < sides; ++k) {
+            const U32 row = apex - sides;
+            const float u0 = float(k) / float(sides), u1 = float(k + 1) / float(sides);
+            const float v = arc[rings - 1] / arc.back();
+            tri({row + k, row + (k + 1) % sides, apex}, {{{u0, v}, {u1, v}, {.5f * (u0 + u1), 1.f}}});
+        }
     }
-    for (U32 k = 0; k < sides; ++k) {
-        const U32 row = apex - sides;
-        const float u0 = float(k) / float(sides), u1 = float(k + 1) / float(sides);
-        const float v = arc[rings - 1] / arc.back();
-        tri({row + k, row + (k + 1) % sides, apex}, {{{u0, v}, {u1, v}, {.5f * (u0 + u1), 1.f}}});
-    }
-    std::vector<Vec3f> normals(apex + 1u - root);
+    const auto end = apex + !blunt;
+    std::vector<Vec3f> normals(end - root);
     for (std::size_t i = range.first_index; i < out.indices.size(); i += 3) {
         const U32 a = out.indices[i], b = out.indices[i + 1], c = out.indices[i + 2];
         const auto normal = cross(pos(b) - pos(a), pos(c) - pos(a));
         for (const U32 j : {a, b, c})
             normals[j - root] = normals[j - root] + normal;
     }
-    for (U32 i = root; i <= apex; ++i) {
+    for (U32 i = root; i < end; ++i) {
         const auto &row = rows[(i - root) / sides];
         auto normal = unit(normals[i - root]);
         AhCardsV2Vertex v{};
@@ -431,6 +452,10 @@ bool append_anime_blade_v2(const CardV2Context &ctx, std::span<const CardV2Row> 
     return true;
 }
 
+bool append_anime_blade_v2(const CardV2Context &ctx, std::span<const CardV2Row> rows, AhCardsV2CardRange range,
+                           CardV2Geometry &out) {
+    return append_loft(ctx, rows, range, out, false);
+}
 
 std::vector<AhCardsV2TileRect> make_anime_tiles_v2(const CardV2Options &o) {
     std::vector<AhCardsV2TileRect> tiles;
@@ -479,6 +504,282 @@ void bake_anime_atlas_v2(const CardV2Options &o, CardV2Storage &storage) {
     for (U32 tile = 0; tile < o.tile_count; ++tile)
         paint_anime_tile(o, storage, tile);
 }
+
+#ifdef MTG_BUILD_CARDS_V2
+namespace {
+// Restrict each color lookup to an outward, compatible exterior sheet.
+// Fill unobserved or near-black outliers from neighbors, retaining dark hair.
+ComponentId shade_loft(const CardV2Context &ctx, const wlr::FittedRibbon &r, std::vector<CardV2Row> &rows) {
+    const auto &s = ctx.analysis.source;
+    auto R = s.cranial.skull_radius;
+    ComponentId component = invalid_id;
+    std::vector<float> values;
+    std::vector<float> power(rows.size(), -1);
+    for (size_t i = 0; i < r.rings.size(); ++i) {
+        auto &ring = r.rings[i];
+        auto n = unit((ring[0] + ring[2]) * .5f - ring[3]);
+        SurfaceFilter filter{};
+        filter.normal = n;
+        filter.min_normal_dot = .18f;
+        if (!r.support.empty())
+            filter.component = s.faces[r.support[i * (r.support.size() - 1) / (r.rings.size() - 1)]].component;
+        auto hit = nearest_exterior(s, ring[1], .24f * R, filter);
+        if (!hit || crosses_cavity(s, ring[1], hit->position))
+            continue;
+        if (component == invalid_id)
+            component = s.faces[hit->ref.face].component;
+        auto rgb = sample_base_color(ctx.mesh, hit->ref, ctx.solve.fallback_color);
+        float y = rgb[0] + rgb[1] + rgb[2];
+        if (y > 1e-7f && std::isfinite(y)) {
+            rows[i].color = rgb;
+            values.push_back(y);
+            power[i] = y;
+        }
+    }
+    std::ranges::sort(values);
+    float threshold = values.empty() ? 0.f : .06f * values[values.size() / 2];
+    for (int i = 0; i < int(rows.size()); ++i)
+        if (power[i] < threshold) {
+            rows[i].color = ctx.solve.fallback_color;
+            int best = int(rows.size());
+            for (int j = 0; j < int(rows.size()); ++j)
+                if (power[j] >= threshold && std::abs(i - j) < best) {
+                    rows[i].color = rows[j].color;
+                    best = std::abs(i - j);
+                }
+        }
+    return component;
+}
+void bind_loft(const CardV2Context &ctx, const wlr::FittedRibbon &r, CardV2Geometry &out, U32 group, U32 kind) {
+    auto &s = ctx.analysis.source;
+    auto &f = s.frame;
+    auto &c = out.cards.back();
+    const U32 id = c.structural_lock_id;
+    AhCardsMotionGuide g{};
+    g.first_point = U32(out.motion_points.size());
+    g.structural_lock_id = id;
+    g.motion_group_id = group;
+    g.group_kind = kind;
+    g.feature_role = c.feature_role;
+    g.component_id = c.component_id;
+    std::vector<Vec3f> centers;
+    for (auto &ring : r.rings)
+        centers.push_back((ring[0] + ring[2]) * .5f);
+    if (r.apex)
+        centers.push_back(*r.apex);
+    auto pin = pin_to_scalp(s.scalp, centers.front()).value_or(ScalpPin{});
+    g.scalp_triangle = pin.triangle;
+    g.attachment_component_id = pin.triangle < 0 ? invalid_id : c.component_id;
+    write_vec(g.scalp_barycentric, pin.barycentric);
+    if (pin.triangle >= 0) {
+        auto p = scalp_pin_position(s.scalp, pin);
+        if (length(p - centers.front()) > 1e-5f * s.cranial.skull_radius) {
+            centers.insert(centers.begin(), p);
+            g.emergence_index = 1;
+        }
+    }
+    g.throat_index = kind == AH_CARD_MOTION_LOOSE ? invalid_id : int(g.emergence_index);
+    g.point_count = U32(centers.size());
+    std::vector<double> arc(centers.size());
+    for (U32 i = 1; i < g.point_count; ++i)
+        arc[i] = arc[i - 1] + length(centers[i] - centers[i - 1]);
+    for (U32 i = 0; i < g.point_count; ++i) {
+        const bool last = i + 1 == g.point_count;
+        auto j = std::max(i, g.emergence_index) - g.emergence_index;
+        auto &ring = r.rings[std::min(size_t(j), r.rings.size() - 1)];
+        auto t = unit(centers[last ? i : i + 1] - centers[i > g.emergence_index ? i - 1 : i]);
+        auto n = (ring[0] + ring[2]) * .5f - ring[3];
+        auto b = cross(t, unit(n));
+        if (length(b) < .01f)
+            b = cross(t, unit(ring[2] - ring[0]));
+        b = unit(b);
+        n = unit(cross(b, t));
+        AhCardsMotionPoint p{};
+        write_vec(p.position, f.world_position(centers[i]));
+        write_vec(p.tangent, f.world_direction(t));
+        write_vec(p.normal, f.world_direction(n));
+        write_vec(p.binormal, f.world_direction(b));
+        p.scalp_arc_u = float(arc[i] / arc.back());
+        p.braid_section = kind == AH_CARD_MOTION_BRAID ? r.braid_band : invalid_id;
+        out.motion_points.push_back(p);
+        if (i < g.emergence_index)
+            continue;
+        bool tip = last && r.apex;
+        out.motion_rows.push_back({c.first_vertex + 4 * j, tip ? 1u : 4u, id, id, group, c.layer_role, i - U32(last),
+                                   float(last), p.scalp_arc_u, tip ? 0.f : f.world_length(length(ring[2] - ring[0])),
+                                   tip ? 0.f : f.world_length(length(ring[1] - ring[3]))});
+    }
+    out.motion_guides.push_back(g);
+}
+} // namespace
+// Use the regular atlas and face-corner UV streams. The cap shares its
+// position vertices across the polar UV seam, including the pole itself.
+static void emit_scalp_shell(const CardV2Context &ctx, const wlr::ScalpShell &shell, CardV2Geometry &out) {
+    const auto &s = ctx.analysis.source;
+    const auto &frame = s.frame;
+    AhCardsV2CardRange range{};
+    range.first_vertex = U32(out.vertices.size());
+    range.first_index = U32(out.indices.size());
+    range.first_quad_index = U32(out.quad_indices.size());
+    range.vertex_count = U32(shell.points.size());
+    range.index_count = U32(3 * shell.faces.size());
+    range.component_id = invalid_id;
+    range.layer_role = AH_CARD_LAYER_BASE;
+    range.feature_role = AH_CARD_V2_FEATURE_SHEET;
+    range.tile_index = card_v2_tile_for_lock(ctx, range.layer_role, 0);
+    range.flags = AH_CARD_V2_RANGE_LOFT_CAPS;
+    const auto &tile = ctx.tiles[range.tile_index];
+    const auto sectors = shell.sectors;
+    const auto layers = U32((shell.points.size() - 1) / sectors);
+    std::vector<Vec3f> normals(shell.points.size());
+    for (auto face : shell.faces) {
+        const auto n = cross(shell.points[face[1]] - shell.points[face[0]], shell.points[face[2]] - shell.points[face[0]]);
+        // Four radial UV charts give the liner the same strand scale as the
+        // adjacent lofts. Unwrap the corner at each chart seam and fan the UVs
+        // at the shared pole without splitting its geometry or its normal.
+        const U32 chart_width = sectors / 4;
+        U32 sector = sectors;
+        for (auto v : face)
+            if (v)
+                sector = std::min(sector, (v - 1) % sectors);
+        if (sector == 0 && std::ranges::any_of(face, [&](U32 v) { return v && (v - 1) % sectors == sectors - 1; }))
+            sector = sectors - 1;
+        const U32 start = sector / chart_width * chart_width;
+        for (auto v : face) {
+            normals[v] = normals[v] + n;
+            const float col = v ? float(((v - 1) % sectors + sectors - start) % sectors)
+                                : float(sector - start) + .5f;
+            const float along = v ? float(1 + (v - 1) / sectors) / layers : 0.f;
+            const float u = .10f + .80f * col / chart_width + .055f * along;
+            out.indices.push_back(range.first_vertex + v);
+            out.index_uv.push_back(std::lerp(tile.u0, tile.u1, u));
+            out.index_uv.push_back(std::lerp(tile.v0, tile.v1, along * .72f));
+        }
+    }
+    std::vector<LinearRgb> colors(shell.points.size(), ctx.solve.fallback_color);
+    for (U32 i = 0; i < shell.points.size(); ++i) {
+        const auto &ref = shell.witnesses[i];
+        if (ref.face == invalid_id)
+            continue;
+        colors[i] = sample_base_color(ctx.mesh, ref, ctx.solve.fallback_color);
+        if (range.component_id == invalid_id)
+            range.component_id = s.faces[ref.face].component;
+    }
+    // Blur the source shading across the scalp, including the shared pole.
+    for (int pass = 0; pass < 4; ++pass) {
+        auto prev = colors;
+        for (U32 i = 1; i < colors.size(); ++i) {
+            const U32 row = (i - 1) / sectors, col = (i - 1) % sectors, start = 1 + row * sectors;
+            for (unsigned rgb = 0; rgb < 3; ++rgb)
+                colors[i][rgb] = .5f * prev[i][rgb] + .125f *
+                    (prev[start + (col + sectors - 1) % sectors][rgb] + prev[start + (col + 1) % sectors][rgb] +
+                     prev[row ? i - sectors : 0][rgb] + prev[row + 1 < layers ? i + sectors : i][rgb]);
+        }
+        for (unsigned rgb = 0; rgb < 3; ++rgb) {
+            float sum = 0.f;
+            for (U32 i = 1; i <= sectors; ++i)
+                sum += prev[i][rgb];
+            colors[0][rgb] = sum / sectors;
+        }
+    }
+    for (U32 i = 0; i < shell.points.size(); ++i) {
+        AhCardsV2Vertex v{};
+        write_vec(v.position, frame.world_position(shell.points[i]));
+        write_vec(v.normal, frame.world_direction(unit(normals[i])));
+        std::copy(colors[i].begin(), colors[i].end(), v.linear_rgba);
+        v.linear_rgba[3] = 1.f;
+        out.vertices.push_back(v);
+    }
+    out.cards.push_back(range);
+    // Bind the entire scalp to the pinned end of its sole guide. No vertex
+    // takes weight from the moving end of the guide.
+    AhCardsMotionGuide guide{};
+    guide.first_point = U32(out.motion_points.size());
+    guide.point_count = 2;
+    guide.component_id = range.component_id;
+    guide.attachment_component_id = guide.scalp_triangle = guide.throat_index = invalid_id;
+    guide.feature_role = range.feature_role;
+    out.motion_guides.push_back(guide);
+    for (unsigned i = 0; i < 2; ++i) {
+        AhCardsMotionPoint point{};
+        write_vec(point.position, frame.world_position(i ? shell.points[0] : s.cranial.head_center));
+        write_vec(point.tangent, frame.world_direction({0, 0, 1}));
+        write_vec(point.normal, frame.world_direction({1, 0, 0}));
+        write_vec(point.binormal, frame.world_direction({0, 1, 0}));
+        point.scalp_arc_u = float(i);
+        point.braid_section = invalid_id;
+        out.motion_points.push_back(point);
+    }
+    out.motion_rows.push_back({range.first_vertex, range.vertex_count, 0, 0, 0, AH_CARD_LAYER_BASE, 0, 0, 0, 0, 0});
+}
+
+void emit_wlr_cards(const CardV2Context &ctx, const wlr::WlrSolution &sol, CardV2Geometry &out) {
+    if (sol.only_base && sol.bed.empty() && sol.scalp.faces.empty())
+        throw SolveError(MTG_NO_GROOM, "WLR BASE-only: no interior support passed the concealment test");
+    auto &s = ctx.analysis.source;
+    auto &f = s.frame;
+    auto &head = s.cranial;
+    auto &rig = out.motion;
+    write_vec(rig.head_center, f.world_position(head.head_center));
+    auto radii = f.world_direction(head.head_radii);
+    write_vec(rig.head_radii,
+              {f.world_length(std::abs(radii.x)), f.world_length(std::abs(radii.y)), f.world_length(radii.z)});
+    rig.skull_radius = f.world_length(head.skull_radius);
+    if (head.neck) {
+        auto &neck = *head.neck;
+        auto center = f.world_position({neck.center_xy.x, neck.center_xy.y, neck.z_bottom});
+        rig.neck_center_xy[0] = center.x;
+        rig.neck_center_xy[1] = center.y;
+        rig.neck_z_bottom = center.z;
+        rig.neck_z_top = f.world_position({0, 0, neck.z_top}).z;
+        auto set = [&](float *dst, Vec2f xy) {
+            auto v = f.world_direction({xy.x, xy.y, 0});
+            dst[0] = f.world_length(std::abs(v.x));
+            dst[1] = f.world_length(std::abs(v.y));
+        };
+        set(rig.neck_top_radii_xy, neck.top_radii_xy);
+        set(rig.neck_bottom_radii_xy, neck.bottom_radii_xy);
+    }
+    const U32 scalp_groups = !sol.scalp.faces.empty();
+    if (scalp_groups)
+        emit_scalp_shell(ctx, sol.scalp, out);
+    std::map<std::pair<U32, int>, U32> groups;
+    auto emit = [&](const wlr::FittedRibbon &r, U32 layer) {
+        std::vector<CardV2Row> rows(r.rings.size() + bool(r.apex));
+        for (size_t i = 0; i < r.rings.size(); ++i)
+            rows[i].position = r.rings[i];
+        if (r.apex)
+            rows.back().position.fill(*r.apex);
+        AhCardsV2CardRange range{};
+        auto id = U32(out.cards.size());
+        std::string_view role = r.role;
+        range.component_id = shade_loft(ctx, r, rows);
+        range.structural_lock_id = id;
+        range.layer_role = layer;
+        range.feature_role = role == "BraidBead"        ? AH_CARD_V2_FEATURE_BRAID
+                             : role == "Ahoge"          ? AH_CARD_V2_FEATURE_RAISED
+                             : role == "Posterior"      ? AH_CARD_V2_FEATURE_POSTERIOR
+                             : role.ends_with("Fringe") ? AH_CARD_V2_FEATURE_BANG
+                                                        : AH_CARD_V2_FEATURE_SHEET;
+        range.tile_index = card_v2_tile_for_lock(ctx, layer, id);
+        if (r.apex && r.rim >= 0)
+            range.flags |= AH_CARD_V2_RANGE_SCULPTED_APEX;
+        if (!append_loft(ctx, rows, range, out, !r.apex))
+            throw SolveError(MTG_INTERNAL_ERROR, "Invalid WLR loft");
+        U32 kind = role == "Twintail"    ? AH_CARD_MOTION_TAIL
+                   : role == "BraidBead" ? AH_CARD_MOTION_BRAID
+                                         : AH_CARD_MOTION_LOOSE;
+        int key = kind == AH_CARD_MOTION_LOOSE || r.bundle < 0 ? -1 - int(id) : r.bundle;
+        auto group = groups.try_emplace({kind, key}, U32(groups.size())).first->second;
+        bind_loft(ctx, r, out, group + scalp_groups, kind);
+    };
+    for (auto &r : sol.bed)
+        emit(r, AH_CARD_LAYER_BASE);
+    for (auto &r : sol.ribbons)
+        emit(r, AH_CARD_LAYER_BODY);
+    rig.group_count = U32(groups.size()) + scalp_groups;
+}
+#endif
 
 void build_anime_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
     build_shingled_cards_v2(ctx, out, true);

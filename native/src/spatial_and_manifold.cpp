@@ -413,19 +413,18 @@ template <class Keep> TriangleBvh filtered_tree(const TriangleBvh &in, const Can
                 if (!keep(f))
                     continue;
                 out.primitives.push_back(f);
-                if (j < in.leaf_tris.size()) {
-                    out.leaf_tris.push_back(in.leaf_tris[j]);
-                } else {
-                    const auto &t = mesh.triangles[f];
-                    const auto v0 = mesh.vertices[t[0]];
-                    const auto e1 = mesh.vertices[t[1]] - v0;
-                    const auto e2 = mesh.vertices[t[2]] - v0;
-                    const auto cr = cross(e1, e2);
-                    out.leaf_tris.push_back({v0, f, e1, e2, dot(cr, cr)});
-                }
+                const auto &t = mesh.triangles[f];
+                const auto v0 = mesh.vertices[t[0]];
+                const auto v1 = mesh.vertices[t[1]];
+                const auto v2 = mesh.vertices[t[2]];
+                const auto e1 = v1 - v0;
+                const auto e2 = v2 - v0;
+                const auto cr = cross(e1, e2);
+                out.leaf_tris.push_back({v0, f, e1, e2, dot(cr, cr)});
                 ++v.count;
-                for (auto id : mesh.triangles[f])
-                    include(v.bounds, mesh.vertices[id]);
+                include(v.bounds, v0);
+                include(v.bounds, v1);
+                include(v.bounds, v2);
             }
         } else {
             v.first = n.first;
@@ -935,6 +934,14 @@ ManifoldTopology topology(const CanonicalMesh &m, std::span<const FaceInfo> face
 TriangleBvh build_sah_bvh(const CanonicalMesh &m, std::span<const FaceId> faces) {
     return make_bvh(m, faces, 1);
 }
+TriangleBvh build_sah_bvh(const CanonicalMesh &m, std::span<const FaceId> faces, unsigned threads) {
+#ifdef __EMSCRIPTEN__
+    (void)threads;
+    return make_bvh(m, faces, 1);
+#else
+    return make_bvh(m, faces, threads);
+#endif
+}
 ManifoldTopology build_manifold_topology(const CanonicalMesh &m, std::span<const FaceInfo> faces) {
     return topology(m, faces, 1);
 }
@@ -1330,10 +1337,10 @@ float local_sheet_side(Vec3f point, Vec3f seat, Vec3f normal) noexcept {
     return dot(point - seat, normal);
 }
 
-std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p) {
+std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p, float max_reach) {
     const auto any_face = [](FaceId) { return true; };
-    const auto h = s.is_explicit ? nearest<true>(s.mesh, s.bvh, p, inf, any_face)
-                                 : nearest(s.mesh, s.bvh, p, inf, any_face);
+    const auto h = s.is_explicit ? nearest<true>(s.mesh, s.bvh, p, max_reach, any_face)
+                                 : nearest(s.mesh, s.bvh, p, max_reach, any_face);
     if (!h)
         return {};
     const auto t = s.mesh.triangles[h->ref.face];
@@ -1588,7 +1595,7 @@ std::vector<FaceId> measure_faces(const CanonicalMesh &mesh, std::vector<FaceInf
             ids.push_back(static_cast<int>(i));
     return ids;
 }
-void resolve_front(SourceAnalysis &s, TriangleBvh &tree, unsigned threads) {
+void resolve_front(SourceAnalysis &s, TriangleBvh &tree, std::span<const FaceId> face_ids, unsigned threads) {
     // Multiple interior origins suppress isolated flyaways. Beyond a solid insert,
     // a second outward query can still see a genuine opening or a distant wall.
     constexpr std::array<Vec3f, 4> fronts{{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}}};
@@ -1635,14 +1642,10 @@ void resolve_front(SourceAnalysis &s, TriangleBvh &tree, unsigned threads) {
              [&](std::size_t i) { s.mesh.vertices[i] = s.frame.canonical_direction(s.mesh.vertices[i]); });
     parallel(s.faces.size(), threads,
              [&](std::size_t i) { s.faces[i].normal = s.frame.canonical_direction(s.faces[i].normal); });
-    // Cardinal yaw preserves axis alignment exactly.
-    parallel(tree.nodes.size(), threads, [&](std::size_t i) {
-        auto &b = tree.nodes[i].bounds;
-        auto a = s.frame.canonical_direction(b.min), z = s.frame.canonical_direction(b.max);
-        b = empty_box();
-        include(b, a);
-        include(b, z);
-    });
+    // Rebuild the BVH in the resolved canonical frame so binary nodes, BVH4
+    // SIMD bounds, leaf_tris, root_bounds, and primitive leaf order are
+    // bit-for-bit identical to solving with an explicit front_axis.
+    tree = make_bvh(s.mesh, face_ids, threads);
 }
 void fit_head(SourceAnalysis &s, const TriangleBvh &shell) {
     std::vector<float> rx, ry, rz;
@@ -2966,43 +2969,63 @@ float cranial_radial_vote(const SourceAnalysis &s, Vec3f p, Vec3f normal, float 
 
 void orient_scalp_island(const SourceAnalysis &s, const CanonicalMesh &mesh,
                          std::vector<ScalpBuildFace> &faces, std::span<const FaceId> island, bool flip) {
+    bool closed_island = !island.empty();
     double total_area = 0.;
-    for (auto id : island)
-        total_area += length(faces[id].area_normal);
-    // Deterministic area-stratified witnesses. An island's tessellation density
-    // does not give its small faces more influence over the outward sign.
-    const auto samples = std::min<std::size_t>(64, island.size());
-    std::vector<std::pair<Vec3f, Vec3f>> witnesses;
-    witnesses.reserve(samples);
-    double cumulative = 0.;
     for (auto id : island) {
-        const auto &face = faces[id];
-        const auto area = length(face.area_normal);
-        cumulative += area;
-        while (witnesses.size() < samples && cumulative >= (witnesses.size() + .5) * total_area / samples) {
-            const auto t = face.vertices;
-            const auto a = mesh.vertices[t[0]], b = mesh.vertices[t[1]], c = mesh.vertices[t[2]];
-            const auto center = a + (b - a) * (1.f / 3) + (c - a) * (1.f / 3);
-            witnesses.emplace_back(center, face.area_normal * (float(face.orientation) / area));
-        }
+        if (faces[id].binding.boundary_edges != 0)
+            closed_island = false;
+        total_area += length(faces[id].area_normal);
     }
-    const auto decide = [&](auto vote, float reach) {
-        double balance = 0., support = 0.;
-        for (const auto &[p, normal] : witnesses) {
-            const auto v = vote(s, p, normal, reach);
-            balance += v;
-            support += std::abs(v);
+    int outward = 0;
+    if (closed_island) {
+        const auto origin = mesh.vertices[faces[island.front()].vertices[0]];
+        double signed_vol6 = 0.;
+        for (auto id : island) {
+            const auto &face = faces[id];
+            const auto a = mesh.vertices[face.vertices[0]] - origin;
+            const auto b = mesh.vertices[face.vertices[1]] - origin;
+            const auto c = mesh.vertices[face.vertices[2]] - origin;
+            signed_vol6 += double(face.orientation) * double(dot(a, cross(b, c)));
         }
-        const auto threshold = std::max(.35, .30 * support);
-        return balance >= threshold ? 1 : (balance <= -threshold ? -1 : 0);
-    };
-    auto outward = decide(head_orientation_vote, .22f * s.cranial.skull_radius);
-    if (!outward)
-        outward = decide(roof_orientation_vote, .48f * s.cranial.skull_radius);
-    if (!outward)
-        outward = decide(roof_ray_orientation_vote, 1.8f * s.cranial.skull_radius);
-    if (!outward)
-        outward = decide(cranial_radial_vote, 2.2f * s.cranial.skull_radius);
+        if (std::abs(signed_vol6) > 1e-12)
+            outward = signed_vol6 > 0. ? 1 : -1;
+    }
+    if (!outward) {
+        // Deterministic area-stratified witnesses. An island's tessellation density
+        // does not give its small faces more influence over the outward sign.
+        const auto samples = std::min<std::size_t>(64, island.size());
+        std::vector<std::pair<Vec3f, Vec3f>> witnesses;
+        witnesses.reserve(samples);
+        double cumulative = 0.;
+        for (auto id : island) {
+            const auto &face = faces[id];
+            const auto area = length(face.area_normal);
+            cumulative += area;
+            while (witnesses.size() < samples && cumulative >= (witnesses.size() + .5) * total_area / samples) {
+                const auto t = face.vertices;
+                const auto a = mesh.vertices[t[0]], b = mesh.vertices[t[1]], c = mesh.vertices[t[2]];
+                const auto center = a + (b - a) * (1.f / 3) + (c - a) * (1.f / 3);
+                witnesses.emplace_back(center, face.area_normal * (float(face.orientation) / area));
+            }
+        }
+        const auto decide = [&](auto vote, float reach) {
+            double balance = 0., support = 0.;
+            for (const auto &[p, normal] : witnesses) {
+                const auto v = vote(s, p, normal, reach);
+                balance += v;
+                support += std::abs(v);
+            }
+            const auto threshold = std::max(.35, .30 * support);
+            return balance >= threshold ? 1 : (balance <= -threshold ? -1 : 0);
+        };
+        outward = decide(head_orientation_vote, .22f * s.cranial.skull_radius);
+        if (!outward)
+            outward = decide(roof_orientation_vote, .48f * s.cranial.skull_radius);
+        if (!outward)
+            outward = decide(roof_ray_orientation_vote, 1.8f * s.cranial.skull_radius);
+        if (!outward)
+            outward = decide(cranial_radial_vote, 2.2f * s.cranial.skull_radius);
+    }
     if (!outward)
         throw SolveError(MTG_INVALID_ARGUMENT, "Cannot resolve explicit scalp island outward orientation from head or hair exterior");
     for (auto id : island)
@@ -3422,7 +3445,7 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
         throw SolveError(MTG_NO_GROOM, "No nondegenerate source triangles");
     auto raw = make_bvh(s.mesh, ids, o.thread_count);
     if (o.front_axis == MTG_FRONT_AUTO)
-        resolve_front(s, raw, o.thread_count);
+        resolve_front(s, raw, ids, o.thread_count);
     fit_head(s, raw);
     auto &frame = s.frame;
     frame.groom_meters_per_canonical_unit = frame.meters_per_world_unit * frame.world_units_per_canonical_unit;

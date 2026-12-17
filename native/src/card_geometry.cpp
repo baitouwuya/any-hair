@@ -1,4 +1,5 @@
 #include "groom_internal.hpp"
+#include "card_wlr.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -161,19 +162,27 @@ bool triangles_touch(const Tri &a, const Tri &b, float epsilon) {
     return true;
 }
 bool barrier_touch(const Tri &tri, const Aabb &box, const CanonicalMesh &mesh,
-                   const TriangleBvh &bvh, float epsilon, std::uint32_t i = 0) {
+                   const TriangleBvh &bvh, float epsilon, std::uint32_t i = 0, bool parallel_only = false) {
     if (bvh.nodes.empty())
         return false;
     const auto &node = bvh.nodes[i];
     if (!overlaps(node.bounds, box, epsilon))
         return false;
     if (!node.count)
-        return barrier_touch(tri, box, mesh, bvh, epsilon, node.first) ||
-               barrier_touch(tri, box, mesh, bvh, epsilon, node.first + 1);
+        return barrier_touch(tri, box, mesh, bvh, epsilon, node.first, parallel_only) ||
+               barrier_touch(tri, box, mesh, bvh, epsilon, node.first + 1, parallel_only);
     for (std::uint32_t p = node.first; p < node.first + node.count; ++p) {
         const auto &f = mesh.triangles[bvh.primitives[p]];
         const Tri t{mesh.vertices[f[0]], mesh.vertices[f[1]], mesh.vertices[f[2]]};
-        if (overlaps(bounds(t), box, epsilon) && triangles_touch(tri, t, epsilon))
+        if (!overlaps(bounds(t), box, epsilon))
+            continue;
+        if (parallel_only) {
+            const auto n = unit(cross(tri[1] - tri[0], tri[2] - tri[0]));
+            const auto m = unit(cross(t[1] - t[0], t[2] - t[0]));
+            if (std::abs(dot(n, m)) < .9998f)
+                continue;
+        }
+        if (triangles_touch(tri, t, epsilon))
             return true;
     }
     return false;
@@ -1617,6 +1626,20 @@ void bake_atlas(CardStorage &out, const CardSolveOptions &o, std::uint32_t threa
     });
 }
 } // namespace
+
+#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+namespace wlr {
+// Oblique seams may cross in a shingle. Near-coplanar contact can shimmer over an area.
+bool loft_layer_conflict(const std::array<Vec3f, 3> &triangle, const CanonicalMesh &mesh,
+                         const TriangleBvh &bvh, float clearance) {
+    return barrier_touch(triangle, bounds(triangle), mesh, bvh, clearance, 0, true);
+}
+bool loft_barrier_touch(const std::array<Vec3f, 3> &triangle, const CanonicalMesh &mesh,
+                        const TriangleBvh &bvh, float clearance) {
+    return barrier_touch(triangle, bounds(triangle), mesh, bvh, clearance);
+}
+} // namespace wlr
+#endif
 
 void fit_cards(const MeshView &mesh, const SourceAnalysis &a, const FlowAndFeatures &flow,
                const SolveOptions &solve, const GroomDraft &draft, const CardWitnesses &witnesses,

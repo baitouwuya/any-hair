@@ -1,6 +1,7 @@
 #include "groom_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -322,6 +323,18 @@ Line blend_lines(const Basis &b, std::initializer_list<Line> lines) {
 }
 } // namespace
 
+Vec3f neural_tangent(const MtgNeuralFlowPriorV1 &prior, std::size_t face, Vec3f normal) noexcept {
+    if (prior.face_confidence[face] < prior.flow_min_confidence)
+        return {};
+    const auto *xyz = prior.face_dir_canonical_xyz + 3 * face;
+    const float scale = std::max({std::abs(xyz[0]), std::abs(xyz[1]), std::abs(xyz[2])});
+    if (scale == 0.f)
+        return {};
+    const auto d = project({xyz[0] / scale, xyz[1] / scale, xyz[2] / scale}, normal);
+    const float length = norm(d);
+    return length > 1e-5f ? d * (1.f / length) : Vec3f{};
+}
+
 LinearRgb sample_base_color(const MeshView &mesh, const SurfaceRef &ref, LinearRgb fallback) noexcept {
     if (ref.face < 0 || static_cast<std::size_t>(ref.face) >= mesh.triangle_indices.size() / 3)
         return fallback;
@@ -461,10 +474,15 @@ std::vector<Vec3f> vertex_normals(const SourceAnalysis &s, unsigned threads) {
     return normals;
 }
 void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveOptions &options,
-                     FlowAndFeatures &out) {
+                     FlowAndFeatures &out, const MtgNeuralFlowPriorV1 *prior) {
+    std::atomic_uint32_t faces_used{}, cut_edges_overridden{};
     auto textures = prepare_textures(mesh, options, s.faces.size());
     auto normals = vertex_normals(s, options.thread_count);
     const float r = s.cranial.skull_radius;
+    const auto pulls_to_bun = [&](Vec3f p) {
+        return out.has_updo_bun && p.x < s.cranial.head_center.x + .42f * r &&
+               p.z > s.cranial.head_center.z - 1.32f * r && norm(p - out.updo_gather) > .36f * r;
+    };
     out.flow.resize(s.faces.size());
     parallel(s.faces.size(), options.thread_count, [&](std::size_t i) {
         auto &flow = out.flow[i];
@@ -491,19 +509,35 @@ void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveO
             roof.x = s.parting.whorl_center.x;
             roof.y = s.parting.whorl_center.y;
         }
-        const bool pulled_to_bun =
-            out.has_updo_bun && p.x < s.cranial.head_center.x + .42f * r &&
-            p.z > s.cranial.head_center.z - 1.32f * r && norm(p - out.updo_gather) > .36f * r;
+        const bool pulled_to_bun = pulls_to_bun(p);
         auto fallback = pulled_to_bun
                             ? unit(project(out.updo_gather - p, n))
                             : unit(project(p - roof + Vec3f{0, 0, -.30f * r}, n));
         if (norm(fallback) < .1f)
             fallback = basis.u;
-        auto line = blend_lines(basis, {curv, tex, {fallback, .13f}});
+        Line line{};
+        if (prior) {
+            auto d = neural_tangent(*prior, i, n);
+            if (dot(d, d) > 0.f) {
+                const float conf = prior->face_confidence[i];
+                // Preserve crisp strip/tube-parallel curvature or texture lines where intrinsic
+                // anisotropy is strong; let neural tangent dominate on flat/untextured/ambiguous faces.
+                const float intrinsic_strength = clamp01(std::max(curv.weight, tex.weight));
+                const float neural_weight =
+                    prior->flow_blend_weight * conf * (1.f - .80f * intrinsic_strength);
+                line = blend_lines(basis, {curv, tex, {d, neural_weight}, {fallback, .13f}});
+                faces_used.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                line = blend_lines(basis, {curv, tex, {fallback, .13f}});
+            }
+        } else {
+            line = blend_lines(basis, {curv, tex, {fallback, .13f}});
+        }
         flow.tangent_axis = line.axis;
         flow.coherence = line.weight;
         for (int k = 0; k < 3; ++k) {
-            auto h = s.topology.twin[3 * i + k];
+            const auto slot = 3 * i + k;
+            auto h = s.topology.twin[slot];
             bool cut = h < 0;
             if (!cut) {
                 int g = h / 3;
@@ -511,12 +545,43 @@ void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveO
                 const float facing = dot(n, s.faces[g].normal);
                 // Welded neighbors meet at the hinge. Centroid separation grows with
                 // triangle size and measures no depth gap across that shared edge.
+                if (prior) {
+                    const float left = prior->halfedge_cut_prob[slot], right = prior->halfedge_cut_prob[h];
+                    const bool left_valid = left >= 0.f && left <= 1.f;
+                    const bool right_valid = right >= 0.f && right <= 1.f;
+                    if (left_valid || right_valid) {
+                        const float pair_prob = left_valid && right_valid ? .5f * (left + right)
+                                                                         : (left_valid ? left : right);
+                        const bool first = slot < std::size_t(h);
+                        // Exact reciprocal dihedral convexity along directed shared edge (k+1)->(k+2):
+                        // positive = convex ridge (allow neural model to protect anime hard ridges);
+                        // non-positive = concave valley; facing < 0.05 = extreme back-fold (always cut).
+                        const auto edge_vec =
+                            s.mesh.vertices[tri[(k + 2) % 3]] - s.mesh.vertices[tri[(k + 1) % 3]];
+                        const float dihedral_sin = dot(cross(n, s.faces[g].normal), edge_vec);
+                        const bool backfold_or_concave =
+                            facing < .05f || (facing < .40f && dihedral_sin <= 0.f);
+                        // Evaluate the part in the same order on both sides. Suppress it
+                        // only when both banks feed the bun; the cut must be reciprocal.
+                        cut = backfold_or_concave || pair_prob >= prior->cut_threshold ||
+                              (!(pulled_to_bun && pulls_to_bun(q)) &&
+                               (first ? crosses_part(s, p, q) : crosses_part(s, q, p)));
+                        if (first)
+                            cut_edges_overridden.fetch_add(1, std::memory_order_relaxed);
+                        if (cut)
+                            flow.cut_edges |= static_cast<std::uint8_t>(1u << k);
+                        continue;
+                    }
+                }
                 cut = facing < .40f || (!pulled_to_bun && crosses_part(s, p, q));
             }
             if (cut)
                 flow.cut_edges |= static_cast<std::uint8_t>(1u << k);
         }
     });
+    if (prior)
+        out.neural_usage = {faces_used.load(std::memory_order_relaxed),
+                            cut_edges_overridden.load(std::memory_order_relaxed)};
     // Double buffering avoids cross-thread feedback. Compare unoriented lines in
     // the receiving triangle's tangent plane, keeping all physical cuts intact.
     std::vector<Vec3f> next(out.flow.size());
@@ -1668,10 +1733,11 @@ ExteriorLaneRange exterior_lane_range(const ExteriorLaneLimits &limits, std::spa
 }
 
 FlowAndFeatures build_flow_and_features(const MeshView &input, const SourceAnalysis &analysis,
-                                        const SolveOptions &options, MtgSolveStats &stats, bool retain_braid_graph) {
+                                        const SolveOptions &options, MtgSolveStats &stats, bool retain_braid_graph,
+                                        const MtgNeuralFlowPriorV1 *prior) {
     FlowAndFeatures out;
     detect_updo_bun(analysis, out);
-    initialize_flow(analysis, input, options, out);
+    initialize_flow(analysis, input, options, out, prior);
     const auto pieces = describe_pieces(analysis, out);
     find_raised_stems(analysis, pieces, out);
     find_connected_crests(analysis, out);

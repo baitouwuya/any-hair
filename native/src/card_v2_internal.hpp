@@ -2,6 +2,10 @@
 
 #ifndef __EMSCRIPTEN__
 #include "structural_evidence.hpp"
+#ifdef MTG_BUILD_CARDS_V2
+#include "card_ribbon_locks.hpp"
+#include "card_wlr.hpp"
+#endif
 
 namespace mtg {
 
@@ -60,6 +64,16 @@ void bake_realistic_atlas_v2(const CardV2Options&, CardV2Storage&);
 void bake_card_v2_atlas(const CardV2Options&, CardV2Storage&);
 void bake_default_card_v2_atlas(const CardV2Options&, CardV2Storage&);
 void validate_card_v2_geometry(const CardV2Context&, const CardV2Geometry&);
+#ifdef MTG_BUILD_CARDS_V2
+bool protect_loft_turns(std::span<std::array<Vec3f, 4>>, std::optional<Vec3f> apex);
+void validate_wlr_geometry(const CardV2Context &, const CardV2Geometry &, const wlr::WlrSolution &);
+void emit_wlr_cards(const CardV2Context &, const wlr::WlrSolution &, CardV2Geometry &);
+void build_parsed_ribbon_cards_v2(const CardV2Context&, std::span<const ParsedRibbonLock>, CardV2Geometry&);
+void validate_parsed_ribbon_geometry(const CardV2Context&, std::span<const ParsedRibbonLock>, const CardV2Geometry&);
+// Preserve independent cap UVs and replace only longitudinal strip V.
+void map_ribbon_strip_arc(const AhCardsV2TileRect&, std::span<const float> arc, std::uint32_t columns,
+                          const AhCardsV2CardRange&, CardV2Geometry&);
+#endif
 
 // Shared helpers for the initial backends. Replacing either backend does not
 // require updating them. Offsets and row positions below are canonical.
@@ -81,6 +95,7 @@ struct CardV2Row {
 
 [[nodiscard]] std::vector<CardV2Sample> sample_card_v2_rail(const CardV2Context&, const StructuralGuideView&,
     std::size_t row_count, float lateral_limit, std::uint32_t &range_flags);
+[[nodiscard]] std::uint32_t card_v2_tile_for_lock(const CardV2Context&, std::uint32_t layer_role, std::uint32_t lock_id);
 [[nodiscard]] AhCardsV2CardRange card_v2_range(const CardV2Context&, const StructuralGuideView&,
     std::uint32_t layer_role, bool closed);
 // Shared surface-flow planner and layered emission.

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <numbers>
+#include <map>
 
 namespace mtg {
 using namespace structural_math;
@@ -104,6 +105,17 @@ std::vector<AhCardsV2TileRect> make_card_v2_tiles(const CardV2Options &o) {
     return make_realistic_tiles_v2(o);
 }
 
+std::uint32_t card_v2_tile_for_lock(const CardV2Context &ctx, std::uint32_t layer_role, std::uint32_t lock_id) {
+    std::array<std::uint32_t, AH_CARDS_V2_MAX_TILES> choices{};
+    std::size_t count = 0;
+    for (std::uint32_t i = 0; i < ctx.tiles.size(); ++i)
+        if (ctx.tiles[i].role_flags & (1u << layer_role))
+            choices[count++] = i;
+    if (!count)
+        throw SolveError(MTG_INTERNAL_ERROR, "No atlas tile for Cards v2 layer");
+    return choices[mix_seed(lock_id ^ ctx.options.seed) % count];
+}
+
 AhCardsV2CardRange card_v2_range(const CardV2Context &ctx, const StructuralGuideView &guide,
                                std::uint32_t layer_role, bool closed) {
     if (layer_role > AH_CARD_LAYER_LINING)
@@ -115,14 +127,7 @@ AhCardsV2CardRange card_v2_range(const CardV2Context &ctx, const StructuralGuide
     range.tip_archetype = tip_role(guide.hem);
     range.layer_role = layer_role;
     range.is_closed_tube = closed ? 1u : 0u;
-    std::array<std::uint32_t, AH_CARDS_V2_MAX_TILES> choices{};
-    std::size_t count = 0;
-    for (std::uint32_t i = 0; i < ctx.tiles.size(); ++i)
-        if (ctx.tiles[i].role_flags & (1u << layer_role))
-            choices[count++] = i;
-    if (!count)
-        throw SolveError(MTG_INTERNAL_ERROR, "No atlas tile for Cards v2 layer");
-    range.tile_index = choices[mix_seed(range.structural_lock_id ^ ctx.options.seed) % count];
+    range.tile_index = card_v2_tile_for_lock(ctx, layer_role, range.structural_lock_id);
     return range;
 }
 
@@ -306,6 +311,9 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
             (!anime && card.quad_index_count && card.quad_index_count / 4 * 6 != card.index_count) ||
             card.tile_index >= ctx.tiles.size() || card.structural_lock_id >= lock_count || card.is_closed_tube > 1)
             broken();
+        const bool scalp = anime && card_id == 0 && card.layer_role == AH_CARD_LAYER_BASE &&
+                           card.feature_role == AH_CARD_V2_FEATURE_SHEET && !card.is_closed_tube &&
+                           !card.quad_index_count && (card.flags & AH_CARD_V2_RANGE_LOFT_CAPS);
         const auto first_motion_row = motion_row;
         auto next_vertex = card.first_vertex;
         for (; motion_row < out.motion_rows.size() && out.motion_rows[motion_row].card_id == card_id; ++motion_row) {
@@ -315,13 +323,14 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
                 broken();
             next_vertex += binding.vertex_count;
         }
-        if (motion_row <= first_motion_row + 1 || next_vertex != card.first_vertex + card.vertex_count)
+        if (motion_row - first_motion_row < (scalp ? 1u : 2u) || next_vertex != card.first_vertex + card.vertex_count)
             broken();
         const auto &root_row = out.motion_rows[first_motion_row];
         const auto &tip_row = out.motion_rows[motion_row - 1];
         const auto &guide = out.motion_guides[root_row.guide_id];
         if (root_row.guide_id != tip_row.guide_id || root_row.segment != guide.emergence_index ||
-            root_row.fraction != 0.f || tip_row.segment + 2 != guide.point_count || tip_row.scalp_arc_u != 1.f)
+            root_row.fraction != 0.f || tip_row.segment + 2 != guide.point_count ||
+            (scalp ? motion_row != first_motion_row + 1 || root_row.scalp_arc_u != 0.f : tip_row.scalp_arc_u != 1.f))
             broken();
         vertex += card.vertex_count;
         index += card.index_count;
@@ -332,16 +341,20 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         if (!std::ranges::all_of(std::span(out.indices).subspan(card.first_index, card.index_count), contains) ||
             !std::ranges::all_of(std::span(out.quad_indices).subspan(card.first_quad_index, card.quad_index_count), contains))
             broken();
-        if (anime) {
+        if (anime && !scalp) {
             if (!(card.flags & AH_CARD_V2_RANGE_LOFT_CAPS) || !card.is_closed_tube ||
                 first_motion_row >= out.motion_rows.size())
                 broken();
             const auto sides = root_row.vertex_count;
-            if (sides != 4 || (card.vertex_count - 1) % sides)
+            const bool capped = card.tip_archetype == AH_CARD_V2_TIP_BLUNT;
+            const auto apex_count = capped ? 0u : 1u;
+            if (sides != 4 || (card.vertex_count - apex_count) % sides)
                 broken();
-            const auto rings = (card.vertex_count - 1) / sides;
+            const auto rings = (card.vertex_count - apex_count) / sides;
+            const auto cap_triangles = capped ? 4u : 6u;
             if (rings < 2 || card.quad_index_count != (rings - 1) * sides * 4 ||
-                card.index_count != (2 * sides * rings - 2) * 3 || motion_row - first_motion_row != rings + 1)
+                card.index_count != ((rings - 1) * 2 * sides + cap_triangles) * 3 ||
+                motion_row - first_motion_row != rings + apex_count)
                 broken();
             const auto apex = card.first_vertex + rings * sides;
             std::size_t qi = card.first_quad_index, ti = card.first_index;
@@ -368,11 +381,19 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
                 }
             }
             const auto root = card.first_vertex;
-            for (std::uint32_t j = 1; j + 1 < sides; ++j)
-                expect_tri({root, root + j + 1, root + j});
-            for (std::uint32_t j = 0; j < sides; ++j)
-                expect_tri({apex - sides + j, apex - sides + (j + 1) % sides, apex});
-            for (std::uint32_t i = 0; i <= rings; ++i) {
+            if (capped) {
+                expect_tri({root + 3, root + 2, root + 1});
+                expect_tri({root + 3, root + 1, root});
+                const auto tip = apex - sides;
+                expect_tri({tip, tip + 1, tip + 2});
+                expect_tri({tip, tip + 2, tip + 3});
+            } else {
+                for (std::uint32_t j = 1; j + 1 < sides; ++j)
+                    expect_tri({root, root + j + 1, root + j});
+                for (std::uint32_t j = 0; j < sides; ++j)
+                    expect_tri({apex - sides + j, apex - sides + (j + 1) % sides, apex});
+            }
+            for (std::uint32_t i = 0; i < rings + apex_count; ++i) {
                 const auto &row = out.motion_rows[first_motion_row + i];
                 if (row.guide_id >= out.motion_guides.size() ||
                     out.motion_guides[row.guide_id].structural_lock_id != card.structural_lock_id ||
@@ -387,6 +408,370 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         vertex != out.vertices.size() || index != out.indices.size() || quad != out.quad_indices.size())
         broken();
 }
+
+#ifdef MTG_BUILD_CARDS_V2
+namespace {
+// Blade root caps have their own planar UV island. Their six corners
+// follow the body triangles and precede the four triangles of the apex fan.
+bool ribbon_cap_corner(const AhCardsV2CardRange &card, std::size_t corner) {
+    const auto body = card.quad_index_count / 4 * 6;
+    const auto cap_corners = card.tip_archetype == AH_CARD_V2_TIP_BLUNT ? 12u : 6u;
+    return card.is_closed_tube && corner >= body && corner < body + cap_corners;
+}
+} // namespace
+
+void map_ribbon_strip_arc(const AhCardsV2TileRect &tile, std::span<const float> arc, std::uint32_t columns,
+                          const AhCardsV2CardRange &card, CardV2Geometry &out) {
+    const auto map = [&](auto &uv, const auto &indices, std::size_t first, std::size_t count, bool triangles) {
+        for (std::size_t k = 0; k < count; ++k) {
+            if (triangles && ribbon_cap_corner(card, k))
+                continue;
+            const auto row = (indices[first + k] - card.first_vertex) / columns;
+            uv[2 * (first + k) + 1] = std::lerp(tile.v0, tile.v1, arc[row]);
+        }
+    };
+    map(out.index_uv, out.indices, card.first_index, card.index_count, true);
+    map(out.quad_index_uv, out.quad_indices, card.first_quad_index, card.quad_index_count, false);
+}
+
+namespace {
+using LoftRing = std::array<Vec3f, 4>;
+Vec3f loft_center(const LoftRing &r) { return (r[0] + r[2]) * .5f; }
+// Four forward rails plus both signed triangles on every side. A fan
+// has no transverse edge at its distal end.
+bool forward_span(const LoftRing &a, const LoftRing &b, bool fan, float limit) {
+    auto chord = loft_center(b) - loft_center(a);
+    if (!(dot(chord, chord) > 0))
+        return false;
+    for (int i = 0; i < 4; ++i) {
+        int j = (i + 1) % 4;
+        if (!(dot(b[i] - a[i], chord) >= limit * dot(chord, chord)))
+            return false;
+        auto edge = a[j] - a[i];
+        if (!(dot(cross(edge, b[j] - a[i]), cross(edge, chord)) > 0))
+            return false;
+        if (!fan) {
+            edge = b[j] - b[i];
+            if (!(dot(cross(b[j] - a[i], b[i] - a[i]), cross(edge, chord)) > 0))
+                return false;
+        }
+        for (auto p : {&a, &b}) {
+            if (fan && p == &b)
+                continue;
+            if (!(dot(cross((*p)[j] - (*p)[i], (*p)[(j + 1) % 4] - (*p)[j]), chord) > 0))
+                return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool protect_loft_turns(std::span<LoftRing> rings, std::optional<Vec3f> apex) {
+    if (rings.size() < 2)
+        return false;
+    if (dot(cross(rings[0][1] - rings[0][0], rings[0][2] - rings[0][0]),
+            loft_center(rings[1]) - loft_center(rings[0])) < 0)
+        for (auto &r : rings)
+            std::swap(r[0], r[2]);
+    LoftRing tip{};
+    if (apex)
+        tip.fill(*apex);
+    // Shrink the section, never the fitted centerline. Leave a margin for
+    // quantization at the world-space ABI boundary.
+    for (int pass = 0; pass <= 6; ++pass) {
+        bool good = true;
+        for (size_t i = 1; i < rings.size() + bool(apex); ++i) {
+            bool fan = i == rings.size();
+            if (forward_span(rings[i - 1], fan ? tip : rings[i], fan, .115f))
+                continue;
+            good = false;
+            if (pass == 6)
+                return false;
+            for (auto j : {i - 1, i})
+                if (j < rings.size() && (apex || j + 1 < rings.size())) {
+                    auto m = loft_center(rings[j]);
+                    for (auto &p : rings[j])
+                        p = m + (p - m) * .91f;
+                }
+        }
+        if (good)
+            return true;
+    }
+    return false;
+}
+
+void validate_wlr_geometry(const CardV2Context &ctx, const CardV2Geometry &out, const wlr::WlrSolution &sol) {
+    auto require = [](bool ok, const char *msg) {
+        if (!ok)
+            throw SolveError(MTG_INTERNAL_ERROR, msg);
+    };
+    auto vec = [](const float *x) { return Vec3f{x[0], x[1], x[2]}; };
+    auto finite = [](float x) { return std::isfinite(x); };
+    const auto R = out.motion.skull_radius;
+    const size_t scalp_count = !sol.scalp.faces.empty();
+    require(finite(R) && R > 0 && out.motion.group_count && out.cards.size() == out.motion_guides.size() &&
+                out.cards.size() == scalp_count + sol.bed.size() + sol.ribbons.size() &&
+                out.indices.size() == size_t(sol.triangles) * 3 &&
+                out.indices.size() / 3 <= ctx.options.triangle_budget,
+            "WLR allocation mismatch");
+    require(std::ranges::none_of(sol.ribbons, [](const auto &r) {
+                return r.hanging && r.root_state == wlr::Endpoint::Unresolved;
+            }), "WLR hanging ribbon without root attachment");
+    require(std::ranges::all_of(out.index_uv, finite) && std::ranges::all_of(out.quad_index_uv, finite),
+            "Invalid WLR UV");
+    for (auto &v : out.vertices)
+        require(std::ranges::all_of(v.position, finite) && std::ranges::all_of(v.normal, finite) &&
+                    std::ranges::all_of(v.linear_rgba, finite) && length(vec(v.normal)) > .99f,
+                "Invalid WLR vertex");
+    size_t cursor = 0, points = 0;
+    for (size_t id = 0; id < out.cards.size(); ++id) {
+        auto &c = out.cards[id];
+        auto &g = out.motion_guides[id];
+        auto pos = [&](unsigned i) { return vec(out.vertices[i].position); };
+        require(c.structural_lock_id == id && g.structural_lock_id == id && g.first_point == points &&
+                    g.motion_group_id < out.motion.group_count && points + g.point_count <= out.motion_points.size() &&
+                    c.layer_role == (id < scalp_count + sol.bed.size() ? AH_CARD_LAYER_BASE : AH_CARD_LAYER_BODY),
+                "WLR guide ownership");
+        const bool scalp = id < scalp_count;
+        if (scalp) {
+            require(!c.is_closed_tube && !c.quad_index_count && c.vertex_count == sol.scalp.points.size() &&
+                        c.index_count == sol.scalp.faces.size() * 3 && g.point_count == 2 && cursor < out.motion_rows.size(),
+                    "Invalid WLR scalp range");
+            const auto &binding = out.motion_rows[cursor++];
+            require(binding.first_vertex == c.first_vertex && binding.vertex_count == c.vertex_count &&
+                        binding.card_id == id && binding.guide_id == id && binding.segment == 0 && binding.fraction == 0,
+                    "Invalid WLR scalp binding");
+        }
+        float last = -1;
+        LoftRing previous{};
+        for (unsigned i = 0; i < g.point_count; ++i) {
+            auto &p = out.motion_points[points++];
+            auto t = vec(p.tangent), n = vec(p.normal), b = vec(p.binormal);
+            require(std::ranges::all_of(p.position, finite) && dot(cross(t, n), b) > .999f && p.scalp_arc_u > last &&
+                        p.scalp_arc_u <= 1,
+                    "WLR guide frame");
+            last = p.scalp_arc_u;
+            if (scalp || i < g.emergence_index)
+                continue;
+            require(cursor < out.motion_rows.size(), "Missing WLR motion row");
+            auto &row = out.motion_rows[cursor++];
+            require(row.guide_id == id && row.motion_group_id == g.motion_group_id && row.layer_id == c.layer_role &&
+                        row.fraction == float(i + 1 == g.point_count) && row.segment + unsigned(row.fraction) == i &&
+                        row.scalp_arc_u == last && finite(row.rest_width) && finite(row.rest_thickness),
+                    "WLR row binding");
+            LoftRing ring;
+            for (unsigned j = 0; j < 4; ++j)
+                ring[j] = pos(row.first_vertex + j % row.vertex_count);
+            auto origin = vec(p.position);
+            require(length(origin - loft_center(ring)) < 1e-5f * R, "WLR guide off rest row");
+            for (auto v : ring) {
+                auto d = v - origin;
+                require(length(d - (t * dot(t, d) + n * dot(n, d) + b * dot(b, d))) < 1e-5f * R,
+                        "WLR rest reconstruction");
+            }
+            if (i > g.emergence_index)
+                require(forward_span(previous, ring, row.vertex_count == 1, .10f), "WLR inverted section or fold");
+            previous = ring;
+        }
+        std::map<std::pair<unsigned, unsigned>, std::pair<int, int>> edges;
+        for (unsigned k = 0; k < c.index_count; k += 3) {
+            auto f = out.indices.data() + c.first_index + k;
+            auto normal = cross(pos(f[1]) - pos(f[0]), pos(f[2]) - pos(f[0]));
+            require(length(normal) > 1e-12f * R * R, "WLR degenerate triangle");
+            unsigned body = c.quad_index_count / 4 * 6;
+            if (!scalp && k >= body && (k < body + 6 || c.tip_archetype == AH_CARD_V2_TIP_BLUNT)) {
+                bool root = k < body + 6;
+                auto end = root ? g.first_point + g.emergence_index : g.first_point + g.point_count - 1;
+                require(dot(normal, vec(out.motion_points[end].position) -
+                                        vec(out.motion_points[root ? end + 1 : end - 1].position)) > 0,
+                        "WLR inverted cap");
+            }
+            for (int j = 0; j < 3; ++j) {
+                auto a = f[j], b = f[(j + 1) % 3];
+                auto &e = edges[std::minmax(a, b)];
+                ++e.first;
+                e.second += a < b ? 1 : -1;
+            }
+        }
+        unsigned boundary_edges = 0;
+        for (const auto &[edge, incidences] : edges) {
+            if (scalp && incidences.first == 1) {
+                require(edge.first >= c.first_vertex + c.vertex_count - sol.scalp.sectors,
+                        "WLR scalp opening above the hairline");
+                ++boundary_edges;
+            } else {
+                require(incidences.first == 2 && !incidences.second, "WLR open or misoriented edge");
+            }
+        }
+        if (scalp)
+            require(boundary_edges == sol.scalp.sectors, "WLR scalp boundary mismatch");
+    }
+    require(points == out.motion_points.size() && cursor == out.motion_rows.size(), "Unowned WLR motion data");
+}
+
+void validate_parsed_ribbon_geometry(const CardV2Context &ctx, std::span<const ParsedRibbonLock> locks,
+                                     const CardV2Geometry &out) {
+    const auto require = [](bool condition, const char *message) {
+        if (!condition)
+            throw SolveError(MTG_INTERNAL_ERROR, message);
+    };
+    const auto finite = [](const auto &values) { return std::ranges::all_of(values, [](float v) { return std::isfinite(v); }); };
+    const auto vec = [](const float (&v)[3]) { return Vec3f{v[0], v[1], v[2]}; };
+    const auto tolerance = 1e-4f;
+    const auto valid_frame = [&](const AhCardsMotionPoint &p) {
+        const auto t = vec(p.tangent), n = vec(p.normal), b = vec(p.binormal);
+        return finite(p.position) && std::abs(length(t) - 1.f) < tolerance &&
+               std::abs(length(n) - 1.f) < tolerance && std::abs(length(b) - 1.f) < tolerance &&
+               std::abs(dot(t, n)) < tolerance && length(cross(t, n) - b) < tolerance;
+    };
+    const bool anime = ctx.options.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
+    const std::uint32_t columns = anime ? 4u : 3u;
+    require(out.motion_guides.size() == locks.size() && out.motion.group_count > 0 &&
+            out.motion.group_count <= locks.size(),
+            "Parsed ribbon guide or group count does not match accepted tracks");
+    require(finite(out.motion.head_center) && finite(out.motion.head_radii) &&
+            std::ranges::all_of(out.motion.head_radii, [](float radius) { return radius > 0.f; }) &&
+            std::isfinite(out.motion.skull_radius) && out.motion.skull_radius > 0.f,
+            "Invalid parsed ribbon collision bounds");
+    std::size_t point_count = 0;
+    for (std::size_t id = 0; id < locks.size(); ++id) {
+        const auto &guide = out.motion_guides[id];
+        const auto &lock = locks[id];
+        require(guide.first_point == point_count && guide.structural_lock_id == id &&
+                guide.motion_group_id < out.motion.group_count &&
+                guide.emergence_index <= 1 && guide.point_count == lock.spine_pts.size() + guide.emergence_index &&
+                guide.first_point + std::size_t(guide.point_count) <= out.motion_points.size(),
+                "Invalid parsed ribbon guide partition");
+        const auto points = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
+        require(points.front().scalp_arc_u == 0.f && points.back().scalp_arc_u == 1.f &&
+                guide.scalp_triangle == lock.root_pin.triangle && finite(guide.scalp_barycentric),
+                "Invalid parsed ribbon attachment or guide endpoints");
+        float previous = -1.f;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const auto &p = points[i];
+            require(valid_frame(p) && p.scalp_arc_u > previous &&
+                    (!i || length(vec(p.position) - vec(points[i - 1].position)) > 0.f),
+                    "Non-increasing or non-orthonormal parsed ribbon guide");
+            previous = p.scalp_arc_u;
+        }
+        point_count += guide.point_count;
+    }
+    require(point_count == out.motion_points.size(), "Unowned parsed ribbon guide points");
+    for (const auto &v : out.vertices)
+        require(finite(v.position) && finite(v.linear_rgba) && std::abs(length(vec(v.normal)) - 1.f) < tolerance,
+                "Non-finite parsed ribbon vertex or invalid normal");
+
+    std::vector<unsigned> layers(locks.size());
+    std::size_t row_cursor = 0;
+    for (std::size_t card_id = 0; card_id < out.cards.size(); ++card_id) {
+        const auto &card = out.cards[card_id];
+        const auto id = card.structural_lock_id;
+        const auto &guide = out.motion_guides[id];
+        const auto points = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
+        require((anime && card.layer_role == AH_CARD_LAYER_BASE) || (!anime && !card.is_closed_tube &&
+                (card.layer_role == AH_CARD_LAYER_BASE || card.layer_role == AH_CARD_LAYER_BODY || card.layer_role == AH_CARD_LAYER_LINING)),
+                "Invalid parsed ribbon layer or topology");
+        const unsigned role = 1u << card.layer_role;
+        require((layers[id] & role) == 0 && (ctx.tiles[card.tile_index].role_flags & role),
+                "Duplicate parsed ribbon layer or incompatible tile");
+        layers[id] |= role;
+        const auto first_row = row_cursor;
+        while (row_cursor < out.motion_rows.size() && out.motion_rows[row_cursor].card_id == card_id)
+            ++row_cursor;
+        const auto rows = std::span(out.motion_rows).subspan(first_row, row_cursor - first_row);
+        require(anime || (card.vertex_count == columns * rows.size() && card.index_count == 12 * (rows.size() - 1) &&
+                          card.quad_index_count == 8 * (rows.size() - 1)), "Invalid parsed ribbon open strip dimensions");
+        std::vector<Vec3f> centers;
+        centers.reserve(rows.size());
+        float previous = -1.f;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const auto &row = rows[i];
+            const bool final = i + 1 == rows.size();
+            require(row.vertex_count == (anime && final && card.tip_archetype != AH_CARD_V2_TIP_BLUNT ? 1u : columns) && row.guide_id == id &&
+                    row.motion_group_id == guide.motion_group_id && row.layer_id == card.layer_role &&
+                    row.segment >= guide.emergence_index && row.segment < guide.point_count - 1 &&
+                    row.fraction == float(final) && row.rest_width >= 0.f && std::isfinite(row.rest_width) &&
+                    row.rest_thickness >= 0.f && std::isfinite(row.rest_thickness), "Invalid parsed ribbon row address");
+            const auto knot = row.segment + std::uint32_t(final);
+            require(row.scalp_arc_u == out.motion_points[guide.first_point + knot].scalp_arc_u && row.scalp_arc_u > previous,
+                    "Non-increasing parsed ribbon row arc");
+            previous = row.scalp_arc_u;
+            centers.push_back(vec(points[knot].position));
+            const float arc = float(i) / float(rows.size() - 1);
+            require(std::abs(row.scalp_arc_u - std::lerp(points[guide.emergence_index].scalp_arc_u, 1.f, arc)) < tolerance,
+                    "Uneven parsed ribbon row arc");
+        }
+        const auto &tile = ctx.tiles[card.tile_index];
+        // Closed blades use the full tile. Open strips can skip the root
+        // alpha fade but must share a linearly mapped atlas interval per card.
+        const float root_v = out.index_uv[2 * card.first_index + 1];
+        require(root_v >= tile.v0 && root_v < tile.v1 && (!anime || root_v == tile.v0),
+                "Invalid parsed ribbon atlas root");
+        const auto atlas_v = [&](std::size_t row) {
+            return std::lerp(root_v, tile.v1, float(row) / float(rows.size() - 1));
+        };
+        for (std::size_t i = 1; i < rows.size(); ++i)
+            require(atlas_v(i) > atlas_v(i - 1), "Non-increasing parsed ribbon atlas arc");
+        if (!anime) {
+            auto quad = std::span(out.quad_indices).subspan(card.first_quad_index, card.quad_index_count);
+            auto triangles = std::span(out.indices).subspan(card.first_index, card.index_count);
+            for (std::uint32_t i = 0; i + 1 < rows.size(); ++i) {
+                for (std::uint32_t j = 0; j + 1 < columns; ++j) {
+                    const auto a = card.first_vertex + i * columns + j;
+                    const std::array expected{a, a + 1, a + columns + 1, a + columns};
+                    require(std::ranges::equal(quad.first(4), expected), "Disconnected parsed ribbon grid");
+                    for (std::size_t k = 0; k < quad_triangles.size(); ++k)
+                        require(triangles[k] == expected[quad_triangles[k]], "Invalid parsed ribbon grid winding");
+                    quad = quad.subspan(4);
+                    triangles = triangles.subspan(6);
+                }
+            }
+        }
+        const auto validate_uv = [&](const auto &uv, const auto &indices, std::size_t first, std::size_t count, bool triangles) {
+            for (std::size_t k = 0; k < count; ++k) {
+                const auto row = (indices[first + k] - card.first_vertex) / columns;
+                const auto u = uv[2 * (first + k)], v = uv[2 * (first + k) + 1];
+                require(u >= tile.u0 && u <= tile.u1 && v >= tile.v0 && v <= tile.v1 &&
+                        ((triangles && ribbon_cap_corner(card, k)) ||
+                         v == atlas_v(row)), "Invalid parsed ribbon atlas UV");
+            }
+        };
+        validate_uv(out.index_uv, out.indices, card.first_index, card.index_count, true);
+        validate_uv(out.quad_index_uv, out.quad_indices, card.first_quad_index, card.quad_index_count, false);
+        for (std::size_t k = 0; k < card.index_count; k += 3) {
+            const auto tri = std::span(out.indices).subspan(card.first_index + k, 3);
+            const auto station = [&](std::uint32_t index) { return (index - card.first_vertex) / columns; };
+            const auto position = [&](std::uint32_t index) {
+                const auto &p = out.vertices[index].position;
+                return Vec3d{p[0], p[1], p[2]};
+            };
+            const auto a = position(tri[0]), b = position(tri[1]), c = position(tri[2]);
+            const Vec3d ab{b.x - a.x, b.y - a.y, b.z - a.z}, ac{c.x - a.x, c.y - a.y, c.z - a.z};
+            const Vec3d normal{ab.y * ac.z - ab.z * ac.y, ab.z * ac.x - ab.x * ac.z, ab.x * ac.y - ab.y * ac.x};
+            if (ribbon_cap_corner(card, k)) {
+                const auto body = card.quad_index_count / 4 * 6;
+                const auto n = k < body + 6 ? centers.front() - centers[1] : centers.back() - centers[centers.size() - 2];
+                require(normal.x * n.x + normal.y * n.y + normal.z * n.z > 0., "Inverted parsed ribbon cap");
+                continue;
+            }
+            // Use the ring on which this triangle has a transverse edge.
+            // The directed ring edge crossed with the forward centerline
+            // chord is the outward reference, including the blade's backing.
+            const bool edge_at_start = station(tri[0]) == station(tri[1]);
+            const auto start = station(tri[0]), end = station(tri[2]);
+            const auto chord = centers[end] - centers[start];
+            const Vec3d edge = edge_at_start ? ab : Vec3d{b.x - c.x, b.y - c.y, b.z - c.z};
+            const Vec3d reference{edge.y * chord.z - edge.z * chord.y, edge.z * chord.x - edge.x * chord.z,
+                                  edge.x * chord.y - edge.y * chord.x};
+            require(normal.x * reference.x + normal.y * reference.y + normal.z * reference.z > 0.,
+                    "Folded or degenerate parsed ribbon face");
+        }
+    }
+    require((layers.front() & AH_CARD_V2_TILE_BASE) && std::ranges::all_of(layers, [&](unsigned mask) {
+                return mask == layers.front();
+            }), "Incomplete layer coverage across parsed ribbon locks");
+}
+#endif
 
 void bake_default_card_v2_atlas(const CardV2Options &o, CardV2Storage &storage) {
     const auto count = std::uint64_t(o.atlas_width) * o.atlas_height * 4;

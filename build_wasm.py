@@ -11,7 +11,12 @@ SOURCES = (
     "spatial_and_manifold",
     "flow_and_features",
     "geodesic_and_clumps",
+    "strand_root_fitting",
+    "strand_rooting",
+    "precision_edits",
+    "precision_curve_refiner",
     "precision_postpass",
+    "facial_hair",
     "c_api",
     "wasm_api",
 )

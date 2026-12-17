@@ -1,14 +1,26 @@
+#include <cmath> // INFINITY in groom_internal.hpp
+
 #include "groom_internal.hpp"
+#include "precision_internal.hpp"
+#include "facial_hair.hpp"
 
 #if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
 #include "card_v2_internal.hpp"
+#include "card_wlr.hpp"
+// The standalone build.py driver has a fixed translation-unit list.
+#ifndef MTG_WLR_SEPARATE_TU
+#include "card_wlr_field.cpp"
+#include "card_wlr_fit.cpp"
+#include "card_wlr_bed.cpp"
+#endif
 #endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -16,9 +28,163 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <thread>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#define MTG_FACIAL_WASM_EXPORT EMSCRIPTEN_KEEPALIVE
+#else
+#define MTG_FACIAL_WASM_EXPORT
+#endif
+
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <system_error>
+#endif
+
 namespace mtg {
+
+namespace {
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+using RangeWork = std::function<void(std::size_t, std::size_t)>;
+thread_local bool in_range_work = false;
+std::mutex range_gate;
+
+struct RangeWorkGuard {
+    RangeWorkGuard() { in_range_work = true; }
+    ~RangeWorkGuard() { in_range_work = false; }
+};
+
+struct RangeJob {
+    const RangeWork &work;
+    const std::size_t count, grain, chunks;
+    std::atomic_size_t cursor{};
+    std::atomic_bool cancelled{};
+    std::mutex error_mutex;
+    std::exception_ptr error;
+
+    void run() noexcept {
+        RangeWorkGuard guard;
+        try {
+            while (!cancelled.load(std::memory_order_relaxed)) {
+                const auto chunk = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (chunk >= chunks)
+                    break;
+                const auto begin = chunk * grain;
+                work(begin, begin + std::min(grain, count - begin));
+            }
+        } catch (...) {
+            std::lock_guard lock(error_mutex);
+            if (!error)
+                error = std::current_exception();
+            cancelled.store(true, std::memory_order_relaxed);
+        }
+    }
+};
+
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+void CALLBACK run_range_work(PTP_CALLBACK_INSTANCE, void *context, PTP_WORK) {
+    static_cast<RangeJob *>(context)->run();
+}
+
+void run_range_team(RangeJob &job, std::size_t workers) {
+    // Windows owns and reuses the threads. Drain every DLL callback while the
+    // caller is still inside the DLL, so unload needs no joins under loader lock.
+    const auto item = CreateThreadpoolWork(run_range_work, &job, nullptr);
+    if (!item)
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "CreateThreadpoolWork");
+    for (std::size_t i = 0; i < workers; ++i)
+        SubmitThreadpoolWork(item);
+    job.run();
+    WaitForThreadpoolWorkCallbacks(item, TRUE);
+    CloseThreadpoolWork(item);
+}
+#else
+class RangePool {
+    std::mutex mutex_;
+    std::condition_variable ready_, done_;
+    RangeJob *job_{};
+    std::size_t generation_{}, active_{}, remaining_{};
+    bool stopping_{};
+    // Keep the synchronization state alive until every worker has joined.
+    std::vector<std::jthread> workers_;
+
+    void worker(std::size_t id) {
+        std::size_t seen = 0;
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            ready_.wait(lock, [&] { return stopping_ || (id < active_ && seen != generation_); });
+            if (stopping_)
+                return;
+            seen = generation_;
+            auto *job = job_;
+            lock.unlock();
+            job->run();
+            lock.lock();
+            if (--remaining_ == 0)
+                done_.notify_one();
+        }
+    }
+
+public:
+    ~RangePool() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_all();
+    }
+
+    void run(RangeJob &job, std::size_t workers) {
+        // Grow before publishing the job, so partial thread creation failure
+        // leaves an idle pool and no worker referencing the caller's stack.
+        workers_.reserve(workers);
+        while (workers_.size() < workers) {
+            const auto id = workers_.size();
+            workers_.emplace_back([this, id] { worker(id); });
+        }
+        {
+            std::lock_guard lock(mutex_);
+            job_ = &job;
+            active_ = remaining_ = workers;
+            ++generation_;
+        }
+        ready_.notify_all();
+        job.run();
+        std::unique_lock lock(mutex_);
+        done_.wait(lock, [&] { return remaining_ == 0; });
+        active_ = 0;
+        job_ = nullptr;
+    }
+};
+
+#ifdef __EMSCRIPTEN__
+thread_local RangePool *solve_range_pool{};
+
+class SolveRangePool {
+    std::unique_lock<std::mutex> gate_{range_gate, std::defer_lock};
+    RangePool pool_;
+
+public:
+    SolveRangePool() {
+        if (!in_range_work && !solve_range_pool) {
+            gate_.lock();
+            solve_range_pool = &pool_;
+        }
+    }
+    ~SolveRangePool() {
+        if (gate_.owns_lock())
+            solve_range_pool = nullptr;
+    }
+};
+#endif
+#endif
+#endif
+} // namespace
 
 void parallel_ranges(std::size_t count, std::uint32_t requested, std::size_t grain,
                      const std::function<void(std::size_t, std::size_t)> &work) {
@@ -28,43 +194,47 @@ void parallel_ranges(std::size_t count, std::uint32_t requested, std::size_t gra
     (void)requested;
     (void)grain;
     work(0, count);
-    return;
 #else
-    const auto cpus = std::max(1u, std::thread::hardware_concurrency());
-    const auto threads =
-        std::min<std::size_t>({requested ? requested : cpus, cpus, (count + grain - 1) / grain});
-    if (threads <= 1) {
+    if (in_range_work) {
         work(0, count);
         return;
     }
-    std::atomic_size_t cursor{};
-    std::atomic_bool cancelled{};
-    std::exception_ptr error;
-    std::mutex error_mutex;
-    auto worker = [&] {
-        try {
-            while (!cancelled.load(std::memory_order_relaxed)) {
-                auto begin = cursor.fetch_add(grain, std::memory_order_relaxed);
-                if (begin >= count)
-                    break;
-                work(begin, std::min(count, begin + grain));
-            }
-        } catch (...) {
-            std::lock_guard guard(error_mutex);
-            if (!error)
-                error = std::current_exception();
-            cancelled.store(true, std::memory_order_relaxed);
-        }
-    };
-    {
-        std::vector<std::jthread> pool;
-        pool.reserve(threads - 1);
-        for (std::size_t i = 1; i < threads; ++i)
-            pool.emplace_back(worker);
-        worker();
+    static const auto cpus = std::max(1u, std::thread::hardware_concurrency());
+#ifdef __EMSCRIPTEN__
+    // build_wasm.py prestarts at most 32 pthreads in addition to the caller.
+    const auto budget = std::min(cpus, 33u);
+#else
+    const auto budget = cpus;
+#endif
+    grain = std::max(std::size_t{1}, grain);
+    const auto chunks = 1 + (count - 1) / grain;
+    auto threads = std::min<std::size_t>({requested ? requested : budget, budget, chunks});
+    std::unique_lock lock(range_gate, std::defer_lock);
+#ifdef __EMSCRIPTEN__
+    if (!solve_range_pool) {
+        // Outside the solve, leave the browser's pthreads available.
+        lock.lock();
+        threads = 1;
     }
-    if (error)
-        std::rethrow_exception(error);
+#else
+    lock.lock();
+#endif
+    if (threads <= 1) {
+        RangeWorkGuard guard;
+        work(0, count);
+        return;
+    }
+    RangeJob job{work, count, grain, chunks};
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    run_range_team(job, threads - 1);
+#elif defined(__EMSCRIPTEN__)
+    solve_range_pool->run(job, threads - 1);
+#else
+    static RangePool pool;
+    pool.run(job, threads - 1);
+#endif
+    if (job.error)
+        std::rethrow_exception(job.error);
 #endif
 }
 
@@ -203,7 +373,36 @@ MeshView validate_mesh(const MtgInputMesh *m) {
     }
     return view;
 }
-std::optional<ExplicitScalpInput> validate_scalp_input(const MtgScalpInputV1 *scalp) {
+std::optional<MtgNeuralFlowPriorV1> validate_flow_prior(const MtgNeuralFlowPriorV1 *prior, std::size_t faces) {
+    if (!prior)
+        return {};
+    if (!aligned(prior))
+        invalid("Misaligned neural flow prior descriptor");
+    if (prior->struct_size != sizeof(*prior))
+        throw SolveError(MTG_ABI_MISMATCH, "Neural flow prior descriptor size mismatch");
+    if (prior->flags || prior->face_count != faces)
+        invalid("Neural flow prior requires zero flags and one row per source face");
+    const auto parameter = [](float x, float fallback) {
+        if (!std::isfinite(x) || x > 1.f)
+            invalid("Neural flow prior parameters must be finite and at most one");
+        return x > 0.f ? x : fallback;
+    };
+    auto validated = *prior;
+    validated.flow_min_confidence = parameter(prior->flow_min_confidence, .35f);
+    validated.cut_threshold = parameter(prior->cut_threshold, .50f);
+    validated.flow_blend_weight = parameter(prior->flow_blend_weight, .85f);
+    const auto dirs = buffer(prior->face_dir_canonical_xyz, 3 * faces);
+    const auto confidence = buffer(prior->face_confidence, faces);
+    const auto cuts = buffer(prior->halfedge_cut_prob, 3 * faces);
+    if (std::any_of(dirs.begin(), dirs.end(), [](float x) { return !std::isfinite(x); }))
+        invalid("Neural face directions must be finite");
+    if (std::any_of(confidence.begin(), confidence.end(), [](float x) { return !(x >= 0.f && x <= 1.f); }))
+        invalid("Neural face confidence must lie in [0,1]");
+    if (std::any_of(cuts.begin(), cuts.end(), [](float x) { return std::isfinite(x) && x > 1.f; }))
+        invalid("Neural cut probabilities cannot exceed one");
+    return validated;
+}
+std::optional<ExplicitScalpInput> validate_scalp_input(const MtgScalpInputV1 *scalp, bool require_uv = true) {
     if (!scalp)
         return {};
     if (!aligned(scalp))
@@ -224,13 +423,15 @@ std::optional<ExplicitScalpInput> validate_scalp_input(const MtgScalpInputV1 *sc
         invalid("Explicit scalp needs vertices and triangles");
     if (vertices > INT32_MAX || faces > INT32_MAX / 3)
         limit("Explicit scalp exceeds signed index domain");
+    if (!require_uv && (vertices > 5000000 || faces > 10000000))
+        limit("Facial skin exceeds the mesh budget");
     if ((scalp->face_mask || scalp->face_mask_count) &&
         (!scalp->face_mask || scalp->face_mask_count != faces))
         invalid("Explicit scalp mask must contain one byte per input triangle");
-    if (!mesh->triangle_uv)
+    if (require_uv && !mesh->triangle_uv)
         invalid("Explicit scalp requires face-corner triangle UVs");
     ExplicitScalpInput view{buffer(mesh->positions_xyz, 3 * vertices), buffer(mesh->triangle_indices, 3 * faces),
-        buffer(mesh->triangle_uv, 6 * faces), buffer(scalp->face_mask, scalp->face_mask_count),
+        buffer(mesh->triangle_uv, mesh->triangle_uv ? 6 * faces : 0), buffer(scalp->face_mask, scalp->face_mask_count),
         (scalp->flags & MTG_SCALP_FLAG_FLIP_NORMALS) != 0};
     finite_buffer(view.world_positions_xyz);
     for (auto index : view.triangle_indices)
@@ -339,6 +540,14 @@ void allocate(GroomStorage &g, std::size_t n, std::size_t p) {
     q.parent_point_u.resize(p);
     q.xpbd_bind_u.resize(p);
 }
+// Match synthesize_clumps' maximum unbound draw. A structural guide is
+// not thinned even when its sampled layer happens to be Halo.
+float shaft_ceiling(const SourceAnalysis &a, const SolveOptions &o, const DraftCurve &curve) {
+    constexpr float max_draw = .84f + .31f;
+    const float halo_factor = curve.kind != CurveKind::macro_guide && curve.layer == MTG_LAYER_HALO ? .86f : 1.f;
+    return a.frame.canonical_mm(o.root_radius_mm) * (max_draw * halo_factor);
+}
+
 std::pair<float, float> cavity_masks(const SourceAnalysis &a, Vec3f p, Vec3f normal, bool undercoat) {
     const auto &c = a.cavity;
     const auto h = a.cranial.head_center;
@@ -392,6 +601,86 @@ std::optional<SurfaceHit> refresh(const SourceAnalysis &a, const FlowAndFeatures
     }
     return hit;
 }
+// Only a near, outward-facing, unoccluded outer skin can release wisps.
+// A refresh fallback may be a distant color witness, not surface evidence.
+float canopy_exposure(const SourceAnalysis &a, const DraftCurve &curve, const DraftPoint &p,
+                      Vec3f outward, const std::optional<SurfaceHit> &hit, bool plume, float mm) {
+    const auto x = p.sample.position, radial = x - a.cranial.head_center;
+    const float r = a.cranial.skull_radius;
+    if (p.sample.support.face < 0 || p.volume_depth < .60f ||
+        (radial.z < .38f * r && std::abs(radial.y) < .64f * r) || radial.z < -1.35f * r ||
+        dot(outward, unit(radial)) < .12f)
+        return 0.f;
+    // The medial rail's support can be on the opposite face of a plume.
+    const auto wall = plume ? nearest_exterior(a, x, 2.4f * mm, {outward, .45f, curve.source_component}) : hit;
+    if (!wall || wall->distance > 2.4f * mm || dot(wall->normal, outward) < .45f ||
+        dot(x - wall->position, wall->normal) < -1.5f * mm ||
+        a.faces[wall->ref.face].classification != FaceClass::exterior)
+        return 0.f;
+    const auto origin = wall->position + outward * (.08f * mm);
+    if (ray_cast(a.mesh, a.exterior_bvh, origin, outward, 6.f * mm, wall->ref.face) ||
+        crosses_cavity(a, x, origin + outward * (6.f * mm)))
+        return 0.f;
+    return ramp((p.volume_depth - .60f) / .20f) * ramp((2.4f * mm - wall->distance) / (1.5f * mm));
+}
+
+// A peeled cavity is not a solid. Use its BVH leaf boxes as a conservative
+// lower bound for a whole displacement ball, not just a ray along the normal.
+float peeled_room(const TriangleBvh &tree, std::uint32_t node, Vec3f x, float limit) {
+    const auto &b = tree.nodes[node];
+    const Vec3f closest{std::clamp(x.x, b.bounds.min.x, b.bounds.max.x),
+                        std::clamp(x.y, b.bounds.min.y, b.bounds.max.y),
+                        std::clamp(x.z, b.bounds.min.z, b.bounds.max.z)};
+    const auto delta = x - closest;
+    if (dot(delta, delta) >= limit * limit)
+        return limit;
+    if (b.count)
+        return length(delta);
+    limit = peeled_room(tree, b.first, x, limit);
+    return limit > 0.f ? peeled_room(tree, b.first + 1, x, limit) : 0.f;
+}
+
+// Finish adds loft *after* limiting the blurred child spread. Both together
+// must fit every affected endpoint-clamped, order-four NURBS span. Its two
+// inner Bezier controls divide the central edge in thirds (halves beside a
+// clamped end); a shared endpoint bisects the neighboring inner controls.
+void constrain_finish_spans(const SourceAnalysis &a, std::span<const DraftPoint> path, float padding,
+                            std::span<float> spread, std::span<float> relief) {
+    const auto at = [&](std::size_t j) { return path[j].sample.position; };
+    const auto inner = [&](std::size_t i, bool second) {
+        const float t = float((i > 0) + int(second)) / float(1 + (i > 0) + (i + 4 < path.size()));
+        return at(i + 1) + (at(i + 2) - at(i + 1)) * t;
+    };
+    for (std::size_t i = 0; i + 3 < path.size(); ++i) {
+        float requested = 0.f, radius = 0.f;
+        for (auto k = i; k < i + 4; ++k) {
+            requested = std::max(requested, spread[k] + relief[k]);
+            radius = std::max(radius, path[k].radius);
+        }
+        if (!(requested > 0.f))
+            continue;
+        const auto b = inner(i, false), c = inner(i, true);
+        const auto start = i ? (inner(i - 1, true) + b) * .5f : at(0);
+        const auto end = i + 4 < path.size() ? (c + inner(i + 1, false)) * .5f : at(i + 3);
+        const auto center = (start + end) * .5f;
+        const float extent = std::max({length(start - center), length(b - center),
+                                       length(c - center), length(end - center)});
+        // GN Radius Scale <= 4, variation <= 1.06; density and taper only shrink.
+        const float reserve = extent + padding + (4.f * 1.06f) * radius;
+        float room = available_solid_room(a, center, reserve, requested);
+        if (room > 0.f && !a.cavity_barrier_bvh.nodes.empty())
+            room = std::min(room, std::max(0.f, peeled_room(a.cavity_barrier_bvh, 0, center, reserve + room) - reserve));
+        if (room > 0.f && a.scalp.is_explicit && near_scalp(a.scalp, center, reserve + room))
+            room = 0.f;
+        if (room < requested) {
+            for (auto k = i; k < i + 4; ++k) {
+                spread[k] = std::min(spread[k], room);
+                relief[k] = std::min(relief[k], room - spread[k]);
+            }
+        }
+    }
+}
+
 } // namespace
 
 GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const FlowAndFeatures &f,
@@ -417,6 +706,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
     cv.offsets.back() = std::int32_t(np);
     const float mm = a.frame.canonical_mm(1), scale = a.frame.world_length(1);
     std::vector<float> support_mm(np, -1.f);
+    const float plume_reach = 4.5f * mm;
+    const float finish_padding = (o.head_clearance_mm + .055f) * mm;
     parallel_ranges(n, o.thread_count, 32, [&](std::size_t first, std::size_t last) {
         std::vector<std::optional<SurfaceHit>> hits;
         std::vector<Vec3f> normals, ribbon_axes;
@@ -424,6 +715,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
         for (auto i = first; i < last; ++i) {
             auto &c = d.curves[i];
             auto path = std::span(d.points).subspan(c.points.first, c.points.count);
+            const float ceiling = shaft_ceiling(a, o, c);
             cv.offsets[i] = int(c.points.first);
             cv.groom_guide[i] = int(c.kind == CurveKind::macro_guide);
             cv.lock_id[i] = c.lock_id;
@@ -446,12 +738,6 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 ? scalp_pin_uv(a.scalp, c.pin.triangle, c.pin.barycentric) : c.pin.uv;
             cv.root_uv[2 * i] = uv.x;
             cv.root_uv[2 * i + 1] = uv.y;
-            float distance = 0, gather_distance = 0;
-            for (std::size_t j = 1; j < path.size(); ++j) {
-                distance += length(path[j].sample.position - path[j - 1].sample.position);
-                if (j == c.scalp_gather_end)
-                    gather_distance = distance;
-            }
             const auto witness =
                 std::find_if(path.begin(), path.end(), [](auto &p) { return p.sample.support.face >= 0; });
             const auto launch_color = witness == path.end()
@@ -464,6 +750,20 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             const bool plume = length(c.plume_width_axis) > .5f;
             const auto end = path.back().sample.position - a.cranial.head_center;
             const bool undercoat = c.kind == CurveKind::conformal_undercoat;
+            const bool structured = c.braid_bundle >= 0 || c.updo_region == MTG_UPDO_COIL;
+            const bool loose = !structured && c.updo_region < 0 &&
+                (c.kind == CurveKind::fiber || c.kind == CurveKind::lateral_fill);
+            const bool canopy = loose && c.layer >= MTG_LAYER_CANOPY;
+            // Decorrelate selection from both the Density cutoff and the GN
+            // child azimuth, keeping the decision constant along each fiber.
+            const float wisp_key = std::fmod(c.density_key + c.flyaway_key, 1.f);
+            const bool wisp = canopy && wisp_key < (c.layer == MTG_LAYER_HALO ? .34f : .12f);
+            std::span<const DraftPoint> guide;
+            if (loose && c.guide_curve_index >= 0 && std::size_t(c.guide_curve_index) < d.guide_curve_count) {
+                const auto &master = d.curves[c.guide_curve_index];
+                if (master.source_component == c.source_component && master.points.count >= 2)
+                    guide = std::span(d.points).subspan(master.points.first, master.points.count);
+            }
             const bool free_curl = !undercoat && !plume && !c.stem_routed && c.braid_bundle < 0 && c.updo_region < 0 &&
                 (c.feature < 0 || f.features[c.feature].kind != FeatureKind::ahoge) && end.z < -2.05f * a.cranial.skull_radius &&
                 std::abs(end.y) > .48f * a.cranial.skull_radius;
@@ -482,17 +782,30 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                     carry(j, j - 1);
                 for (std::size_t j = join + 1; j < path.size(); ++j)
                     carry(j - 1, j);
+                if (canopy) {
+                    // The section axis is an unoriented line. GN uses T x N
+                    // as its width axis, hence N = width x T. Pick one sign
+                    // for the whole carried frame, never flip at a local cut.
+                    float alignment = 0.f;
+                    for (std::size_t j = join + 1; j < path.size(); ++j)
+                        alignment += dot(cross(ribbon_axes[j], tangent_at(j)),
+                                         unit(path[j].sample.position - a.cranial.head_center));
+                    if (alignment < 0.f)
+                        for (auto &axis : ribbon_axes)
+                            axis = axis * -1.f;
+                }
                 if (c.kind != CurveKind::macro_guide) {
-                    const float reach = 4.5f * mm;
                     const SurfaceFilter filter{{}, -1.f, c.source_component};
-                    plume_room.assign(path.size(), .28f * mm);
+                    plume_room.assign(path.size(), plume_reach);
                     for (std::size_t j = join + 1; j < path.size(); ++j) {
                         const auto from = path[j - 1].sample.position;
                         const auto to = path[j].sample.position;
-                        float room = .28f * mm;
-                        for (float u : {.25f, .5f, .75f}) {
-                            const auto wall = nearest_exterior(a, from + (to - from) * u, reach, filter);
-                            room = std::min(room, wall ? reach - wall->distance : 0.f);
+                        float room = plume_reach;
+                        for (float u : {.25f, .5f, .75f, 1.f}) {
+                            const auto wall = nearest_exterior(a, from + (to - from) * u, plume_reach, filter);
+                            room = std::min(room, wall ? std::max(0.f, plume_reach - wall->distance) : 0.f);
+                            if (room == 0.f)
+                                break;
                         }
                         plume_room[j - 1] = std::min(plume_room[j - 1], room);
                         plume_room[j] = room;
@@ -529,13 +842,15 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                         normals[j] = unit(normals[j] * (1.f - blend) + prior * blend);
                 }
             }
-            float cumulative = 0, depth_sum = 0;
+            const float distance = stations.back();
+            const auto departure = std::max(c.scalp_gather_end, c.authored_shell_entry);
+            const float gather_distance = departure < stations.size() ? stations[departure] : distance;
+            float depth_sum = 0;
             for (std::size_t j = 0; j < path.size(); ++j) {
                 auto &p = path[j];
                 auto k = c.points.first + j;
                 auto x = p.sample.position;
-                if (j)
-                    cumulative += length(x - path[j - 1].sample.position);
+                const float cumulative = stations[j];
                 float u = cumulative / std::max(distance, 1e-20f);
                 const auto tangent = tangent_at(j);
                 const auto &hit = hits[j];
@@ -555,7 +870,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                     }
                 }
                 put(pt.positions_xyz, k, world);
-                pt.radius[k] = p.radius * scale;
+                pt.radius[k] = std::min(p.radius, ceiling) * scale;
                 if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z) ||
                     !(pt.radius[k] > 0.f) || !std::isfinite(pt.radius[k]))
                     invalid("Output lengths exceed float32 world representation");
@@ -581,7 +896,6 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 pt.cav_eligible[k] = rear;
                 pt.cav_3q[k] = oblique;
                 pt.inner_ao[k] = std::clamp(.70f + .30f * p.volume_depth - .14f * rear, 0.f, 1.f);
-                const bool structured = c.braid_bundle >= 0 || c.updo_region == MTG_UPDO_COIL;
                 const bool aperture = aperture_zone(a, x);
                 const float margin = undercoat ? .18f : (structured || c.kind == CurveKind::crown_bridge ? .50f : 1.f);
                 const float exit = ramp((cumulative - gather_distance) / (8.f * mm));
@@ -589,23 +903,24 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                     ramp((x.z - a.cranial.head_center.z) / (.60f * a.cranial.skull_radius));
                 const float launch = std::lerp(structured ? 0.f : scalp_fan, 1.f, exit);
                 const float tip_fade = ramp((1.f - u) / .085f);
-                const float tip_room = free_curl ? std::lerp(std::lerp(.32f, .53f, c.flyaway_key), 1.f, tip_fade) : tip_fade;
-                const float fade = (plume ? ramp(cumulative / (6.f * mm)) : launch) * tip_room * margin;
-                // Plume parents already occupy the sculpted envelope. Only
-                // scatter child fibers locally, with a continuous stem join.
-                const float max_spread = mm * (plume ? .28f : c.kind == CurveKind::lateral_fill ? 1.55f : 1.28f);
-                float spread_finish = 0, normal_finish = 0;
-                if (fade > 0.f && c.kind != CurveKind::macro_guide) {
-                    // Reserve room for the full offset vector, including on the
-                    // raised cap. Reduce the spread inside the face opening.
-                    const float width = max_spread * (aperture ? .35f : 1.f);
-                    const bool want_normal = !undercoat && !plume && !aperture && hit;
-                    const float limit = std::max(plume ? std::min(width, plume_room[j]) : width,
-                                                 want_normal ? .80f * mm : 0.f);
-                    const float room = available_solid_room(a, x, mm * o.head_clearance_mm, limit);
-                    const float clearance = plume ? std::min(room, plume_room[j]) : room;
-                    spread_finish = std::min(width, clearance) * fade;
-                    normal_finish = want_normal ? std::min(room, .80f * mm) * exit * fade : 0.f;
+                const float exposure = canopy && exit > 0.f && !aperture && rear < .05f && oblique < .05f ?
+                    canopy_exposure(a, c, p, finish_normal, hit, plume, mm) : 0.f;
+                const float tip_floor = free_curl ? std::lerp(.32f, .53f, c.flyaway_key) :
+                    exposure * (wisp ? .48f : .22f);
+                const float tip_room = std::lerp(tip_floor, 1.f, tip_fade);
+                const float release = a.scalp.is_explicit || c.authored_shell_entry ? exit :
+                    plume ? ramp(cumulative / (6.f * mm)) : launch;
+                const float fade = release * tip_room * margin;
+                float spread_finish = 0.f, normal_finish = 0.f;
+                if (j && fade > 0.f && c.kind != CurveKind::macro_guide) {
+                    const float width = plume ? std::lerp(.28f, 1.08f, exposure) :
+                        c.kind == CurveKind::lateral_fill ? 1.55f : std::lerp(1.28f, 1.58f, exposure);
+                    const float scatter = width * mm * (aperture ? .35f : 1.f) * fade;
+                    const float lift = wisp ? (2.4f + 1.2f * c.flyaway_key) * mm * exposure * exit * fade : 0.f;
+                    const float limit = plume ? std::min(scatter + lift, plume_room[j]) : scatter + lift;
+                    const float room = available_solid_room(a, x, finish_padding + p.radius, limit);
+                    spread_finish = std::min(scatter, room);
+                    normal_finish = std::min(lift, room - spread_finish);
                 }
                 // Test world-space offset reach only at a genuinely open rim.
                 // Small triangles and internal flow cuts do not bound a fiber.
@@ -626,7 +941,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                         }
                     }
                 }
-                if (!plume && on_part(a, x)) {
+                if (on_part(a, x)) {
                     // Finish can move in any direction in the transported
                     // frame. Bound its whole disc by the parting, including
                     // the subsequent flyaway lift, before filtering reach.
@@ -641,6 +956,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 pt.flyaway_gain[k] =
                     (undercoat || c.kind == CurveKind::posterior_undercoat) ? 0.f : (.04f + .10f * p.volume_depth) * fade;
             }
+            if (c.kind != CurveKind::macro_guide)
+                constrain_finish_spans(a, path, finish_padding, spread, relief);
             // A one-sided envelope filters local reach while staying below
             // every certified clearance. It is independent of tessellation.
             for (std::size_t j = 1; j < path.size(); ++j) {
@@ -657,25 +974,47 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 const auto k = c.points.first + j;
                 const auto side = plume ? ribbon_axes[j] : unit(cross(normals[j], tangent_at(j)));
                 const auto world_side = a.frame.world_direction(side) * (spread[j] * scale);
-                put(pt.clump_offset_xyz, k, world_side * ((2 * c.flyaway_key - 1) * .42f));
+                const float release = ramp((stations[j] - gather_distance) / (8.f * mm));
+                Vec3f clump{};
+                if (!guide.empty() && release > 0.f && spread[j] > 0.f) {
+                    // Match the binding station, not the control index or lock
+                    // ID. GN adds this displacement; positive Clump attracts.
+                    const auto x = path[j].sample.position;
+                    const auto target = precision_detail::at_stream(guide, path[j].stream_u).sample.position;
+                    const auto delta = target - x;
+                    const auto tangent = tangent_at(j);
+                    const auto normal = plume ? unit(cross(side, tangent)) : normals[j];
+                    const auto across = delta - tangent * dot(delta, tangent);
+                    const auto pull = across - normal * (.65f * dot(across, normal));
+                    const float cap = (wisp ? .23f : .46f) * spread[j] * release;
+                    if (!crosses_part(a, x, target) && !crosses_cavity(a, x, target))
+                        clump = pull * std::min(.32f, cap / std::max(length(pull), 1e-20f));
+                }
+                put(pt.clump_offset_xyz, k, a.frame.world_direction(clump) * scale);
                 put(pt.ribbon_spread_xyz, k, world_side);
-                put(pt.ribbon_normal_xyz, k, a.frame.world_direction(normals[j]) * (-.55f * relief[j] * scale));
+                // Keep the legacy signed ribbon vector independent of the
+                // sparse positive-only allowance consumed by current Finish.
+                const float legacy_loft = !undercoat && !plume && hits[j] && !aperture_zone(a, path[j].sample.position)
+                    ? std::min(spread[j], .80f * mm * release * pt.ribbon_finish[k]) : 0.f;
+                put(pt.ribbon_normal_xyz, k, a.frame.world_direction(normals[j]) * (-.55f * legacy_loft * scale));
                 pt.finish_allowance[k] = spread[j] * scale;
-                pt.outward_allowance[k] = c.layer == MTG_LAYER_HALO ? std::min(relief[j], .30f * mm) * scale : 0.f;
+                pt.outward_allowance[k] = relief[j] * scale;
             }
             cv.volume_depth[i] = depth_sum / float(path.size());
         }
     });
     support_mm.erase(std::remove(support_mm.begin(), support_mm.end(), -1.f), support_mm.end());
-    auto quantile = [&](double q) -> double {
-        if (support_mm.empty())
-            return -1;
-        auto k = std::size_t(q * double(support_mm.size() - 1));
-        std::nth_element(support_mm.begin(), support_mm.begin() + k, support_mm.end());
-        return support_mm[k];
-    };
-    stats.surface_support_p50_mm = quantile(.5);
-    stats.surface_support_p90_mm = quantile(.9);
+    stats.surface_support_p50_mm = stats.surface_support_p90_mm = -1.;
+    if (!support_mm.empty()) {
+        const double last = double(support_mm.size() - 1);
+        const auto p50 = support_mm.begin() + std::size_t(.5 * last);
+        const auto p90 = support_mm.begin() + std::size_t(.9 * last);
+        std::nth_element(support_mm.begin(), p50, support_mm.end());
+        if (p90 != p50)
+            std::nth_element(p50 + 1, p90, support_mm.end());
+        stats.surface_support_p50_mm = *p50;
+        stats.surface_support_p90_mm = *p90;
+    }
     stats.macro_lock_count = 1 + *std::max_element(cv.lock_id.begin(), cv.lock_id.end());
     stats.guide_curve_count = d.guide_curve_count;
     stats.render_curve_count = std::uint32_t(n) - d.guide_curve_count;
@@ -745,7 +1084,8 @@ void append_refinement_stats(std::ostream &, const SourceAnalysis &);
 namespace {
 std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, const FeatureCounts &features,
                             const FlowAndFeatures &flow, double dijkstra_ms,
-                            double tracing_ms, double crown_flow_ms, const SourceAnalysis &a, std::size_t paths, std::uint32_t refill) {
+                            double tracing_ms, double crown_flow_ms, const SourceAnalysis &a, std::size_t paths,
+                            std::uint32_t refill, bool neural_active) {
     std::ostringstream json;
     json.imbue(std::locale::classic());
     json.precision(14);
@@ -778,6 +1118,14 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
 #undef MTG_STAT
     json << ",\"dijkstra_ms\":" << dijkstra_ms << ",\"tracing_ms\":" << tracing_ms
          << ",\"crown_flow_ms\":" << crown_flow_ms
+         << ",\"ahoge_ms\":" << draft.postpass.ahoge_ms
+         << ",\"bang_rim_ms\":" << draft.postpass.bang_rim_ms
+         << ",\"crown_bridge_ms\":" << draft.postpass.crown_bridge_ms
+         << ",\"root_groom_ms\":" << draft.postpass.root_groom_ms
+         << ",\"rooted_refinement_ms\":" << draft.postpass.rooted_refinement_ms
+         << ",\"postpass_cleanup_ms\":" << draft.postpass.cleanup_ms
+         << ",\"candidates_synthesized\":" << draft.postpass.candidates_synthesized
+         << ",\"candidates_surviving_rooting\":" << draft.postpass.candidates_surviving_rooting
          << ",\"classified_wisp_regions\":" << features.wisp_regions
          << ",\"emitted_wisp_regions\":" << features.emitted_wisp_regions
          << ",\"surface_trace_count\":" << paths << ",\"coverage_refill_count\":" << refill
@@ -832,6 +1180,11 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
         const auto mount = a.frame.world_position(flow.updo_gather);
         json << ",\"updo_mount_world\":[" << mount.x << ',' << mount.y << ',' << mount.z << ']';
     }
+    // Leave the legacy JSON schema untouched on null-prior calls.
+    if (neural_active)
+        json << ",\"neural_flow_active\":true"
+             << ",\"neural_flow_faces_used\":" << flow.neural_usage.faces_used
+             << ",\"neural_cut_edges_overridden\":" << flow.neural_usage.cut_edges_overridden;
     json << '}';
     return json.str();
 }
@@ -842,16 +1195,16 @@ struct StructuralSolve {
     double dijkstra_ms{}, tracing_ms{};
 };
 
-StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh,
-                                const MtgSolveConfig *config, const SolveOptions &o,
-                                const ExplicitScalpInput *scalp, bool groom_sampling) {
+StructuralSolve analyze_structure(const MtgInputMesh &source, const MeshView &mesh,
+                                  const MtgSolveConfig *config, const SolveOptions &o,
+                                  const ExplicitScalpInput *scalp) {
     std::optional<MeshView> head;
     if (config && config->head_mesh)
         head = validate_mesh(config->head_mesh);
     StructuralSolve result;
     auto &stats = result.stats;
-    auto &[a, f, field, traces] = result.analysis;
-    auto stage = Clock::now();
+    auto &a = result.analysis.source;
+    const auto stage = Clock::now();
     a = analyze_source(mesh, head ? &*head : nullptr, o, stats, scalp);
     if (!(a.frame.canonical_mm(1) > 0) || !std::isfinite(a.frame.canonical_mm(1000)) ||
         !(a.frame.world_length(1) > 0) || !std::isfinite(a.frame.world_length(1)) ||
@@ -873,14 +1226,29 @@ StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh
     if (!s.active_triangle_count)
         throw SolveError(MTG_NO_GROOM, "No exterior source triangles");
     stats.analysis_ms = elapsed(stage);
-    stage = Clock::now();
-    f = build_flow_and_features(mesh, a, o, stats, !groom_sampling);
+    return result;
+}
+
+Clock::time_point prepare_structure_field(StructuralSolve &result, const MeshView &mesh, const SolveOptions &o,
+                                          bool groom_sampling, const MtgNeuralFlowPriorV1 *prior) {
+    auto &stats = result.stats;
+    auto &[a, f, field, traces] = result.analysis;
+    auto stage = Clock::now();
+    f = build_flow_and_features(mesh, a, o, stats, !groom_sampling, prior);
     stats.feature_count = std::uint32_t(f.features.size());
     stats.flow_ms = elapsed(stage);
     stage = Clock::now();
     field = solve_geodesic(a, f, o);
     result.dijkstra_ms = elapsed(stage);
-    rectify_directed_flow(a, f, field, o);
+    rectify_directed_flow(a, f, field, o, prior);
+    return stage;
+}
+
+void complete_structure(StructuralSolve &result, const MeshView &mesh, const SolveOptions &o,
+                        bool groom_sampling, const MtgNeuralFlowPriorV1 *prior = nullptr) {
+    const auto stage = prepare_structure_field(result, mesh, o, groom_sampling, prior);
+    auto &[a, f, field, traces] = result.analysis;
+    auto &stats = result.stats;
     const auto legacy_budget = groom_sampling ? std::optional{o.render_budget()} : std::nullopt;
     const auto trace_start = Clock::now();
     traces = trace_geodesic_paths(a, f, field, o, legacy_budget);
@@ -892,18 +1260,33 @@ StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh
         extend_card_flow_potential(result.analysis);
 #endif
     stats.trace_emit_ms = elapsed(stage);
+}
+
+StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh,
+                                const MtgSolveConfig *config, const SolveOptions &o,
+                                const ExplicitScalpInput *scalp, bool groom_sampling,
+                                const MtgNeuralFlowPriorV1 *prior) {
+    auto result = analyze_structure(source, mesh, config, o, scalp);
+    complete_structure(result, mesh, o, groom_sampling, prior);
     return result;
 }
 
 template <bool Cards, class Finish>
 void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish,
-                  const ExplicitScalpInput *scalp = nullptr) {
+                  const ExplicitScalpInput *scalp = nullptr, const MtgNeuralFlowPriorV1 *prior = nullptr) {
     const auto o = validate_options(config);
     const auto mesh = validate_mesh(source);
+    const auto validated_prior = validate_flow_prior(prior, source->triangle_count);
     const std::uint64_t renders = o.render_budget();
     if ((renders + 1) * o.points_per_curve > INT32_MAX)
         limit("Effective render budget exceeds signed point domain");
-    auto structure = build_structure(*source, mesh, config, o, scalp, true);
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+    // Lazily start the range team after spatial/flow analysis has used its
+    // own pthreads. Return them to the browser pool before the next solve.
+    SolveRangePool range_pool;
+#endif
+    auto structure = build_structure(*source, mesh, config, o, scalp, true,
+                                     validated_prior ? &*validated_prior : nullptr);
     auto &[a, f, field, traces] = structure.analysis;
     const auto path_count = traces.paths.size();
     const auto refill_count = traces.refill_paths;
@@ -914,19 +1297,108 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     auto draft = synthesize_clumps(structure.analysis, o, structure.locks, stats, Cards ? &card_witnesses : nullptr);
     structure.locks = {};
     stats.trace_emit_ms += elapsed(stage);
-    stage = Clock::now();
+    auto &profile = draft.postpass;
+    const auto postpass_start = Clock::now();
+    stage = postpass_start;
+    const auto lap = [&] {
+        const auto previous = stage;
+        stage = Clock::now();
+        return std::chrono::duration<double, std::milli>(stage - previous).count();
+    };
     open_ahoge_tips(a, f, o, draft, stats);
+    profile.ahoge_ms = lap();
     snap_bang_rim(a, f, o, draft);
+    profile.bang_rim_ms = lap();
     bridge_crown_gaps(a, f, o, draft, stats);
+    profile.crown_bridge_ms = lap();
     root_groom(a, f, field, o, draft);
+    // Bound every rooted fallback before refinement and its spline tube
+    // certification, not just the final world-space display buffers.
+    if constexpr (!Cards) {
+        for (const auto &curve : draft.curves) {
+            const float ceiling = shaft_ceiling(a, o, curve);
+            for (auto &point : std::span(draft.points).subspan(curve.points.first, curve.points.count))
+                point.radius = std::min(point.radius, ceiling);
+        }
+    }
+    profile.root_groom_ms = lap();
     const auto crown_flow_ms = refine_rooted_curves(a, f, field, o, draft);
+    profile.rooted_refinement_ms = lap();
     field = {};
-    stats.postpass_ms = elapsed(stage);
+    profile.cleanup_ms = lap();
+    stats.postpass_ms = std::chrono::duration<double, std::milli>(stage - postpass_start).count();
     finish(mesh, a, f, o, draft, card_witnesses, stats, structure.dijkstra_ms, structure.tracing_ms,
            crown_flow_ms, path_count, refill_count);
 }
+MtgFacialGroomConfig facial_options(const MtgFacialGroomConfig *config) {
+    MtgFacialGroomConfig result{};
+    if (!config) {
+        result.struct_size = sizeof(result);
+        result.version = MTG_FACIAL_GROOM_V1_VERSION;
+        result.auto_scale_normalize = 1;
+        result.clump_strength = .52f;
+        result.frizz_strength = .28f;
+        result.curl_strength = .32f;
+        result.edge_feather = .8f;
+        return result;
+    }
+    if (!aligned(config))
+        invalid("Misaligned facial groom config");
+    if (config->struct_size != sizeof(*config) || config->version != MTG_FACIAL_GROOM_V1_VERSION)
+        throw SolveError(MTG_ABI_MISMATCH, "Facial groom config size or version mismatch");
+    result = *config;
+    constexpr auto topology_flags = MTG_FACIAL_FLAG_FORCE_OPEN_SHELL | MTG_FACIAL_FLAG_FORCE_CLOSED_VOLUME;
+    if ((result.flags & ~(topology_flags | MTG_FACIAL_FLAG_REQUIRE_EXPLICIT_FRONT)) ||
+        (result.flags & topology_flags) == topology_flags || result.reserved[0] || result.reserved[1] ||
+        result.preset > MTG_FACIAL_PRESET_LONG_BEARD || result.auto_scale_normalize > 1 ||
+        result.forward_axis > MTG_FACIAL_AXIS_NEG_Z || result.up_axis > MTG_FACIAL_AXIS_NEG_Z ||
+        (!result.forward_axis && (result.flags & MTG_FACIAL_FLAG_REQUIRE_EXPLICIT_FRONT)))
+        invalid("Invalid facial preset, axes, scale toggle, flags or reserved fields");
+    if (result.points_per_curve && (result.points_per_curve < 4 || result.points_per_curve > 64))
+        invalid("Facial points_per_curve must be zero or in [4, 64]");
+    if (result.guide_count > MTG_MAX_MACRO_LOCKS || result.render_count > 500000 || result.thread_count > 256)
+        limit("Facial curve or thread budget exceeds solver limits");
+    const auto within = [](float value, float maximum) { return value >= 0.f && value <= maximum; };
+    if (!within(result.length_scale, 16.f) || !within(result.density_scale, 16.f) ||
+        !within(result.width_scale, 16.f) || !within(result.launch_angle_deg, 85.f) ||
+        !within(result.clump_strength, 1.f) || !within(result.frizz_strength, 1.f) ||
+        !within(result.curl_strength, 1.f) || !within(result.edge_feather, 1.f) ||
+        !within(result.mouth_setback, 25.f) || !within(result.manual_scale_mult, 1000.f))
+        invalid("Facial scalar is nonfinite or out of range");
+    return result;
+}
+
+void solve_facial(const MtgInputMesh *source, const MtgFacialGroomConfig *config, MtgOutputGroom *out) {
+    header(out);
+    const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(MtgOutputGroom, curve_count));
+    if (std::any_of(payload.begin(), payload.end(), [](std::byte x) { return x != std::byte{}; }))
+        invalid("Destination must be an empty native result");
+    const auto options = facial_options(config);
+    const auto check_facial_mesh = [](const MtgInputMesh* input) {
+        header(input);
+        if (input->vertex_count > 5000000 || input->triangle_count > 10000000)
+            limit("Facial source or collider exceeds the mesh budget");
+    };
+    check_facial_mesh(source);
+    if (options.collider_mesh) check_facial_mesh(options.collider_mesh);
+    const auto mesh = validate_mesh(source);
+    const auto base = validate_scalp_input(options.base_mesh, false);
+    const auto collider = options.collider_mesh ? std::optional{validate_mesh(options.collider_mesh)} : std::nullopt;
+    CanonicalFrame frame;
+    MtgSolveStats stats{};
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+    SolveRangePool range_pool;
+#endif
+    auto storage = std::make_unique<GroomStorage>(solve_facial_hair(mesh, options,
+        base ? &*base : nullptr, collider ? &*collider : nullptr, frame, stats));
+    if (storage->stats_json.size() > UINT32_MAX)
+        limit("Facial diagnostics exceed ABI byte count");
+    *out = views(*storage, frame, stats);
+    storage.release();
+}
+
 void solve(const MtgInputMesh *source, const MtgSolveConfig *config, const MtgScalpInputV1 *scalp,
-           MtgOutputGroom *out) {
+           MtgOutputGroom *out, const MtgNeuralFlowPriorV1 *prior = nullptr) {
     const auto start = Clock::now();
     header(out);
     const auto payload = std::as_bytes(std::span(out, 1)).subspan(offsetof(MtgOutputGroom, curve_count));
@@ -951,12 +1423,13 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, const MtgSc
             }
         stats.bake_pack_ms = elapsed(stage);
         stats.elapsed_ms = elapsed(start);
-        storage->stats_json = make_stats_json(stats, draft, features, f, dijkstra_ms, tracing_ms, crown_flow_ms, a, path_count, refill_count);
+        storage->stats_json = make_stats_json(stats, draft, features, f, dijkstra_ms, tracing_ms,
+                                             crown_flow_ms, a, path_count, refill_count, prior != nullptr);
         if (storage->stats_json.size() > UINT32_MAX)
             limit("Groom diagnostics exceed the ABI byte count");
         *out = views(*storage, a.frame, stats);
         storage.release();
-    }, explicit_scalp ? &*explicit_scalp : nullptr);
+    }, explicit_scalp ? &*explicit_scalp : nullptr, prior);
 }
 
 #ifndef __EMSCRIPTEN__
@@ -1079,7 +1552,16 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     const auto o = validate_options(config, false);
     const auto mesh = validate_mesh(source);
     const bool anime = cards.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
-    const auto structure = build_structure(*source, mesh, config, o, scalp ? &*scalp : nullptr, false);
+    auto structure = analyze_structure(*source, mesh, config, o, scalp ? &*scalp : nullptr);
+    RibbonLockParseResult ribbons;
+    if (anime) {
+        prepare_structure_field(structure, mesh, o, false, nullptr);
+        extend_card_flow_potential(structure.analysis);
+    } else {
+        ribbons = parse_ribbon_locks(structure.analysis.source, false);
+        if (!ribbons.accepted)
+            complete_structure(structure, mesh, o, false);
+    }
     const auto stage02_ms = elapsed(stage02_start);
 
     const auto backend_start = Clock::now();
@@ -1087,11 +1569,31 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     storage->tiles = make_card_v2_tiles(cards);
     const CardV2Context ctx{mesh, structure.analysis, structure.locks, o, cards, storage->tiles};
     auto &geometry = storage->geometry;
-    if (anime)
-        build_anime_cards_v2(ctx, geometry);
-    else
-        build_realistic_cards_v2(ctx, geometry);
-    validate_card_v2_geometry(ctx, geometry);
+    if (anime) {
+        const auto graph = wlr::build_evidence(ctx.analysis, o);
+        auto solution = wlr::fit_ribbons(ctx.analysis, graph);
+        wlr::solve_coverage(ctx.analysis, graph, cards.triangle_budget, solution,
+                            cards.material == AH_CARD_MATERIAL_OPAQUE_GRADIENT);
+        emit_wlr_cards(ctx, solution, geometry);
+        validate_card_v2_geometry(ctx, geometry);
+        validate_wlr_geometry(ctx, geometry, solution);
+        try {
+            if (const char *path = std::getenv("MTG_DUMP_WLR_SHADOW"); path && *path)
+                wlr::dump_shadow(path, ctx.analysis.source, graph);
+            if (const char *path = std::getenv("MTG_DUMP_WLR_B2"); path && *path)
+                wlr::dump_solution(path, ctx.analysis.source, solution);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "WLR diagnostics: %s\n", e.what());
+        }
+    } else {
+        if (ribbons.accepted)
+            build_parsed_ribbon_cards_v2(ctx, ribbons.locks, geometry);
+        else
+            build_realistic_cards_v2(ctx, geometry);
+        validate_card_v2_geometry(ctx, geometry);
+        if (ribbons.accepted)
+            validate_parsed_ribbon_geometry(ctx, ribbons.locks, geometry);
+    }
     const auto backend_ms = elapsed(backend_start);
     if ((geometry.indices.size() / 3) * 5 < std::size_t(cards.triangle_budget) * 4)
         geometry.flags |= AH_CARD_V2_OUTPUT_REDUCED_DENSITY;
@@ -1157,6 +1659,23 @@ MtgStatus fail(MtgStatus status, const char *message) noexcept {
 #ifndef __EMSCRIPTEN__
 thread_local std::array<char, 512> cards_error{};
 #endif
+template <class Action> MtgStatus groom_api(Action action) noexcept {
+    try {
+        action();
+        last_error[0] = '\0';
+        return MTG_OK;
+    } catch (const SolveError &e) {
+        return fail(e.status(), e.what());
+    } catch (const std::bad_alloc &) {
+        return fail(MTG_OUT_OF_MEMORY, "Insufficient memory for solve");
+    } catch (const std::length_error &e) {
+        return fail(MTG_LIMIT_EXCEEDED, e.what());
+    } catch (const std::exception &e) {
+        return fail(MTG_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return fail(MTG_INTERNAL_ERROR, "Unknown native exception");
+    }
+}
 } // namespace
 } // namespace mtg
 
@@ -1166,23 +1685,38 @@ extern "C" MTG_API MtgStatus MTG_CALL mtg_solve_groom(const MtgInputMesh *mesh, 
 }
 extern "C" MTG_API MtgStatus MTG_CALL mtg_solve_groom_ex(const MtgInputMesh *mesh, const MtgSolveConfig *config,
                                                          const MtgScalpInputV1 *scalp, MtgOutputGroom *out) noexcept {
-    try {
-        mtg::solve(mesh, config, scalp, out);
-        mtg::last_error[0] = '\0';
-        return MTG_OK;
-    } catch (const mtg::SolveError &e) {
-        return mtg::fail(e.status(), e.what());
-    } catch (const std::bad_alloc &) {
-        return mtg::fail(MTG_OUT_OF_MEMORY, "Insufficient memory for solve");
-    } catch (const std::length_error &e) {
-        return mtg::fail(MTG_LIMIT_EXCEEDED, e.what());
-    } catch (const std::exception &e) {
-        return mtg::fail(MTG_INTERNAL_ERROR, e.what());
-    } catch (...) {
-        return mtg::fail(MTG_INTERNAL_ERROR, "Unknown native exception");
-    }
+    return mtg::groom_api([&] { mtg::solve(mesh, config, scalp, out); });
 }
-extern "C" MTG_API void MTG_CALL mtg_free_groom(MtgOutputGroom *groom) noexcept {
+extern "C" MTG_API MTG_FACIAL_WASM_EXPORT MtgStatus MTG_CALL mtg_solve_facial_groom_v1(const MtgInputMesh *mesh,
+        const MtgFacialGroomConfig *config, MtgOutputGroom *out) noexcept {
+    return mtg::groom_api([&] { mtg::solve_facial(mesh, config, out); });
+}
+extern "C" MTG_API int32_t MTG_CALL mtg_solve_groom_with_prior(const MtgInputMesh *mesh, const MtgSolveConfig *config,
+    const MtgScalpInputV1 *scalp, const MtgNeuralFlowPriorV1 *prior, MtgOutputGroom *out) noexcept {
+    if (!prior)
+        return mtg_solve_groom_ex(mesh, config, scalp, out);
+    return mtg::groom_api([&] { mtg::solve(mesh, config, scalp, out, prior); });
+}
+extern "C" MTG_API int32_t MTG_CALL mtg_resolve_canonical_frame(const MtgInputMesh *source,
+    const MtgSolveConfig *config, MtgCanonicalFrameV1 *out_frame) noexcept {
+    return mtg::groom_api([&] {
+        if (!out_frame || !mtg::aligned(out_frame))
+            mtg::invalid("Missing or misaligned canonical frame output");
+        const auto o = mtg::validate_options(config);
+        const auto mesh = mtg::validate_mesh(source);
+        // Reuse Stage 1 wholesale: AUTO, canonical mesh, and cranial fit must
+        // agree with a solve even when source classification affects the fit.
+        const auto result = mtg::analyze_structure(*source, mesh, config, o, nullptr);
+        const auto &a = result.analysis.source;
+        const auto &origin = a.frame.origin_world;
+        const auto &head = a.cranial.head_center;
+        const auto &crown = a.cranial.crown_center;
+        *out_frame = {{origin.x, origin.y, origin.z}, a.frame.world_units_per_canonical_unit,
+                      a.frame.front_axis, {head.x, head.y, head.z}, a.cranial.skull_radius,
+                      {crown.x, crown.y, crown.z}};
+    });
+}
+extern "C" MTG_API MTG_FACIAL_WASM_EXPORT void MTG_CALL mtg_free_groom(MtgOutputGroom *groom) noexcept {
     if (!groom || !mtg::aligned(groom) || groom->struct_size != sizeof(*groom) ||
         groom->abi_version != MTG_ABI_VERSION)
         return;

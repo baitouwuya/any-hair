@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <queue>
 #include <tuple>
 #include <unordered_set>
@@ -942,11 +943,82 @@ struct MotionBuild {
         }
     }
 
-    void finish() {
+#ifdef MTG_BUILD_CARDS_V2
+    void append_ribbon_guide(const ParsedRibbonLock &lock, U32 id, ComponentId component) {
+        const auto &src = ctx.analysis.source;
+        const auto &frame = src.frame;
+        const auto &scalp = src.scalp;
+        const auto &root = lock.spine_pts.front();
+        const auto &pin = lock.root_pin;
+        const bool has_pin = pin.triangle != invalid_id;
+        const auto pin_position = has_pin ? scalp_pin_position(scalp, pin) : root.position;
+        const auto pin_delta = root.position - pin_position;
+        const double metres_per_unit = frame.world_units_per_canonical_unit * frame.meters_per_world_unit;
+        // A coincident pin already occupies the emergence knot.
+        const bool prefix = has_pin && length(pin_delta) > frame.canonical_mm(.001f);
+        const double prefix_m = prefix ? length(pin_delta) * metres_per_unit : 0.;
+        const double total_m = prefix_m + lock.spine_pts.back().arc_s;
+        AhCardsMotionGuide guide{};
+        guide.first_point = U32(out.motion_points.size());
+        guide.structural_lock_id = guide.motion_group_id = id;
+        guide.component_id = component;
+        guide.attachment_component_id = has_pin ? component : invalid_id;
+        guide.scalp_triangle = pin.triangle;
+        guide.throat_index = lock.motion_bundle ? int(prefix ? 1u : 0u) : invalid_id;
+        guide.feature_role = lock.role == LockRole::BluntFringe ? AH_CARD_V2_FEATURE_BANG :
+                             lock.role == LockRole::Ahoge ? AH_CARD_V2_FEATURE_WISP :
+                             lock.role == LockRole::BraidBead ? AH_CARD_V2_FEATURE_BRAID :
+                             lock.role == LockRole::BackBaseCurtain ? AH_CARD_V2_FEATURE_POSTERIOR : AH_CARD_V2_FEATURE_SHEET;
+        guide.group_kind = std::abs(lock.motion_bundle) == 2 ? AH_CARD_MOTION_BRAID :
+                           std::abs(lock.motion_bundle) == 1 ? AH_CARD_MOTION_TAIL : AH_CARD_MOTION_LOOSE;
+        guide.emergence_index = prefix ? 1u : 0u;
+        write_xyz(guide.scalp_barycentric, pin.barycentric);
+        const auto append = [&](Vec3f p, Vec3f t, Vec3f n, Vec3f b, float u) {
+            AhCardsMotionPoint point{};
+            write_xyz(point.position, frame.world_position(p));
+            write_xyz(point.tangent, frame.world_direction(t));
+            write_xyz(point.normal, frame.world_direction(n));
+            write_xyz(point.binormal, frame.world_direction(b));
+            point.scalp_arc_u = u;
+            point.braid_section = invalid_id;
+            out.motion_points.push_back(point);
+        };
+        if (prefix) {
+            const auto t = unit(pin_delta);
+            const auto n = root.normal - t * dot(t, root.normal);
+            const auto b = length(n) > .01f ? unit(cross(t, n)) : unit(root.binormal - t * dot(t, root.binormal));
+            append(pin_position, t, cross(b, t), b, 0.f);
+        }
+        for (const auto &s : lock.spine_pts)
+            append(s.position, s.tangent, s.normal, s.binormal, float((prefix_m + s.arc_s) / total_m));
+        guide.point_count = U32(out.motion_points.size()) - guide.first_point;
+        out.motion_guides.push_back(guide);
+    }
+
+    void append_ribbon_rows(U32 id, std::span<const U32> stations, std::span<const CardV2Row> rows, bool blade) {
+        const auto &range = out.cards.back();
+        const auto &guide = out.motion_guides[id];
+        const auto &frame = ctx.analysis.source.frame;
+        const U32 columns = blade ? 4u : 3u;
+        for (U32 i = 0; i < rows.size(); ++i) {
+            const bool last = i + 1 == rows.size();
+            const U32 knot = guide.emergence_index + stations[i];
+            const auto &p = rows[i].position;
+            const bool apex = blade && last && range.tip_archetype != AH_CARD_V2_TIP_BLUNT;
+            const float width = apex ? 0.f : length(p[2] - p[0]);
+            const float depth = apex ? 0.f : length(p[1] - (blade ? p[3] : (p[0] + p[2]) * .5f));
+            out.motion_rows.push_back({range.first_vertex + i * columns, apex ? 1u : columns,
+                U32(out.cards.size() - 1), id, guide.motion_group_id, range.layer_role, knot - U32(last),
+                float(last), out.motion_points[guide.first_point + knot].scalp_arc_u,
+                frame.world_length(width), frame.world_length(depth)});
+        }
+    }
+#endif
+
+    U32 group_legacy_guides() {
         const auto &source = ctx.analysis.source;
         const auto &frame = source.frame;
         const auto &cranial = source.cranial;
-        auto &rig = out.motion;
         // Classify the assembled motion domain using source-facing coordinates.
         // Braid evidence is local to individual lobes, so qualifying outgoing
         // tracks on the same side share one cage even across scan islands.
@@ -1013,7 +1085,37 @@ struct MotionBuild {
         }
         for (auto &row : out.motion_rows)
             row.motion_group_id = out.motion_guides[row.guide_id].motion_group_id;
-        rig.group_count = U32(groups.size());
+        return U32(groups.size());
+    }
+
+    U32 group_ribbon_guides(std::span<const ParsedRibbonLock> locks) {
+        std::map<int, U32> bundle_groups;
+        U32 next_group = 0;
+        for (std::size_t id = 0; id < locks.size(); ++id) {
+            const int bundle = locks[id].motion_bundle;
+            U32 gid{};
+            if (bundle != 0) {
+                auto [it, inserted] = bundle_groups.try_emplace(bundle, next_group);
+                if (inserted)
+                    ++next_group;
+                gid = it->second;
+            } else {
+                gid = next_group++;
+            }
+            out.motion_guides[id].motion_group_id = gid;
+        }
+        for (auto &row : out.motion_rows)
+            row.motion_group_id = out.motion_guides[row.guide_id].motion_group_id;
+        return next_group;
+    }
+
+    void finish(bool independent = false, std::span<const ParsedRibbonLock> ribbon_locks = {}) {
+        const auto &source = ctx.analysis.source;
+        const auto &frame = source.frame;
+        const auto &cranial = source.cranial;
+        auto &rig = out.motion;
+        rig.group_count = !ribbon_locks.empty() ? group_ribbon_guides(ribbon_locks) :
+                          independent ? U32(out.motion_guides.size()) : group_legacy_guides();
         write_xyz(rig.head_center, frame.world_position(cranial.head_center));
         const auto radii = frame.world_direction(cranial.head_radii);
         write_xyz(rig.head_radii, {frame.world_length(std::abs(radii.x)), frame.world_length(std::abs(radii.y)),
@@ -1855,6 +1957,885 @@ void build_shingled_cards_v2(const CardV2Context &ctx, CardV2Geometry &out, bool
     }
     motion.finish();
 }
+
+#ifdef MTG_BUILD_CARDS_V2
+namespace {
+// Bisect the longest remaining physical interval, snapping to an actual
+// station. Exact stations keep geometry and motion addresses on the same track.
+std::vector<U32> ribbon_row_stations(U32 knot_count, U32 row_count) {
+    std::vector<U32> selected(row_count);
+    for (U32 i = 0; i < row_count; ++i)
+        selected[i] = U32(std::lround(double(i) * (knot_count - 1) / (row_count - 1)));
+    return selected;
+}
+
+// Budget-limited cards still place their rings at exact arc fractions. Slide
+// the existing guide knots, keeping the same motion resolution and putting a
+// knot on each ring so the bind addresses remain exact.
+ParsedRibbonLock align_ribbon_guide(const ParsedRibbonLock &lock, std::span<const U32> rings) {
+    ParsedRibbonLock aligned;
+    aligned.root_pin = lock.root_pin;
+    aligned.motion_bundle = lock.motion_bundle;
+    aligned.terminal = lock.terminal;
+    const auto &spine = lock.spine_pts;
+    auto &knots = aligned.spine_pts;
+    knots.resize(spine.size());
+    knots.front() = spine.front();
+    knots.back() = spine.back();
+    for (U32 i = 1; i < rings.size(); ++i) {
+        const auto first = rings[i - 1], last = rings[i];
+        for (U32 k = first + 1; k <= last && k + 1 < knots.size(); ++k) {
+            const double u = (double(i - 1) + double(k - first) / (last - first)) / (rings.size() - 1);
+            const auto b = std::lower_bound(spine.begin() + 1, spine.end(), u,
+                [](const RibbonLockStation &p, double arc) { return p.arc_u < arc; });
+            const auto a = b - 1;
+            const float f = float((u - a->arc_u) / (b->arc_u - a->arc_u));
+            auto &p = knots[k];
+            p.position = a->position + (b->position - a->position) * f;
+            p.arc_u = u;
+            p.arc_s = u * spine.back().arc_s;
+            p.tangent = unit(a->tangent + (b->tangent - a->tangent) * f);
+            const auto left = transport_section(a->normal, a->tangent, p.tangent);
+            const auto right = transport_section(b->normal, b->tangent, p.tangent);
+            const auto n = dot(left, right) > 0.f ? left * (1.f - f) + right * f : left;
+            p.binormal = unit(cross(p.tangent, n));
+            p.normal = cross(p.binormal, p.tangent);
+            p.half_width_left = std::lerp(a->half_width_left, b->half_width_left, f);
+            p.half_width_right = std::lerp(a->half_width_right, b->half_width_right, f);
+            p.thickness_out = std::lerp(a->thickness_out, b->thickness_out, f);
+            p.thickness_in = std::lerp(a->thickness_in, b->thickness_in, f);
+            p.surface = f < .5f ? a->surface : b->surface;
+        }
+    }
+    return aligned;
+}
+
+// Select a subset that minimizes the worst emitted chord turn. The state
+// is the last directed chord (two indices), so this is a true minimax path,
+// not a greedy bend sampler that can create a new hairpin at low budgets.
+struct VroidRingPlan {
+    std::vector<double> knots;
+    float turn = std::numeric_limits<float>::infinity();
+};
+
+std::vector<VroidRingPlan> plan_vroid_rings(const ParsedRibbonLock& lock, float chord_error, U32 min_count, bool coarse) {
+    const auto& measured = lock.spine_pts;
+    std::vector<RibbonLockStation> spine;
+    spine.reserve(2 * measured.size());
+    for (std::size_t i = 0; i < measured.size(); ++i) {
+        const auto& a = measured[i];
+        spine.push_back(a);
+        if (i + 1 == measured.size()) continue;
+        const auto& b = measured[i + 1];
+        const double span = b.arc_u - a.arc_u;
+        const int cells = coarse ? std::clamp(int(std::ceil(span / .010)), 1, 7) : span > .033 ? 2 : 1;
+        // The master samples turn-dense parts of the spline. The output
+        // also needs candidate knots between those concentrated samples.
+        for (int j = 1; j < cells; ++j) {
+            const float t = float(j) / cells;
+            auto p = a;
+            p.position = a.position + (b.position - a.position) * t;
+            p.arc_u = std::lerp(a.arc_u, b.arc_u, t);
+            p.half_width_left = std::lerp(a.half_width_left, b.half_width_left, t);
+            p.half_width_right = std::lerp(a.half_width_right, b.half_width_right, t);
+            spine.push_back(p);
+        }
+    }
+    const U32 n = U32(spine.size()), max_count = U32(measured.size());
+    std::vector<VroidRingPlan> plans(max_count + 1);
+    const auto width = [](const RibbonLockStation& p) { return p.half_width_left + p.half_width_right; };
+    const U32 peak = U32(std::ranges::max_element(spine, {}, width) - spine.begin());
+    constexpr auto inf = std::numeric_limits<float>::infinity();
+    const auto index = [n](U32 a, U32 b) { return a * n + b; };
+    std::vector<Vec3f> chord(n * n);
+    std::vector<bool> valid(n * n);
+    for (U32 a = 0; a + 1 < n; ++a) for (U32 b = a + 1; b < n; ++b) {
+        if (a < peak && b > peak) continue;
+        if (!lock.recessed_base && coarse && spine[a].arc_u < .85 && spine[b].arc_u > .85) {
+            const auto exact = std::ranges::lower_bound(spine, .85, {}, &RibbonLockStation::arc_u);
+            const auto interpolate_width = [&](const auto& p, const auto& q) {
+                return std::lerp(width(p), width(q), float((.85 - p.arc_u) / (q.arc_u - p.arc_u)));
+            };
+            // Respect a measured quick taper when a coarse span crosses it.
+            // This is a chord approximation test, not a minimum tip width.
+            const float local = interpolate_width(*(exact - 1), *exact);
+            if (std::abs(local - interpolate_width(spine[a], spine[b])) > .07f * width(spine[peak])) continue;
+        }
+        const auto d = spine[b].position - spine[a].position;
+        const auto tangent = unit(d);
+        const auto deviation = [&](const auto& p) {
+            const auto delta = p.position - spine[a].position;
+            return length(delta - tangent * std::clamp(dot(delta, tangent), 0.f, length(d)));
+        };
+        if (std::ranges::any_of(std::span(spine).subspan(a + 1, b - a - 1),
+                               [&](const auto& p) { return deviation(p) > chord_error; })) continue;
+        chord[index(a, b)] = tangent;
+        valid[index(a, b)] = true;
+    }
+    std::vector<float> prev(n * n), cur(n * n);
+    std::vector<U32> ancestors(max_count * n * n);
+    std::vector<std::vector<U32>> next(n);
+    const auto solve = [&](U32 first_count, U32 last_count, double max_span) {
+        for (U32 a = 0; a < n; ++a) {
+            next[a].clear();
+            for (U32 b = a + 1; b < n && spine[b].arc_u - spine[a].arc_u <= max_span; ++b)
+                if (valid[index(a, b)]) next[a].push_back(b);
+        }
+        std::ranges::fill(prev, inf);
+        for (const auto b : next[0]) prev[b] = 0.f;
+        for (U32 k = 2; k < last_count; ++k) {
+            std::ranges::fill(cur, inf);
+            for (U32 a = 0; a + 2 < n; ++a) for (const U32 b : next[a]) {
+                const float initial = prev[index(a, b)];
+                if (!std::isfinite(initial)) continue;
+                for (const U32 c : next[b]) {
+                    if ((last_count - 1 - k) * max_span < 1. - spine[c].arc_u) continue;
+                    const auto edge = index(b, c);
+                    const float angle_cost = std::max(0.f, 1.f - dot(chord[index(a, b)], chord[edge]));
+                    const float value = std::max(initial, angle_cost);
+                    if (value < cur[edge]) {
+                        cur[edge] = value;
+                        ancestors[k * n * n + edge] = a;
+                    }
+                }
+            }
+            prev.swap(cur);
+            if (k + 1 < first_count) continue;
+            U32 a = 0, b = n - 1;
+            for (U32 j = 1; j < b; ++j) if (prev[index(j, b)] < prev[index(a, b)]) a = j;
+            if (!std::isfinite(prev[index(a, b)])) continue;
+            const auto turn = std::acos(std::clamp(1.f - prev[index(a, b)], -1.f, 1.f));
+            std::vector<U32> ids(k + 1);
+            for (U32 j = k; j > 1; --j) {
+                ids[j] = b;
+                const auto p = ancestors[j * n * n + index(a, b)];
+                b = a; a = p;
+            }
+            ids[1] = b;
+            if (lock.recessed_base) {
+                // Chords, not guide arc parameters, are the emitted ring
+                // spacing. Certify the actual ratio after backtracking.
+                float sum = 0.f, longest = 0.f;
+                for (U32 j = 1; j <= k; ++j) {
+                    const auto step = length(spine[ids[j]].position - spine[ids[j - 1]].position);
+                    sum += step;
+                    longest = std::max(longest, step);
+                }
+                if (longest * k > 2.2f * sum) continue;
+            }
+            auto& plan = plans[k + 1];
+            plan.turn = turn;
+            for (const auto j : ids) plan.knots.push_back(spine[j].arc_u);
+        }
+    };
+    if (lock.recessed_base) {
+        for (U32 k = std::max(min_count, 3u); k <= max_count; ++k)
+            solve(k, k, 2.13 / (k - 1));
+    } else {
+        solve(min_count, max_count, 1.);
+        // Using the master ring sequence needs no resampling.
+        auto& full = plans[max_count];
+        const float master_turn = lock.max_turn_degrees * .01745329252f;
+        if (master_turn < full.turn) {
+            full.knots.clear();
+            for (const auto& p : measured) full.knots.push_back(p.arc_u);
+            full.turn = master_turn;
+        }
+    }
+    return plans;
+}
+
+// Sample the measured profile; do not reintroduce normalized width laws
+// during budget allocation. Additional points split sparse/high-bend spans.
+ParsedRibbonLock sample_vroid_lock(const ParsedRibbonLock& lock, U32 count, const VroidRingPlan& plan) {
+    const auto& src = lock.spine_pts;
+    const auto width = [](const RibbonLockStation& p) { return p.half_width_left + p.half_width_right; };
+    const double peak = std::ranges::max_element(src, {}, width)->arc_u;
+    auto knots = plan.knots;
+    if (knots.empty()) {
+        knots = {0., peak, 1.};
+        if (!(peak > 0. && peak < 1.)) knots = {0., .5, 1.};
+    }
+    const auto interpolate = [&](double u) {
+        const auto b = std::clamp(std::ranges::lower_bound(src, u, {}, &RibbonLockStation::arc_u), src.begin() + 1, src.end() - 1);
+        const auto a = b - 1;
+        const auto f = float((u - a->arc_u) / (b->arc_u - a->arc_u));
+        auto p = f < .5f ? *a : *b;
+        p.position = a->position + (b->position - a->position) * f;
+        p.tangent = unit(a->tangent * (1.f - f) + b->tangent * f);
+        const auto n1 = transport_section(a->normal, a->tangent, p.tangent);
+        const auto n2 = transport_section(b->normal, b->tangent, p.tangent);
+        p.normal = unit(n1 * (1.f - f) + n2 * f);
+        p.half_width_left = std::lerp(a->half_width_left, b->half_width_left, f);
+        p.half_width_right = std::lerp(a->half_width_right, b->half_width_right, f);
+        p.thickness_out = std::lerp(a->thickness_out, b->thickness_out, f);
+        p.thickness_in = std::lerp(a->thickness_in, b->thickness_in, f);
+        p.has_outer_rails = a->has_outer_rails && b->has_outer_rails;
+        if (p.has_outer_rails)
+            for (std::size_t k = 0; k < p.outer_rails.size(); ++k)
+                p.outer_rails[k] = a->outer_rails[k] + (b->outer_rails[k] - a->outer_rails[k]) * f;
+        p.arc_u = u;
+        return p;
+    };
+    while (knots.size() < count) {
+        double best = -1., u = 0.;
+        std::size_t at = 1;
+        for (std::size_t j = 1; j < knots.size(); ++j) {
+            const auto a = interpolate(knots[j - 1]), b = interpolate(knots[j]);
+            const double span = b.arc_u - a.arc_u;
+            double candidate = (a.arc_u + b.arc_u) * .5;
+            double score = .22 * span;
+            for (const auto& p : src) {
+                const double f = (p.arc_u - a.arc_u) / span;
+                if (f < .18 || f > .82) continue;
+                const float d = length(p.position - (a.position + (b.position - a.position) * float(f)));
+                const double value = .22 * span + d / std::max(1e-10f, length(b.position - a.position)) * span;
+                if (value > score) { score = value; candidate = p.arc_u; }
+            }
+            if (score > best) { best = score; u = candidate; at = j; }
+        }
+        knots.insert(knots.begin() + at, u);
+    }
+    auto emitted = lock;
+    auto& spine = emitted.spine_pts;
+    spine.clear();
+    const float upper_roll = .1745329252f;
+    float old_length = 0.f;
+    for (std::size_t i = 1; i < src.size(); ++i) old_length += length(src[i].position - src[i - 1].position);
+    const auto metres = src.back().arc_s / old_length;
+    for (auto u : knots) {
+        auto p = interpolate(u);
+        p.arc_s = 0.;
+        if (!spine.empty()) {
+            const auto& a = spine.back();
+            const auto carried = transport_section(a.normal, a.tangent, p.tangent);
+            const float roll = std::clamp(std::atan2(dot(cross(carried, p.normal), p.tangent), dot(carried, p.normal)),
+                                          -upper_roll, upper_roll);
+            p.normal = carried * std::cos(roll) + cross(p.tangent, carried) * std::sin(roll);
+            p.arc_s = a.arc_s + metres * length(p.position - a.position);
+            p.roll = a.roll + roll;
+        }
+        p.binormal = unit(cross(p.tangent, p.normal));
+        p.normal = cross(p.binormal, p.tangent);
+        spine.push_back(p);
+    }
+    for (auto& p : spine) p.arc_u = p.arc_s / spine.back().arc_s;
+    return emitted;
+}
+
+std::vector<LinearRgb> ribbon_colors(const CardV2Context &ctx, const ParsedRibbonLock &lock,
+                                     std::span<const FaceId> faces) {
+    const auto &source = ctx.analysis.source;
+    const auto &spine = lock.spine_pts;
+    const float radius = source.cranial.skull_radius;
+    const float arc = float(spine.back().arc_s);
+    const float radius_m = radius * float(source.frame.world_units_per_canonical_unit * source.frame.meters_per_world_unit);
+    // Filter in physical arc space so subdivision and ring budgets do not
+    // change the source gradient. Long hanging locks retain broad transitions.
+    const float sigma = std::clamp(.18f * radius_m / arc, .045f, .15f);
+    std::vector<LinearRgb> colors(spine.size());
+    std::vector<float> weight_sum(spine.size());
+    const float max_dist2 = (.28f * radius) * (.28f * radius);
+    const float inv_dist_sigma2 = 1.f / ((.14f * radius) * (.14f * radius));
+    for (const auto face : faces) {
+        const auto &tri = source.mesh.triangles[face];
+        const auto center = (source.mesh.vertices[tri[0]] + source.mesh.vertices[tri[1]] +
+                             source.mesh.vertices[tri[2]]) * (1.f / 3.f);
+        float best = std::numeric_limits<float>::infinity(), u = 0.f;
+        for (std::size_t i = 1; i < spine.size(); ++i) {
+            const auto &a = spine[i - 1], &b = spine[i];
+            const auto chord = b.position - a.position;
+            const auto delta = center - a.position;
+            const float t = std::clamp(dot(delta, chord) / std::max(dot(chord, chord), 1e-20f), 0.f, 1.f);
+            const auto residual = delta - chord * t;
+            const float error = dot(residual, residual);
+            if (error < best) {
+                best = error;
+                u = float(std::lerp(a.arc_u, b.arc_u, t));
+            }
+        }
+        if (best > max_dist2)
+            continue;
+        const float spatial_w = std::exp(-.5f * best * inv_dist_sigma2);
+        const auto &data = source.faces[face];
+        if (data.classification != FaceClass::exterior) continue;
+        const auto color = sample_base_color(ctx.mesh, {face, {1.f / 3.f, 1.f / 3.f, 1.f / 3.f}}, ctx.solve.fallback_color);
+        const auto first = std::ranges::lower_bound(spine, double(u - 3.f * sigma), {}, &RibbonLockStation::arc_u);
+        for (auto station = first; station != spine.end() && station->arc_u <= u + 3.f * sigma; ++station) {
+            const float facing = dot(data.normal, station->normal);
+            if (facing <= .2f)
+                continue;
+            const float x = (float(station->arc_u) - u) / sigma;
+            const float weight = data.twice_area * facing * spatial_w * std::exp(-.5f * x * x);
+            const auto i = std::size_t(station - spine.begin());
+            weight_sum[i] += weight;
+            for (int c = 0; c < 3; ++c)
+                colors[i][c] += weight * color[c];
+        }
+    }
+    const auto head = source.cranial.head_center;
+    for (std::size_t i = 0; i < colors.size(); ++i) {
+        if (weight_sum[i] > 0.f)
+            for (auto &channel : colors[i])
+                channel /= weight_sum[i];
+        // Keep the exterior gradient at occluded roots and reject cavity-black
+        // colors relative to a nearby exterior witness.
+        const bool upper_proximal = spine[i].position.z > head.z + .66f * radius && spine[i].arc_u < .48;
+        const bool check_exterior = weight_sum[i] == 0.f || upper_proximal || luminance(colors[i]) < .22f;
+        if (check_exterior && weight_sum[i] == 0.f && lock.recessed_base && spine[i].surface.face >= 0) {
+            colors[i] = sample_base_color(ctx.mesh, spine[i].surface, ctx.solve.fallback_color);
+            weight_sum[i] = 1.f;
+        }
+        if (check_exterior) {
+            const auto out = unit(spine[i].position - head);
+            const auto ext = ray_cast(source.mesh, source.exterior_bvh,
+                                      head + out * (4.f * radius), out * -1.f, 4.2f * radius);
+            if (ext && length(ext->position - spine[i].position) <= .28f * radius) {
+                const auto ext_col = sample_base_color(ctx.mesh, ext->ref, ctx.solve.fallback_color);
+                if (weight_sum[i] == 0.f || luminance(colors[i]) < .42f * luminance(ext_col)) {
+                    colors[i] = ext_col;
+                    weight_sum[i] = 1.f;
+                } else if (upper_proximal && luminance(ext_col) > luminance(colors[i]) * 1.15f) {
+                    const float blend = std::clamp((1.f - float(spine[i].arc_u / .48)) * .94f, 0.f, .94f);
+                    for (int c = 0; c < 3; ++c)
+                        colors[i][c] = std::lerp(colors[i][c], ext_col[c], blend);
+                }
+            }
+        }
+    }
+    // Continue the adjacent gradient across stations with no exterior witness
+    // (for example, the underlap), without reintroducing interior samples.
+    for (std::size_t i = 0, previous = colors.size(); i < colors.size();) {
+        if (weight_sum[i] > 0.f) {
+            previous = i++;
+            continue;
+        }
+        std::size_t next = i + 1;
+        while (next < colors.size() && weight_sum[next] == 0.f)
+            ++next;
+        for (; i < next; ++i) {
+            if (previous == colors.size())
+                colors[i] = next == colors.size() ? ctx.solve.fallback_color : colors[next];
+            else if (next == colors.size())
+                colors[i] = colors[previous];
+            else {
+                const float t = float((spine[i].arc_u - spine[previous].arc_u) /
+                                      (spine[next].arc_u - spine[previous].arc_u));
+                for (int c = 0; c < 3; ++c)
+                    colors[i][c] = std::lerp(colors[previous][c], colors[next][c], t);
+            }
+        }
+    }
+    return colors;
+}
+
+// A scan can be open, so enforce the locally observed volume: an outward
+// roof, no intervening cavity sheet, and support in the front projection.
+std::optional<Vec3f> seat_undercoat(const SourceAnalysis& src, Vec3f point) {
+    const auto head = src.cranial.head_center;
+    const float r = src.cranial.skull_radius;
+    const auto in_gap = [&](Vec3f p) {
+        const auto d = p - head;
+        return aperture_zone(src, p) || (d.x > .12f * r && std::abs(d.y) < .84f * r && d.z < -.10f * r);
+    };
+    if (in_gap(point)) return std::nullopt;
+    const auto d = point - head;
+    const auto dir = unit(Vec3f{d.x, d.y, std::max(0.f, d.z - .06f * r)});
+    const auto bounds = src.exterior_bvh.root_bounds;
+    const float reach = length(bounds.max - bounds.min) + r;
+    const auto pivot = Vec3f{head.x, head.y, std::min(point.z, head.z + .06f * r)};
+    const auto roof = ray_cast(src.mesh, src.exterior_bvh, pivot + dir * reach, dir * -1.f, reach - .17f * r);
+    if (!roof) return std::nullopt;
+    // Require a small interior footprint, not a tangential contact at a
+    // mesh rim. Otherwise neighboring directions (or another BVH kernel's
+    // roundoff) can miss the roof for an apparently valid edge vertex.
+    auto lateral = unit(cross(dir, Vec3f{0,0,1}));
+    if (length(lateral) < .5f) lateral = {0,1,0};
+    const auto along = unit(cross(dir, lateral));
+    for (const auto axis : {lateral, along}) for (const float sign : {-1.f, 1.f}) {
+        const auto origin = pivot + dir * reach + axis * (sign * .0012f * r);
+        if (!ray_cast(src.mesh, src.exterior_bvh, origin, dir * -1.f, reach - .17f * r)) return std::nullopt;
+    }
+    // Large unsupported lateral shelves are not permitted to borrow distant
+    // cover. Stay in the shell band even when the fitted base starts deeper.
+    const float room = dot(roof->position - point, dir);
+    const float recess = .028f * r;
+    const float cap = .15f * r;
+    float depth = std::clamp(room, recess, cap);
+    if (!src.cavity_barrier_bvh.nodes.empty()) {
+        if (const auto inner = ray_cast(src.mesh, src.cavity_barrier_bvh, roof->position - dir * (.001f * r),
+                                        dir * -1.f, depth)) {
+            depth = std::min(depth, inner->distance - .001f * r);
+            // A thin shell can be shallower than the nominal recess. Stay
+            // between its two sheets instead of crossing the inner sheet.
+            if (depth < .002f * r) return std::nullopt;
+        }
+    }
+    const auto seated = roof->position - dir * depth;
+    constexpr Vec3f front{1,0,0};
+    if (in_gap(seated) || !ray_cast(src.mesh, src.exterior_bvh, seated + front * reach, front * -1.f, 2.f * reach))
+        return std::nullopt;
+    return seated;
+}
+
+struct UndercoatRow {
+    Vec3f center;
+    float span{};
+    std::array<Vec3f, 4> vertices;
+};
+
+std::optional<UndercoatRow> fit_undercoat_row(const SourceAnalysis& src, Vec3f center,
+                                            const std::array<Vec3f, 4>& offsets, float width_scale) {
+    const float r = src.cranial.skull_radius;
+    const auto solve = [&](Vec3f p, float span) -> std::optional<UndercoatRow> {
+        UndercoatRow row{p, span, {}};
+        for (std::size_t k = 0; k < row.vertices.size(); ++k) {
+            const auto v = seat_undercoat(src, p + offsets[k] * span);
+            if (!v) return std::nullopt;
+            row.vertices[k] = *v;
+        }
+        return row;
+    };
+    if (const auto full = solve(center, width_scale)) return full;
+    // Find the widest supported section near the chart. Search a small
+    // upward/tangential neighborhood, never another meridian or lower hem.
+    std::optional<UndercoatRow> best;
+    float score = 0.f;
+    for (const float shift : {0.f, .012f, .025f, .045f, .07f, .10f, .15f}) {
+        const auto try_center = [&](Vec3f p) {
+            if (!seat_undercoat(src, p)) return;
+            float lo = 0.f, hi = width_scale;
+            for (int i = 0; i < 8; ++i) {
+                const float mid = .5f * (lo + hi);
+                if (const auto row = solve(p, mid)) {
+                    lo = mid;
+                    if (const float quality = mid / width_scale - 3.f * shift; quality > score) {
+                        score = quality;
+                        best = row;
+                    }
+                } else hi = mid;
+            }
+        };
+        try_center(center + Vec3f{0,0,shift * r});
+        if (shift > 0.f) {
+            const float side = center.y >= src.cranial.head_center.y ? -1.f : 1.f;
+            try_center(center + Vec3f{-.35f * shift * r, side * shift * r, .45f * shift * r});
+        }
+        if (score >= .97f - 3.f * shift) break;
+    }
+    if (!best) {
+        // The sampled plane can run just below an oblique hem or into a
+        // thin cavity fold. Refit around a nearby measured exterior seat;
+        // this is still subjected to all four containment queries.
+        for (const float height : {0.f, .08f, .17f, .26f, .34f}) {
+            const auto target = center + Vec3f{0,0,height * r};
+            const auto hit = nearest_exterior(src, target, .29f * r);
+            if (!hit || (center.z < src.cranial.head_center.z && hit->position.z < center.z)) continue;
+            const auto d = hit->position - src.cranial.head_center;
+            const auto radial = unit(Vec3f{d.x, d.y, std::max(0.f, d.z - .06f * r)});
+            const auto measured = hit->position - radial * (.035f * r);
+            for (const float f : {.98f, .79f, .60f, .38f, .22f, .10f, .035f})
+                if (const auto fitted = solve(measured, width_scale * f)) return fitted;
+        }
+    }
+    return best;
+}
+
+// Clip a generated undercoat at the first unsupported row. Keep the last
+// supported crest as its apex instead of continuing a quad over an opening.
+// This is geometric admission, before guide or card ranges are committed.
+std::vector<std::array<Vec3f, 4>> fit_undercoat(ParsedRibbonLock& emission, const SourceAnalysis& src) {
+    std::vector<std::array<Vec3f, 4>> fitted;
+    auto& spine = emission.spine_pts;
+    for (std::size_t i = 0; i < spine.size(); ++i) {
+        const auto& p = spine[i];
+        const bool tip = i + 1 == spine.size();
+        const float cap = std::max(src.frame.canonical_mm(.005f), .0005f * emission.measured_width);
+        const float l = i ? p.half_width_left : cap, r = i ? p.half_width_right : cap;
+        const float out = i ? p.thickness_out : .15f * cap, in = i ? p.thickness_in : .39f * cap;
+        const auto offsets = tip ? std::array<Vec3f, 4>{} :
+            std::array{p.binormal * -l, p.normal * out, p.binormal * r, p.normal * -in};
+        const auto row = fit_undercoat_row(src, p.position, offsets, 1.f);
+        if (!row) break;
+        fitted.push_back(row->vertices);
+    }
+    if (fitted.size() < 3)
+        throw SolveError(MTG_INTERNAL_ERROR, "Recessed undercoat has fewer than three supported sections");
+    if (fitted.size() < spine.size()) {
+        fitted.back()[0] = fitted.back()[1];
+        spine.resize(fitted.size());
+        const double arc = spine.back().arc_s;
+        for (auto& p : spine) p.arc_u = p.arc_s / arc;
+    }
+    // Project small recess-induced changes in chord width back onto a
+    // unimodal profile. Every adjusted edge is rechecked against the same
+    // roof/cavity constraints; no point is moved out to recover width.
+    const auto width = [](const auto& row) { return length(row[2] - row[0]); };
+    const auto peak = std::ranges::max_element(fitted.begin(), fitted.end() - 1, {}, width);
+    const auto limit_width = [&](auto& row, float limit) {
+        if (width(row) <= limit) return;
+        const auto initial = row;
+        float lo = 0.f, hi = 1.f;
+        for (int i = 0; i < 17; ++i) {
+            const float f = .5f * (lo + hi);
+            const auto left = seat_undercoat(src, initial[1] + (initial[0] - initial[1]) * f);
+            const auto right = seat_undercoat(src, initial[1] + (initial[2] - initial[1]) * f);
+            if (left && right && length(*right - *left) <= limit) {
+                row[0] = *left;
+                row[2] = *right;
+                lo = f;
+            } else hi = f;
+        }
+    };
+    // Root collar and apex are boundary conditions and are not widened.
+    const auto m = std::size_t(peak - fitted.begin());
+    for (std::size_t i = m + 1; i + 1 < fitted.size(); ++i) limit_width(fitted[i], width(fitted[i - 1]));
+    for (std::size_t i = m; i > 1; --i) limit_width(fitted[i - 1], width(fitted[i]));
+    return fitted;
+}
+
+std::array<std::vector<CardV2Row>, 3> ribbon_rows(const CardV2Context &ctx, const ParsedRibbonLock &lock,
+                                                std::span<const FaceId> faces, std::span<const U32> stations,
+                                                bool anime, U32 layer_count,
+                                                std::span<const std::array<Vec3f, 4>> undercoat) {
+    const auto &spine = lock.spine_pts;
+    const auto colors = ribbon_colors(ctx, lock, faces);
+    const bool fan_tip = anime && lock.terminal != RibbonTerminal::blunt;
+    const auto &frame = ctx.analysis.source.frame;
+    const float minimum = frame.canonical_mm(.005f);
+    std::array<std::vector<CardV2Row>, 3> layers;
+    for (auto &rows : std::span(layers).first(layer_count))
+        rows.resize(stations.size());
+    for (std::size_t j = 0; j < stations.size(); ++j) {
+        const auto i = stations[j];
+        const auto &s = spine[i];
+        auto &row = layers[0][j];
+        row.color = colors[i];
+        if (!undercoat.empty()) {
+            row.position = undercoat[j];
+            continue;
+        }
+        if (anime) {
+            const Vec3f p = s.position;
+            const float l = std::max(minimum, s.half_width_left);
+            const float r = std::max(minimum, s.half_width_right);
+            const float w = l + r;
+            if (fan_tip && i + 1 == spine.size()) {
+                row.position[0] = p;
+            } else if (!j) {
+                const float cap = std::max(minimum, .0005f * lock.measured_width);
+                row.position = {p - s.binormal * cap - s.normal * (.15f * cap), p,
+                                p + s.binormal * cap - s.normal * (.15f * cap),
+                                p - s.normal * (.42f * cap)};
+            } else {
+                const float arch = std::clamp(s.thickness_out, .06f * w, .14f * w);
+                const float edge_drop = .04f * w;
+                const float back_drop = .12f * w;
+                row.position = {p - s.binormal * l - s.normal * edge_drop,
+                                p + s.normal * arch,
+                                p + s.binormal * r - s.normal * edge_drop,
+                                p - s.normal * back_drop};
+            }
+            continue;
+        }
+        const float left = std::max(minimum, s.half_width_left);
+        const float right = std::max(minimum, s.half_width_right);
+        const float width = left + right;
+        const float step = std::min(.06f * width, std::max(.018f * width, .18f * (s.thickness_out + s.thickness_in)));
+        const std::array<float, 3> offsets{0.f, step, -step};
+        for (U32 layer = 0; layer < layer_count; ++layer) {
+            const auto p = s.position + s.normal * offsets[layer];
+            layers[layer][j] = {{p - s.binormal * left, p + s.normal * s.thickness_out,
+                                 p + s.binormal * right, {}}, row.color};
+        }
+    }
+    if (anime) return layers;
+    // Bound the swept section on the inside of a turn. For each face,
+    // project the chord off its transverse edge. The two profile offsets
+    // together may consume at most 90% of that forward separation. Uniform
+    // scaling about a row's center preserves its signed section and frame.
+    const U32 columns = anime ? 4u : 3u;
+    std::vector<float> scales(stations.size(), 1.f);
+    for (const auto &rows : std::span(layers).first(layer_count)) {
+        for (std::size_t j = 0; j + 1 < rows.size(); ++j) {
+            const auto a = spine[stations[j]].position, b = spine[stations[j + 1]].position;
+            const auto chord = b - a;
+            const bool fan = fan_tip && j + 2 == rows.size();
+            const auto fit_triangle = [&](Vec3f edge, Vec3f from_offset, Vec3f to_offset) {
+                const auto axis = unit(edge);
+                const auto forward = chord - axis * dot(chord, axis);
+                const float allowance = .45f * dot(forward, forward);
+                const float from = dot(from_offset, forward), to = -dot(to_offset, forward);
+                if (from > allowance)
+                    scales[j] = std::min(scales[j], allowance / from);
+                if (to > allowance)
+                    scales[j + 1] = std::min(scales[j + 1], allowance / to);
+            };
+            for (U32 k = 0; k < (anime ? columns : columns - 1); ++k) {
+                const auto next = (k + 1) % columns;
+                const auto p = rows[j].position[k], q = rows[j].position[next];
+                const auto r = rows[j + 1].position[fan ? 0u : next];
+                fit_triangle(q - p, p - a, r - b);
+                if (!fan)
+                    fit_triangle(r - rows[j + 1].position[k], p - a, r - b);
+            }
+        }
+    }
+    for (auto &rows : std::span(layers).first(layer_count)) {
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            if (fan_tip && j + 1 == rows.size())
+                break;
+            const auto center = spine[stations[j]].position;
+            for (U32 k = 0; k < columns; ++k)
+                rows[j].position[k] = center + (rows[j].position[k] - center) * scales[j];
+        }
+    }
+    return layers;
+}
+} // namespace
+
+void build_parsed_ribbon_cards_v2(const CardV2Context &ctx, std::span<const ParsedRibbonLock> locks, CardV2Geometry &out) {
+    const bool anime = ctx.options.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
+    const auto balanced_rows = U32(ctx.options.triangle_budget / std::max<std::size_t>(1, 8 * locks.size()));
+    const U32 balanced_floor = balanced_rows > 7 && balanced_rows < 20 ? balanced_rows - 1 : balanced_rows;
+    const bool coarse = anime && balanced_rows < 15;
+    U32 min_rows = anime ? std::clamp(balanced_floor, coarse ? 4u : 6u, coarse ? 4u : 18u) : 2u;
+    const U32 step_cost = anime ? 8u : 4u;
+    const auto cost = [&](const ParsedRibbonLock& lock, U32 rows) {
+        const auto strip = step_cost * (rows - 1);
+        if (!anime) return strip;
+        return lock.terminal == RibbonTerminal::blunt ? strip + 4u : strip - 2u;
+    };
+    std::uint64_t minimum_cost = 0;
+    for (;;) {
+        minimum_cost = 0;
+        for (const auto& lock : locks) minimum_cost += cost(lock, min_rows);
+        if (minimum_cost <= ctx.options.triangle_budget || min_rows <= (anime ? 3u : 2u)) break;
+        --min_rows;
+    }
+    if (minimum_cost > ctx.options.triangle_budget)
+        throw SolveError(MTG_LIMIT_EXCEEDED, "Cards v2 triangle budget cannot fit one card per parsed ribbon lock");
+    U32 remaining = ctx.options.triangle_budget - U32(minimum_cost);
+    std::vector<U32> row_counts(locks.size(), min_rows);
+    std::vector<std::vector<VroidRingPlan>> plans;
+    if (anime) {
+        plans.reserve(locks.size());
+        const float r = ctx.analysis.source.cranial.skull_radius;
+        for (const auto& lock : locks) plans.push_back(plan_vroid_rings(lock, (coarse ? .18f : .052f) * r, min_rows, coarse));
+        // Solve the common turn ceiling across all locks. Using the
+        // cheapest feasible plan per lock is necessary and sufficient at a
+        // given ceiling; greedy upgrades can waste the entire 5K budget on
+        // a few high-turn cards and leave the other bends unresolved.
+        const float limit = (coarse ? 24.f : 20.f) * .01745329252f;
+        const auto reserve = [&](float ceiling, bool commit) {
+            std::uint64_t extra = 0;
+            for (U32 id = 0; id < locks.size(); ++id) {
+                U32 n = min_rows;
+                while (n < plans[id].size() && plans[id][n].turn > ceiling) ++n;
+                if (n == plans[id].size()) return false;
+                extra += step_cost * (n - min_rows);
+                if (commit) row_counts[id] = n;
+            }
+            if (extra > remaining) return false;
+            if (commit) remaining -= U32(extra);
+            return true;
+        };
+        float high = limit;
+        if (!reserve(high, false)) {
+            float low = high;
+            high = 3.1415926536f;
+            if (reserve(high, false)) {
+                for (int j = 0; j < 18; ++j) {
+                    const float mid = (low + high) * .5f;
+                    if (reserve(mid, false)) high = mid;
+                    else low = mid;
+                }
+            }
+        }
+        if (reserve(high, false)) reserve(high, true);
+    }
+    // Allocate base resolution across all locks before spending on any layer.
+    std::priority_queue<std::pair<double, std::int32_t>> resolution;
+    const double mean_length = std::accumulate(locks.begin(), locks.end(), 0.,
+        [](double sum, const auto& lock) { return sum + lock.spine_pts.back().arc_s; }) /
+        std::max<std::size_t>(1, locks.size());
+    std::vector<double> sampling_weight(locks.size());
+    for (U32 id = 0; id < locks.size(); ++id) {
+        const auto& l = locks[id];
+        double turn = 0.;
+        if (anime) for (std::size_t i = 1; i < l.spine_pts.size(); ++i)
+            turn += std::acos(std::clamp(dot(l.spine_pts[i - 1].tangent, l.spine_pts[i].tangent), -1.f, 1.f));
+        const double len = l.spine_pts.back().arc_s;
+        sampling_weight[id] = (l.recessed_base ? .88 : 1.) * (len + (anime ? .52 * mean_length * turn : 0.));
+    }
+    const auto enqueue = [&](U32 id) {
+        if (row_counts[id] < locks[id].spine_pts.size() && (!anime || row_counts[id] < 32u) &&
+            (!anime || plans[id][row_counts[id] + 1].turn <=
+             std::max(plans[id][row_counts[id]].turn, (coarse ? 24.f : 20.f) * .01745329252f)))
+            resolution.emplace(sampling_weight[id] / (row_counts[id] - 1), -std::int32_t(id));
+    };
+    for (U32 id = 0; id < locks.size(); ++id)
+        enqueue(id);
+    while (remaining >= step_cost && !resolution.empty()) {
+        const auto id = U32(-resolution.top().second);
+        resolution.pop();
+        ++row_counts[id];
+        remaining -= step_cost;
+        enqueue(id);
+    }
+
+    // A depth layer is complete across the asset. The base never loses
+    // resolution or coverage to pay for an optional layer.
+    U32 layer_count = 1;
+    if (!anime && !locks.empty()) {
+        U32 layer_cost = 0;
+        for (const auto rows : row_counts)
+            layer_cost += step_cost * (rows - 1);
+        layer_count += std::min(2u, remaining / layer_cost);
+    }
+    MotionBuild motion{ctx, out, {}};
+    const auto &src = ctx.analysis.source;
+    for (U32 id = 0; id < locks.size(); ++id) {
+        const auto &lock = locks[id];
+        const auto witness = lock.spine_pts.front().surface.face;
+        if (witness < 0 || witness >= std::ssize(src.faces))
+            throw SolveError(MTG_INTERNAL_ERROR, "Ribbon root has no source face witness");
+        const auto component = src.faces[witness].component;
+        auto stations = ribbon_row_stations(anime ? row_counts[id] : U32(lock.spine_pts.size()), row_counts[id]);
+        auto emission = anime ? sample_vroid_lock(lock, row_counts[id], plans[id][row_counts[id]]) : align_ribbon_guide(lock, stations);
+        std::vector<std::array<Vec3f, 4>> undercoat;
+        if (anime && lock.recessed_base) {
+            undercoat = fit_undercoat(emission, src);
+            stations.resize(undercoat.size());
+        }
+        motion.append_ribbon_guide(emission, id, component);
+        std::vector<float> arc;
+        arc.reserve(stations.size());
+        for (const auto i : stations)
+            arc.push_back(float(emission.spine_pts[i].arc_u));
+        const auto repair_degenerate_anime_rows = [](std::vector<CardV2Row> &rows, const ParsedRibbonLock &emission,
+                                                     std::span<const U32> stations, const CanonicalFrame &frame) {
+            if (rows.size() < 3)
+                return;
+            const std::size_t rings = rows.size() - 1;
+            const float eps = frame.canonical_mm(.004f);
+            const auto row_center = [](const CardV2Row &r) { return (r.position[0] + r.position[2]) * .5f; };
+            for (std::size_t j = 0; j < rings; ++j) {
+                auto &pos = rows[j].position;
+                const auto &sp = emission.spine_pts[stations[std::min(j, stations.size() - 1)]];
+                Vec3f across = pos[2] - pos[0];
+                float w = length(across);
+                Vec3f b = w > eps ? across * (1.f / w) : sp.binormal;
+                if (length(b) < .5f) b = Vec3f{1.f, 0.f, 0.f};
+                b = unit(b);
+                Vec3f t = sp.tangent;
+                if (j + 1 < rings) {
+                    const Vec3f dt = row_center(rows[j + 1]) - row_center(rows[j]);
+                    if (length(dt) > eps) t = unit(dt);
+                } else if (j > 0) {
+                    const Vec3f dt = row_center(rows[j]) - row_center(rows[j - 1]);
+                    if (length(dt) > eps) t = unit(dt);
+                }
+                Vec3f n = sp.normal - b * dot(sp.normal, b);
+                if (length(n) < .25f) n = cross(b, t);
+                if (length(n) < .25f) n = cross(b, std::abs(b.z) < .9f ? Vec3f{0.f, 0.f, 1.f} : Vec3f{0.f, 1.f, 0.f});
+                n = unit(n);
+                const Vec3f mid = (pos[0] + pos[2]) * .5f;
+                const float min_w = std::max(w, 4.f * eps);
+                if (w < 4.f * eps) {
+                    pos[0] = mid - b * (.5f * min_w);
+                    pos[2] = mid + b * (.5f * min_w);
+                }
+                const float min_h = std::max(.03f * min_w, 3.f * eps);
+                const auto too_close_to_chord = [&](Vec3f p) {
+                    const float d0 = length(p - pos[0]);
+                    const float d2 = length(p - pos[2]);
+                    const float perp = length(cross(p - pos[0], b));
+                    return d0 < 2.f * eps || d2 < 2.f * eps || perp < 2.f * eps;
+                };
+                if (too_close_to_chord(pos[1]))
+                    pos[1] = mid + n * min_h;
+                if (too_close_to_chord(pos[3]) || length(pos[3] - pos[1]) < 2.f * eps)
+                    pos[3] = mid - n * min_h;
+            }
+            for (std::size_t j = 1; j < rings; ++j) {
+                const Vec3f prev = row_center(rows[j - 1]);
+                const Vec3f cur = row_center(rows[j]);
+                const Vec3f dir = unit(emission.spine_pts[stations[std::min(j, stations.size() - 1)]].tangent);
+                if (length(cur - prev) <= 2.f * eps) {
+                    const Vec3f shift = dir * (4.f * eps);
+                    for (auto &v : rows[j].position) v = v + shift;
+                }
+                for (unsigned k = 0; k < 4; ++k) {
+                    if (length(rows[j].position[k] - rows[j - 1].position[k]) <= 2.f * eps)
+                        rows[j].position[k] = rows[j].position[k] + dir * (4.f * eps);
+                }
+            }
+            const Vec3f pen = row_center(rows[rings - 1]);
+            Vec3f &apex = rows[rings].position[0];
+            const auto apex_bad = [&]() {
+                if (length(apex - pen) <= 3.f * eps) return true;
+                for (unsigned k = 0; k < 4; ++k) {
+                    const Vec3f a = rows[rings - 1].position[k];
+                    const Vec3f b = rows[rings - 1].position[(k + 1) % 4];
+                    if (length(cross(b - a, apex - a)) <= eps * eps) return true;
+                }
+                return false;
+            };
+            if (apex_bad()) {
+                Vec3f dir = emission.spine_pts[stations.back()].tangent;
+                if (rings >= 2 && length(pen - row_center(rows[rings - 2])) > eps)
+                    dir = unit(pen - row_center(rows[rings - 2]));
+                apex = pen + dir * std::max(length(apex - pen), 6.f * eps);
+            }
+        };
+
+        auto layers = ribbon_rows(ctx, emission, lock.owner_faces, stations, anime, layer_count, undercoat);
+        constexpr std::array<U32, 3> roles{AH_CARD_LAYER_BASE, AH_CARD_LAYER_BODY, AH_CARD_LAYER_LINING};
+        for (U32 layer = 0; layer < layer_count; ++layer) {
+            const auto role = anime && !lock.recessed_base ? U32(AH_CARD_LAYER_BODY) : roles[layer];
+            auto &rows = layers[layer];
+            AhCardsV2CardRange range{};
+            range.structural_lock_id = id;
+            range.component_id = component;
+            range.feature_role = out.motion_guides[id].feature_role;
+            range.layer_role = role;
+            const bool capped = anime && lock.terminal == RibbonTerminal::blunt;
+            range.tip_archetype = lock.terminal == RibbonTerminal::blunt ? AH_CARD_V2_TIP_BLUNT :
+                                  (anime || lock.has_terminal_apex) ? AH_CARD_V2_TIP_TAPERED : AH_CARD_V2_TIP_UNOBSERVED;
+            range.tile_index = anime ? card_v2_tile_for_lock(ctx, role, id) :
+                choose_tile(ctx, role, role == AH_CARD_LAYER_BODY ? Tier::body : Tier::foundation, hash32(id ^ ctx.options.seed));
+            if (capped) {
+                range.flags |= AH_CARD_V2_RANGE_LOFT_CAPS;
+                range.is_closed_tube = 1;
+            }
+            bool emitted_ok = anime && !capped ? append_anime_blade_v2(ctx, rows, range, out) :
+                append_card_v2_grid(ctx, rows, anime ? 4u : 3u, range, out);
+            if (!emitted_ok && anime && !capped) {
+                repair_degenerate_anime_rows(rows, emission, stations, src.frame);
+                emitted_ok = append_anime_blade_v2(ctx, rows, range, out);
+            }
+            if (!emitted_ok)
+                throw SolveError(MTG_INTERNAL_ERROR, ("Parsed ribbon lock " + std::to_string(id) + " cannot form a nondegenerate Cards v2 strip").c_str());
+            auto &emitted = out.cards.back();
+            if (capped) {
+                // Keep caps in the triangle-only suffix used by existing Cards v2 readers.
+                out.quad_indices.resize(out.quad_indices.size() - 8);
+                out.quad_index_uv.resize(out.quad_index_uv.size() - 16);
+                emitted.quad_index_count -= 8;
+            }
+            auto tile = ctx.tiles[emitted.tile_index];
+            // Parsed strips already model the root taper and underlap. Start
+            // after the atlas fade so a closed crown does not become transparent.
+            if (!anime)
+                tile.v0 = std::lerp(tile.v0, tile.v1, atlas_root_fade);
+            map_ribbon_strip_arc(tile, arc, anime ? 4u : 3u, emitted, out);
+            motion.append_ribbon_rows(id, stations, rows, anime);
+        }
+    }
+    motion.finish(true, locks);
+}
+#endif
 
 void build_realistic_cards_v2(const CardV2Context &ctx, CardV2Geometry &out) {
     build_shingled_cards_v2(ctx, out, false);
