@@ -501,7 +501,7 @@ std::vector<Vec3f> smooth_field(const Topology& t, std::vector<Vec3f> field,
 struct Field {
     Mouth mouth;
     std::vector<Vec3f> normal, smooth_normal, direction;
-    std::vector<float> edge_distance, mouth_distance, mustache, inflow;
+    std::vector<float> edge_distance, mouth_distance, mustache, inflow, prominence;
     std::vector<uint8_t> rim;
 };
 
@@ -573,6 +573,7 @@ Field build_field(Topology& t, const Bounds& bounds, unsigned threads) {
             crest=std::max(crest,p.z);
     }
     field.mustache.resize(nv);
+    field.prominence.resize(nv);
     field.direction.resize(nv);
     parallel_ranges(nv,threads,4096,[&](auto first, auto last) {
         for (auto i=first; i<last; ++i) {
@@ -615,18 +616,24 @@ Field build_field(Topology& t, const Bounds& bounds, unsigned threads) {
             const auto v=unit(cross(n,u));
             // Normal-gradient structure tensor. The low-energy eigenline runs
             // along the relief ridge. Align its polarity to the anatomical flow.
-            float aa=0, ab=0, bb=0, weight=0;
+            float aa=0, ab=0, bb=0, weight=0, turning=0, span_sq=0;
             for (auto j=t.vertex_offsets[i]; j<t.vertex_offsets[i+1]; ++j) {
                 const auto k=t.neighbors[j];
                 const auto delta=tangent(m.vertices[k]-p,n);
                 const float d=length(delta);
                 if (d<1e-5f) continue;
                 const auto dn=(field.normal[k]-field.normal[i])*.62f+(band[k]-band[i])*.38f;
+                // Signed normal divergence in inverse mm. A convex crest opens
+                // the normals; a trough closes them. Ignore broad facial curvature.
+                turning+=dot(dn,delta);
+                span_sq+=dot(delta,delta);
                 const float slope=std::min(4.f,length(dn)/d);
                 const float w=slope*slope/(1+d*d);
                 const float a=dot(delta,u)/d, b=dot(delta,v)/d;
                 aa+=w*a*a; ab+=w*a*b; bb+=w*b*b; weight+=1;
             }
+            const float curvature=turning/std::max(span_sq,1e-8f);
+            field.prominence[i]=std::copysign(smooth((std::abs(curvature)-.017f)/.095f),curvature);
             const float coherence=std::hypot(aa-bb,2*ab)/std::max(aa+bb,1e-12f);
             // Rotate the strong gradient by 90 degrees, then resolve its sign.
             const float angle=.5f*std::atan2(2*ab,aa-bb);
@@ -1061,36 +1068,48 @@ struct SampleArea {
     double area{};
 };
 
-float edge_noise(Vec3f p) {
-    return .68f*std::sin(.37f*p.x+.29f*p.y+.51f*p.z)+
-           .32f*std::sin(-.91f*p.x+.67f*p.y+.43f*p.z+1.73f);
+// Continuous 3-D value noise in canonical space: no UV seams or dependence
+// on face numbering. Different octaves break up both islands and their edges.
+float patch_noise(Vec3f p, uint32_t seed) {
+    const auto c=cell(p,1);
+    const float x=smooth(p.x-c.x), y=smooth(p.y-c.y), z=smooth(p.z-c.z);
+    const auto line=[&](int j,int k) {
+        const auto value=[&](int i) {
+            return random(seed^uint32_t(CellHash{}({c.x+i,c.y+j,c.z+k})),31);
+        };
+        return std::lerp(value(0),value(1),x);
+    };
+    return std::lerp(std::lerp(line(0,0),line(1,0),y),std::lerp(line(0,1),line(1,1),y),z);
 }
 
-float proximal_edge(const Domain& d, SurfaceRef ref) {
-    const auto tri=d.source.mesh.triangles[ref.face];
-    const float width=d.bounds.extent().x;
-    const float edge=mix(d.field.edge_distance,tri,ref.barycentric);
-    const auto p=mix(d.source.mesh.vertices,tri,ref.barycentric);
-    const float jitter=std::clamp(width*.014f,.8f,2.2f)*edge_noise(p);
-    const float band=std::clamp(width*.125f,7.f,20.f);
-    const float rim=1-smooth(std::max(0.f,edge+jitter)/band);
-    const float flow=mix(d.field.inflow,tri,ref.barycentric);
-    const float lip_guard=d.mouth.active() ?
-        smooth((mix(d.field.mouth_distance,tri,ref.barycentric)-3.5f)/5.5f) :
-        (1-smooth((mix(d.field.mustache,tri,ref.barycentric)-.35f)/.45f));
-    return smooth(d.options.edge_feather/.75f)*rim*smooth((flow-.04f)/.48f)*lip_guard;
-}
+struct RootMask {
+    float proximal, feather, lip, freedom, prominence;
+};
 
-float feather(const Domain& d, SurfaceRef ref) {
+RootMask root_mask(const Domain& d, SurfaceRef ref) {
     const auto tri=d.source.mesh.triangles[ref.face];
-    const float edge=mix(d.field.edge_distance,tri,ref.barycentric);
-    const auto p=mix(d.source.mesh.vertices,tri,ref.barycentric);
-    const float jitter=std::clamp(d.bounds.extent().x*.014f,.8f,2.2f)*edge_noise(p);
-    const float rim=1-smooth(std::max(0.f,edge+jitter)/
-                             std::clamp(d.bounds.extent().x*.125f,7.f,20.f));
-    const float lip=mix(d.field.mustache,tri,ref.barycentric);
-    const float flow=mix(d.field.inflow,tri,ref.barycentric);
-    return 1-d.options.edge_feather*rim*smooth((flow-.04f)/.48f)*(1-.72f*lip);
+    const auto w=ref.barycentric;
+    const float lip=mix(d.field.mustache,tri,w);
+    const float freedom=d.mouth.active() ? smooth((mix(d.field.mouth_distance,tri,w)-3.5f)/5.5f) :
+        1-smooth((lip-.25f)/.50f);
+    const float prominence=d.options.preset==MTG_FACIAL_PRESET_STUBBLE ? 0.f :
+        mix(d.field.prominence,tri,w)*freedom;
+    const float flow=smooth((mix(d.field.inflow,tri,w)-.04f)/.48f);
+    if (flow==0 || d.options.edge_feather==0) return {0,1,lip,freedom,prominence};
+    const float band=std::clamp(d.bounds.extent().x*.125f,7.f,20.f);
+    const float edge=mix(d.field.edge_distance,tri,w);
+    const auto p=mix(d.source.mesh.vertices,tri,w);
+    const auto seed=d.options.seed;
+    const float noise=.56f*patch_noise(p*(1/11.f),seed)+.30f*patch_noise(p*(1/4.7f),seed+1)+
+                      .14f*patch_noise(p*(1/2.1f),seed+2);
+    const float patch=2*smooth((noise-.29f)/.42f)-1;
+    // Only inflowing borders can recede. Extend pockets into the thinner
+    // interior, but leave the outflow hem and the lip's supporting roots solid.
+    const float rim=1-smooth(edge/band+.18f*patch);
+    const float pockets=.38f*std::max(0.f,-patch)*(1-smooth(edge/(1.55f*band)));
+    const float loss=flow*clamp01(rim+pockets)*freedom;
+    return {smooth(d.options.edge_feather/.75f)*loss,
+            1-d.options.edge_feather*loss*(1-.72f*lip),lip,freedom,prominence};
 }
 
 SampleArea sample_area(const Domain& d) {
@@ -1104,9 +1123,8 @@ SampleArea sample_area(const Domain& d) {
         if (d.closed && !on_chart && n.y*d.source.sign[f]<0) continue;
         const FaceId source_face=on_chart ? d.skin.chart_to_source[f] : f;
         const SurfaceRef center{source_face,{1.f/3,1.f/3,1.f/3}};
-        const float edge_strength=proximal_edge(d,center);
-        const float weight=on_chart ? std::lerp(1.f,.035f,edge_strength) :
-            std::lerp(.22f+.78f*feather(d,center),.035f,edge_strength);
+        const auto mask=root_mask(d,center);
+        const float weight=std::lerp(on_chart ? 1.f : .22f+.78f*mask.feather,.035f,mask.proximal);
         const float area=length(n)*.5f;
         if (!(area>0)) continue;
         a.area+=area*weight;
@@ -1118,8 +1136,10 @@ SampleArea sample_area(const Domain& d) {
 struct Follicle {
     ScalpPin pin;
     SurfaceRef source;
-    Vec3f root, normal, tangent;
-    float relief{}, envelope{}, feather{}, proximal{}, spacing{}, packing{};
+    Vec3f root, normal, tangent, sculpt_normal;
+    RootMask mask;
+    float relief{}, envelope{}, spacing{}, packing{};
+    int parent{-1};
     uint32_t key{};
 };
 
@@ -1166,12 +1186,13 @@ std::optional<Follicle> follicle(const Domain& d, const SampleArea& a, uint32_t 
     const auto aim=mix(d.field.direction,tri,out.source.barycentric);
     out.tangent=unit(tangent(aim,out.normal),unit(tangent(up*-1,out.normal)));
     if (dot(out.tangent,out.tangent)<.5f) return {};
-    const auto source_tri=d.source.mesh.triangles[out.source.face];
-    const float boundary_distance=mix(d.field.edge_distance,source_tri,out.source.barycentric);
+    // Keep the unsmoothed face normal for compatibility: the inset chart
+    // can round a sharp crease away, especially at a shared edge.
+    out.sculpt_normal=unit(face_area_normal(sculpt,out.source.face)*float(d.source.sign[out.source.face]),out.normal);
+    const float boundary_distance=mix(d.field.edge_distance,tri,out.source.barycentric);
     out.envelope=out.relief+(!d.closed && !d.skin.authored ? .18f*boundary_distance : 0.f);
-    out.proximal=proximal_edge(d,out.source);
-    out.feather=feather(d,out.source);
-    if (d.closed) out.feather*=.36f+.64f*smooth(out.relief/std::max(2.f,d.bounds.extent().y*.18f));
+    out.mask=root_mask(d,out.source);
+    if (d.closed) out.mask.feather*=.36f+.64f*smooth(out.relief/std::max(2.f,d.bounds.extent().y*.18f));
     return out;
 }
 
@@ -1197,8 +1218,11 @@ std::vector<Follicle> distribute(const Domain& d, const SampleArea& a, unsigned 
         for (unsigned k=0;k<n && result.size()<target;++k) {
             if (!candidates[k]) continue;
             auto p=*candidates[k];
-            if (p.proximal>.01f && random(p.key,17)>std::lerp(1.f,.02f,p.proximal)) continue;
-            p.spacing=spacing*(.83f+.57f*(1-p.feather)+.95f*p.proximal);
+            // Evaluate at the actual sculpt hit, including the front wall of a
+            // closed volume. Rejection alone would refill grooves at high budgets.
+            const float valley=std::max(0.f,-p.mask.prominence);
+            if (random(p.key,17)>std::lerp(1.f,.012f,std::pow(p.mask.proximal,.80f))*(1-.38f*valley)) continue;
+            p.spacing=spacing*(.83f+.57f*(1-p.mask.feather)+1.15f*p.mask.proximal+.29f*valley);
             const auto c=cell(p.root,inverse);
             bool accept=true;
             for (int z=-1;z<=1 && accept;++z) for (int y=-1;y<=1 && accept;++y)
@@ -1246,21 +1270,13 @@ std::vector<Follicle> distribute(const Domain& d, const SampleArea& a, unsigned 
 
 class GuideIndex {
 public:
-    GuideIndex(const Topology& topology, const Mouth& mouth, const std::vector<Follicle>& guides, float area)
-        : topology_(topology), mouth_(mouth), guides_(guides), inverse_(1/std::max(1.f,std::sqrt(area/guides.size()))),
-          first_(topology.closed.size(),-1) {
-        for (std::size_t i=0;i<guides.size();++i) {
-            const auto& g=guides[i];
-            grid_[cell(g.root,inverse_)].push_back(static_cast<int>(i));
-            auto& first=first_[topology_.component[g.source.face]];
-            if (first<0) first=static_cast<int>(i);
-        }
-    }
-    int find(const Follicle& fiber) const {
+    GuideIndex(const Domain& d, const std::vector<Follicle>& guides, float spacing)
+        : d_(d), guides_(guides), inverse_(1/spacing) {}
+    void insert(int i) { grid_[cell(guides_[i].root,inverse_)].push_back(i); }
+    int find(const Follicle& fiber, float reach=inf) const {
         const auto center=cell(fiber.root,inverse_);
-        const auto component=topology_.component[fiber.source.face];
         int best=-1;
-        float distance=inf;
+        float distance=reach*reach;
         for (int ring=0;ring<=3;++ring) {
             for (int z=-ring;z<=ring;++z) for (int y=-ring;y<=ring;++y) for (int x=-ring;x<=ring;++x) {
                 if (std::max({std::abs(x),std::abs(y),std::abs(z)})!=ring) continue;
@@ -1268,24 +1284,34 @@ public:
                 if (it==grid_.end()) continue;
                 for (const auto i : it->second) {
                     const auto& g=guides_[i];
-                    if (topology_.component[g.source.face]!=component || dot(g.normal,fiber.normal)<.15f) continue;
                     const auto delta=g.root-fiber.root;
                     const auto ds=dot(delta,delta);
-                    if (ds<distance && !mouth_segment(mouth_,fiber.root,g.root,0)) { distance=ds; best=i; }
+                    if (ds>=distance || !compatible(fiber,g)) continue;
+                    // A close sub-tuft must not smuggle a fiber across a fold
+                    // or the aperture to an incompatible macro spine.
+                    if (g.parent!=i && !compatible(fiber,guides_[g.parent])) continue;
+                    distance=ds; best=i;
                 }
             }
-            if (best>=0 && distance<=float(ring*ring)/(inverse_*inverse_)) break;
+            if (distance<=float(ring*ring)/(inverse_*inverse_)) break;
         }
-        if (best>=0) return best;
-        const auto candidate=first_[component];
-        return candidate>=0 && !mouth_segment(mouth_,fiber.root,guides_[candidate].root,0) ? candidate : -1;
+        return best;
     }
 private:
-    const Topology& topology_;
-    const Mouth& mouth_;
+    bool compatible(const Follicle& a, const Follicle& b) const {
+        const auto& mouth=d_.mouth;
+        if (d_.source.component[a.source.face]!=d_.source.component[b.source.face] ||
+            (a.root.x<mouth.center_x)!=(b.root.x<mouth.center_x) ||
+            dot(a.normal,b.normal)<.58f || dot(a.sculpt_normal,b.sculpt_normal)<.48f ||
+            dot(a.tangent,b.tangent)<.12f) return false;
+        const auto delta=a.root-b.root;
+        const float transverse=dot(delta,a.normal+b.normal);
+        return transverse*transverse<2.25f*dot(delta,delta) &&
+            !mouth_segment(mouth,a.root,b.root,d_.mouth_clearance);
+    }
+    const Domain& d_;
     const std::vector<Follicle>& guides_;
     float inverse_;
-    std::vector<int> first_;
     std::unordered_map<Cell,std::vector<int>,CellHash> grid_;
 };
 
@@ -1356,7 +1382,7 @@ bool clear_curve(const Domain& d, const Bezier& curve, Vec3f launch_normal, unsi
 struct Strand {
     std::array<Vec3f,max_points> control;
     std::array<LinearRgb,max_points> color;
-    float length{}, control_length{}, curl_span{}, depth{}, radius{}, tip_ratio{}, packing{};
+    float length{}, control_length{}, curl_span{}, depth{}, radius{}, tip_ratio{}, packing{}, crevice{};
     int layer{}, guide{};
     bool feather_tip{}, deflected{};
 };
@@ -1415,7 +1441,7 @@ struct BendFrame {
 // Match fractions of the two curled control arcs, not control indices or the
 // uncurled surface walk. Project out the axial error: stagger is not a defect.
 void gather_lock(Strand& strand, const LockGuide& lock, unsigned count, float strength,
-                 float limit, float normal_gain, float hang) {
+                 float limit, float normal_gain, float hang, float mid_gain=.22f) {
     const auto& guide=lock.curve;
     const auto arc=control_distances(strand,count);
     const float total=arc[count-1];
@@ -1442,7 +1468,7 @@ void gather_lock(Strand& strand, const LockGuide& lock, unsigned count, float st
                 const auto radial=unit(tangent(lock.follicle.normal,along));
                 auto pull=tangent(a+delta*t-strand.control[j],along);
                 pull=pull-radial*((1-normal_gain)*dot(pull,radial));
-                const float ramp=.22f*smooth((u-.12f)/.33f)+.78f*distal;
+                const float ramp=mid_gain*smooth((u-.12f)/.33f)+(1-mid_gain)*distal;
                 const float bound=limit/std::sqrt(limit*limit+dot(pull,pull));
                 strand.control[j]=strand.control[j]+pull*(strength*ramp*bound);
                 break;
@@ -1510,17 +1536,25 @@ bool deflect_tip(const Domain& d, const Follicle& root, const Bezier& b, unsigne
 }
 
 std::optional<Strand> grow(const Domain& d, const Follicle& root,
-        std::span<const std::array<Weights,4>> weights, std::optional<LockGuide> guide = std::nullopt) {
+        std::span<const std::array<Weights,4>> weights, std::optional<LockGuide> macro = std::nullopt,
+        std::optional<LockGuide> guide = std::nullopt) {
     const unsigned samples=static_cast<unsigned>(weights.size()+3);
     const auto& m=d.source.mesh;
     const auto seed=root.key;
     const auto lock_seed=guide ? guide->follicle.key : seed;
+    const auto& anchor=macro ? macro->follicle : root;
     const float family=random(seed,8);
-    // Every spine traces a full body lock. Only render fibers sample the coat.
-    const int layer=!guide ? MTG_LAYER_BODY : family<.27f ? MTG_LAYER_UNDERCOAT :
-                    family<.83f ? MTG_LAYER_BODY : family<.988f ? MTG_LAYER_CANOPY : MTG_LAYER_HALO;
-    const bool tuft=layer==MTG_LAYER_BODY || layer==MTG_LAYER_CANOPY;
     const bool stubble=d.options.preset==MTG_FACIAL_PRESET_STUBBLE;
+    const bool long_beard=d.options.preset==MTG_FACIAL_PRESET_LONG_BEARD;
+    const float wiriness=clamp01(1.6f*d.options.frizz_strength+1.1f*d.options.curl_strength);
+    const float halo_share=stubble ? .012f : .012f+.068f*wiriness;
+    // Preserve the relative mix of the three structural layers as wires are
+    // added. Every spine traces a full body lock, regardless of coat sampling.
+    const float coat=(1-halo_share)/.988f;
+    const int layer=!guide ? MTG_LAYER_BODY : family<.27f*coat ? MTG_LAYER_UNDERCOAT :
+                    family<.83f*coat ? MTG_LAYER_BODY : family<1-halo_share ? MTG_LAYER_CANOPY : MTG_LAYER_HALO;
+    const bool tuft=layer==MTG_LAYER_BODY || layer==MTG_LAYER_CANOPY;
+    const bool wire=layer==MTG_LAYER_HALO && !stubble;
     constexpr std::array layer_length{.58f,1.f,1.28f,1.47f};
     constexpr std::array layer_loft{.19f,.59f,.88f,1.02f};
     constexpr std::array layer_depth{.12f,.47f,.78f,.94f};
@@ -1535,33 +1569,36 @@ std::optional<Strand> grow(const Domain& d, const Follicle& root,
         d.options.preset==MTG_FACIAL_PRESET_SHORT_BEARD ? .38f :
         d.options.preset==MTG_FACIAL_PRESET_FULL_BEARD ? 1.f : .08f);
     const float thickness=smooth(root.envelope/8.f);
-    const float proximal_length=1-.78f*root.proximal*(1-root.feather);
+    const float proximal_length=1-.78f*root.mask.proximal*(1-root.mask.feather);
     const float local_length=std::lerp(.82f,1.12f,thickness);
-    const float lip=mix(d.field.mustache,m.triangles[root.source.face],root.source.barycentric);
+    const float lip=root.mask.lip;
+    const float freedom=stubble ? 0.f : smooth((nominal-4.f)/8.f)*root.mask.freedom*
+        (1-.80f*lip)*(1-.78f*root.mask.proximal);
+    const float wild=freedom*clamp01(1.1f*d.options.clump_strength+.54f*wiriness)*(long_beard?.55f:1.f);
+    const float stagger=wild*(.21f+.18f*jaw)*(2*smooth(random(anchor.key,21))-1);
+    const float crest=std::max(0.f,root.mask.prominence), valley=std::max(0.f,-root.mask.prominence);
     const auto root_delta=guide ? guide->follicle.root-root.root : Vec3f{};
     const float separation=length(root_delta);
-    // The component fallback may be distant, across a fold or on the opposite
-    // side of the philtrum. Gate shared traits as well as the geometric pull.
     const float affinity=guide ? (1-smooth((separation-4.f)/6.f))*
         smooth(dot(root.normal,guide->follicle.normal))*
         smooth((dot(root.tangent,guide->follicle.tangent)+.1f)/.8f) : 1.f;
     const float loose=1-d.options.clump_strength;
-    const float cohesion=(1-loose*loose*loose)*affinity*smooth((nominal-4.f)/12.f)*
-        (1-.75f*lip)*(1-.70f*root.proximal);
+    const float gather=1-loose*loose*loose;
+    const float cohesion=gather*affinity*smooth((nominal-4.f)/12.f)*
+        (1-.75f*lip)*(1-.70f*root.mask.proximal);
     const float share=tuft ? cohesion : 0.f;
     const auto trait=[&](unsigned stream) {
         return std::lerp(random(seed,stream),random(lock_seed,stream),share);
     };
-    // Stagger entire tufts, retaining a longer canopy and independent strays.
-    // Do not shorten the free tails or the measured loft of a closed volume.
-    const float extension=layer_length[layer]*(1+.26f*jaw*float(layer>=MTG_LAYER_CANOPY));
-    const float scale=layer==MTG_LAYER_CANOPY && !d.closed && d.options.preset!=MTG_FACIAL_PRESET_LONG_BEARD ?
+    // Preserve the canopy above each staggered body, including closed lofts.
+    const float extension=wire ? 1.13f+.09f*jaw : layer_length[layer]*(1+.26f*jaw*float(layer>=MTG_LAYER_CANOPY));
+    const float scale=layer==MTG_LAYER_CANOPY && !d.closed && !long_beard ?
         std::lerp(extension,1.f,.58f*share*coarse) : extension;
-    const float target=nominal*scale*(.80f+.40f*trait(9))*(.37f+.63f*root.feather)*
-        proximal_length*local_length;
+    const float target=nominal*scale*(.80f+.40f*trait(9))*(.37f+.63f*root.mask.feather)*
+        proximal_length*local_length*(1+stagger)*(1+.18f*crest-.30f*valley);
     const float strand_length=regional_length(d,source_origin,region,target,style);
     const float drape=style*smooth((strand_length-10.f)/11.f);
-    const float radius=d.radius*(.66f+.51f*random(seed,10))*(.55f+.45f*root.feather);
+    const float radius=d.radius*(.66f+.51f*random(seed,10))*(.55f+.45f*root.mask.feather);
     const float angle=fallback(d.options.launch_angle_deg,d.preset.launch)*std::numbers::pi_v<float>/180;
     const auto launch=unit(root.tangent*std::cos(angle)+root.normal*std::sin(angle));
     auto lateral=unit(cross(root.normal,root.tangent));
@@ -1583,24 +1620,46 @@ std::optional<Strand> grow(const Domain& d, const Follicle& root,
     const float frizz_scale=d.options.frizz_strength*(1-.90f*share)*
         (layer==MTG_LAYER_HALO ? .42f : layer==MTG_LAYER_CANOPY ? .26f : .11f);
     const float frizz_phase=turn*random(seed,19);
+    // Stagger can cut into the hem but cannot extend the local release
+    // budget. Bound sideways styling as well on thin, authored shells.
+    const float trim=std::clamp(2.5f+.75f*root.envelope,3.5f,12.f);
+    const bool free_jaw=d.options.preset==MTG_FACIAL_PRESET_FULL_BEARD && !d.skin.authored && !d.closed;
+    const float overhang=free_jaw ? std::clamp(19.f+.65f*root.envelope,19.f,25.f) : trim;
+    const float free_tip_limit=long_beard ? inf : overhang*(1+std::min(0.f,stagger));
+    const float styling_limit=d.skin.authored && !d.closed && !long_beard ? trim : 11.f;
+    // One signed sweep and late outward hook per parent, in the transported
+    // frame. Keep long tails flowing and the supporting undercoat recessed.
+    const float sweep_span=std::min({9.f,styling_limit,.35f*strand_length})*wild*(.58f+.42f*jaw)*
+        (layer==MTG_LAYER_UNDERCOAT ? .25f : 1.f);
+    const float splay=sweep_span*(2*smooth(random(anchor.key,22))-1);
+    const float hook_span=sweep_span*(.13f+.43f*random(anchor.key,23)+.32f*crest);
+    // A wire has a single arch, not the tuft's multi-turn curl plus frizz.
+    float wire_side=0, wire_lift=0;
+    if (wire) {
+        const float span=freedom*wiriness*std::min({styling_limit,.68f*strand_length,4.f+7.f*random(seed,24)});
+        const float wire_angle=std::copysign(.32f+.72f*random(seed,25),random(seed,26)-.5f);
+        wire_side=span*std::sin(wire_angle);
+        wire_lift=span*std::cos(wire_angle);
+    }
     // Only the added loft saturates. An authored gap or the measured depth of
     // a closed beard is real volume, not puff, and must not be flattened.
     const float excess=std::max(0.f,strand_length-13.f);
     const float loft_length=std::lerp(strand_length,std::min(strand_length,13.f)+13.f*excess/(13.f+excess),drape);
     const float envelope=d.closed ? root.relief*layer_loft[layer]*(.79f+.29f*trait(13)) :
         root.relief*layer_loft[layer]+(.46f+2.5f*layer_loft[layer])*std::sqrt(loft_length/11.f);
-    const float lift=std::clamp(envelope,.14f,std::max(.14f,strand_length*(d.closed?1.22f:.49f)));
+    const float loft_gain=1+(.24f*crest-.25f*valley)*(d.closed?.45f:1.f);
+    const float lift=std::clamp(envelope*loft_gain,.14f,std::max(.14f,strand_length*(d.closed?1.22f:.49f)));
     const float projected_length=std::sqrt(std::max(strand_length*strand_length-lift*lift,.18f*strand_length*strand_length));
     Strand strand{};
     strand.guide=guide ? guide->curve.guide : 0;
-    strand.radius=radius;
+    strand.radius=wire ? std::min(1.12f*radius,1.17f*d.radius) : radius;
     strand.tip_ratio=stubble ? .54f : layer==MTG_LAYER_HALO ? .14f : .19f;
     strand.curl_span=guide ? std::lerp(curl_span,std::min(guide->curve.curl_span,1.15f*curl_span),share) : curl_span;
     strand.depth=layer_depth[layer];
     const float core=guide ? affinity*(1-smooth(separation/(1.65f*guide->follicle.spacing))) : 1.f;
     strand.packing=.60f*root.packing+.40f*core;
     strand.layer=layer;
-    strand.feather_tip=layer>=MTG_LAYER_CANOPY || root.feather<.68f;
+    strand.feather_tip=layer>=MTG_LAYER_CANOPY || root.mask.feather<.68f;
     strand.color[0]=sample_base_color(d.input,root.source,{.026f,.020f,.015f});
     // The last long-beard rescue reaches the same local scale as a full
     // beard's shortest re-walk, even when the obstruction is near the pin.
@@ -1610,11 +1669,6 @@ std::optional<Strand> grow(const Domain& d, const Follicle& root,
         auto station=source_origin;
         auto tangency=root.tangent;
         float release=0, raw_release=0;
-        const float free_tip_limit=d.options.preset==MTG_FACIAL_PRESET_LONG_BEARD ?
-            std::numeric_limits<float>::infinity() :
-            (d.options.preset==MTG_FACIAL_PRESET_FULL_BEARD && !d.skin.authored && !d.closed ?
-                std::clamp(19.f+.65f*root.envelope,19.f,25.f) :
-                std::clamp(2.5f+.75f*root.envelope,3.5f,12.f));
         bool free_tip=false;
         Vec3f previous{}, bend{}, center=root.root, loft_normal=root.normal;
         BendFrame frame{root.tangent,lateral,cross(root.tangent,lateral)};
@@ -1657,7 +1711,7 @@ std::optional<Strand> grow(const Domain& d, const Follicle& root,
                 n=unit(lerp(root.normal,n,d.closed?.24f:.50f),root.normal);
             }
             const float emergence=std::max(loft,.19f*std::lerp(step,std::min(step,3.f),drape));
-            const auto free_travel=tangency*(release*root.feather);
+            const auto free_travel=tangency*(release*root.mask.feather);
             travel=travel+free_travel;
             if (drape>0) {
                 // Filter loft independently from the ridge-following walk so a
@@ -1683,15 +1737,19 @@ std::optional<Strand> grow(const Domain& d, const Follicle& root,
             center=next_center;
             if (j==1) continue; // the first handle always uses the exact launch tangent
             const auto clump=root_clump*(smooth(u)*(1-drape));
+            auto point=center+clump+frame.side*(retry*splay*u*u)+frame.normal*(retry*hook_span*u*u*u);
+            if (wire) {
+                const float arch=smooth(u)+.70f*u*std::sin(.5f*turn*u);
+                strand.control[j]=point+frame.side*(retry*wire_side*u*u)+frame.normal*(retry*wire_lift*arch);
+                continue;
+            }
+            // Continuous secondary bend, independent of control resolution.
             const float curl=d.options.curl_strength*retry*strand.curl_span*smooth(u);
-            // A continuous secondary bend instead of independent control noise:
-            // denser sampling must not turn a stray into a frizzy zig-zag.
             const float frizz=frizz_scale*retry*u*u;
             const float ripple=frizz_phase+turn*1.65f*u;
             const float wave_angle=phase+wave*u;
-            const auto finish=frame.side*(curl*std::sin(wave_angle)+frizz*std::sin(ripple))+
+            point=point+frame.side*(curl*std::sin(wave_angle)+frizz*std::sin(ripple))+
                 frame.normal*(curl*.34f*std::cos(wave_angle)+frizz*.28f*std::cos(ripple));
-            auto point=center+clump+finish;
             const float taper=drape*smooth((u-.45f)/.55f)*std::max(.38f*jaw,smooth(release/9.f));
             if (taper>0) {
                 const float theta=phase+lock_wave*u;
@@ -1703,8 +1761,14 @@ std::optional<Strand> grow(const Domain& d, const Follicle& root,
             }
             strand.control[j]=point;
         }
+        // First carve a broad cleft between groups, then taper each sub-tuft
+        // around its already gathered guide. Neither pass alters the launch.
+        const float hang=drape*smooth(release/9.f);
+        if (macro && tuft && freedom*gather>0) {
+            const float limit=std::min(9.f,.36f*strand_length*retry);
+            gather_lock(strand,*macro,samples,.69f*gather*freedom*retry,limit,d.closed?.36f:.74f,hang,.52f);
+        }
         if (guide && share>0) {
-            const float hang=drape*smooth(release/9.f);
             const float limit=std::clamp(strand_length*retry*.28f,.5f,7.f+3.f*hang);
             const float radial=(layer==MTG_LAYER_BODY ? .68f : .54f)*(d.closed ? .60f : 1.f);
             gather_lock(strand,*guide,samples,.96f*share*retry,limit,radial,hang);
@@ -1741,6 +1805,17 @@ std::optional<Strand> grow(const Domain& d, const Follicle& root,
                 strand.control_length+=span;
             }
             if (clear) {
+                // Measure the final shaft against the certified parent polyline,
+                // not against its tip (which would mistake stagger for a cleft).
+                float gap=0;
+                if (macro && freedom>0) {
+                    const auto& spine=macro->curve.control;
+                    float ds=inf;
+                    for (unsigned k=1;k<samples;++k)
+                        ds=std::min(ds,segment_distance_sq(strand.control[samples/2],spine[k-1],spine[k]));
+                    gap=smooth((std::sqrt(ds)-2.5f)/6.f)*gather*freedom;
+                }
+                strand.crevice=1-(1-valley)*(1-gap);
                 strand.length=arc;
                 strand.deflected=attempt!=0;
                 return strand;
@@ -1770,7 +1845,7 @@ void append_curve(GroomStorage& out, const Frame& frame, const Follicle& root, c
     push(curve.root_barycentric,b);
     curve.groom_guide.push_back(guide);
     curve.lock_id.push_back(strand.guide);
-    curve.parent_lock_id.push_back(-1);
+    curve.parent_lock_id.push_back(root.parent);
     curve.parent_u.push_back(-1);
     curve.guide_curve_index.push_back(strand.guide);
     curve.volume_layer.push_back(strand.layer);
@@ -1789,7 +1864,7 @@ void append_curve(GroomStorage& out, const Frame& frame, const Follicle& root, c
     // Visibility, not pigment. Packing shields the core even at mid-shaft,
     // but ceases to occlude a bristle once it emerges above the canopy.
     constexpr std::array exposure{.48f,.88f,1.f,1.f};
-    constexpr std::array shielding{.15f,.18f,.045f,.012f};
+    constexpr std::array shielding{.15f,.18f,.040f,.012f};
     const float root_light=.18f+.11f*strand.depth+.18f*(1-strand.packing);
     const float tip_light=exposure[strand.layer]-shielding[strand.layer]*strand.packing;
     const auto normal=frame.rotate(root.normal);
@@ -1808,7 +1883,9 @@ void append_curve(GroomStorage& out, const Frame& frame, const Follicle& root, c
         const float depth=std::lerp(depth_at_root,strand.depth,emergence);
         p.ombre_factor.push_back(.45f*u);
         p.volume_depth.push_back(depth);
-        p.inner_ao.push_back(std::clamp(std::lerp(root_light,tip_light,emergence),.18f,1.f));
+        const float shade=strand.crevice*(.74f+.26f*smooth(u/.42f))*(1-smooth((u-.52f)/.48f));
+        const float light=std::lerp(root_light,tip_light,emergence);
+        p.inner_ao.push_back(std::clamp(std::lerp(light,.18f,shade),.18f,1.f));
         push(p.surf_normal_xyz,normal);
         push(p.ribbon_normal_xyz,normal);
         p.parent_point_u.push_back(-1);
@@ -1882,19 +1959,47 @@ GroomStorage solve_facial_hair(const MeshView& input, const MtgFacialGroomConfig
     const auto weights=bezier_weights(points);
     const uint32_t key=options.seed ? options.seed : 519201u;
     auto guide_candidates=distribute(domain,areas,guides+std::max(8u,guides/5),key);
-    std::vector<std::optional<Strand>> guide_shapes(guide_candidates.size());
-    parallel_ranges(guide_candidates.size(),options.thread_count,64,[&](auto first,auto last) {
-        for (auto i=first;i<last;++i) guide_shapes[i]=grow(domain,guide_candidates[i],weights);
-    });
+    // Dart-throw real, clearance-certified body spines first. The first rows
+    // are both guides and dense parent IDs; a failed spine never owns a tuft.
     std::vector<Follicle> valid_guides;
     std::vector<Strand> valid_guide_shapes;
-    for (std::size_t i=0;i<guide_candidates.size() && valid_guides.size()<guides;++i) if (guide_shapes[i]) {
-        guide_shapes[i]->guide=static_cast<int>(valid_guides.size());
-        valid_guides.push_back(guide_candidates[i]);
-        valid_guide_shapes.push_back(*guide_shapes[i]);
+    valid_guides.reserve(guides);
+    valid_guide_shapes.reserve(guides);
+    const auto add_guide=[&](const Follicle& root, Strand& strand) {
+        strand.guide=static_cast<int>(valid_guides.size());
+        valid_guides.push_back(root);
+        valid_guide_shapes.push_back(strand);
+    };
+    const auto spine=[&](int i) { return LockGuide{valid_guides[i],valid_guide_shapes[i]}; };
+    const float pitch=std::clamp(std::sqrt(float(areas.area)/74.f),12.f,17.5f);
+    GuideIndex parents(domain,valid_guides,pitch);
+    std::vector<std::size_t> followers;
+    for (std::size_t i=0;i<guide_candidates.size() && valid_guides.size()<guides;++i) {
+        auto& root=guide_candidates[i];
+        if (parents.find(root,pitch)>=0) {
+            followers.push_back(i);
+        } else if (auto curve=grow(domain,root,weights)) {
+            root.parent=static_cast<int>(valid_guides.size());
+            add_guide(root,*curve);
+            parents.insert(root.parent);
+        }
     }
     if (valid_guides.empty()) throw SolveError(MTG_NO_GROOM,"Facial binding patch could not support any clear guides");
-    const GuideIndex index(topo,mouth,valid_guides,float(areas.area));
+    const auto parent_count=valid_guides.size();
+    // Re-query against all accepted centers, not just earlier darts. Commit
+    // in candidate order after the parallel read-only pass for stable replay.
+    std::vector<std::optional<Strand>> guide_shapes(followers.size());
+    parallel_ranges(followers.size(),threads,64,[&](auto first,auto last) {
+        for (auto i=first;i<last;++i) {
+            auto& root=guide_candidates[followers[i]];
+            root.parent=parents.find(root,pitch);
+            if (root.parent>=0) guide_shapes[i]=grow(domain,root,weights,spine(root.parent));
+        }
+    });
+    for (std::size_t i=0;i<followers.size() && valid_guides.size()<guides;++i)
+        if (guide_shapes[i]) add_guide(guide_candidates[followers[i]],*guide_shapes[i]);
+    GuideIndex index(domain,valid_guides,std::max(1.f,std::sqrt(float(areas.area)/valid_guides.size())));
+    for (int i=0;i<static_cast<int>(valid_guides.size());++i) index.insert(i);
     auto render_candidates=distribute(domain,areas,renders+std::max(8u,renders/6),key^0x5f356495u,valid_guides);
     // Allocate per-curve scratch in batches, independent of the full render budget.
     GroomStorage result;
@@ -1920,10 +2025,11 @@ GroomStorage solve_facial_hair(const MeshView& input, const MtgFacialGroomConfig
         const auto count=std::min(block,render_candidates.size()-offset);
         parallel_ranges(count,options.thread_count,64,[&](auto first,auto last) {
             for (auto i=first;i<last;++i) {
-                const auto& fiber=render_candidates[offset+i];
+                auto& fiber=render_candidates[offset+i];
                 const auto guide=index.find(fiber);
-                shapes[i]=guide>=0 ? grow(domain,fiber,weights,
-                    LockGuide{valid_guides[guide],valid_guide_shapes[guide]}) : std::nullopt;
+                if (guide<0) { shapes[i].reset(); continue; }
+                fiber.parent=valid_guides[guide].parent;
+                shapes[i]=grow(domain,fiber,weights,spine(fiber.parent),spine(guide));
             }
         });
         for (std::size_t i=0;i<count && render_count<renders;++i) if (shapes[i]) {
@@ -1952,7 +2058,8 @@ GroomStorage solve_facial_hair(const MeshView& input, const MtgFacialGroomConfig
     stats.input_triangle_count=static_cast<uint32_t>(input.triangle_indices.size()/3);
     stats.active_triangle_count=static_cast<uint32_t>(topo.faces.size());
     stats.degenerate_triangle_count=stats.input_triangle_count-stats.active_triangle_count;
-    stats.guide_curve_count=stats.macro_lock_count=static_cast<uint32_t>(valid_guides.size());
+    stats.guide_curve_count=static_cast<uint32_t>(valid_guides.size());
+    stats.macro_lock_count=static_cast<uint32_t>(parent_count);
     stats.render_curve_count=render_count;
     stats.surface_support_p50_mm=stats.surface_support_p90_mm=-1;
     legacy_frame.origin_world={frame.origin.x,frame.origin.y,frame.origin.z};
@@ -1976,6 +2083,7 @@ GroomStorage solve_facial_hair(const MeshView& input, const MtgFacialGroomConfig
         <<",\"proxy_raw_fallback_vertices\":"<<skin.proxy_raw_fallback_vertices
         <<",\"render_tip_deflections\":"<<tip_deflections
         <<",\"mouth_setback_mm\":"<<domain.mouth_clearance<<",\"strand_length_mm_p50\":"<<*middle
+        <<",\"macro_lock_count\":"<<parent_count
         <<",\"guide_count\":"<<valid_guides.size()<<",\"render_count\":"<<render_count
         <<",\"guide_budget\":"<<guides<<",\"render_budget\":"<<renders
         <<",\"layer_counts\":["<<layer_counts[0]<<','<<layer_counts[1]<<','<<layer_counts[2]<<','<<layer_counts[3]<<']';

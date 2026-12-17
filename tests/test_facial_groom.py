@@ -80,14 +80,15 @@ def covered_collar():
     return np.array(vertices, np.float32), np.array(triangles, np.int32)
 
 
-def straight_jaw():
+def straight_jaw(columns=25, rows=13):
     """A flat, straight lower edge isolates free-tail motion from sculpt relief."""
-    vertices = [(x, 0, z) for z in np.linspace(0, .060, 13) for x in np.linspace(-.060, .060, 25)]
+    vertices = [(x, 0, z) for z in np.linspace(0, .060, rows) for x in np.linspace(-.060, .060, columns)]
     triangles = []
-    for row in range(12):
-        for col in range(24):
-            a = row * 25 + col
-            triangles.extend(((a, a + 1, a + 26), (a, a + 26, a + 25)))
+    for row in range(rows - 1):
+        for col in range(columns - 1):
+            a = row * columns + col
+            b = a + columns
+            triangles.extend(((a, a + 1, b + 1), (a, b + 1, b)))
     return np.array(vertices, np.float32), np.array(triangles, np.int32)
 
 
@@ -225,6 +226,11 @@ class FacialGroomTest(unittest.TestCase):
             np.testing.assert_array_equal(lock[:split], np.arange(split))
             np.testing.assert_array_equal(lock, guide)
             self.assertTrue(np.all((guide >= 0) & (guide < split)))
+            parent = scalar(out.curves.parent_lock_id, total)
+            np.testing.assert_array_equal(np.unique(parent[:split]), np.arange(out.stats.macro_lock_count))
+            np.testing.assert_array_equal(parent, parent[guide])
+            np.testing.assert_array_equal(parent[parent], parent)
+            np.testing.assert_array_equal(scalar(out.curves.parent_u, total), -1.)  # Still scalp-pinned.
             np.testing.assert_array_equal(scalar(out.curves.groom_guide, total), np.arange(total) < split)
             station = scalar(out.points.xpbd_bind_u, points).reshape(total, -1)
             self.assertTrue(np.all(np.diff(station, axis=1) >= 0))
@@ -238,8 +244,8 @@ class FacialGroomTest(unittest.TestCase):
             self.assertGreater(meta["strand_length_mm_p50"], 0)
             if with_fibers:
                 colors = scalar(out.points.source_color_rgba, points * 4).reshape(total, -1, 4)
-                return meta, positions, chart, SimpleNamespace(guide=guide, layer=layer, station=station,
-                                                               radius=radii, ao=ao, color=colors)
+                return meta, positions, chart, SimpleNamespace(guide=guide, parent=parent, layer=layer,
+                                                               station=station, radius=radii, ao=ao, color=colors)
             return meta, positions, chart
         finally:
             self.lib.mtg_free_groom(C.byref(out))
@@ -260,6 +266,88 @@ class FacialGroomTest(unittest.TestCase):
         np.testing.assert_allclose(np.ptp(chart, axis=0)[0], .145, atol=.0001)
         x, _, z = np.moveaxis(evaluated_cubic(curves), 2, 0)
         self.assertTrue(np.all((x/.0255)**2 + (z/.0095)**2 > 1), "A spline crossed the mouth aperture")
+
+    def test_macro_locks_are_local_same_side_and_replayable(self):
+        cfg = self.config(preset=3, guide_count=650, render_count=1800, points_per_curve=11)
+        fixture = open_annulus()
+        meta, curves, _, fibers = self.call(fixture, cfg, with_fibers=True)
+        count = meta['guide_count']
+        sizes = np.bincount(fibers.parent[:count])
+        self.assertEqual(len(sizes), meta['macro_lock_count'])
+        self.assertLess(len(sizes), count // 3)
+        self.assertGreater(np.count_nonzero(sizes >= 4), 15)
+        roots = curves[:, 0]
+        centers = roots[fibers.parent]
+        self.assertLessEqual(np.linalg.norm(roots[:count] - centers[:count], axis=1).max(), .01751)
+        np.testing.assert_array_equal(roots[:, 0] < 0, centers[:, 0] < 0)
+        # The attachment chord itself cannot take a shortcut through the lips.
+        x, _, z = np.moveaxis(np.linspace(roots, centers, 25), 2, 0)
+        self.assertTrue(np.all((x/.0255)**2 + (z/.0095)**2 > 1))
+        cfg.thread_count = 4
+        _, replay, _, other = self.call(fixture, cfg, with_fibers=True)
+        np.testing.assert_array_equal(fibers.parent, other.parent)
+        np.testing.assert_array_equal(fibers.ao, other.ao)
+        np.testing.assert_array_equal(curves, replay)
+
+    def test_macro_locks_respect_a_sharp_off_center_fold(self):
+        vertices, tris = straight_jaw(columns=49, rows=25)
+        # A single connected V, with the fold entirely on one side of the face.
+        fold = .020
+        vertices[:, 1] = 1.2 * np.abs(vertices[:, 0] - fold)
+        cfg = self.config(preset=3, guide_count=480, render_count=1600, points_per_curve=11,
+                          auto_scale_normalize=0, forward_axis=4, edge_feather=0)
+        _, curves, _, fibers = self.call((vertices, tris), cfg, base=(vertices, tris), with_fibers=True)
+        side = curves[:, 0, 0] - fold
+        self.assertGreater(np.count_nonzero((side > 0) & (side < .005)), 10)
+        self.assertGreater(np.count_nonzero((side < 0) & (side > -.005)), 10)
+        np.testing.assert_array_equal(side < 0, side[fibers.parent] < 0)
+
+    def test_macro_stagger_opposing_splay_and_wire_reach(self):
+        cfg = self.config(preset=3, guide_count=480, render_count=4200, points_per_curve=11,
+                          auto_scale_normalize=0, forward_axis=4, edge_feather=0,
+                          clump_strength=.70, curl_strength=.45, frizz_strength=.40)
+        meta, curves, _, fibers = self.call(straight_jaw(), cfg, with_fibers=True)
+        render = np.arange(len(curves)) >= meta['guide_count']
+        lower = render & (curves[:, 0, 2] < .024)
+        body = lower & (fibers.layer == 1)
+        delta = curves[:, -1] - curves[:, 0]
+        # Compare lock medians, not individual outliers or a varying root height.
+        drop = -delta[:, 2]
+        angle = np.arctan2(delta[:, 0], drop)
+        groups = [body & (fibers.parent == i) for i in np.unique(fibers.parent[body])]
+        groups = [g for g in groups if g.sum() >= 10]
+        self.assertGreaterEqual(len(groups), 8)
+        falls = [np.median(drop[g]) for g in groups]
+        turns = [np.median(angle[g]) for g in groups]
+        self.assertGreater(np.percentile(falls, 90) - np.percentile(falls, 10), .004)
+        self.assertLess(np.percentile(turns, 10), -.08)
+        self.assertGreater(np.percentile(turns, 90), .08)
+        halo = fibers.layer == 3
+        self.assertTrue(.045 < halo[render].mean() < .10)
+        wires = lower & halo
+        # The plate faces -Y: measure stand-off beyond each wire's own sub-tuft.
+        extra = curves[fibers.guide[wires], -1, 1] - curves[wires, -1, 1]
+        self.assertGreater(np.mean(extra > .004), .30)
+        self.assertGreater(np.median(fibers.radius[wires, 0]), np.median(fibers.radius[body, 0]))
+
+    def test_corrugated_sculpt_preserves_dark_sparse_furrows(self):
+        base, tris = straight_jaw(columns=61, rows=31)
+        sculpt = base.copy()
+        sculpt[:, 1] = -.004 - .002 * np.cos(2 * np.pi * base[:, 0] / .016)
+        cfg = self.config(preset=2, forward_axis=4, guide_count=400, render_count=3600,
+                          auto_scale_normalize=0, edge_feather=0)
+        meta, curves, _, fibers = self.call((sculpt, tris), cfg, base=(base, tris), with_fibers=True)
+        x, _, z = curves[:, 0].T
+        interior = ((np.arange(len(x)) >= meta['guide_count']) & (fibers.layer == 1) &
+                    (np.abs(x) < .048) & (z > .016) & (z < .048))
+        signal = np.cos(2 * np.pi * x / .016)
+        ridge, trough = interior & (signal > .75), interior & (signal < -.75)
+        self.assertGreater(trough.sum(), 30)
+        self.assertLess(trough.sum(), .90 * ridge.sum())
+        length = np.linalg.norm(np.diff(curves, axis=1), axis=2).sum(axis=1)
+        self.assertLess(np.median(length[trough]), .90 * np.median(length[ridge]))
+        mid = fibers.ao[:, cfg.points_per_curve // 2]
+        self.assertLess(np.median(mid[trough]), np.median(mid[ridge]) - .035)
 
     def test_covered_collar_and_philtrum_sweep(self):
         config = self.config(preset=3, points_per_curve=11, forward_axis=4, guide_count=240,
@@ -448,10 +536,14 @@ class FacialGroomTest(unittest.TestCase):
         wall = [(-.25, y_wall, -.25), (.25, y_wall, -.25),
                 (.25, y_wall, .25), (-.25, y_wall, .25)]
         collider, borrowed = mesh_descriptor(wall, [(0, 1, 2), (0, 2, 3)])
-        for preset, points in ((2, 9), (3, 11), (4, 15)):
-            with self.subTest(preset=preset):
-                config = self.config(preset=preset, points_per_curve=points, collider_mesh=C.pointer(collider))
+        wild = dict(guide_count=180, render_count=1000, curl_strength=.65, frizz_strength=.65)
+        for preset, points, options in ((2, 9, {}), (3, 11, {}), (4, 15, {}), (3, 11, wild)):
+            with self.subTest(preset=preset, options=options):
+                config = self.config(preset=preset, points_per_curve=points,
+                                     collider_mesh=C.pointer(collider), **options)
                 meta, curves, _ = self.call(fixture, config)
+                if options:
+                    self.assertGreater(meta['layer_counts'][3], 10)
                 self.assertTrue(meta["mouth_loop_detected"])
                 x, y, z = np.moveaxis(evaluated_cubic(curves), 2, 0)
                 depth = y - y_wall
