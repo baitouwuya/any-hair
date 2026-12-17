@@ -1,0 +1,89 @@
+# AnyHair CLI (`anyhair`)
+
+Agent-first command-line interface for inspecting polygon hair meshes and converting them into native volumetric **Hair Curves / Groom** (`.abc`, Maya XGen, scalp `.obj`, `.blend`) and **Hair Cards** (`.glb`, `.gltf`, `.obj` + PNG atlases + motion rig, `.blend`).
+
+Runs **100% standalone** (zero Blender required) against the AnyHair C++20 native solver (`ABI 101`, Cards `v1` & `v2`) for `.glb` / `.gltf` / `.obj` / `.ply` inputs, with an optional headless Blender backend (`--backend blender` or automatic for `.fbx` / `.blend` / Draco-compressed `.glb`).
+
+## Installation
+
+```bash
+# Recommended (uv editable tool install — exposes `anyhair` globally in PATH)
+uv tool install --editable .
+
+# Or invoke directly from the repository checkout
+python -m anyhair --help
+```
+
+## Agent Quick-Start Protocol
+
+Pass `--json` (accepted before **or** after the subcommand) to guarantee:
+- **Exactly one JSON object on `stdout`** (`{"ok": true, ...}` on success, `{"ok": false, "error": {...}}` on failure).
+- **All progress/logs/warnings strictly on `stderr`**.
+- **Deterministic exit codes**: `0` OK, `2` usage/schema error, `3` input/format error, `4` native library/ABI error, `5` native solver error (includes `native_status`), `6` export error, `7` required backend unavailable.
+
+```bash
+# 1. Verify runtime, native DLL ABI, and optional Blender availability
+anyhair doctor --json
+
+# 2. Discover presets and full machine-readable parameter schemas
+anyhair presets --json
+anyhair schema --json
+
+# 3. Inspect a polygon hair mesh before solving
+anyhair inspect path/to/hair.glb --json
+
+# 4. Preview exact execution plan without solving or writing files
+anyhair convert path/to/hair.glb -o out_dir --target both --dry-run --json
+
+# 5. Generate Unreal/Blender Groom (.abc) + Maya XGen + Scalp OBJ
+anyhair groom path/to/hair.glb -o out_groom/ --format ue-abc,xgen,scalp-obj --preset STANDARD --json
+
+# 6. Generate Hair Cards (.glb with embedded PNG atlases, ANIME or REALISTIC)
+anyhair cards path/to/hair.glb -o cards.glb --style REALISTIC --export-atlas-pngs --export-motion-rig --json
+
+# 7. One-shot conversion (Groom + Hair Cards + SHA-256 manifest.json)
+anyhair convert path/to/hair.glb -o out_dir \
+  --target both \
+  --groom-format ue-abc,xgen,scalp-obj \
+  --card-format glb,obj \
+  --export-atlas-pngs \
+  --export-motion-rig \
+  --json
+```
+
+## Subcommands
+
+| Command | Purpose |
+| :--- | :--- |
+| `anyhair doctor` | Check Python/NumPy/Pillow, native shared library ABI (`101` / `v1` / `v2`), layout parity, Blender executable, and format matrix. |
+| `anyhair presets [all\|groom\|cards]` | List addon-synced Groom (`LIGHT`, `STANDARD`, `HERO`) and Hair Cards (`LOW`, `MEDIUM`, `HIGH`, `ULTRA`) presets. |
+| `anyhair schema [command]` | Output machine-readable JSON Schema of CLI flags, solver parameter types/enums/ranges, formats, and exit codes. |
+| `anyhair inspect INPUT` | Report vertex/triangle/material/texture counts, bounds, UV coverage, degenerate faces, non-manifold/winding diagnostics. |
+| `anyhair groom INPUT [OUTPUT \| -o OUTPUT]` | Solve volumetric hair curves (`ABI 101`) and export `ue-abc`, `xgen`, `scalp-obj`, and/or `blend`. |
+| `anyhair cards INPUT [OUTPUT \| -o OUTPUT]` | Solve hair cards (`ABI v2` or `--cards-abi 1`) and export standalone `glb`, `gltf`, `obj` (+ PNG atlases & motion rig) and/or `blend`. |
+| `anyhair convert INPUT [OUTPUT_DIR \| -o OUTPUT_DIR]` | Unified pipeline (`--target groom\|cards\|both`) writing deliverables and `manifest.json` with byte sizes and SHA-256 digests. |
+
+## Facial hair and named glTF parts
+
+`groom` and `convert` default to `--groom-mode head`. Use `--groom-mode facial`
+(`beard` is an alias) with `--facial-preset stubble|short|full|long` (default `short`).
+For example, export a beard and its binding surface from a multi-part GLB:
+
+```powershell
+anyhair convert "old man 3d model.glb" -o beard --groom-mode facial `
+  --part tripo_part_1 --collider-part tripo_part_2,tripo_part_4,tripo_part_6 `
+  --format ue-abc,xgen,scalp-obj --json
+```
+
+- `--part` selects exact, case-sensitive node **or** mesh names in the active glTF scene. Separate names with commas. An instance matching both names is included once. `inspect` and `cards` also accept `--part`.
+- `--facial-base PATH` supplies binding skin (UVs optional); `--facial-collider PATH` supplies collision geometry. `--base-part` and `--collider-part` filter their respective files, or the original input when that path is omitted. Head mode uses `--scalp` (UVs required) and `--head` instead.
+- Directions refer to the imported Z-up space. `--facial-forward-axis` defaults to `auto`; `--facial-up-axis` defaults to `+z`. Use perpendicular signed axes, e.g. `--facial-forward-axis -y --facial-up-axis +z`. `--facial-topology` accepts `auto`, `open`, or `closed`.
+- Scale normalization is on by default. `--no-facial-auto-scale` uses scene units and `--facial-scale-mult`. Launch angle is in degrees and mouth setback is in millimeters. Run `anyhair schema groom --json` for all controls and ranges.
+
+JSON keys use underscores, e.g. `{"groom_mode":"facial","facial_preset":"full","facial_auto_scale":false,"facial_curl":0.4}`. For `convert --target both`, put these settings under `groom`. Explicit CLI flags override JSON. Add `--dry-run --json` to check the selected geometry and `plan.config.groom` without writing outputs.
+
+## Environment Variables
+
+- `ANYHAIR_NATIVE_LIB`: Explicit path to `any_hair_core.dll` / `libany_hair_core.so` / `libany_hair_core.dylib`.
+- `ANYHAIR_BLENDER`: Explicit path to the Blender executable (used only for `.fbx`, `.blend`, Draco glTF, or `--backend blender`).
+- `ANYHAIR_ADDON_DIR`: Override path to `addon/` when running outside the repository checkout.

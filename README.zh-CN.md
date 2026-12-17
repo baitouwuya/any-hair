@@ -64,7 +64,7 @@ pnpm dev
 
 扎发的三维收束位置使用曲线域的 `xpbd_tie_group` 和 `xpbd_tie_index`，分别记录束组和最后一个贴头控制点；`xpbd_tail_u` 按束的共同纵向截面对齐不同长度的发丝；`xpbd_structure_id` 将雕塑发绺、辫股及发尾外层绑定到各自的单条宏观导发；`xpbd_structure_mount` 记录额外的局部附着点。烘焙时保留 `xpbd_surface_hold` 完全固定的前缀，释放段以实际弧长过渡到随导发动摆的局部造型。
 
-原生动力学烘焙配合 **[GPU XPBD Cloth](https://github.com/baitouwuya/gpu-xpbd-cloth) 1.0.4**（即将开源，`HAIR_GUIDE_BAKE_ABI = 4`）使用：启用两个扩展后，在 `AnyHair` 面板一键挂载 GPU Hair Dynamics（默认 1,536 根导发、16 个采样点、2 个硬固定点及 0.85 内禀曲率保持系数，配合 `XPBD_HAIR_FLAG_REST_CHORDS` 与 `HairBundleStabilizer`）。修改器按 `Finish → UV Deform → GPU Hair Dynamics` 顺序排列，设好帧段与碰撞体后即可在 GPU XPBD 中运行 `Bake GPU Cache`。
+原生动力学烘焙配合 **[GPU XPBD World](https://github.com/baitouwuya/blender-gpu-xpbd) 1.0.6**（即将开源，`HAIR_GUIDE_BAKE_ABI = 4`）使用：启用两个扩展后，在 `AnyHair` 面板一键挂载 GPU Hair Dynamics（默认 1,536 根导发、16 个采样点、2 个硬固定点及 0.85 内禀曲率保持系数，配合 `XPBD_HAIR_FLAG_REST_CHORDS` 与 `HairBundleStabilizer`）。修改器按 `Finish → UV Deform → GPU Hair Dynamics` 顺序排列，设好帧段与碰撞体后即可在 GPU XPBD World 中运行 `Bake GPU Cache`。
 
 ## 开源协议
 
