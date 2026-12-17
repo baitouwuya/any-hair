@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from .core import (
@@ -20,9 +20,15 @@ from .core import (
 )
 from .core.card_setup import is_hair_cards
 from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
-from .core.types import GroomConfig
+from .core.types import GROOM_MODE_KEY, GroomConfig
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
-from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE, export_xgen_groom
+from .core.xgen_export import (
+    DEFAULT_GUIDE_CAP,
+    DEFAULT_GUIDE_CV_COUNT,
+    XGEN_GUIDES,
+    XGEN_INTERACTIVE,
+    export_xgen_groom,
+)
 from .properties import UE_EXPORT_PROFILES, XGEN_EXPORT_PROFILES
 
 
@@ -174,6 +180,23 @@ def groom_scalp_kwargs(settings, source):
     return dict(scalp_obj=scalp, scalp_vertex_group=group, scalp_flip_normals=settings.scalp_flip_normals)
 
 
+def facial_binding_kwargs(settings, source):
+    head = settings.head_mesh
+    base = settings.facial_base_mesh
+    collider = settings.facial_collider_mesh
+    group = None
+    if base is None and head is not None:
+        group = settings.scalp_vertex_group.strip() or None
+    binding = base if base is not None else head
+    for name, obj in (("Binding Skin", binding), ("Face / Lip Collider", collider)):
+        if obj is not None and (obj == source or obj.type != "MESH" or not len(obj.data.polygons)):
+            raise ValueError(f"{name} must be a separate mesh with faces")
+    if group is not None and head.vertex_groups.get(group) is None:
+        raise ValueError(f"{head.name} has no vertex group {group!r}")
+    return dict(facial_base_obj=base, facial_collider_obj=collider, scalp_vertex_group=group,
+                scalp_flip_normals=binding is not None and settings.scalp_flip_normals)
+
+
 class ANY_HAIR_OT_fit_prefab_scalp(bpy.types.Operator):
     bl_idname = "any_hair.fit_prefab_scalp"
     bl_label = "Fit Prefab Scalp"
@@ -183,7 +206,8 @@ class ANY_HAIR_OT_fit_prefab_scalp(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         settings = context.scene.any_hair
-        return context.mode == "OBJECT" and settings.output_mode == "CURVES" and resolve_source_mesh(context) is not None
+        return (context.mode == "OBJECT" and settings.output_mode == "CURVES"
+                and settings.groom_mode == "HEAD_HAIR" and resolve_source_mesh(context) is not None)
 
     def execute(self, context):
         settings = context.scene.any_hair
@@ -220,7 +244,8 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
 
         settings = context.scene.any_hair
         try:
-            scalp_kwargs = groom_scalp_kwargs(settings, src)
+            scalp_kwargs = (facial_binding_kwargs(settings, src) if settings.groom_mode == "FACIAL_HAIR"
+                            else groom_scalp_kwargs(settings, src))
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -256,6 +281,8 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
         summary = (f"{result.curve_count:,}/{requested:,} fibers | {result.stats['macro_lock_count']:,} locks | "
                    f"{result.stats['elapsed_ms']:.0f} ms native | {dt:.2f} s total")
         stats = result.stats
+        if stats.get("solver_mode") == "facial":
+            summary += f" | {stats['topology_kind']} | median {stats['strand_length_mm_p50']:.1f} mm"
         if stats.get("scalp_mode") in {"explicit_object", "explicit_subset"} and "explicit_scalp_surviving_pins" in stats:
             summary += f" | 头皮根部绑定 {stats['explicit_scalp_surviving_pins']:,}"
         warnings = []
@@ -328,7 +355,7 @@ class MESH_TO_GROOM_OT_bind_to_head(bpy.types.Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         groom = resolve_active_groom(context)
-        return groom is not None and (
+        return groom is not None and groom.get(GROOM_MODE_KEY) != 'FACIAL' and (
             context.scene.any_hair.head_mesh is not None or groom.data.surface is not None
         )
 
@@ -435,6 +462,8 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
     export_scalp: BoolProperty(name="导出绑定头皮 (_scalp.abc)", default=True)
     export_maya_script: BoolProperty(name="生成 Maya 导入脚本 (.py)", default=True)
     evaluate_modifiers: BoolProperty(name="包含 Finish 修改器展开", default=True)
+    guide_count: IntProperty(name="Classic 导发数量 (0=全部)", default=DEFAULT_GUIDE_CAP, min=0, max=2000)
+    guide_cv_count: IntProperty(name="导发控制点数 (CV)", default=DEFAULT_GUIDE_CV_COUNT, min=4, max=32)
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -450,13 +479,20 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
             self.export_maya_script = settings.xgen_export_maya_script
         if not self.properties.is_property_set("evaluate_modifiers"):
             self.evaluate_modifiers = settings.xgen_evaluate_modifiers
+        if not self.properties.is_property_set("guide_count"):
+            self.guide_count = settings.xgen_guide_count
+        if not self.properties.is_property_set("guide_cv_count"):
+            self.guide_cv_count = settings.xgen_guide_cv_count
         return ExportHelper.invoke(self, context, event)
 
     def draw(self, _context):
         self.layout.prop(self, "profile", expand=True)
         self.layout.prop(self, "export_scalp")
         self.layout.prop(self, "export_maya_script")
-        if self.profile == XGEN_INTERACTIVE:
+        if self.profile == XGEN_GUIDES:
+            self.layout.prop(self, "guide_count")
+            self.layout.prop(self, "guide_cv_count")
+        elif self.profile == XGEN_INTERACTIVE:
             self.layout.prop(self, "evaluate_modifiers")
 
     def execute(self, context: bpy.types.Context):
@@ -476,6 +512,12 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
             if self.properties.is_property_set("evaluate_modifiers")
             else settings.xgen_evaluate_modifiers
         )
+        guide_count = (
+            self.guide_count if self.properties.is_property_set("guide_count") else settings.xgen_guide_count
+        )
+        guide_cv_count = (
+            self.guide_cv_count if self.properties.is_property_set("guide_cv_count") else settings.xgen_guide_cv_count
+        )
         try:
             result = export_xgen_groom(
                 context,
@@ -485,6 +527,9 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
                 export_scalp=export_scalp,
                 export_maya_script=export_script,
                 evaluate_modifiers=eval_mods,
+                max_curves=guide_count if profile == XGEN_GUIDES else 0,
+                guide_cv_count=guide_cv_count,
+                scale_cm=float(context.scene.unit_settings.scale_length) * 100.0,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             self.report({"ERROR"}, f"Maya XGen 导出失败: {exc}")

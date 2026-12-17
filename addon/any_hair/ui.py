@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import bpy
 
-from .operators import groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh
+from .operators import (
+    facial_binding_kwargs, groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh,
+)
 from .core.groom_setup import find_groom_guides
 from .core.ue_groom_export import UE_GUIDES_ONLY
-from .core.xgen_export import XGEN_INTERACTIVE
+from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
 
 
 def _iter_gn_input_sockets(mod: bpy.types.NodesModifier):
@@ -35,7 +37,10 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
         row.label(text="输入模型与朝向", icon="OUTLINER_OB_MESH")
         row.operator("any_hair.import_mesh", text="导入模型", icon="IMPORT")
 
-        box.prop(s, "source_mesh", text="源发块")
+        facial = s.output_mode == "CURVES" and s.groom_mode == "FACIAL_HAIR"
+        if s.output_mode == "CURVES":
+            box.prop(s, "groom_mode")
+        box.prop(s, "source_mesh", text="Beard Sculpt" if facial else "源发块")
         if s.source_mesh is None and src is not None:
             sub = box.row()
             sub.enabled = False
@@ -45,7 +50,27 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
             sub.alert = True
             sub.label(text="请选中或导入一个发片网格物体", icon="INFO")
 
-        if s.output_mode == "CURVES":
+        if facial:
+            box.prop(s, "facial_preset")
+            box.prop(s, "facial_base_mesh")
+            if s.facial_base_mesh is None:
+                box.prop(s, "head_mesh", text="Head Mesh (Skin Fallback)")
+                if s.head_mesh is not None:
+                    box.prop_search(s, "scalp_vertex_group", s.head_mesh, "vertex_groups", text="Skin Vertex Group")
+            if s.facial_base_mesh is not None or s.head_mesh is not None:
+                box.prop(s, "scalp_flip_normals", text="Flip Skin Normals")
+            box.prop(s, "facial_collider_mesh")
+            row = box.row(align=True)
+            row.prop(s, "facial_forward_axis")
+            row.prop(s, "facial_up_axis")
+            box.prop(s, "facial_topology_mode")
+            try:
+                facial_binding_kwargs(s, src)
+            except ValueError as exc:
+                row = box.row()
+                row.alert = True
+                row.label(text=str(exc), icon="ERROR")
+        elif s.output_mode == "CURVES":
             box.prop(s, "head_mesh")
             box.prop(s, "scalp_mode")
             row = box.row(align=True)
@@ -65,9 +90,10 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
                 sub.label(text=str(exc), icon="ERROR")
         else:
             box.prop(s, "head_mesh", text="角色头模")
-        box.prop(s, "front_axis")
-        box.prop(s, "parting_mode")
-        box.prop(s, "flow_precision")
+        if not facial:
+            box.prop(s, "front_axis")
+            box.prop(s, "parting_mode")
+            box.prop(s, "flow_precision")
 
         mode_box = layout.box()
         mode_box.label(text="输出模式", icon="MOD_BUILD")
@@ -78,6 +104,8 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
         col.scale_y = 1.45
         if s.output_mode == "CARDS":
             col.operator("any_hair.generate_cards", icon="MESH_GRID")
+        elif facial:
+            col.operator("any_hair.generate", text="Generate Beard Groom", icon="CURVES")
         else:
             col.operator("any_hair.generate", icon="CURVES")
 
@@ -157,6 +185,22 @@ class VIEW3D_PT_any_hair_volume(bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         s = context.scene.any_hair
+
+        if s.output_mode == "CURVES" and s.groom_mode == "FACIAL_HAIR":
+            col = layout.column(align=True)
+            col.prop(s, "facial_auto_scale")
+            col.prop(s, "facial_scale_mult")
+            col.separator()
+            for name in ("length_scale", "density_scale", "width_scale", "launch_angle_deg", "clump_strength",
+                         "frizz_strength", "curl_strength", "edge_feather", "mouth_setback_mm"):
+                col.prop(s, f"facial_{name}")
+            col.separator()
+            col.prop(s, "auto_budget", text="Use Preset Budgets")
+            if not s.auto_budget:
+                col.prop(s, "strand_count", text="Render Strands")
+                col.prop(s, "points_per_strand", text="Control Points per Strand")
+            col.prop(s, "seed", text="Seed")
+            return
 
         layout.prop(s, "auto_budget", toggle=True)
         row = layout.row(align=True)
@@ -313,7 +357,11 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
         xgen_box.prop(settings, "xgen_export_profile", expand=True)
         xgen_box.prop(settings, "xgen_export_scalp")
         xgen_box.prop(settings, "xgen_export_maya_script")
-        if settings.xgen_export_profile == XGEN_INTERACTIVE:
+        if settings.xgen_export_profile == XGEN_GUIDES:
+            grow = xgen_box.row(align=True)
+            grow.prop(settings, "xgen_guide_count")
+            grow.prop(settings, "xgen_guide_cv_count")
+        elif settings.xgen_export_profile == XGEN_INTERACTIVE:
             xgen_box.prop(settings, "xgen_evaluate_modifiers")
         xrow = xgen_box.row()
         xrow.enabled = groom is not None
@@ -322,6 +370,8 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
         xop.export_scalp = settings.xgen_export_scalp
         xop.export_maya_script = settings.xgen_export_maya_script
         xop.evaluate_modifiers = settings.xgen_evaluate_modifiers
+        xop.guide_count = settings.xgen_guide_count
+        xop.guide_cv_count = settings.xgen_guide_cv_count
 
 
 CLASSES = (

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .types import GROOM_MODE_KEY
+
 
 def _unit(v):
     lengths = np.linalg.norm(v, axis=-1, keepdims=True)
@@ -811,7 +813,7 @@ def attach_xpbd_hair_dynamics(
     linear_damping: float = 0.28,
     side_braids: bool = False,
 ):
-    """Configure generic gpu_xpbd_cloth (Schema 11+) Hair Dynamics on a generated groom.
+    """Configure generic gpu_xpbd_world (Schema 11+) Hair Dynamics on a generated groom.
 
     Communicates exclusively via producer-agnostic contracts (`xpbd_bind_u`, `lock_id`,
     `guide_curves_object`, and `hair_guide_spine_smoothing`).
@@ -819,20 +821,35 @@ def attach_xpbd_hair_dynamics(
     if groom_obj is None or getattr(groom_obj, 'type', None) != 'CURVES':
         raise ValueError('Expected a Blender CURVES groom object')
     if not hasattr(groom_obj, 'gpuxpbd'):
-        raise RuntimeError('gpu_xpbd_cloth extension is not registered in Blender')
+        raise RuntimeError('gpu_xpbd_world extension is not registered in Blender')
 
     import importlib
     import bpy
 
-    registered = [name for name in bpy.context.preferences.addons.keys()
-                  if name.rsplit('.', 1)[-1] == 'gpu_xpbd_cloth']
-    package = importlib.import_module(registered[0] if registered else 'gpu_xpbd_cloth')
+    addons = list(bpy.context.preferences.addons.keys())
+    package = None
+    for pkg_id in ('gpu_xpbd_world', 'gpu_xpbd_cloth'):
+        registered = [name for name in addons if name.rsplit('.', 1)[-1] == pkg_id]
+        if registered:
+            package = importlib.import_module(registered[0])
+            break
+    if package is None:
+        for pkg_id in ('gpu_xpbd_world', 'gpu_xpbd_cloth'):
+            try:
+                package = importlib.import_module(pkg_id)
+                break
+            except ModuleNotFoundError as exc:
+                if exc.name != pkg_id:
+                    raise
+    if package is None:
+        raise RuntimeError('gpu_xpbd_world extension is not registered in Blender')
     bake_abi = getattr(package, 'HAIR_GUIDE_BAKE_ABI', 0)
     if bake_abi < 2:
-        raise RuntimeError('Install the GPU XPBD Cloth 1.0.3 companion for native guide-proxy baking')
-    sculpted = 'scalp_gather_end' in groom_obj.data.attributes
+        raise RuntimeError('Install the GPU XPBD World companion for native guide-proxy baking')
+    facial = groom_obj.get(GROOM_MODE_KEY) == 'FACIAL'
+    sculpted = not facial and 'scalp_gather_end' in groom_obj.data.attributes
     if sculpted and bake_abi < 4:
-        raise RuntimeError('Install the GPU XPBD Cloth companion with sculpted structure support')
+        raise RuntimeError('Install the GPU XPBD World companion with sculpted structure support')
     xpbd_gn = importlib.import_module(package.__name__ + '.geonodes')
 
     if not 64 <= max_guide_curves <= 32768 or not 4 <= guide_points <= 64:
@@ -849,7 +866,7 @@ def attach_xpbd_hair_dynamics(
     guides_obj = groom_obj.get('any_hair_guide_object') if use_external_guides else None
     if use_external_guides and guides_obj is None:
         raise ValueError('This groom has no authored guide object')
-    if side_braids:
+    if facial or side_braids:
         for ob in (groom_obj, guides_obj):
             if ob is None:
                 continue
@@ -861,7 +878,7 @@ def attach_xpbd_hair_dynamics(
     tie_attr = groom_obj.data.attributes.get('xpbd_tie_group')
     if tie_attr is not None and bake_abi < 3:
         if np.any(_column(groom_obj.data, tie_attr.name, 'CURVE', np.int32) > 0):
-            raise RuntimeError('Install the GPU XPBD Cloth companion with gathered-tail support')
+            raise RuntimeError('Install the GPU XPBD World companion with gathered-tail support')
     stage = xpbd_gn.find_hair_stage(groom_obj, include_disabled=True)
     if stage is not None and xpbd_gn.is_hair_cache_bridge_tree(stage.cloth_group):
         xpbd_gn.remove_curves_cache_modifier(groom_obj)
@@ -876,10 +893,17 @@ def attach_xpbd_hair_dynamics(
     if stage.has_baked_pc2_modifier():
         xpbd_gn.retire_hair_cache(stage, delete_file=False)
     motion_guide = groom_obj.get('any_hair_guide_object')
-    _configure_motion_fields(groom_obj, motion_guide, side_braids)
-    _author_sculpted_structures(groom_obj, motion_guide)
-    from .groom_setup import ensure_matte_scalp
-    ensure_matte_scalp(groom_obj)
+    if not facial:
+        _configure_motion_fields(groom_obj, motion_guide, side_braids)
+        _author_sculpted_structures(groom_obj, motion_guide)
+        from .groom_setup import ensure_matte_scalp
+        ensure_matte_scalp(groom_obj)
+    else:
+        root_pin_points = min(guide_points - 1, max(root_pin_points, 3))
+        spine_smoothing = 0.
+        shape_retention = max(shape_retention, .97)
+        linear_damping = max(linear_damping, .65)
+        constraint_damping = max(constraint_damping, .75)
     # The cache must see the exact render topology after density and UV deform.
     stack = groom_obj.modifiers
     stack.move(list(stack).index(stage.modifier), len(stack) - 1)
@@ -895,9 +919,9 @@ def attach_xpbd_hair_dynamics(
     cfg.hair_guide_points = int(guide_points)
     cfg.hair_root_pin_points = int(root_pin_points)
     cfg.hair_guide_spine_smoothing = float(spine_smoothing)
-    cfg.hair_root_stiffness = 0.85
+    cfg.hair_root_stiffness = .99 if facial else .85
     cfg.hair_shape_retention = float(shape_retention)
-    cfg.hair_tip_taper = 0.58
+    cfg.hair_tip_taper = .85 if facial else .58
     cfg.enable_self_collision = bool(self_collision)
     cfg.damping = float(linear_damping)
     cfg.constraint_damping = float(constraint_damping)
@@ -907,6 +931,7 @@ def attach_xpbd_hair_dynamics(
         cfg.collider_collection = collider_collection
         stage.set_value('Effectors Collection', collider_collection)
 
+    facial_sockets = (('Gravity', False),) if facial else ()
     for socket, value in (
         ('Guide Proxy', True),
         ('Max Guide Curves', int(max_guide_curves)),
@@ -923,7 +948,7 @@ def attach_xpbd_hair_dynamics(
         (xpbd_gn.HAIR_SPINE_SMOOTHING, float(spine_smoothing)),
         ('Deform on Surface', surface_deform),
         (xpbd_gn.HAIR_SOURCE, guides_obj),
-    ):
+    ) + facial_sockets:
         stage.set_value(socket, value)
         actual = stage.get_value(socket)
         if actual is None and value is None:
@@ -1041,6 +1066,372 @@ class _CardBundleChain:
         return ((x[-2:] - target[-2:]) @ rotation).mean(axis=0)
 
 
+def _shortest_arc_q(a, b):
+    dot = np.sum(a * b, axis=-1, keepdims=True)
+    c = np.cross(a, b)
+    return _unit(np.concatenate((1. + np.clip(dot, -.999999, 1.), c), axis=-1))
+
+
+def _clamp_cone(d, axis, cos_lim):
+    cos_a = np.sum(d * axis, axis=-1, keepdims=True)
+    bad = cos_a < cos_lim
+    if not np.any(bad):
+        return d
+    perp = d - cos_a * axis
+    pn = np.linalg.norm(perp, axis=-1, keepdims=True)
+    sin_m = np.sqrt(np.maximum(0., 1. - cos_lim * cos_lim))
+    clamped = cos_lim * axis + sin_m * (perp / np.maximum(pn, 1e-12))
+    clamped = np.where(pn > 1e-9, clamped, axis)
+    return np.where(bad, clamped, d)
+
+
+class _DiscreteLockSpringBone:
+    """Vectorized 6-joint VRM 1.0 SpringBone solver for discrete kind==0 hair locks.
+
+    Gives bangs, cheek-locks, layered anime locks, and ahoge lively per-lock 3D
+    rotational inertia, outward flare, vertical bounce, and head-ellipsoid collision
+    with exact Follow-The-Leader bone-length projection and parallel-transported skinning.
+    """
+
+    N_JOINTS = 6
+
+    def __init__(self, rig, *, stiffness=.21, inertia=.085, rel_damping=.90, max_bend_rad=.18, cohesion=.45):
+        self.rig = rig
+        self.stiffness = float(stiffness)
+        self.inertia = float(inertia)
+        self.rel_damping = float(rel_damping)
+        self.cohesion = float(cohesion)
+        self.cos_max_bend = float(np.cos(float(max_bend_rad)))
+        g, r = rig.guides, rig.rows
+        self.k0_guides = np.flatnonzero(g['group_kind'] == 0)
+        self.k0_rows = np.flatnonzero(g['group_kind'][r['guide_id']] == 0)
+        n = len(self.k0_guides)
+        J = self.N_JOINTS
+        g2idx = np.full(len(g), -1, dtype=np.intp)
+        g2idx[self.k0_guides] = np.arange(n)
+
+        self.rest_j = np.zeros((n, J, 3), dtype=np.float64)
+        self.pin_mask = np.zeros((n, J), dtype=bool)
+        self.is_ahoge = np.zeros(n, dtype=bool)
+        self.head_floor_j = np.ones((n, J), dtype=np.float64)
+        pt_u = np.zeros(len(rig.rest), dtype=np.float64)
+        for i, gi in enumerate(self.k0_guides):
+            s0, s1 = int(rig.starts[gi]), int(rig.ends[gi])
+            pts = rig.rest[s0:s1]
+            seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+            arc = np.r_[0., np.cumsum(seg)]
+            total = max(float(arc[-1]), 1e-6)
+            u_src = arc / total
+            pt_u[s0:s1] = u_src
+            u_dst = np.linspace(0., 1., J)
+            for c in range(3):
+                self.rest_j[i, :, c] = np.interp(u_dst, u_src, pts[:, c])
+            self.head_floor_j[i] = np.interp(u_dst, u_src, rig.head_floor[s0:s1])
+            ahoge = bool(pts[-1, 2] > pts[0, 2] + .10 and pts[-1, 2] > 1.05)
+            self.is_ahoge[i] = ahoge
+            self.pin_mask[i, 0] = True
+        # Smooth height-continuous dome mobility mask (0 on upper skull cap z >= 0.75 ->
+        # 1 below temples z <= 0.05; ahoge always free on joints 1..J-1). Eliminates binary
+        # pin cliffs that could part adjacent locks into a visible dark slit during turns.
+        self.dome_free = _smoothstep(np.clip((.75 - self.rest_j[:, :, 2]) / .70, 0., 1.))
+        self.dome_free[self.is_ahoge, :] = 1.
+        self.dome_free[:, 0] = 0.
+
+        seg_j = self.rest_j[:, 1:, :] - self.rest_j[:, :-1, :]
+        self.lens = np.linalg.norm(seg_j, axis=-1)
+        self.dirs_local = seg_j / np.maximum(self.lens[:, :, None], 1e-12)
+        u_bone = np.linspace(.10, .90, J - 1)[None, :]
+        # Soft, smooth low-frequency stiffness profile (paired with strong head-relative
+        # critical damping): hair glides fluidly into turns and settles softly with zero twang.
+        scale = np.where(self.is_ahoge[:, None], 1.10, 1.)
+        self.k_bone = self.stiffness * scale * (.55 + .80 * (1. - u_bone) ** 1.4)
+        # Compare corresponding arc stations, including the roots and tips.
+        # Two crossing locks can have nearby midpoints but diverge at a part.
+        stations = self.rest_j[:, [0, J // 2, J - 1], :]
+        distances = np.linalg.norm(stations[:, None] - stations[None, :], axis=-1)
+        sigma = np.array([.46, .65, .80])
+        W = np.exp(-.5 * np.mean((distances / sigma) ** 2, axis=-1))
+        agreement = np.einsum('ikc,jkc->ijk', self.dirs_local, self.dirs_local)
+        W *= _smoothstep(np.clip((agreement.mean(axis=-1) - .30) / .55, 0., 1.))
+        W *= _smoothstep(np.clip((agreement[:, :, 0] - .10) / .65, 0., 1.))
+        W *= self.is_ahoge[:, None] == self.is_ahoge[None, :]
+        self.cohesion_W = W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+
+        gids = r['guide_id'][self.k0_rows]
+        self.row_cidx = g2idx[gids]
+        # The native station address is common to every rendered layer. Use
+        # its arc interpolation instead of projecting offset layer centers
+        # independently onto a curved guide (which can jump across a bend).
+        segment = rig.starts[gids] + r['segment'][self.k0_rows].astype(np.intp)
+        fraction = r['fraction'][self.k0_rows].astype(np.float64)
+        u_row = np.clip((1. - fraction) * pt_u[segment] + fraction * pt_u[segment + 1], 0., 1.)
+        s = u_row * (J - 1)
+        self.row_j0 = np.clip(np.floor(s).astype(np.intp), 0, J - 2)
+        self.row_t = (s - self.row_j0)[:, None]
+        p_spline_rest = self._eval_spline(self.rest_j)
+        self.row_off = rig.row_center[self.k0_rows] - p_spline_rest
+        self.row_anch = rig.anchored_rows[self.k0_rows]
+        self.row_blend = rig.row_release_blend[self.k0_rows][:, None]
+        self.rest_centers = rig.row_center[self.k0_rows].copy()
+        # Any joint at or upstream of an anchored card row on its guide stays pinned
+        # so cards starting mid-guide never experience a root-to-first-row tear.
+        u_joints = np.linspace(0., 1., J)
+        anch_u = np.zeros(n, dtype=np.float64)
+        np.maximum.at(anch_u, self.row_cidx[self.row_anch], u_row[self.row_anch])
+        self.pin_mask |= u_joints[None, :] <= (anch_u[:, None] + 1e-4)
+        # Geometric curvature-radius cone limit per bone: account for BOTH card half-width
+        # and spline center offset so even short curved/layered cards never invert triangles.
+        eff_rad = np.zeros(n, dtype=np.float64)
+        row_rad = (.5 * r['rest_width'][self.k0_rows].astype(np.float64) / rig.radius
+                   + np.linalg.norm(self.row_off, axis=1))
+        np.maximum.at(eff_rad, self.row_cidx, row_rad)
+        # Also detect tight rest-spline curvature or short-span locks where inner edges pinch.
+        min_len = np.minimum(self.lens, np.roll(self.lens, 1, axis=1))
+        max_bend = np.minimum(float(max_bend_rad), .22 * min_len / np.maximum(eff_rad[:, None], 1e-4))
+        # Short stubby locks (total length < 1.0R) stay gentle so their wide bases never fold.
+        total_len = self.lens.sum(axis=1, keepdims=True)
+        max_bend *= np.clip((total_len - .45) / .55, .15, 1.)
+        max_bend = np.clip(max_bend, .008, float(max_bend_rad))
+        self.cos_max_bend = np.cos(max_bend)
+        # Also build one unbreakable 6-joint center-rope SpringBone per discrete braid bundle
+        # (kind == 2) so all stacked plait lobes & hair-ties bend and rotate together as one
+        # cohesive braided rope with zero inter-lobe shearing ("散架").
+        self.braid_ropes = []
+        for members, brows in zip(rig.bundles, rig.bundle_rows, strict=True):
+            if g['group_kind'][members[0]] != 2 or len(brows) < 6:
+                continue
+            rc = rig.row_center[brows]
+            z = rc[:, 2]
+            z_top = float(np.quantile(z, .97))
+            z_bot = float(z.min())
+            if z_top - z_bot < .5:
+                continue
+            z_knots = np.linspace(z_top, z_bot, J)
+            band = max(.25, .65 * (z_top - z_bot) / (J - 1))
+            j_rest = np.empty((J, 3), dtype=np.float64)
+            for k, zk in enumerate(z_knots):
+                near = np.abs(z - zk) <= band
+                if np.count_nonzero(near) < 3:
+                    idx_near = np.argsort(np.abs(z - zk))[:max(3, min(12, len(brows)))]
+                    j_rest[k] = np.median(rc[idx_near], axis=0)
+                else:
+                    j_rest[k] = np.median(rc[near], axis=0)
+                j_rest[k, 2] = zk
+            # Smooth XY centerline gently so the rest rope is clean & kink-free
+            for _ in range(2):
+                j_rest[1:-1, :2] = .25 * j_rest[:-2, :2] + .50 * j_rest[1:-1, :2] + .25 * j_rest[2:, :2]
+            seg_b = j_rest[1:] - j_rest[:-1]
+            len_b = np.linalg.norm(seg_b, axis=1)
+            dir_b = seg_b / np.maximum(len_b[:, None], 1e-12)
+            cum_b = np.r_[0., np.cumsum(len_b)]
+            tot_b = max(float(cum_b[-1]), 1e-6)
+            # Project every braid row center onto the 6-joint rest rope
+            diff_b = rc[:, None, :] - j_rest[:-1][None, :, :]
+            ab2 = np.sum(seg_b * seg_b, axis=1)
+            t_seg = np.clip(np.sum(diff_b * seg_b[None, :, :], axis=2) / np.maximum(ab2[None, :], 1e-12), 0., 1.)
+            proj = j_rest[:-1][None, :, :] + t_seg[:, :, None] * seg_b[None, :, :]
+            best = np.argmin(np.sum((rc[:, None, :] - proj) ** 2, axis=2), axis=1)
+            ri = np.arange(len(rc))
+            u_b = np.clip((cum_b[best] + t_seg[ri, best] * len_b[best]) / tot_b, 0., 1.)
+            s_b = u_b * (J - 1)
+            j0_b = np.clip(np.floor(s_b).astype(np.intp), 0, J - 2)
+            t_b = (s_b - j0_b)[:, None]
+            p_rest_b = self._eval_single_spline(j_rest, j0_b, t_b)
+            off_b = rc - p_rest_b
+            blend_b = _smoothstep(np.clip(u_b / .14, 0., 1.))[:, None]
+            blend_b[rig.anchored_rows[brows]] = 0.
+            self.braid_ropes.append(dict(
+                rows=brows, rest_j=j_rest, lens=len_b, dirs=dir_b,
+                j0=j0_b, t=t_b, off=off_b, blend=blend_b, rest_centers=rc.copy(),
+                cur=j_rest.copy(), prev=j_rest.copy(), prev_target=j_rest.copy(),
+                # Soft natural pendulum feel for heavy hanging braids (zero ringing!)
+                k_bone=.095 * (.50 + .85 * (1. - np.linspace(.10, .90, J - 1)) ** 1.4),
+                cos_lim=float(np.cos(.22)),
+            ))
+        self.reset()
+
+    @staticmethod
+    def _eval_single_spline(joints, j0, t):
+        m = np.empty_like(joints)
+        m[0] = joints[1] - joints[0]
+        m[-1] = joints[-1] - joints[-2]
+        m[1:-1] = .5 * (joints[2:] - joints[:-2])
+        p0, p1 = joints[j0], joints[j0 + 1]
+        m0, m1 = m[j0], m[j0 + 1]
+        t2 = t * t
+        t3 = t2 * t
+        return ((2. * t3 - 3. * t2 + 1.) * p0 + (t3 - 2. * t2 + t) * m0
+                + (-2. * t3 + 3. * t2) * p1 + (t3 - t2) * m1)
+
+    def _eval_spline(self, joints):
+        m = np.empty_like(joints)
+        m[:, 0] = joints[:, 1] - joints[:, 0]
+        m[:, -1] = joints[:, -1] - joints[:, -2]
+        m[:, 1:-1] = .5 * (joints[:, 2:] - joints[:, :-2])
+        ci, j0, t = self.row_cidx, self.row_j0, self.row_t
+        p0, p1 = joints[ci, j0], joints[ci, j0 + 1]
+        m0, m1 = m[ci, j0], m[ci, j0 + 1]
+        t2 = t * t
+        t3 = t2 * t
+        return ((2. * t3 - 3. * t2 + 1.) * p0 + (t3 - 2. * t2 + t) * m0
+                + (-2. * t3 + 3. * t2) * p1 + (t3 - t2) * m1)
+
+    def reset(self):
+        self.cur = self.rest_j.copy()
+        self.prev = self.rest_j.copy()
+        self.prev_target = self.rest_j.copy()
+        for rope in self.braid_ropes:
+            rope['cur'] = rope['rest_j'].copy()
+            rope['prev'] = rope['rest_j'].copy()
+            rope['prev_target'] = rope['rest_j'].copy()
+
+    def substep(self, rotation, translation, q_head, substeps):
+        rig = self.rig
+        n, J = len(self.k0_guides), self.N_JOINTS
+        target = self.rest_j @ rotation.T + translation
+        head_step = target - self.prev_target
+        self.prev_target = target.copy()
+        # Split world-space inertia from critically-damped head-relative damping:
+        # kills 100% of metal-spring ringing/jitter while letting hair glide and sway smoothly!
+        rel_keep = (1. - self.rel_damping) ** (1. / substeps)
+        stiff_step = 1. - (1. - np.clip(self.k_bone, 0., .95)) ** (1. / substeps)
+        hr = rig.head_radii
+
+        cur = self.cur
+        v_rel = (cur - self.prev) - head_step
+        v_rel *= rel_keep
+        if self.cohesion > 0. and n > 1:
+            coh_step = 1. - (1. - self.cohesion) ** (1. / substeps)
+            v_mean = np.einsum('ij,jkc->ikc', self.cohesion_W, v_rel)
+            v_rel = (1. - coh_step) * v_rel + coh_step * v_mean
+        vel = head_step * (1. - self.inertia * self.dome_free[:, :, None]) + v_rel * self.dome_free[:, :, None]
+        self.prev = cur.copy()
+        nxt = cur.copy()
+        nxt[:, 0] = target[:, 0]
+        q_parent = np.broadcast_to(q_head, (n, 4)).copy()
+        for j in range(1, J):
+            pinned = self.pin_mask[:, j]
+            f_j = self.dome_free[:, j:j + 1]
+            desired_dir = _rotate_quaternion(q_parent, self.dirs_local[:, j - 1])
+            desired_pos = nxt[:, j - 1] + desired_dir * self.lens[:, j - 1:j]
+            stiff_j = 1. - (1. - stiff_step[:, j - 1:j]) * f_j
+            cand = cur[:, j] + vel[:, j] + stiff_j * (desired_pos - cur[:, j])
+            d = cand - nxt[:, j - 1]
+            dn = np.linalg.norm(d, axis=-1, keepdims=True)
+            d_dir = np.where(dn > 1e-12, d / np.maximum(dn, 1e-12), desired_dir)
+            cos_lim = self.cos_max_bend[:, j - 1:j]
+            d_dir = _clamp_cone(d_dir, desired_dir, cos_lim)
+            pos = nxt[:, j - 1] + d_dir * self.lens[:, j - 1:j]
+            loc = (pos - translation) @ rotation
+            dh = np.sqrt(np.sum((loc / hr) ** 2, axis=-1, keepdims=True) + 1e-12)
+            floor = self.head_floor_j[:, j:j + 1] - .004
+            hit = dh < floor
+            if np.any(hit):
+                loc = np.where(hit, loc * (floor / dh), loc)
+                pos_c = loc @ rotation.T + translation
+                d2 = pos_c - nxt[:, j - 1]
+                dn2 = np.linalg.norm(d2, axis=-1, keepdims=True)
+                d_dir = np.where(hit & (dn2 > 1e-12), d2 / np.maximum(dn2, 1e-12), d_dir)
+                d_dir = _clamp_cone(d_dir, desired_dir, cos_lim)
+                pos = nxt[:, j - 1] + d_dir * self.lens[:, j - 1:j]
+            nxt[:, j] = np.where(pinned[:, None], target[:, j], pos)
+            actual_dir = _unit(nxt[:, j] - nxt[:, j - 1])
+            dq = _shortest_arc_q(desired_dir, actual_dir)
+            q_parent = np.where(pinned[:, None], q_head, _unit(_compose_quaternion(dq, q_parent)))
+        self.cur = nxt
+        # Step each discrete braid center-rope as one cohesive 6-joint VRM SpringBone!
+        b_rel_keep = (1. - .82) ** (1. / substeps)
+        b_inertia = .24
+        for rope in self.braid_ropes:
+            j_rest = rope['rest_j']
+            tgt = j_rest @ rotation.T + translation
+            h_step = tgt - rope['prev_target']
+            rope['prev_target'] = tgt.copy()
+            c_b = rope['cur']
+            v_b = h_step * (1. - b_inertia) + ((c_b - rope['prev']) - h_step) * b_rel_keep
+            rope['prev'] = c_b.copy()
+            nx = c_b.copy()
+            nx[0] = tgt[0]
+            stiff_b = 1. - (1. - np.clip(rope['k_bone'], 0., .95)) ** (1. / substeps)
+            qp = q_head.copy()
+            for j in range(1, J):
+                ddir = _rotate_quaternion(qp, rope['dirs'][j - 1])
+                dpos = nx[j - 1] + ddir * rope['lens'][j - 1]
+                cand = c_b[j] + v_b[j] + stiff_b[j - 1] * (dpos - c_b[j])
+                dv = cand - nx[j - 1]
+                dn = float(np.linalg.norm(dv))
+                ud = dv / dn if dn > 1e-12 else ddir
+                ud = _clamp_cone(ud[None, :], ddir[None, :], rope['cos_lim'])[0]
+                pos = nx[j - 1] + ud * rope['lens'][j - 1]
+                # Keep braid rope outside head ellipsoid
+                loc = (pos - translation) @ rotation
+                dh = float(np.sqrt(np.sum((loc / hr) ** 2) + 1e-12))
+                if dh < 1.02:
+                    loc = loc * (1.02 / dh)
+                    pos_c = loc @ rotation.T + translation
+                    dv2 = pos_c - nx[j - 1]
+                    dn2 = float(np.linalg.norm(dv2))
+                    if dn2 > 1e-12:
+                        ud = _clamp_cone((dv2 / dn2)[None, :], ddir[None, :], rope['cos_lim'])[0]
+                        pos = nx[j - 1] + ud * rope['lens'][j - 1]
+                nx[j] = pos
+                act = _unit(nx[j] - nx[j - 1])
+                qp = _unit(_compose_quaternion(_shortest_arc_q(ddir, act), qp))
+            rope['cur'] = nx
+
+    def apply_skin(self, rotation, translation):
+        rig = self.rig
+        n, J = len(self.k0_guides), self.N_JOINTS
+        local_j = (self.cur - translation) @ rotation
+        q_j = np.zeros((n, J, 4), dtype=np.float64)
+        q_j[:, 0, 0] = 1.
+        cur_dirs = _unit(local_j[:, 1:, :] - local_j[:, :-1, :])
+        q_acc = np.zeros((n, 4), dtype=np.float64)
+        q_acc[:, 0] = 1.
+        for j in range(1, J):
+            t_rot = _rotate_quaternion(q_acc, self.dirs_local[:, j - 1])
+            dq = _shortest_arc_q(t_rot, cur_dirs[:, j - 1])
+            q_acc = _unit(_compose_quaternion(dq, q_acc))
+            q_j[:, j] = q_acc
+
+        p_spline = self._eval_spline(local_j)
+        ci, j0, t = self.row_cidx, self.row_j0, self.row_t
+        qa, qb = q_j[ci, j0], q_j[ci, j0 + 1]
+        qb = np.where(np.sum(qa * qb, axis=-1, keepdims=True) < 0., -qb, qb)
+        q_row = _unit((1. - t) * qa + t * qb)
+        # Smooth root-to-free blend so anchored row 0 -> row 1 never creates a strain jump.
+        q_id = np.array([1., 0., 0., 0.])
+        q_row = np.where(q_row[:, :1] < 0., -q_row, q_row)
+        # Apply release once to the full rigid transform. Double blending the
+        # lateral offset causes secondary layers to shear at the release band.
+        centers = p_spline + _rotate_quaternion(q_row, self.row_off)
+        centers = (1. - self.row_blend) * self.rest_centers + self.row_blend * centers
+        q_row = _unit((1. - self.row_blend) * q_id + self.row_blend * q_row)
+        rig.skin_centers[self.k0_rows] = centers
+        rig.material[self.k0_rows] = q_row
+        # Skin all plait lobes of each discrete braid bundle onto its single 6-joint rope!
+        for rope in self.braid_ropes:
+            loc_j = (rope['cur'] - translation) @ rotation
+            q_j = np.zeros((J, 4), dtype=np.float64)
+            q_j[0, 0] = 1.
+            cd = _unit(loc_j[1:] - loc_j[:-1])
+            qa_acc = np.array([1., 0., 0., 0.], dtype=np.float64)
+            for j in range(1, J):
+                tr = _rotate_quaternion(qa_acc, rope['dirs'][j - 1])
+                qa_acc = _unit(_compose_quaternion(_shortest_arc_q(tr, cd[j - 1]), qa_acc))
+                q_j[j] = qa_acc
+            ps = self._eval_single_spline(loc_j, rope['j0'], rope['t'])
+            qa_b, qb_b = q_j[rope['j0']], q_j[rope['j0'] + 1]
+            qb_b = np.where(np.sum(qa_b * qb_b, axis=-1, keepdims=True) < 0., -qb_b, qb_b)
+            qr = _unit((1. - rope['t']) * qa_b + rope['t'] * qb_b)
+            qr = np.where(qr[:, :1] < 0., -qr, qr)
+            cb = ps + _rotate_quaternion(qr, rope['off'])
+            cb = (1. - rope['blend']) * rope['rest_centers'] + rope['blend'] * cb
+            qr = _unit((1. - rope['blend']) * q_id + rope['blend'] * qr)
+            rig.skin_centers[rope['rows']] = cb
+            rig.material[rope['rows']] = qr
+
+
 class RealisticCardDynamics:
     """Fixed-substep guide XPBD and row-rigid material transport for Cards v2.
 
@@ -1053,7 +1444,7 @@ class RealisticCardDynamics:
     detail_angle = .0035
     detail_displacement = .002
 
-    def __init__(self, motion, *, fps=24., substeps=6, iterations=5):
+    def __init__(self, motion, *, fps=24., substeps=6, iterations=5, discrete_locks=None):
         from .gathered_throats import card_guide_field, card_section_cages, couple_card_guides
 
         self.fps, self.substeps, self.iterations = float(fps), int(substeps), int(iterations)
@@ -1161,6 +1552,26 @@ class RealisticCardDynamics:
         self.guide_field_total = np.bincount(self.guide_field[0], self.guide_field[2], minlength=len(self.rest))[:, None]
         self.rest_area_squared = np.sum(self.rest_tri_n**2, axis=1)
         self._fit_bundle_profiles()
+        layer0_cards = len(np.unique(self.rows['card_id'][self.rows['layer_id'] == 0]))
+        use_discrete = (len(self.guides) <= 256 and len(self.guides) == layer0_cards) if discrete_locks is None else bool(discrete_locks)
+        self.springbone = _DiscreteLockSpringBone(self) if use_discrete else None
+        if self.springbone is not None:
+            # A guide owns every one of its layers. A gathered bundle shares
+            # one limit across all of its guides, keeping the braid coherent.
+            domain = r['guide_id'].astype(np.intp).copy()
+            for members, bundle_rows in zip(self.bundles, self.bundle_rows, strict=True):
+                domain[bundle_rows] = members[0]
+            self.strain_domain = domain
+            self.strain_edge_domain = domain[self.vertex_row[self.edge_pairs[:, 0]]]
+            self.strain_tri_domain = domain[self.vertex_row[self.tris[:, 0]]]
+            self.strain_loose_edges = self.vertex_kind[self.edge_pairs[:, 0]] == 0
+            # Longer free blades amplify small angular accelerations into
+            # large tip accelerations. Apply a fixed rest-length response
+            # factor so the temporal filter remains linear at low load.
+            self.strain_response = np.ones(len(self.guides))
+            spring = self.springbone
+            lengths = spring.lens.sum(axis=1)
+            self.strain_response[spring.k0_guides] = .59 + .30 * np.exp(-lengths / .8)
         self.reset()
 
     def _bind_material_rods(self, points, knots, release, free_u, throat):
@@ -1228,10 +1639,12 @@ class RealisticCardDynamics:
             u = np.clip((rows_depth - start) / extent, 0., 1.)
             weight = u * u * (3. - 2. * u)
             self.bundle_profile.append((weight, extent))
-            self.row_release_blend[bundle_rows] = _smoothstep(u)
-        # Loose silhouettes can share a low-frequency bend while retaining
-        # their separate articulated guides and independent tip detail.
+            self.row_release_blend[bundle_rows] = np.where(fixed, 0., _smoothstep(u))
+        # Loose silhouettes — and the unbundled bangs, cheek-locks, and ahoge on
+        # twin-tail / braid hairstyles — share a smooth low-frequency carrier while
+        # retaining their separate articulated guides and Dijkstra strain bounds.
         self.loose_carrier = None
+        free_arc_all = np.clip(after_release / np.maximum(1. - release_station, 1e-6), 0., 1.)
         if not self.bundles:
             z = self.row_center[:, 2]
             hanging = z < -.83
@@ -1240,9 +1653,25 @@ class RealisticCardDynamics:
                 shoulder = np.median(self.row_center[z > np.quantile(z, .72)], axis=0)
                 extent = max(.65, .76 * (shoulder[2] - tip[2]))
                 u = np.clip((.33 - z) / extent, 0., 1.)
-                weight = u * u * (3. - 2. * u)
+                tip_w = .42 * _smoothstep(np.clip((free_arc_all - .35) / .65, 0., 1.))
+                weight = np.maximum(u * u * (3. - 2. * u), tip_w)
                 weight[self.anchored_rows] = 0.
                 self.loose_carrier = (np.arange(len(rows)), weight, extent, _CardBundleChain(shoulder, tip))
+        else:
+            loose_rows = np.flatnonzero(~structured[row_guide])
+            if len(loose_rows) >= 8:
+                z = self.row_center[loose_rows, 2]
+                hanging = z < -.35
+                if np.count_nonzero(hanging) >= max(4, int(.06 * len(z))):
+                    tip = np.median(self.row_center[loose_rows[hanging]], axis=0)
+                    shoulder = np.median(self.row_center[loose_rows[z > np.quantile(z, .75)]], axis=0)
+                    if shoulder[2] - tip[2] >= .35:
+                        extent = float(np.clip(.58 * (shoulder[2] - tip[2]), .52, 1.05))
+                        u = np.clip((.45 - z) / extent, 0., 1.)
+                        tip_w = .55 * _smoothstep(np.clip((free_arc_all[loose_rows] - .32) / .68, 0., 1.))
+                        weight = np.maximum(u * u * (3. - 2. * u), tip_w)
+                        weight[self.anchored_rows[loose_rows]] = 0.
+                        self.loose_carrier = (loose_rows, weight, extent, _CardBundleChain(shoulder, tip))
         # Sample broad finite chords rather than individual simulation edges.
         # This keeps short folds and point density irregularities out of the
         # material frame, while the rod still follows changes in bend over arc.
@@ -1298,15 +1727,44 @@ class RealisticCardDynamics:
         kinds = np.asarray(kinds, dtype=np.intp)
         self.carrier_gain = np.array([3.35, 1.1, 2.62])[kinds, None]
         self.carrier_response = np.array([13., 8., 11.])[kinds, None]
+        # Keep stacked plait lobes inside a discrete braid bundle moving as one smooth
+        # rope BEFORE Dijkstra so both rope continuity and triangle/edge strain bounds hold.
+        for bi, (members, brows) in enumerate(zip(self.bundles, self.bundle_rows, strict=True)):
+            if self.guides['group_kind'][members[0]] == 2 and len(brows) > 0:
+                w = profiles[bi][1]
+                z = self.row_center[brows, 2]
+                order = np.argsort(-z)
+                z_s, w_s = z[order], w[order].copy()
+                for k in range(1, len(w_s)):
+                    dz = max(0., z_s[k - 1] - z_s[k])
+                    w_s[k] = min(w_s[k], w_s[k - 1] + .55 * dz + .015)
+                win = max(5, len(w_s) // 24)
+                if win > 1:
+                    pad = np.pad(w_s, (win // 2, win - 1 - win // 2), mode='edge')
+                    cs = np.r_[0., np.cumsum(pad)]
+                    w_s = (cs[win:] - cs[:-win]) / win
+                w_out = np.empty_like(w)
+                w_out[order] = np.minimum(w[order], w_s)
+                w_out[self.anchored_rows[brows]] = 0.
+                w[:] = w_out
+        carrier_count = np.zeros(len(self.rows), dtype=np.int32)
+        for rows, _, _ in profiles:
+            carrier_count[rows] += 1
         for (rows, weight, _), amplitude in zip(profiles, self.carrier_limit[:, 0], strict=True):
             # The envelope limits differences in influence, not the simulated
             # translation. The free end still follows the bundle driver.
+            # On a cross-carrier boundary edge (a in this carrier, b in another),
+            # halve the boundary allowance so ||u_a - u_b|| <= 0.5*c + 0.5*c = c.
             values = np.zeros(len(self.rows))
             values[rows] = weight * amplitude
             active = np.zeros(len(self.rows), dtype=bool)
             active[rows] = True
             for a in rows:
-                values[a] = min(values[a], min((c for b, c in adjacency[a] if not active[b]), default=np.inf))
+                values[a] = min(
+                    values[a],
+                    min(((.5 * c if carrier_count[b] > 0 else c) for b, c in adjacency[a] if not active[b]),
+                        default=np.inf),
+                )
             queue = [(values[a], a) for a in rows]
             heapify(queue)
             while queue:
@@ -1372,6 +1830,10 @@ class RealisticCardDynamics:
             chain.reset()
         if self.loose_carrier is not None:
             self.loose_carrier[3].reset()
+        if getattr(self, 'springbone', None) is not None:
+            self.springbone.reset()
+            self.skin_center_filter = np.repeat(self.row_center[None], 4, axis=0)
+            self.skin_rotation_filter = np.repeat(self.material[None], 4, axis=0)
         self.frame_flips = 0
 
     def _neck_distance(self, local):
@@ -1481,6 +1943,69 @@ class RealisticCardDynamics:
         for (rows, weight, _), carrier in zip(self.carrier_profiles, self.backbone, strict=True):
             self.skin_centers[rows] += weight[:, None] * carrier
 
+    def _limit_discrete_skin(self):
+        """Limit the relative material motion of each coherent rendered domain.
+
+        The bound uses actual triangulation, including the short diagonals
+        and off-axis layered rows. Every row in a domain keeps the same
+        response scale, avoiding local kinks or layer separation.
+        """
+        # Critically damp the rendered response in head-local space. Cone
+        # contacts and individual edge maxima can otherwise create high-
+        # frequency changes even when the underlying spring is overdamped.
+        alpha = -np.expm1(-18. / self.fps)
+        centers = self.skin_centers
+        material = np.where(self.material[:, :1] < 0., -self.material, self.material)
+        for stage in range(len(self.skin_center_filter)):
+            self.skin_center_filter[stage] += alpha * (centers - self.skin_center_filter[stage])
+            self.skin_rotation_filter[stage] += alpha * (material - self.skin_rotation_filter[stage])
+            centers = self.skin_center_filter[stage]
+            material = self.skin_rotation_filter[stage]
+        material = _unit(material)
+        q_id = np.array([1., 0., 0., 0.])
+        scale = self.strain_response.copy()
+        domain = self.strain_domain
+        edge_domain = self.strain_edge_domain
+        a, b = self.edge_pairs.T
+        for iteration in range(7):
+            weight = scale[domain, None]
+            self.skin_centers = self.row_center + weight * (centers - self.row_center)
+            self.material = _unit(q_id + weight * (material - q_id))
+            local = self.skin_centers[self.vertex_row] + _rotate_quaternion(self.material[self.vertex_row], self.offset)
+            # Norm of the differential displacement bounds the length change
+            # by the triangle inequality and also captures edge-wise shear.
+            delta = local - self.rest_vertices
+            demand = np.linalg.norm(delta[b] - delta[a], axis=1) / self.edge_length
+            # A plait can rotate coherently through a large angle with very
+            # little strain. Measure length change directly for gathered locks.
+            gathered = ~self.strain_loose_edges
+            demand[gathered] = np.abs(np.linalg.norm(local[b[gathered]] - local[a[gathered]], axis=1)
+                                        / self.edge_length[gathered] - 1.)
+            peak = np.zeros(len(self.guides))
+            np.maximum.at(peak, edge_domain, demand)
+            if iteration == 0:
+                # Smooth saturation starts before the hard strain ceiling.
+                # At low load this is effectively the identity response.
+                scale *= (1. + (peak / .30) ** 8) ** (-.125)
+            else:
+                strain, orientation = self._shape_errors(local)
+                if strain.max(initial=0.) <= .345 and orientation.min(initial=1.) > 0.:
+                    break
+                bad_domain = np.zeros(len(self.guides), dtype=bool)
+                np.logical_or.at(bad_domain, edge_domain, strain > .345)
+                np.logical_or.at(bad_domain, self.strain_tri_domain, orientation <= 0.)
+                scale[bad_domain] *= .65
+        else:
+            # Handle pathological imported rows whose pose still fails after
+            # repeated backtracking. Preserve the entire affected domain.
+            scale[bad_domain] = 0.
+            weight = scale[domain, None]
+            self.skin_centers = self.row_center + weight * (centers - self.row_center)
+            self.material = _unit(q_id + weight * (material - q_id))
+        # Anchors are exact in head-local coordinates, including bundled rows.
+        self.skin_centers[self.anchored_rows] = self.row_center[self.anchored_rows]
+        self.material[self.anchored_rows] = q_id
+
     def _shape_errors(self, x):
         delta = np.diff(x[self.edge_pairs], axis=1)[:, 0]
         strain = np.abs(np.linalg.norm(delta, axis=1) / self.edge_length - 1.)
@@ -1516,9 +2041,15 @@ class RealisticCardDynamics:
             t = i / self.substeps
             q = _unit(_pose_segment(qa, qb, self.head_angular_tangent, angular_tangent, t))
             position = _pose_segment(self.translation, target, self.head_translation_tangent, linear_tangent, t)
-            self._substep(np.asarray(Quaternion(q).to_matrix()), position, h)
+            sub_rot = np.asarray(Quaternion(q).to_matrix())
+            self._substep(sub_rot, position, h)
+            if self.springbone is not None:
+                self.springbone.substep(sub_rot, position, q, self.substeps)
         previous_material = self.material
         self._skin_material(rotation, target)
+        if self.springbone is not None:
+            self.springbone.apply_skin(rotation, target)
+            self._limit_discrete_skin()
         self.frame_flips = int(np.count_nonzero(np.abs(np.sum(self.material * previous_material, axis=1)) < .12))
         self.head_quaternion = qb
         self.head_angular_tangent = angular_tangent

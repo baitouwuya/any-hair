@@ -9,6 +9,7 @@ Root UVs are on the generated binding scalp; RGB and UVs are never transformed.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -17,11 +18,15 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from .types import FACIAL_BIND_UV_PREFIX, GROOM_MODE_KEY
+
 
 UE_GROOM_FULL = "UE_GROOM_FULL"
 UE_GUIDES_ONLY = "UE_GUIDES_ONLY"
 
 _UE_BASIS = np.array(((0., -1., 0.), (-1., 0., 0.), (0., 0., 1.)))
+# Five micrometers, measured after applying the scene/object scale.
+_CHORD_ERROR_CM = .0005
 _DATA = 1 << 63
 _SCALAR, _ARRAY = 1, 2
 _BOOL, _UINT8, _INT16, _INT32, _F32, _F64 = 0, 1, 4, 6, 10, 11
@@ -48,6 +53,7 @@ class _Strands:
     uv: np.ndarray
     width: np.ndarray
     rgb: np.ndarray
+    tessellated: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -196,7 +202,7 @@ def _attribute(data, name, domain, kind, field, count, extent=1):
     if attr is None or (attr.domain, attr.data_type, len(attr.data)) != (domain, kind, count):
         raise ValueError(f"Missing or invalid {name} on {data.name}; regenerate the v2 groom")
     shape = (count,) if extent == 1 else (count, extent)
-    values = np.empty(shape, {"INT": "<i4", "BOOLEAN": bool}.get(kind, "<f4"))
+    values = np.empty(shape, {"INT": "<i4", "INT8": "<i4", "BOOLEAN": bool}.get(kind, "<f4"))
     attr.data.foreach_get(field, values.ravel())
     if kind != "INT" and not np.isfinite(values).all():
         raise ValueError(f"Nonfinite {name} on {data.name}")
@@ -213,6 +219,88 @@ def _world_to_ue(matrix, cm_per_unit):
     if scale2 <= 0. or not np.allclose(gram / scale2, np.eye(3), atol=1e-5, rtol=0.):
         raise ValueError("Groom export requires a uniform, nonsingular scale for fiber diameters")
     return linear, _UE_BASIS @ matrix[:3, 3] * cm_per_unit, np.sqrt(scale2)
+
+
+@lru_cache(maxsize=32)
+def _cubic_bezier_basis(count):
+    """Four-control Bézier extraction matrices for Blender's endpoint knots."""
+    knots = np.clip(np.arange(count + 4) - 3, 0, count - 3)
+    basis = np.empty((count - 3, 4, 4))
+    for span in range(count - 3):
+        # The de Boor recurrence with separate arguments evaluates the
+        # blossom. Replacing left endpoints by right endpoints yields the
+        # four Bézier controls of this span, including exact knot endpoints.
+        for handle in range(4):
+            controls = np.eye(4)
+            for level in range(1, 4):
+                t = span + (level > 3 - handle)
+                for j in range(3, level - 1, -1):
+                    i = span + j
+                    alpha = (t - knots[i]) / (knots[i + 4 - level] - knots[i])
+                    controls[j] = (1. - alpha) * controls[j - 1] + alpha * controls[j]
+            basis[span, handle] = controls[-1]
+    return basis
+
+
+def _split_bezier(controls, t):
+    a = controls[:-1] + t * np.diff(controls, axis=0)
+    b = a[:-1] + t * np.diff(a, axis=0)
+    middle = b[0] + t * (b[1] - b[0])
+    return np.stack((controls[0], a[0], b[0], middle)), np.stack((middle, b[1], a[2], controls[3]))
+
+
+def _flat_beziers(spans, tolerance):
+    start, end = spans[..., 0, :], spans[..., 3, :]
+    chord = end - start
+    handles = spans[..., 1:3, :] - start[..., None, :]
+    d = chord[..., :3]
+    length2 = np.sum(d * d, axis=-1, keepdims=True)
+    t = np.sum(handles[..., :3] * d[..., None, :], axis=-1)
+    np.divide(t, length2, out=t, where=length2 > 0.)
+    t = np.clip(t, 0., 1.)
+    error = np.abs(handles - t[..., None] * chord[..., None, :])
+    # A Bézier lies inside its control hull. Distance to a convex segment
+    # bounds the whole span. Also retain shape in width and color if the
+    # geometric span is straight but their profiles are nonlinear.
+    return (np.all(np.sum(error[..., :3] ** 2, axis=-1) <= tolerance**2, axis=-1)
+            & (t[..., 0] <= t[..., 1])
+            & np.all(error[..., 3] <= np.maximum(1e-5, .01 * np.max(spans[..., 3], axis=-1))[..., None], axis=-1)
+            & np.all(error[..., 4:] <= 1. / 255., axis=(-1, -2)))
+
+
+def _tessellate_cubic(controls, gather, tolerance=_CHORD_ERROR_CM):
+    """Tessellate XYZ, diameter and RGB with one common cubic basis."""
+    count = len(controls)
+    spans = _cubic_bezier_basis(count) @ controls[np.arange(count - 3)[:, None] + np.arange(4)]
+    spans[0, 0], spans[-1, -1] = controls[0], controls[-1]
+    if gather is not None:
+        # The Greville station associates a parameter with the native gather
+        # control. Emit its exact evaluated position even on a flat span.
+        t = float(np.clip(np.arange(gather - 2, gather + 1), 0, count - 3).mean())
+        i = int(t)
+        if t != i:
+            left, right = _split_bezier(spans[i], t - i)
+            spans = np.concatenate((spans[:i], [left, right], spans[i + 1:]))
+    flat_spans = _flat_beziers(spans, tolerance)
+    if flat_spans.all():
+        return np.vstack((controls[0], spans[:, -1]))
+    points = [controls[0]]
+    for span, flat in zip(spans, flat_spans):
+        if flat:
+            points.append(span[-1])
+            continue
+        pending = [(span, False, 0)]
+        while pending:
+            segment, flat, depth = pending.pop()
+            if flat:
+                points.append(segment[-1])
+                continue
+            if depth == 24:
+                raise ValueError('Could not tessellate a groom span within the chord-error tolerance')
+            halves = np.stack(_split_bezier(segment, .5))
+            left_ok, right_ok = _flat_beziers(halves, tolerance)
+            pending.extend(((halves[1], right_ok, depth + 1), (halves[0], left_ok, depth + 1)))
+    return np.asarray(points)
 
 
 def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
@@ -253,9 +341,6 @@ def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
     linear, offset, scale = _world_to_ue(matrix, cm_per_unit)
     xyz = np.empty((m, 3), "<f4")
     data.position_data.foreach_get("vector", xyz.ravel())
-    for block in range(0, m, 262144):
-        p = xyz[block:block + 262144]
-        p[:] = p @ linear.T + offset
     if not is_guide and 'groom_core' in data.attributes:
         core = _attribute(data, 'groom_core', 'POINT', 'BOOLEAN', 'value', m)
         # Blender hides these controls with zero evaluated radius. The export
@@ -267,7 +352,46 @@ def _read_curves(obj, matrix, cm_per_unit, *, is_guide):
     if (not np.isfinite(xyz).all() or not np.isfinite(width).all() or np.any(width < 0.) or
             np.any(width[offsets[:-1]] <= 0.)):
         raise ValueError(f"Invalid converted points or diameters on {obj.name}")
-    return _Strands(cv, xyz, groups, ids, flag, uv, width, rgb)
+    kinds = data.attributes.get('curve_type')
+    nurbs = (_attribute(data, 'curve_type', 'CURVE', 'INT8', 'value', n) == 3
+             if kinds is not None else np.zeros(n, dtype=bool))
+    if nurbs.any():
+        order = _attribute(data, 'nurbs_order', 'CURVE', 'INT8', 'value', n)
+        mode = _attribute(data, 'knots_mode', 'CURVE', 'INT8', 'value', n)
+        if np.any(cv[nurbs] < 4) or np.any(order[nurbs] != 4) or np.any(mode[nurbs] != 1):
+            raise ValueError(f'{obj.name} requires endpoint-clamped cubic NURBS for UE export')
+        weights = (_attribute(data, 'nurbs_weight', 'POINT', 'FLOAT', 'value', m)
+                   if data.attributes.get('nurbs_weight') is not None else None)
+        gather = (_attribute(data, 'scalp_gather_end', 'CURVE', 'INT', 'value', n)
+                  if data.attributes.get('scalp_gather_end') is not None else None)
+        if gather is not None and np.any((gather[nurbs] < 2) | (gather[nurbs] >= cv[nurbs] - 1)):
+            raise ValueError(f'Invalid scalp gather boundaries on {obj.name}')
+        # Work without the world offset until after subdivision, so scene
+        # translation does not affect the geometric error calculation.
+        paths = []
+        for row, (a, b) in enumerate(zip(offsets[:-1], offsets[1:])):
+            path = np.column_stack((xyz[a:b] @ linear.T, width[a:b], rgb[a:b]))
+            if nurbs[row]:
+                if weights is not None and not np.all(weights[a:b] == 1.):
+                    raise ValueError(f'{obj.name} contains rational NURBS weights')
+                path = _tessellate_cubic(path, int(gather[row]) if gather is not None else None)
+            path[:, :3] += offset
+            paths.append(path.astype('<f4'))
+        cv = np.fromiter(map(len, paths), dtype='<i4', count=n)
+        total = sum(map(len, paths))
+        xyz, width, rgb = np.empty((total, 3), '<f4'), np.empty(total, '<f4'), np.empty((total, 3), '<f4')
+        start = 0
+        for path in paths:
+            end = start + len(path)
+            xyz[start:end], width[start:end], rgb[start:end] = path[:, :3], path[:, 3], path[:, 4:]
+            start = end
+    else:
+        for block in range(0, m, 262144):
+            p = xyz[block:block + 262144]
+            p[:] = p @ linear.T + offset
+    if not np.isfinite(xyz).all():
+        raise ValueError(f'Invalid converted points on {obj.name}')
+    return _Strands(cv, xyz, groups, ids, flag, uv, width, rgb, nurbs)
 
 
 def _round_solver_guide(controls):
@@ -303,7 +427,9 @@ def _solver_grid(guides):
 
     authored = np.column_stack((guides.xyz, guides.width, guides.rgb)).astype(np.float64)
     offsets = np.r_[0, np.cumsum(guides.cv, dtype=np.int64)]
-    paths = [_round_solver_guide(authored[i:j]) for i, j in zip(offsets[:-1], offsets[1:])]
+    paths = [authored[i:j] if guides.tessellated is not None and guides.tessellated[row]
+             else _round_solver_guide(authored[i:j])
+             for row, (i, j) in enumerate(zip(offsets[:-1], offsets[1:]))]
     count = max(map(len, paths))
     samples = np.empty((len(paths) * count, authored.shape[1]), dtype='<f4')
     for row, path in enumerate(paths):
@@ -378,20 +504,27 @@ def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True,
     position_mesh = evaluated_mesh if evaluated_mesh is not None else mesh
     xyz = np.empty((len(position_mesh.vertices), 3), "<f4")
     position_mesh.vertices.foreach_get("co", xyz.ravel())
-    layer = mesh.uv_layers.get(guides.data.surface_uv_map)
-    if layer is None:
-        raise ValueError("The XPBD binding scalp is missing its UV map")
-    uv = np.empty((len(mesh.loops), 2), "<f4")
-    layer.uv.foreach_get("vector", uv.ravel())
-    pinned_uv = uv[corner[index]]
-    if evaluated_mesh is not None:
-        evaluated_layer = evaluated_mesh.uv_layers.get(guides.data.surface_uv_map)
-        if evaluated_layer is None:
-            raise ValueError("The evaluated XPBD binding scalp is missing its UV map")
-        evaluated_uv = np.empty((len(evaluated_mesh.loops), 2), "<f4")
-        evaluated_layer.uv.foreach_get("vector", evaluated_uv.ravel())
-        if not np.array_equal(pinned_uv, evaluated_uv[corner[index]]):
-            raise ValueError("Evaluated scalp UVs differ from the pinned UVs. Regenerate the groom.")
+    uv_name = guides.data.surface_uv_map
+    if guides.get(GROOM_MODE_KEY) == 'FACIAL' and not uv_name:
+        pinned_uv = np.stack([
+            _attribute(guides.data, f'{FACIAL_BIND_UV_PREFIX}{k}', 'CURVE', 'FLOAT2', 'vector', n, 2)
+            for k in range(3)
+        ], axis=1)
+    else:
+        layer = mesh.uv_layers.get(uv_name)
+        if layer is None:
+            raise ValueError("The XPBD binding scalp is missing its UV map")
+        uv = np.empty((len(mesh.loops), 2), "<f4")
+        layer.uv.foreach_get("vector", uv.ravel())
+        pinned_uv = uv[corner[index]]
+        if evaluated_mesh is not None:
+            evaluated_layer = evaluated_mesh.uv_layers.get(uv_name)
+            if evaluated_layer is None:
+                raise ValueError("The evaluated XPBD binding scalp is missing its UV map")
+            evaluated_uv = np.empty((len(evaluated_mesh.loops), 2), "<f4")
+            evaluated_layer.uv.foreach_get("vector", evaluated_uv.ravel())
+            if not np.array_equal(pinned_uv, evaluated_uv[corner[index]]):
+                raise ValueError("Evaluated scalp UVs differ from the pinned UVs. Regenerate the groom.")
     # Scalp transforms affect points only. Fiber widths use the curve object's scale.
     local = np.einsum("ij,ijk->ik", bary, xyz[faces[index]].astype(np.float64))
     if evaluated_mesh is not None:
@@ -421,9 +554,10 @@ def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True,
 def export_ue_groom_alembic(filepath, groom_obj, *, profile=UE_GROOM_FULL, export_xpbd_pins=False, context=None):
     """Export the current static groom, returning the paths and curve counts.
 
-    Full mode exports editable CVs after the viewport modifiers (including
-    Finish). Proxy grooms use the original guide polylines. Direct-bound guides
-    use the evaluated binding pose. Their XPBD pins use Blender's original
+    Full mode exports curves after the viewport modifiers (including Finish).
+    Cubic NURBS are tessellated for linear Alembic. Proxy guides use their
+    authored pose and direct-bound guides use the evaluated binding pose.
+    Direct-bound XPBD pins use Blender's original
     loop-triangle rows and corner order, including for n-gons and reflections.
     """
     import bpy

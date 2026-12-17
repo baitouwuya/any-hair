@@ -20,6 +20,8 @@ def generate_volumetric_groom(
     scalp_obj: bpy.types.Object | None = None,
     scalp_vertex_group: str | None = None,
     scalp_flip_normals: bool = False,
+    facial_base_obj: bpy.types.Object | None = None,
+    facial_collider_obj: bpy.types.Object | None = None,
 ) -> GroomResult:
     from .groom_setup import run_groom_pipeline
 
@@ -32,6 +34,8 @@ def generate_volumetric_groom(
         scalp_obj=scalp_obj,
         scalp_vertex_group=scalp_vertex_group,
         scalp_flip_normals=scalp_flip_normals,
+        facial_base_obj=facial_base_obj,
+        facial_collider_obj=facial_collider_obj,
     )
 
 

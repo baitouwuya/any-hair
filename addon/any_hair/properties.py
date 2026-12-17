@@ -14,7 +14,11 @@ from bpy.props import (
 from .core.card_setup import CardConfig
 from .core.types import (
     AUTO_BUDGET_DEFAULT,
-    GroomConfig,
+    FACIAL_FORWARD_ITEMS,
+    FACIAL_PRESET_ITEMS,
+    FACIAL_TOPOLOGY_ITEMS,
+    FACIAL_UP_ITEMS,
+    GROOM_MODE_ITEMS,
     FLOW_PRECISION_DEFAULT,
     FLOW_PRECISION_ITEMS,
     GroomConfig,
@@ -22,7 +26,12 @@ from .core.types import (
     PARTING_MODE_DEFAULT,
 )
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
-from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
+from .core.xgen_export import (
+    DEFAULT_GUIDE_CAP,
+    DEFAULT_GUIDE_CV_COUNT,
+    XGEN_GUIDES,
+    XGEN_INTERACTIVE,
+)
 
 
 UE_EXPORT_PROFILES = (
@@ -41,6 +50,41 @@ def _poll_mesh_object(_self, obj: bpy.types.Object) -> bool:
 
 
 class AnyHairSettings(bpy.types.PropertyGroup):
+    groom_mode: EnumProperty(name="Groom Type", items=GROOM_MODE_ITEMS, default=GroomConfig.groom_mode)
+    facial_preset: EnumProperty(name="Beard Preset", items=FACIAL_PRESET_ITEMS, default=GroomConfig.facial_preset)
+    facial_base_mesh: PointerProperty(name="Binding Skin", type=bpy.types.Object, poll=_poll_mesh_object,
+        description="Optional facial skin. If empty, use the Head Mesh when set, or fit a hidden binding surface")
+    facial_collider_mesh: PointerProperty(name="Face / Lip Collider", type=bpy.types.Object, poll=_poll_mesh_object,
+        description="Optional face, neck, and lip collision mesh in the same scene")
+    facial_forward_axis: EnumProperty(name="Facial Forward", items=FACIAL_FORWARD_ITEMS,
+        default=GroomConfig.facial_forward_axis)
+    facial_up_axis: EnumProperty(name="Facial Up", items=FACIAL_UP_ITEMS, default=GroomConfig.facial_up_axis)
+    facial_auto_scale: BoolProperty(name="Normalize Facial Scale", default=GroomConfig.facial_auto_scale,
+        description="Calibrate strand lengths and widths against a 145 mm facial width")
+    facial_scale_mult: FloatProperty(name="Physical Scale Multiplier", default=GroomConfig.facial_scale_mult,
+        min=.001, max=1000., soft_min=.25, soft_max=4.,
+        description="Multiply the effective meters per Blender unit")
+    facial_length_scale: FloatProperty(name="Strand Length", default=GroomConfig.facial_length_scale,
+        min=.05, max=16., soft_min=.2, soft_max=3.)
+    facial_density_scale: FloatProperty(name="Strand Density", default=GroomConfig.facial_density_scale,
+        min=.01, max=16., soft_min=.1, soft_max=3.)
+    facial_width_scale: FloatProperty(name="Strand Width", default=GroomConfig.facial_width_scale,
+        min=.05, max=16., soft_min=.25, soft_max=3.)
+    facial_launch_angle_deg: FloatProperty(name="Follicle Exit Angle (°)", default=GroomConfig.facial_launch_angle_deg,
+        min=0., max=85., description="Angle above the skin tangent, with zero using the selected preset")
+    facial_clump_strength: FloatProperty(name="Clumping", default=GroomConfig.facial_clump_strength,
+        min=0., max=1., subtype="FACTOR")
+    facial_frizz_strength: FloatProperty(name="Frizz", default=GroomConfig.facial_frizz_strength,
+        min=0., max=1., subtype="FACTOR")
+    facial_curl_strength: FloatProperty(name="Curl", default=GroomConfig.facial_curl_strength,
+        min=0., max=1., subtype="FACTOR")
+    facial_edge_feather: FloatProperty(name="Cheek / Neck Feathering", default=GroomConfig.facial_edge_feather,
+        min=0., max=1., subtype="FACTOR")
+    facial_mouth_setback_mm: FloatProperty(name="Lip Clearance (mm)", default=GroomConfig.facial_mouth_setback_mm,
+        min=0., max=25., soft_max=6., description="Keep fibers away from the mouth aperture. Zero uses the preset")
+    facial_topology_mode: EnumProperty(name="Beard Sculpt Topology", items=FACIAL_TOPOLOGY_ITEMS,
+        default=GroomConfig.facial_topology_mode)
+
     output_mode: EnumProperty(
         name="输出类型",
         description="选择将源发块转换为原生 Hair Curves 发丝曲线，或游戏/实时可用的 Hair Cards 发片网格",
@@ -173,6 +217,20 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="包含 Finish 修改器展开",
         description="Interactive Groom 模式下导出 Finish 修改器求值后的完整子发",
         default=True,
+    )
+    xgen_guide_count: IntProperty(
+        name="Classic 导发数量",
+        description="Classic XGen 空间分层抽稀后的导向曲线数量（建议 150-500 根；设为 0 则导出全部导发）",
+        default=DEFAULT_GUIDE_CAP,
+        min=0,
+        max=2000,
+    )
+    xgen_guide_cv_count: IntProperty(
+        name="导发控制点数 (CV)",
+        description="Classic XGen 每根导向曲线的弧长重采样控制点数（建议 8-12 点便于 Maya 手调；大于原点数时保持原样）",
+        default=DEFAULT_GUIDE_CV_COUNT,
+        min=4,
+        max=32,
     )
     seed: IntProperty(
         name="随机种子",
@@ -489,6 +547,22 @@ class AnyHairSettings(bpy.types.PropertyGroup):
 
     def to_config(self) -> GroomConfig:
         return GroomConfig(
+            groom_mode=self.groom_mode,
+            facial_preset=self.facial_preset,
+            facial_forward_axis=self.facial_forward_axis,
+            facial_up_axis=self.facial_up_axis,
+            facial_auto_scale=self.facial_auto_scale,
+            facial_scale_mult=self.facial_scale_mult,
+            facial_length_scale=self.facial_length_scale,
+            facial_density_scale=self.facial_density_scale,
+            facial_width_scale=self.facial_width_scale,
+            facial_launch_angle_deg=self.facial_launch_angle_deg,
+            facial_clump_strength=self.facial_clump_strength,
+            facial_frizz_strength=self.facial_frizz_strength,
+            facial_curl_strength=self.facial_curl_strength,
+            facial_edge_feather=self.facial_edge_feather,
+            facial_mouth_setback_mm=self.facial_mouth_setback_mm,
+            facial_topology_mode=self.facial_topology_mode,
             front_axis=self.front_axis,
             max_macro_locks=self.max_macro_locks,
             thread_count=self.thread_count,

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
-import json
 from pathlib import Path
 
 import bpy
@@ -13,7 +11,9 @@ from mathutils import Matrix, Vector
 
 from . import native_bridge
 UV_NAME = 'UVMap'
-from .types import GroomConfig, GroomResult
+from .types import (
+    FACIAL_BIND_CHART_KEY, FACIAL_BIND_UV_PREFIX, FACIAL_BIND_VERTEX, GROOM_MODE_KEY, GroomConfig, GroomResult,
+)
 
 
 _OWNED = "any_hair_owned"
@@ -146,7 +146,33 @@ def _capture_turn_allowance(g, geometry):
     return capture.outputs["Geometry"], capture.outputs["Turn Allowance"]
 
 
-def _modifiers(groom, config, scale, created):
+def _facial_finish(groom, config, created):
+    # Facial fibers have already been shaped and clearance-checked as cubic
+    # splines. Scaling radius and filtering whole curves preserves their path.
+    group = _geometry_group("AnyHair | Facial Finish", created)
+    for name, value, low, high in (("Density", config.gn_density, .05, 1.),
+                                   ("Radius Scale", config.gn_radius_scale, .1, 4.)):
+        socket = group.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocketFloat")
+        socket.min_value, socket.max_value, socket.default_value = low, high, value
+    g = _Graph(group)
+    inp = g.node("NodeGroupInput", -640, 160).outputs
+    delete = g.node("GeometryNodeDeleteGeometry", -320, 160, "Stable strand density")
+    delete.domain = "CURVE"
+    g.set(delete.inputs["Geometry"], inp["Geometry"])
+    key = g.attribute("density_key", "FLOAT", -640, -80)
+    g.set(delete.inputs["Selection"], g.math("GREATER_THAN", -490, -80, key, inp["Density"]))
+    radius = g.node("GeometryNodeSetCurveRadius", 70, 160)
+    g.set(radius.inputs["Curve"], delete.outputs["Geometry"])
+    stored = g.node("GeometryNodeInputRadius", -300, -110).outputs["Radius"]
+    g.set(radius.inputs["Radius"], g.math("MULTIPLY", -110, -80, stored, inp["Radius Scale"]))
+    g.set(g.node("NodeGroupOutput", 300, 160).inputs["Geometry"], radius.outputs["Curve"])
+    mod = groom.modifiers.new("Finish | Facial Density, Radius", "NODES")
+    mod.node_group = group
+    mod.show_in_editmode = True
+    return mod
+
+
+def _modifiers(groom, config, scale, created, *, launch_distance):
     group = _geometry_group("AnyHair | Finish", created)
     children = group.interface.new_socket(name="Children", in_out="INPUT", socket_type="NodeSocketInt")
     children.min_value, children.max_value, children.default_value = 1, 5, config.gn_children
@@ -255,6 +281,20 @@ def _modifiers(groom, config, scale, created):
     requested = g.vector("LENGTH", 3210, -990, offset)
     allowance = g.math("MINIMUM", 3440, -1000, 1., g.math("DIVIDE", 3230, -1250, turn_allowance, requested))
     offset = g.vector("SCALE", 3670, -930, offset, allowance)
+
+    # Reserve room for the finished child radius in the inward direction.
+    # Relax both restrictions smoothly over the first eight physical mm.
+    from_root = g.node("GeometryNodeSplineParameter", 3450, -1570).outputs["Length"]
+    release = _smooth_factor(g, from_root, 0., launch_distance, 3680, -1570)
+    launch = g.math("SUBTRACT", 3900, -1570, 1., release)
+    reserve = g.math("MULTIPLY", 4120, -1570, fiber_radius, launch)
+    clearance = g.math("MAXIMUM", 4560, -1570, 0., g.math("SUBTRACT", 4340, -1570, gap, reserve))
+    inward = g.vector("DOT_PRODUCT", 3900, -1180, offset, outward)
+    # Only remove excess inward motion. The tangential component and the
+    # outward-only loft keep their existing budgets.
+    floor = g.math("MULTIPLY", 4780, -1570, clearance, -1.)
+    correction = g.math("MAXIMUM", 4780, -1160, 0., g.math("SUBTRACT", 4550, -1160, floor, inward))
+    offset = g.vector("ADD", 5220, -930, offset, g.vector("SCALE", 5000, -1120, outward, correction))
 
     final_curves = radius.outputs["Curve"]
     if "groom_core" in groom.data.attributes:
@@ -486,7 +526,10 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     tree = material.node_tree
     tree.nodes.clear()
     g = _Graph(tree)
+    facial = groom_obj.get(GROOM_MODE_KEY) == 'FACIAL'
     def cavity_tint(color, shadow):
+        if facial:
+            return color
         cavity, _, _, _ = _native_cavity_mask(g, groom_obj)
         return _mix_color(g, cavity, color, shadow, 360, 40, "Hollow cranial shadow")
     info = g.node("ShaderNodeHairInfo", -950, 170, "Fiber intercept and random")
@@ -522,68 +565,109 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
         else:
             shade = fallback
         reference = groom_obj.get("source_color_reference", fallback[:3])
-        variation = min(.44, config.color_variation)
-        brightness = g.math("MULTIPLY_ADD", -460, 70, strand_random, variation, 1. - .5 * variation)
-        # Mesh albedo and Chiang's fiber reflectance are different quantities.
-        # Modulate absorption without replacing the measured RGB or its gradients.
-        ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
-        ref_lum = 0.2126 * ref_r + 0.7152 * ref_g + 0.0722 * ref_b
-        warm_blonde = (ref_r > 1.06 * ref_b) and (ref_g > 0.94 * ref_b) and (ref_lum > 0.12)
-        pastel_pink_cool = (ref_r > 0.55) and (ref_b > 0.35) and (ref_lum > 0.25)
-        # Clamp isolated dark UV-crease texels on bright ivory/blonde P2 hair (e.g. ex07 mid-shaft creases)
-        # while leaving two-tone pink/indigo gradients (ex04/ex09) 100% untouched.
-        if warm_blonde and ref_lum > 0.28 and min(ref_r, ref_g, ref_b) > 0.14:
-            floor_node = g.node("ShaderNodeVectorMath", -440, 380, "Clamp dark UV crease texels")
-            floor_node.operation = "MAXIMUM"
-            g.set(floor_node.inputs[0], shade)
-            floor_node.inputs[1].default_value = (0.28 * ref_r, 0.28 * ref_g, 0.28 * ref_b)
-            shade = floor_node.outputs["Vector"]
-        elif pastel_pink_cool:
-            if min(ref_r, ref_g, ref_b) > 0.22:
-                floor_node = g.node("ShaderNodeVectorMath", -565, 380, "Clamp dark UV crease texels (pastel)")
+        if facial:
+            # Narrow the cross-fiber highlight; keep both coat slider endpoints.
+            bsdf.inputs["Radial Roughness"].default_value = .80 * config.radial_roughness
+            bsdf.inputs["Coat"].default_value = config.coat + .40 * config.coat * (1. - config.coat)
+            hsv_f = g.node("ShaderNodeHueSaturation", -460, 380, "Facial source chroma preserve")
+            hsv_f.inputs["Hue"].default_value = 0.5
+            hsv_f.inputs["Saturation"].default_value = 1.16
+            hsv_f.inputs["Value"].default_value = 1.0
+            g.set(hsv_f.inputs["Color"], shade)
+            calibrated = hsv_f.outputs["Color"]
+
+            # Hash the curve-domain ID, never position: lock tone stays fixed
+            # through deformation. Both random terms are neutral at zero variation.
+            tone = strand_random
+            if "lock_id" in groom_obj.data.attributes and config.color_variation > 0:
+                lock = g.node("ShaderNodeAttribute", -1170, -165, "Facial lock ID")
+                lock.attribute_name = "lock_id"
+                noise = g.node("ShaderNodeTexWhiteNoise", -960, -165, "Stable lock tone")
+                noise.noise_dimensions = '1D'
+                g.set(noise.inputs["W"], lock.outputs["Fac"])
+                lock_tone = g.math("MULTIPLY", -750, -165, noise.outputs["Value"], .40)
+                tone = g.math("MULTIPLY_ADD", -540, -75, strand_random, .60, lock_tone)
+            variation = min(.60, 1.30 * config.color_variation)
+            brightness = g.math("MULTIPLY_ADD", -310, -75, tone, variation, 1. - .5 * variation)
+            depth = 1.
+            if "volume_depth" in groom_obj.data.attributes:
+                channel = g.node("ShaderNodeAttribute", -960, -455, "Facial fiber depth")
+                channel.attribute_name = "volume_depth"
+                depth = g.math("POWER", -750, -455, channel.outputs["Fac"], 1.35)
+            depth_light = g.math("MULTIPLY_ADD", -540, -455, depth, .70, .24)
+            ao_light = 1.
+            if "inner_ao" in groom_obj.data.attributes:
+                ao = g.node("ShaderNodeAttribute", -960, -720, "Facial root occlusion")
+                ao.attribute_name = "inner_ao"
+                ao_light = g.math("MULTIPLY_ADD", -540, -720, ao.outputs["Fac"], .72, .28)
+            gain = g.math("MULTIPLY", -60, -220, brightness,
+                          g.math("MULTIPLY", -310, -455, depth_light, ao_light))
+            g.set(bsdf.inputs["Color"], g.vector("SCALE", 210, 70, calibrated, gain))
+            material.diffuse_color = (*reference, 1.)
+        else:
+            variation = min(.44, config.color_variation)
+            brightness = g.math("MULTIPLY_ADD", -460, 70, strand_random, variation, 1. - .5 * variation)
+            # Mesh albedo and Chiang's fiber reflectance are different quantities.
+            # Modulate absorption without replacing the measured RGB or its gradients.
+            ref_r, ref_g, ref_b = (float(reference[0]), float(reference[1]), float(reference[2]))
+            ref_lum = 0.2126 * ref_r + 0.7152 * ref_g + 0.0722 * ref_b
+            warm_blonde = (ref_r > 1.06 * ref_b) and (ref_g > 0.94 * ref_b) and (ref_lum > 0.12)
+            pastel_pink_cool = (ref_r > 0.55) and (ref_b > 0.35) and (ref_lum > 0.25)
+            # Clamp isolated dark UV-crease texels on bright ivory/blonde P2 hair (e.g. ex07 mid-shaft creases)
+            # while leaving two-tone pink/indigo gradients (ex04/ex09) 100% untouched.
+            if warm_blonde and ref_lum > 0.28 and min(ref_r, ref_g, ref_b) > 0.14:
+                floor_node = g.node("ShaderNodeVectorMath", -440, 380, "Clamp dark UV crease texels")
                 floor_node.operation = "MAXIMUM"
                 g.set(floor_node.inputs[0], shade)
-                floor_node.inputs[1].default_value = (0.28 * ref_r, 0.22 * ref_g, 0.25 * ref_b)
+                floor_node.inputs[1].default_value = (0.28 * ref_r, 0.28 * ref_g, 0.28 * ref_b)
                 shade = floor_node.outputs["Vector"]
-            # Preserve vivid sakura-pink & galaxy-indigo saturation under Chiang multi-scatter
-            hsv_p2 = g.node("ShaderNodeHueSaturation", -440, 380, "P2 Pastel Hue-Preserving Saturation")
-            hsv_p2.inputs["Hue"].default_value = 0.5
-            hsv_p2.inputs["Saturation"].default_value = 1.24
-            hsv_p2.inputs["Value"].default_value = 1.0
-            g.set(hsv_p2.inputs["Color"], shade)
-            shade = hsv_p2.outputs["Color"]
-        # Calibrate bright source albedos while keeping shadowed fibers absorptive.
-        bright_lift = float(np.clip((ref_lum - .08) / .36, 0., 1.))
-        base_abs = .105 + .107 * bright_lift
-        depth_gain = .140 + .224 * bright_lift
-        cav_mask, height, head_radius, crown = _native_cavity_mask(g, groom_obj)
-        depth = 1.
-        if "volume_depth" in groom_obj.data.attributes:
-            channel = g.node("ShaderNodeAttribute", -865, -535, "Fiber depth")
-            channel.attribute_name = "volume_depth"
-            raw_depth = channel.outputs["Fac"]
-            outer_canopy = _smooth_factor(g, raw_depth, .52, .88, -660, -910)
-            cav_mask = g.math("MULTIPLY", 680, -1010, cav_mask, g.math("SUBTRACT", -435, -910, 1., outer_canopy))
-            depth = raw_depth
-            unexposed = g.math("SUBTRACT", -660, -530, 1., depth)
-            depth_fill = g.math("MULTIPLY_ADD", -660, -720, crown, .18, .08)
-            depth = g.math("MULTIPLY_ADD", -430, -470, unexposed, depth_fill, depth)
-        depth = g.math("POWER", -205, -720, depth, 1.45)
-        absorption = g.math("MULTIPLY_ADD", -220, -450, depth, depth_gain, base_abs)
-        if "inner_ao" in groom_obj.data.attributes:
-            ao = g.node("ShaderNodeAttribute", -865, -295, "Interior occlusion")
-            ao.attribute_name = "inner_ao"
-            occlusion = g.math("SUBTRACT", -660, -310, 1., ao.outputs["Fac"])
-            recovery = g.math("MULTIPLY_ADD", -435, -700, crown, .58, -.70)
-            visibility = g.math("MULTIPLY_ADD", -220, -245, occlusion, recovery, 1.)
-            absorption = g.math("MULTIPLY", 0, -195, absorption, visibility)
-        vault = _smooth_factor(g, height, -1.45 * head_radius, -.45 * head_radius, 15, -1500)
-        shadow = g.math("MULTIPLY_ADD", 210, -1530, vault, -.08, -.90)
-        shade_cavity = g.math("MULTIPLY_ADD", 425, -1450, cav_mask, shadow, 1.)
-        reflectance = g.math("MULTIPLY", 190, 35, brightness, absorption)
-        tint = g.vector("SCALE", 635, 225, shade, g.math("MULTIPLY", 425, 35, reflectance, shade_cavity))
-        g.set(bsdf.inputs["Color"], tint)
-        material.diffuse_color = (*reference, 1.)
+            elif pastel_pink_cool:
+                if min(ref_r, ref_g, ref_b) > 0.22:
+                    floor_node = g.node("ShaderNodeVectorMath", -565, 380, "Clamp dark UV crease texels (pastel)")
+                    floor_node.operation = "MAXIMUM"
+                    g.set(floor_node.inputs[0], shade)
+                    floor_node.inputs[1].default_value = (0.28 * ref_r, 0.22 * ref_g, 0.25 * ref_b)
+                    shade = floor_node.outputs["Vector"]
+                # Preserve vivid sakura-pink & galaxy-indigo saturation under Chiang multi-scatter
+                hsv_p2 = g.node("ShaderNodeHueSaturation", -440, 380, "P2 Pastel Hue-Preserving Saturation")
+                hsv_p2.inputs["Hue"].default_value = 0.5
+                hsv_p2.inputs["Saturation"].default_value = 1.24
+                hsv_p2.inputs["Value"].default_value = 1.0
+                g.set(hsv_p2.inputs["Color"], shade)
+                shade = hsv_p2.outputs["Color"]
+            # Calibrate bright source albedos while keeping shadowed fibers absorptive.
+            bright_lift = float(np.clip((ref_lum - .08) / .36, 0., 1.))
+            base_abs = .105 + .107 * bright_lift
+            depth_gain = .140 + .224 * bright_lift
+            cav_mask, height, head_radius, crown = ((0., 0., 1., 0.) if facial else
+                                                   _native_cavity_mask(g, groom_obj))
+            depth = 1.
+            if "volume_depth" in groom_obj.data.attributes:
+                channel = g.node("ShaderNodeAttribute", -865, -535, "Fiber depth")
+                channel.attribute_name = "volume_depth"
+                raw_depth = channel.outputs["Fac"]
+                outer_canopy = _smooth_factor(g, raw_depth, .52, .88, -660, -910)
+                cav_mask = g.math("MULTIPLY", 680, -1010, cav_mask, g.math("SUBTRACT", -435, -910, 1., outer_canopy))
+                depth = raw_depth
+                unexposed = g.math("SUBTRACT", -660, -530, 1., depth)
+                depth_fill = g.math("MULTIPLY_ADD", -660, -720, crown, .18, .08)
+                depth = g.math("MULTIPLY_ADD", -430, -470, unexposed, depth_fill, depth)
+            depth = g.math("POWER", -205, -720, depth, 1.45)
+            absorption = g.math("MULTIPLY_ADD", -220, -450, depth, depth_gain, base_abs)
+            if "inner_ao" in groom_obj.data.attributes:
+                ao = g.node("ShaderNodeAttribute", -865, -295, "Interior occlusion")
+                ao.attribute_name = "inner_ao"
+                occlusion = g.math("SUBTRACT", -660, -310, 1., ao.outputs["Fac"])
+                recovery = g.math("MULTIPLY_ADD", -435, -700, crown, .58, -.70)
+                visibility = g.math("MULTIPLY_ADD", -220, -245, occlusion, recovery, 1.)
+                absorption = g.math("MULTIPLY", 0, -195, absorption, visibility)
+            vault = _smooth_factor(g, height, -1.45 * head_radius, -.45 * head_radius, 15, -1500)
+            shadow = g.math("MULTIPLY_ADD", 210, -1530, vault, -.08, -.90)
+            shade_cavity = g.math("MULTIPLY_ADD", 425, -1450, cav_mask, shadow, 1.)
+            reflectance = g.math("MULTIPLY", 190, 35, brightness, absorption)
+            tint = g.vector("SCALE", 635, 225, shade, g.math("MULTIPLY", 425, 35, reflectance, shade_cavity))
+            g.set(bsdf.inputs["Color"], tint)
+            material.diffuse_color = (*reference, 1.)
     elif mode == "OMBRE":
         def _ramp(stops, fac, x, y, label):
             rnode = g.node("ShaderNodeValToRGB", x, y, label)
@@ -775,6 +859,9 @@ def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = Non
     scalp = groom.data.surface
     if scalp is None or scalp.type != 'MESH' or not scalp.get(_SCALP):
         return
+    if groom.get(GROOM_MODE_KEY) == 'FACIAL':
+        scalp.hide_viewport = scalp.hide_render = True
+        return
     if not scalp.data.materials:
         material = bpy.data.materials.new(_SCALP_MATERIAL)
         if created is not None:
@@ -947,8 +1034,8 @@ def _direct_binding(context, surface, out, stats):
         raise RuntimeError('Native explicit scalp returned an invalid triangle/corner map')
     selected = mapping[:, 0]
     authored = surface.data
-    mesh_layer = authored.uv_layers.get(snapshot.uv_layer_name)
-    if mesh_layer is None:
+    mesh_layer = authored.uv_layers.get(snapshot.uv_layer_name) if snapshot.uv_layer_name is not None else None
+    if snapshot.uv_layer_name is not None and mesh_layer is None:
         raise ValueError(f'{surface.name}: the binding UV layer {snapshot.uv_layer_name!r} must exist on the original mesh')
     vertex_ids, loops, polygons = _loop_triangle_table(authored)
     expected_vertices, expected_loops = snapshot.eval_tri_verts, snapshot.eval_tri_loops
@@ -959,16 +1046,19 @@ def _direct_binding(context, surface, out, stats):
             not np.array_equal(polygons, snapshot.eval_tri_polygons)):
         raise ValueError(f'{surface.name}: modifiers changed binding triangle topology or corner order. '
                          'Apply topology changes before grooming.')
-    authored_uv = native_bridge._read(mesh_layer.uv, 'vector', 2, np.float32)
-    expected_uv = snapshot.eval_tri_uv[selected]
-    if snapshot.reflected:
-        expected_uv = expected_uv[:, ::-1]
-    if not np.array_equal(authored_uv[loops[selected]], expected_uv):
-        raise ValueError(f'{surface.name}: modifiers changed the selected binding UVs. Apply the UV changes first.')
+    authored_uv = None
+    if mesh_layer is not None:
+        authored_uv = native_bridge._read(mesh_layer.uv, 'vector', 2, np.float32)
+        expected_uv = snapshot.eval_tri_uv[selected]
+        if snapshot.reflected:
+            expected_uv = expected_uv[:, ::-1]
+        if not np.array_equal(authored_uv[loops[selected]], expected_uv):
+            raise ValueError(f'{surface.name}: modifiers changed the selected binding UVs. Apply the UV changes first.')
 
     evaluated = surface.evaluated_get(context.evaluated_depsgraph_get())
-    matrix = evaluated.matrix_world.copy()
-    world = np.asarray(matrix, np.float64)
+    world = np.array(evaluated.matrix_world, dtype=np.float64)
+    # Curves and their pin rest data share the solver's translated frame.
+    world[:3, 3] -= np.asarray(getattr(out, 'origin', (0.0, 0.0, 0.0)), dtype=np.float64)
     xyz = native_bridge._read(evaluated.data.vertices, 'co', 3, np.float32)
     pins = native_bridge._view(out.curves.root_triangle, out.curve_count).ravel()
     weights = native_bridge._view(out.curves.root_barycentric, out.curve_count, 3)
@@ -991,7 +1081,16 @@ def _direct_binding(context, surface, out, stats):
     # Check the bind pose against the exact solved output before publishing it.
     skin = xyz[vertex_ids[input_tri[pinned]]] @ world[:3, :3].T + world[:3, 3]
     seated = np.einsum('ij,ijk->ik', bary[pinned], skin)
-    expected_root_uv = np.einsum('ij,ijk->ik', bary[pinned], authored_uv[loops[input_tri[pinned]]])
+    pin_uv = None
+    if authored_uv is not None:
+        expected_root_uv = np.einsum('ij,ijk->ik', bary[pinned], authored_uv[loops[input_tri[pinned]]])
+    else:
+        chart_tri = native_bridge._view(out.scalp.triangle_indices, out.scalp.triangle_count, 3)
+        chart_uv = native_bridge._view(out.scalp.vertex_uv, out.scalp.vertex_count, 2)
+        native_corners = chart_uv[chart_tri[pins[pinned]]]
+        pin_uv = np.zeros((out.curve_count, 3, 2), np.float32)
+        pin_uv[np.flatnonzero(pinned)[:, None], corner_order] = native_corners
+        expected_root_uv = np.einsum('ij,ijk->ik', bary[pinned], pin_uv[pinned])
     if (not np.allclose(seated, solved_roots, atol=2e-7, rtol=3e-7) or
             not np.allclose(expected_root_uv, uv[pinned], atol=2e-6, rtol=2e-7)):
         raise ValueError(f'{surface.name}: binding mesh or UVs no longer match the solved scalp pins')
@@ -1014,40 +1113,52 @@ def _direct_binding(context, surface, out, stats):
         raise ValueError(f'{surface.name}: a binding triangle collapsed in the evaluated pose')
     edge /= edge_length[:, None]
     normal /= area[:, None]
-    return matrix.inverted(), input_tri, bary, vertices, transport, root, edge, normal
+    # Compute inv(surface_world) @ Translation(origin) without subtracting
+    # large translations in Blender's float32 matrix arithmetic.
+    parent_inverse = Matrix(np.linalg.inv(world).tolist())
+    return parent_inverse, input_tri, bary, vertices, transport, root, edge, normal, pin_uv
 
 
 def _write_direct_binding(obj, surface, uv_layer, binding, selection):
-    parent_inverse, triangles, bary, vertices, transport, root, edge, normal = binding
-    # Keep solved coordinates, radii and direction fields in bind-world axes.
+    parent_inverse, triangles, bary, vertices, transport, root, edge, normal, pin_uv = binding
+    # Keep rebased coordinates, radii and direction fields in bind-world axes.
     # Parenting contributes exactly the delta from the binding object's pose.
     obj.parent = surface
     obj.matrix_parent_inverse = parent_inverse
-    obj.data.surface, obj.data.surface_uv_map = surface, uv_layer
+    obj.data.surface, obj.data.surface_uv_map = surface, uv_layer or ""
     obj[_DIRECT_BINDING] = True
     attributes = obj.data.attributes
     attributes['xpbd_root_triangle'].data.foreach_set('value', triangles[selection].ravel())
     attributes['xpbd_root_barycentric'].data.foreach_set('vector', bary[selection].ravel())
     for index in range(3):
         native_bridge._attribute(obj.data, f'any_hair_bind_vertex_{index}', 'CURVE', 'INT', vertices[selection, index])
+        if pin_uv is not None:
+            native_bridge._attribute(obj.data, f'{FACIAL_BIND_UV_PREFIX}{index}', 'CURVE', 'FLOAT2',
+                                     pin_uv[selection, index])
     for name, values in (('weights', transport), ('root', root), ('edge', edge), ('normal', normal)):
         native_bridge._attribute(obj.data, f'any_hair_bind_{name}', 'CURVE', 'FLOAT_VECTOR',
                                  values[selection].astype(np.float32))
 
 
 def _add_direct_surface_deform(groom, guide, surface, created):
-    # Drive the transform from the pinned triangle in the evaluated surface.
-    # This avoids reverse UV lookup ambiguity and a rest_position attribute on
-    # the caller's mesh. Object Info converts into each Curves object's space.
+    # Read the evaluated triangles in surface-local space. The shared parent
+    # already applies object motion, so the inverse of the bind parent-inverse
+    # maps those triangle points into the groom's rest axes without combining
+    # large world translations in Object Info's float32 relative transform.
     name = 'Deform Curves on Surface | Pinned Triangles'
     group = _geometry_group(name, created)
     group['any_hair_surface_deform'] = True
     graph = _Graph(group)
     inputs = graph.node('NodeGroupInput', 0, 560).outputs
     info = graph.node('GeometryNodeObjectInfo', 0, 270)
-    info.transform_space = 'RELATIVE'
+    info.transform_space = 'ORIGINAL'
     info.inputs['Object'].default_value = surface
     info.inputs['As Instance'].default_value = False
+    surface_to_groom = groom.matrix_parent_inverse.inverted()
+    matrix = graph.node('FunctionNodeCombineMatrix', 240, 660, 'Surface local to bind frame')
+    for col in range(4):
+        for row in range(4):
+            matrix.inputs[f'Column {col + 1} Row {row + 1}'].default_value = surface_to_groom[row][col]
     position = graph.node('GeometryNodeInputPosition', 0, -60).outputs['Position']
     corners = []
     for corner in range(3):
@@ -1057,7 +1168,10 @@ def _add_direct_surface_deform(groom, guide, surface, created):
         graph.set(sample.inputs['Geometry'], info.outputs['Geometry'])
         graph.set(sample.inputs['Value'], position)
         graph.set(sample.inputs['Index'], graph.attribute(f'any_hair_bind_vertex_{corner}', 'INT', 240, y))
-        corners.append(sample.outputs['Value'])
+        transform = graph.node('FunctionNodeTransformPoint', 680, y)
+        graph.set(transform.inputs['Vector'], sample.outputs['Value'])
+        graph.set(transform.inputs['Transform'], matrix.outputs['Matrix'])
+        corners.append(transform.outputs['Vector'])
     weights = graph.node('ShaderNodeSeparateXYZ', 740, 0)
     graph.set(weights.inputs['Vector'], graph.attribute('any_hair_bind_weights', 'FLOAT_VECTOR', 500, 0))
     weighted = [graph.vector('SCALE', 980, -190 * k, corner, weights.outputs[axis])
@@ -1088,11 +1202,38 @@ def _add_direct_surface_deform(groom, guide, surface, created):
         obj.modifiers.new(name, 'NODES').node_group = group
 
 
+def _write_facial_export_chart(obj, out, stats):
+    """Keep generated UVs and their original skin vertex correspondence for export."""
+    native_bridge.write_scalp(obj.data, out.scalp)
+    chart_tri = native_bridge._view(out.scalp.triangle_indices, out.scalp.triangle_count, 3)
+    mapping = np.asarray(stats['explicit_scalp_face_map'], dtype=np.int64)
+    originals = np.take_along_axis(out.scalp_binding.eval_tri_verts[mapping[:, 0]], mapping[:, 1:], axis=1)
+    vertices = np.full(out.scalp.vertex_count, -1, dtype=np.int32)
+    vertices[chart_tri] = originals
+    if np.any(vertices < 0) or not np.array_equal(vertices[chart_tri], originals):
+        raise RuntimeError('Facial export chart has inconsistent skin vertex correspondence')
+    native_bridge._attribute(obj.data, FACIAL_BIND_VERTEX, 'POINT', 'INT', vertices)
+
+
+def _scalp_visibility(scalp, *, facial):
+    scalp.hide_viewport = True
+    if facial:
+        scalp.hide_render = True
+
+
 def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, *, scalp_obj=None,
-                       scalp_vertex_group=None, scalp_flip_normals=False):
+                       scalp_vertex_group=None, scalp_flip_normals=False, facial_base_obj=None,
+                       facial_collider_obj=None):
     if source_obj is None or source_obj.type != 'MESH' or head_obj == source_obj:
         raise ValueError('Choose a source hair mesh and an optional separate head mesh')
-    binding_obj = head_obj if scalp_vertex_group is not None else scalp_obj
+    facial = getattr(config, 'groom_mode', 'HEAD_HAIR') == 'FACIAL_HAIR'
+    if facial:
+        base_object = facial_base_obj if facial_base_obj is not None else scalp_obj
+        if scalp_vertex_group is not None and base_object is not None:
+            raise ValueError('Choose a separate facial skin or a head vertex group')
+        binding_obj = base_object if base_object is not None else head_obj
+    else:
+        binding_obj = head_obj if scalp_vertex_group is not None else scalp_obj
     if binding_obj is not None and binding_obj.get(_SCALP) and binding_obj.data.get(_OWNED):
         raise ValueError('Choose an authored binding mesh. Generated proxy caps belong to their original groom.')
     if progress_cb:
@@ -1107,17 +1248,34 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
         obj['any_hair_source'] = source_obj
         return obj
 
-    protected = (head_obj, scalp_obj)
+    protected = (head_obj, scalp_obj, facial_base_obj, facial_collider_obj)
     previous = [o for o in context.scene.objects if o not in protected and o.get('any_hair_source') == source_obj
                 and (is_render_groom(o) or is_guide_groom(o) or o.get(_SCALP))]
+    if facial:
+        solution = native_bridge.solve_facial(context, source_obj, config, base_object=binding_obj,
+                                              base_vertex_group=scalp_vertex_group, base_flip_normals=scalp_flip_normals,
+                                              collider_object=facial_collider_obj)
+    else:
+        solution = native_bridge.solve(context, source_obj, head_obj, config, scalp_obj=scalp_obj,
+                                       scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals,
+                                       rebase=True)
+    export_chart = None
     try:
-        with native_bridge.solve(context, source_obj, head_obj, config, scalp_obj=scalp_obj,
-                                 scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals) as out:
+        with solution as out:
             if progress_cb:
                 progress_cb(70)
-            stats = json.loads(ctypes.string_at(out.stats_json, out.stats_json_byte_count))
+            diagnostics = getattr(out, 'diagnostics', None)
+            if diagnostics is None:
+                diagnostics = native_bridge._read_diagnostics(out)
+            origin = np.asarray(getattr(out, 'origin', (0.0, 0.0, 0.0)), dtype=np.float64)
+            stats = diagnostics.copy()
+            for key in ('cranial_center_world', 'updo_mount_world', 'crown_parting_world'):
+                if key in stats:
+                    points = np.asarray(stats[key], dtype=np.float64).reshape(-1, 3) + origin
+                    stats[key] = points.tolist() if key == 'crown_parting_world' else points[0].tolist()
             stats.update({key: getattr(out.stats, key) for key, _ in out.stats._fields_})
-            axis = native_bridge.FRONTS[out.frame.front_axis]
+            axis = (native_bridge.FACIAL_AXES[stats['forward_axis']] if facial
+                    else native_bridge.FRONTS[out.frame.front_axis])
             scale = out.frame.world_units_per_canonical_unit
             snapshot = out.scalp_binding
             if snapshot is not None:
@@ -1126,39 +1284,50 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
             if snapshot is None:
                 scalp = create_object(bpy.data.meshes, _SCALP_NAME)
                 native_bridge.write_scalp(scalp.data, out.scalp)
+                scalp.location = origin.tolist()
                 scalp[_SCALP] = True
                 scalp.add_rest_position_attribute = True
-                scalp.hide_viewport = True
                 if head_obj:
                     scalp['any_hair_fitted_head'] = head_obj
             else:
                 scalp = binding_obj
+                if facial and snapshot.uv_layer_name is None:
+                    export_chart = create_object(bpy.data.meshes, 'Groom | Facial Export Binding')
+                    _write_facial_export_chart(export_chart, out, stats)
+                    export_chart[_SCALP] = True
+                    export_chart.parent = scalp
+                    export_chart.matrix_parent_inverse = binding[0]
             if progress_cb:
                 progress_cb(78)
             for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
                 obj = create_object(bpy.data.hair_curves, name)
-                reference = native_bridge.write_curves(obj.data, out, guides=guides)
+                reference = native_bridge.write_curves(obj.data, out, guides=guides, diagnostics=diagnostics)
                 if snapshot is None:
-                    obj.parent = scalp  # The proxy and the curves use world coordinates and identity transforms.
+                    obj.parent = scalp  # Proxy and curves share the same translated frame.
                     obj.data.surface, obj.data.surface_uv_map = scalp, UV_NAME
                 else:
                     split = out.stats.guide_curve_count
                     selection = slice(None, split) if guides else slice(split, None)
                     _write_direct_binding(obj, scalp, snapshot.uv_layer_name, binding, selection)
+                if facial:
+                    obj[GROOM_MODE_KEY] = 'FACIAL'
+                    if export_chart is not None:
+                        obj[FACIAL_BIND_CHART_KEY] = export_chart
                 if guides:
                     guide = obj
                     guide[_GUIDES] = True
-                    guide.hide_render = guide.hide_viewport = True
                 else:
                     groom = obj
                     groom[_GROOM], groom[_GUIDES_LINK] = True, guide
                     groom['source_color_reference'] = reference
                     groom['detected_front_axis'], groom['scale_to_canon'] = axis, scale
                     groom['groom_head_center'] = tuple(out.frame.origin_world)
-                    groom['groom_head_radius'] = stats.get('skull_radius_world', .095)
-                    groom['any_hair_cranial_center'] = stats['cranial_center_world']
-                    if 'updo_mount_world' in stats:
-                        groom['any_hair_updo_mount'] = stats['updo_mount_world']
+                    if not facial:
+                        groom['groom_head_radius'] = stats.get('skull_radius_world', .095)
+                        # The material and XPBD adapter consume groom-local coordinates.
+                        groom['any_hair_cranial_center'] = diagnostics['cranial_center_world']
+                        if 'updo_mount_world' in diagnostics:
+                            groom['any_hair_updo_mount'] = diagnostics['updo_mount_world']
         if progress_cb:
             progress_cb(88)
         if stats.get("render_curve_count", 0) <= 0:
@@ -1168,9 +1337,13 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
         material = build_or_update_hair_material(groom, config)
         if material is not None and material.get(_OWNED):
             created.append((bpy.data.materials, material))
-        if snapshot is None:
-            ensure_matte_scalp(groom, created, render_visible=(head_obj is None))
-        _modifiers(groom, config, scale, created)
+        if facial:
+            _facial_finish(groom, config, created)
+        else:
+            if snapshot is None:
+                ensure_matte_scalp(groom, created, render_visible=(head_obj is None))
+            mm_world = stats.get('groom_mm_world', stats.get('skull_radius_world', .095) / 95.)
+            _modifiers(groom, config, scale, created, launch_distance=8. * mm_world)
         if snapshot is None:
             deform = _add_surface_deform(groom, created)
             guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform
@@ -1180,6 +1353,14 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
         # not need to notify the viewport about a partially authored groom.
         for obj in objects:
             collection.objects.link(obj)
+        # Flush parented/translated matrix_world on groom, guide, and proxy scalp
+        # before hiding viewport-excluded helper objects.
+        context.view_layer.update()
+        if snapshot is None:
+            _scalp_visibility(scalp, facial=facial)
+        if export_chart is not None:
+            _scalp_visibility(export_chart, facial=True)
+        guide.hide_render = guide.hide_viewport = True
     except BaseException:
         for obj in reversed(objects):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -1201,7 +1382,8 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
         source_obj.hide_set(True)
     context.view_layer.objects.active = groom
     groom.select_set(True)
-    requested = int(GroomConfig.strand_count if config.auto_budget else config.strand_count)
+    requested = (int(stats['render_budget']) if facial else
+                 int(GroomConfig.strand_count if config.auto_budget else config.strand_count))
     emitted = int(stats["render_curve_count"])
     shortfall_warning = ""
     if requested >= 1000 and emitted < max(100, int(requested * 0.25)):
