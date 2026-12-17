@@ -524,6 +524,7 @@
                 <label for="facial-preset" data-i18n="facial.preset">胡须预设</label>
                 <select id="facial-preset">
                   <option value="1" data-i18n="facial.stubble">胡茬</option>
+                  <option value="5" data-i18n="facial.scruffy">重胡茬 / 短杂须</option>
                   <option value="2" data-i18n="facial.short" selected>短胡须</option>
                   <option value="3" data-i18n="facial.full">浓密胡须</option>
                   <option value="4" data-i18n="facial.long">长胡须</option>
@@ -613,6 +614,16 @@
                 <label for="facial-feather" data-i18n="facial.feather">边缘羽化</label>
                 <input id="facial-feather" type="number" min="0" max="1" step="0.01" value="0.8" required />
               </div>
+              <details id="facial-lookdev" class="facial-lookdev" open>
+                <summary data-i18n="facial.lookdev">实时胡须微调</summary>
+                <div class="facial-lookdev-grid">
+                  <label><span data-i18n="facial.tipTaper">发梢收尖</span><input id="facial-look-tip" type="range" min="0" max="1" step="0.01" value="0.50"></label>
+                  <label><span data-i18n="facial.strayAmount">轮廓翘须</span><input id="facial-look-stray" type="range" min="0" max="1" step="0.01" value="1"></label>
+                  <label><span data-i18n="facial.creviceShadow">根部缝隙暗影</span><input id="facial-look-shadow" type="range" min="0" max="1" step="0.01" value="0.55"></label>
+                  <label><span data-i18n="facial.colorContrast">花白反差</span><input id="facial-look-contrast" type="range" min="0" max="1" step="0.01" value="0.50"></label>
+                  <label><span data-i18n="facial.lockVariation">毛簇色块对比</span><input id="facial-look-lock" type="range" min="0" max="1" step="0.01" value="0.65"></label>
+                </div>
+              </details>
             </div>
             <div class="bento-tile span-2 head-only">
               <div class="tile-head">

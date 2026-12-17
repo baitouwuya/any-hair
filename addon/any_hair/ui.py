@@ -5,7 +5,8 @@ import bpy
 from .operators import (
     facial_binding_kwargs, groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh,
 )
-from .core.groom_setup import find_groom_guides
+from .core.groom_setup import find_finish_modifier, find_groom_guides
+from .core.types import GROOM_MODE_KEY
 from .core.ue_groom_export import UE_GUIDES_ONLY
 from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
 
@@ -52,6 +53,8 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
 
         if facial:
             box.prop(s, "facial_preset")
+            if s.facial_preset == "SCRUFFY":
+                box.label(text="重胡茬 / 短杂须 · 0.78× 长度 · 0.88× 密度 · 1.14× 粗细")
             box.prop(s, "facial_base_mesh")
             if s.facial_base_mesh is None:
                 box.prop(s, "head_mesh", text="Head Mesh (Skin Fallback)")
@@ -290,18 +293,34 @@ class VIEW3D_PT_any_hair_live(bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         groom = resolve_active_groom(context)
+        s = context.scene.any_hair
+        facial = s.output_mode == "CURVES" and s.groom_mode == "FACIAL_HAIR"
+        finish_mod = find_finish_modifier(groom)
+        if facial:
+            box = layout.box()
+            box.label(text="实时胡须微调 / Facial Look-Dev (Live)", icon="CURVES_DATA")
+            if groom is not None and groom.get(GROOM_MODE_KEY) != 'FACIAL':
+                box.label(text="Select a facial groom for live updates", icon="INFO")
+            elif groom is not None and not any(item.name == "Tip Taper" for item in _iter_gn_input_sockets(finish_mod)):
+                box.label(text="Regenerate to add live facial Finish inputs", icon="INFO")
+            col = box.column(align=True)
+            col.prop(s, "facial_tip_taper", slider=True)
+            col.prop(s, "facial_stray_amount", slider=True)
+            if s.shader_mode == "SOURCE_TEXTURE":
+                col.separator()
+                col.prop(s, "facial_crevice_shadow", slider=True)
+                col.prop(s, "facial_color_contrast", slider=True)
+                col.prop(s, "facial_lock_variation", slider=True)
 
         if groom is not None:
             box = layout.box()
             box.label(text=f"当前毛发: {groom.name} ({len(groom.data.curves):,} 根)", icon="CURVES_DATA")
-            finish_mod = next(
-                (m for m in groom.modifiers if m.type == "NODES" and "Deform" not in m.name),
-                None,
-            )
             if finish_mod is not None:
                 col = box.column(align=True)
                 inputs_rna = getattr(getattr(finish_mod, "properties", None), "inputs", None)
                 for item in _iter_gn_input_sockets(finish_mod):
+                    if facial and item.name in {"Tip Taper", "Stray Amount"}:
+                        continue
                     label = _GN_LABELS.get(item.name, item.name)
                     if inputs_rna is not None:
                         inp_prop = getattr(inputs_rna, item.identifier, None)

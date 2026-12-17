@@ -70,6 +70,16 @@ export interface SolverHeadPayload {
 
 export type ThreadMode = 'auto' | 'max' | 'half' | 'single';
 
+export type FacialPreset = 'stubble' | 'scruffy' | 'short' | 'full' | 'long';
+
+export interface FacialLookDevParams {
+  tipTaper: number;
+  strayAmount: number;
+  creviceShadow: number;
+  colorContrast: number;
+  lockVariation: number;
+}
+
 export interface FacialParams {
   preset: number;
   flags: number;
@@ -113,6 +123,7 @@ export interface FinishParams {
 }
 
 export interface ShaderParams {
+  facialLookDev: FacialLookDevParams;
   mode: number;          // 0=Source, 1=DarkBrown, 2=Champagne, 3=Custom
   rootColor: [number, number, number];
   midColor: [number, number, number];

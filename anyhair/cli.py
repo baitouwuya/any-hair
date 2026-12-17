@@ -48,6 +48,11 @@ def _input_options(parser):
     parser.add_argument("--blender", metavar="PATH", help="Path to the Blender executable.")
 
 
+def _facial_preset(value):
+    value = value.lower()
+    return "scruffy" if value in ("heavy-stubble", "heavy_stubble") else value
+
+
 def _groom_options(parser):
     parser.add_argument("--scalp", dest="scalp_path", metavar="PATH",
                         help="Optional groom root surface in the same world space, with authored face-corner UVs.")
@@ -60,8 +65,9 @@ def _groom_options(parser):
     group.add_argument("--facial-base", metavar="PATH", help="Authored binding skin; UVs optional.")
     group.add_argument("--facial-collider", metavar="PATH", help="Face or lip collision mesh.")
     for key, choices in commands.FACIAL_ENUMS.items():
-        group.add_argument("--" + key.replace("_", "-"), choices=tuple(choices), type=str.lower,
-                           help={"facial_preset": "Beard style (default: short).",
+        group.add_argument("--" + key.replace("_", "-"), choices=tuple(choices),
+                           type=_facial_preset if key == "facial_preset" else str.lower,
+                           help={"facial_preset": "Beard style (default: short; heavy-stubble and heavy_stubble alias scruffy).",
                                  "facial_forward_axis": "Outward axis after import (default: auto).",
                                  "facial_up_axis": "Up axis after import (default: +z).",
                                  "facial_topology": "Sculpt topology (default: auto)."}[key])

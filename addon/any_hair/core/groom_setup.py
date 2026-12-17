@@ -151,21 +151,43 @@ def _facial_finish(groom, config, created):
     # splines. Scaling radius and filtering whole curves preserves their path.
     group = _geometry_group("AnyHair | Facial Finish", created)
     for name, value, low, high in (("Density", config.gn_density, .05, 1.),
-                                   ("Radius Scale", config.gn_radius_scale, .1, 4.)):
+                                   ("Radius Scale", config.gn_radius_scale, .1, 4.),
+                                   ("Tip Taper", config.facial_tip_taper, 0., 1.),
+                                   ("Stray Amount", config.facial_stray_amount, 0., 1.)):
         socket = group.interface.new_socket(name=name, in_out="INPUT", socket_type="NodeSocketFloat")
         socket.min_value, socket.max_value, socket.default_value = low, high, value
     g = _Graph(group)
-    inp = g.node("NodeGroupInput", -640, 160).outputs
-    delete = g.node("GeometryNodeDeleteGeometry", -320, 160, "Stable strand density")
+    inp = g.node("NodeGroupInput", -1470, 180).outputs
+    delete = g.node("GeometryNodeDeleteGeometry", -410, 180, "Stable density and HALO selection")
     delete.domain = "CURVE"
     g.set(delete.inputs["Geometry"], inp["Geometry"])
-    key = g.attribute("density_key", "FLOAT", -640, -80)
-    g.set(delete.inputs["Selection"], g.math("GREATER_THAN", -490, -80, key, inp["Density"]))
-    radius = g.node("GeometryNodeSetCurveRadius", 70, 160)
+    key = g.attribute("density_key", "FLOAT", -1050, 540)
+    sparse = g.math("GREATER_THAN", -830, 540, key, inp["Density"])
+    layer = g.attribute("volume_layer", "INT", -1260, 370)
+    halo = g.math("COMPARE", -1050, 330, layer, 3., .1)
+    flyaway = g.attribute("flyaway_key", "FLOAT", -1470, -60)
+    amount = inp["Stray Amount"]
+    above = g.math("GREATER_THAN", -1260, 100, flyaway, amount)
+    # Even a native key of exactly zero must disappear at the off endpoint.
+    off = g.math("COMPARE", -1260, -100, amount, 0., 0.)
+    reject = g.math("MAXIMUM", -1050, 100, above, off)
+    stray = g.math("MULTIPLY", -830, 300, halo, reject)
+    g.set(delete.inputs["Selection"], g.math("MAXIMUM", -620, 420, sparse, stray))
+
+    # Two slopes meet at an exact zero offset. Only the distal 55% changes.
+    station = g.node("GeometryNodeSplineParameter", -1060, -300).outputs["Factor"]
+    distal = _smooth_factor(g, station, .45, 1., -830, -300)
+    offset = g.math("SUBTRACT", -1260, -580, .5, inp["Tip Taper"])
+    blunt = g.math("MULTIPLY", -1050, -580, offset, 2.4)
+    sharp = g.math("MULTIPLY", -1050, -780, offset, 1.3)
+    delta = g.math("MAXIMUM", -830, -650, blunt, sharp)
+    taper = g.math("MULTIPLY_ADD", -590, -300, distal, delta, 1.)
+    radius = g.node("GeometryNodeSetCurveRadius", 220, 180)
     g.set(radius.inputs["Curve"], delete.outputs["Geometry"])
-    stored = g.node("GeometryNodeInputRadius", -300, -110).outputs["Radius"]
-    g.set(radius.inputs["Radius"], g.math("MULTIPLY", -110, -80, stored, inp["Radius Scale"]))
-    g.set(g.node("NodeGroupOutput", 300, 160).inputs["Geometry"], radius.outputs["Curve"])
+    stored = g.node("GeometryNodeInputRadius", -410, -50).outputs["Radius"]
+    scaled = g.math("MULTIPLY", -210, -50, stored, inp["Radius Scale"])
+    g.set(radius.inputs["Radius"], g.math("MULTIPLY", 0, -50, scaled, taper))
+    g.set(g.node("NodeGroupOutput", 450, 180).inputs["Geometry"], radius.outputs["Curve"])
     mod = groom.modifiers.new("Finish | Facial Density, Radius", "NODES")
     mod.node_group = group
     mod.show_in_editmode = True
@@ -572,36 +594,80 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
             hsv_f = g.node("ShaderNodeHueSaturation", -460, 380, "Facial source chroma preserve")
             hsv_f.inputs["Hue"].default_value = 0.5
             hsv_f.inputs["Saturation"].default_value = 1.16
+            # Fade out the V8 chroma calibration too at the raw-albedo endpoint.
+            hsv_f.inputs["Fac"].default_value = min(1., 2. * config.facial_color_contrast)
             hsv_f.inputs["Value"].default_value = 1.0
             g.set(hsv_f.inputs["Color"], shade)
             calibrated = hsv_f.outputs["Color"]
 
-            # Hash the curve-domain ID, never position: lock tone stays fixed
-            # through deformation. Both random terms are neutral at zero variation.
+            # Use the measured linear median as the pivot. Expand luminance
+            # with a bounded S-curve, never a replacement palette. Require all
+            # channels to be bright before protecting a near-white beard.
+            luma = (.2126, .7152, .0722)
+            pivot = float(np.dot(reference[:3], luma))
+            white_guard = float(np.clip((min(reference[:3]) - .42) / .28, 0., 1.))
+            contrast = .52 * config.facial_color_contrast * (1. - white_guard)
+            if color_attr_name is not None and contrast > 0:
+                width = max(.045, .80 * pivot)
+                luminance = g.vector("DOT_PRODUCT", -470, 730, shade, luma)
+                shoulder = _smooth_factor(g, luminance, pivot - width, pivot + width, -260, 730)
+                expansion = g.math("MULTIPLY_ADD", -50, 730, shoulder, 2. * contrast, 1. - contrast)
+                calibrated = g.vector("SCALE", 160, 430, calibrated, expansion)
+
+            # Hash curve IDs rather than positions so pigment follows deformation.
+            # A missing parent attribute or a legacy -1 row uses the sub-lock.
+            # Round away RNA float32 noise so the V8 detents give exactly unit gain.
+            variation = (min(1.12, 2.4 * config.color_variation)
+                         * (round(config.facial_lock_variation, 7) / .65) * (1. - white_guard))
             tone = strand_random
-            if "lock_id" in groom_obj.data.attributes and config.color_variation > 0:
-                lock = g.node("ShaderNodeAttribute", -1170, -165, "Facial lock ID")
-                lock.attribute_name = "lock_id"
-                noise = g.node("ShaderNodeTexWhiteNoise", -960, -165, "Stable lock tone")
-                noise.noise_dimensions = '1D'
-                g.set(noise.inputs["W"], lock.outputs["Fac"])
-                lock_tone = g.math("MULTIPLY", -750, -165, noise.outputs["Value"], .40)
-                tone = g.math("MULTIPLY_ADD", -540, -75, strand_random, .60, lock_tone)
-            variation = min(.60, 1.30 * config.color_variation)
-            brightness = g.math("MULTIPLY_ADD", -310, -75, tone, variation, 1. - .5 * variation)
+            attrs = groom_obj.data.attributes
+            if variation > 0 and ("lock_id" in attrs or "parent_lock_id" in attrs):
+                def lock_noise(value, x, y, label):
+                    noise = g.node("ShaderNodeTexWhiteNoise", x, y, label)
+                    noise.noise_dimensions = '1D'
+                    g.set(noise.inputs["W"], value)
+                    return noise.outputs["Value"]
+
+                lock = g.node("ShaderNodeAttribute", -2070, -75, "Facial sub-lock ID")
+                lock.attribute_name = "lock_id" if "lock_id" in attrs else "parent_lock_id"
+                sub = lock_noise(lock.outputs["Fac"], -1260, -75, "Stable sub-lock tone")
+                macro = sub
+                if "parent_lock_id" in attrs and "lock_id" in attrs:
+                    parent = g.node("ShaderNodeAttribute", -2070, -365, "Facial macro-lock ID")
+                    parent.attribute_name = "parent_lock_id"
+                    parent_id = parent.outputs["Fac"]
+                    missing = g.math("LESS_THAN", -1870, -365, parent_id, 0.)
+                    legacy = g.math("MULTIPLY", -1670, -365, missing, lock.outputs["Fac"])
+                    macro_id = g.math("MAXIMUM", -1470, -365, parent_id, legacy)
+                    macro = lock_noise(macro_id, -1260, -365, "Stable macro-lock tone")
+                macro_tone = g.math("MULTIPLY", -1040, -320, macro, .64)
+                lock_tone = g.math("MULTIPLY_ADD", -735, -175, sub, .20, macro_tone)
+                tone = g.math("MULTIPLY_ADD", -490, -75, strand_random, .16, lock_tone)
+            brightness = g.math("MULTIPLY_ADD", -230, -75, tone, variation, 1. - .5 * variation)
             depth = 1.
             if "volume_depth" in groom_obj.data.attributes:
-                channel = g.node("ShaderNodeAttribute", -960, -455, "Facial fiber depth")
+                channel = g.node("ShaderNodeAttribute", -960, -550, "Facial fiber depth")
                 channel.attribute_name = "volume_depth"
-                depth = g.math("POWER", -750, -455, channel.outputs["Fac"], 1.35)
-            depth_light = g.math("MULTIPLY_ADD", -540, -455, depth, .70, .24)
+                depth = g.math("POWER", -750, -550, channel.outputs["Fac"], 1.35)
+            # Scale occlusion (1 - light), not albedo. Limit the deepest shadow
+            # to 1.25x so even a zero-depth root retains a positive light floor.
+            shadow = round(config.facial_crevice_shadow, 7)
+            strength = shadow / .55 if shadow <= .55 else 1. + .25 * (shadow - .55) / .45
+            depth_light = g.math("MULTIPLY_ADD", -540, -550, depth, .70 * strength, 1. - .76 * strength)
             ao_light = 1.
             if "inner_ao" in groom_obj.data.attributes:
-                ao = g.node("ShaderNodeAttribute", -960, -720, "Facial root occlusion")
+                ao = g.node("ShaderNodeAttribute", -960, -845, "Facial root occlusion")
                 ao.attribute_name = "inner_ao"
-                ao_light = g.math("MULTIPLY_ADD", -540, -720, ao.outputs["Fac"], .72, .28)
-            gain = g.math("MULTIPLY", -60, -220, brightness,
-                          g.math("MULTIPLY", -310, -455, depth_light, ao_light))
+                ao_light = g.math("MULTIPLY_ADD", -540, -845, ao.outputs["Fac"], .72 * strength, 1. - .72 * strength)
+            visibility = g.math("MULTIPLY", -310, -455, depth_light, ao_light)
+            if white_guard > 0:
+                # Preserve luminous white shafts above the coat without washing
+                # out the packed root or the deeply occluded inter-lock notches.
+                exposed = _smooth_factor(g, ao_light, .45, .94, -315, -845)
+                recover = g.math("MULTIPLY", -100, -845, exposed, .94 * white_guard)
+                lost = g.math("SUBTRACT", -100, -520, 1., visibility)
+                visibility = g.math("MULTIPLY_ADD", 110, -520, lost, recover, visibility)
+            gain = g.math("MULTIPLY", 5, -220, brightness, visibility)
             g.set(bsdf.inputs["Color"], g.vector("SCALE", 210, 70, calibrated, gain))
             material.diffuse_color = (*reference, 1.)
         else:

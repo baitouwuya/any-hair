@@ -19,7 +19,9 @@ from .core import (
     setup_xpbd_hair_dynamics,
 )
 from .core.card_setup import is_hair_cards
-from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
+from .core.groom_setup import (
+    find_finish_modifier, find_groom_guides, is_guide_groom, is_render_groom, set_finish_modifier_input,
+)
 from .core.types import GROOM_MODE_KEY, GroomConfig
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
 from .core.xgen_export import (
@@ -63,6 +65,27 @@ def resolve_active_groom(context: bpy.types.Context) -> bpy.types.Object | None:
     if active is not None and active.get("is_groom_scalp"):
         return next((obj for obj in context.view_layer.objects if is_render_groom(obj) and obj.parent == active), None)
     return next((obj for obj in context.view_layer.objects if is_render_groom(obj)), None)
+
+
+def update_facial_look(settings, context, *, socket=None, value=None):
+    """Edit only the active facial output, never the solver or a head-hair fallback."""
+    if (settings.output_mode != "CURVES" or settings.groom_mode != "FACIAL_HAIR"
+            or getattr(context, "view_layer", None) is None):
+        return
+    groom = resolve_active_groom(context)
+    if groom is None or groom.get(GROOM_MODE_KEY) != 'FACIAL':
+        return
+    if socket is None:
+        if settings.shader_mode == "SOURCE_TEXTURE":
+            apply_hair_shader(groom, settings.to_config())
+        return
+    mod = find_finish_modifier(groom)
+    if mod is not None and mod.node_group is not None:
+        try:
+            set_finish_modifier_input(mod, socket, value, context=context)
+        except KeyError:
+            # Older .blend files have only Density and Radius Scale.
+            return
 
 
 class MESH_TO_GROOM_OT_import_mesh(bpy.types.Operator, ImportHelper):

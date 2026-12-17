@@ -428,6 +428,41 @@ class TestAnyHairCliContract(unittest.TestCase):
                     for name in ("Missing", "Beard", "Shell", "Base", "Skin", "Neck", "Lips"):
                         self.assertIn(name, error["message"])
 
+    def test_facial_preset_flags_plan_and_native_descriptor(self):
+        from anyhair.cli import _dispatch, build_parser
+        from anyhair.model import _facial_config
+
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _write_minimal_glb(root / "face.glb", np.eye(3), np.array([[0, 1, 2]]))
+
+            def plan(command, preset, *args):
+                cmd = [command, str(path), str(root / "out"), "--dry-run", "--groom-mode", "facial",
+                       "--facial-preset", preset, *args]
+                return _dispatch(parser.parse_args(cmd))["plan"]["config"]["groom"]
+
+            for preset, native in [("stubble", 1), ("scruffy", 2), ("heavy-stubble", 2), ("heavy_stubble", 2),
+                                   ("short", 2), ("full", 3), ("long", 4)]:
+                with self.subTest(preset=preset):
+                    config = plan("groom", preset)
+                    scruffy = preset in {"scruffy", "heavy-stubble", "heavy_stubble"}
+                    self.assertEqual(config["facial_preset"], "scruffy" if scruffy else preset)
+                    raw = _facial_config(config, 1.)
+                    self.assertEqual((raw.version, raw.struct_size, raw.preset), (1, 112, native))
+                    np.testing.assert_allclose([raw.length_scale, raw.density_scale, raw.width_scale],
+                                               [.78, .88, 1.14] if scruffy else [1., 1., 1.])
+                    np.testing.assert_allclose([raw.clump_strength, raw.frizz_strength, raw.curl_strength,
+                                                raw.edge_feather], [.74, .35, .35, .90] if scruffy else [.52, .28, .32, .80])
+            config = plan("convert", "scruffy", "--facial-length-scale", "2", "--facial-density-scale", ".5",
+                          "--facial-width-scale", "2", "--params-json", '{"groom":{"facial_clump":0.2,"facial_curl":0.32}}',
+                          "--facial-clump", ".52", "--facial-frizz", "0", "--facial-edge-feather", ".8")
+            self.assertEqual(config["facial_length_scale"], 2.)
+            raw = _facial_config(config, 1.)
+            np.testing.assert_allclose([raw.length_scale, raw.density_scale, raw.width_scale, raw.clump_strength,
+                                        raw.frizz_strength, raw.curl_strength, raw.edge_feather],
+                                       [1.56, .44, 2.28, .52, 0., .32, .80])
+
     def test_facial_flags_schema_and_json_dry_run(self):
         from anyhair.cli import _dispatch, build_parser
         from anyhair.commands import get_schema
@@ -436,7 +471,7 @@ class TestAnyHairCliContract(unittest.TestCase):
         schema = get_schema()["commands"]
         props = schema["groom"]["params_schema"]["properties"]
         self.assertEqual(props["groom_mode"]["default"], "head")
-        self.assertEqual(props["facial_preset"]["enum"], ["stubble", "short", "full", "long"])
+        self.assertEqual(props["facial_preset"]["enum"], ["stubble", "scruffy", "short", "full", "long"])
         self.assertTrue(props["facial_auto_scale"]["default"])
         for entry in schema["convert"]["params_schema_by_abi"].values():
             self.assertEqual(entry["properties"]["groom"]["properties"], props)

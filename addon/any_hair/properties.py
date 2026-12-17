@@ -24,6 +24,7 @@ from .core.types import (
     GroomConfig,
     PARTING_MODE_ITEMS,
     PARTING_MODE_DEFAULT,
+    SCRUFFY_DEFAULTS,
 )
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
 from .core.xgen_export import (
@@ -49,9 +50,36 @@ def _poll_mesh_object(_self, obj: bpy.types.Object) -> bool:
     return obj is not None and obj.type == "MESH"
 
 
+def _update_facial_preset(self, _context):
+    # Keep the artist's previous non-Scruffy settings across a preset audition.
+    backup = "_before_scruffy"
+    if self.facial_preset == "SCRUFFY":
+        if backup not in self:
+            self[backup] = {key: getattr(self, key) for key in SCRUFFY_DEFAULTS}
+            for key, value in SCRUFFY_DEFAULTS.items():
+                setattr(self, key, value)
+    elif backup in self:
+        for key in SCRUFFY_DEFAULTS:
+            setattr(self, key, self[backup][key])
+        del self[backup]
+
+
+def _live_finish(field, socket):
+    def update(self, context):
+        from .operators import update_facial_look
+        update_facial_look(self, context, socket=socket, value=getattr(self, field))
+    return update
+
+
+def _live_facial_shader(self, context):
+    from .operators import update_facial_look
+    update_facial_look(self, context)
+
+
 class AnyHairSettings(bpy.types.PropertyGroup):
     groom_mode: EnumProperty(name="Groom Type", items=GROOM_MODE_ITEMS, default=GroomConfig.groom_mode)
-    facial_preset: EnumProperty(name="Beard Preset", items=FACIAL_PRESET_ITEMS, default=GroomConfig.facial_preset)
+    facial_preset: EnumProperty(name="Beard Preset", items=FACIAL_PRESET_ITEMS, default=GroomConfig.facial_preset,
+        update=_update_facial_preset)
     facial_base_mesh: PointerProperty(name="Binding Skin", type=bpy.types.Object, poll=_poll_mesh_object,
         description="Optional facial skin. If empty, use the Head Mesh when set, or fit a hidden binding surface")
     facial_collider_mesh: PointerProperty(name="Face / Lip Collider", type=bpy.types.Object, poll=_poll_mesh_object,
@@ -84,6 +112,21 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         min=0., max=25., soft_max=6., description="Keep fibers away from the mouth aperture. Zero uses the preset")
     facial_topology_mode: EnumProperty(name="Beard Sculpt Topology", items=FACIAL_TOPOLOGY_ITEMS,
         default=GroomConfig.facial_topology_mode)
+    facial_tip_taper: FloatProperty(name="Tip Taper", default=GroomConfig.facial_tip_taper,
+        min=0., max=1., subtype="FACTOR", update=_live_finish("facial_tip_taper", "Tip Taper"),
+        description="Blunt to sharp bristles; 0.5 preserves the native tips")
+    facial_stray_amount: FloatProperty(name="Stray Amount", default=GroomConfig.facial_stray_amount,
+        min=0., max=1., subtype="FACTOR", update=_live_finish("facial_stray_amount", "Stray Amount"),
+        description="Fraction of the outer HALO fibers to retain")
+    facial_crevice_shadow: FloatProperty(name="Crevice Shadow", default=GroomConfig.facial_crevice_shadow,
+        min=0., max=1., subtype="FACTOR", update=_live_facial_shader,
+        description="Darken roots and gaps between locks")
+    facial_color_contrast: FloatProperty(name="Color Contrast", default=GroomConfig.facial_color_contrast,
+        min=0., max=1., subtype="FACTOR", update=_live_facial_shader,
+        description="Expand source luminance around the measured beard color")
+    facial_lock_variation: FloatProperty(name="Lock Variation", default=GroomConfig.facial_lock_variation,
+        min=0., max=1., subtype="FACTOR", update=_live_facial_shader,
+        description="Salt-and-pepper separation between locks and individual fibers")
 
     output_mode: EnumProperty(
         name="输出类型",
@@ -563,6 +606,11 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             facial_edge_feather=self.facial_edge_feather,
             facial_mouth_setback_mm=self.facial_mouth_setback_mm,
             facial_topology_mode=self.facial_topology_mode,
+            facial_tip_taper=self.facial_tip_taper,
+            facial_stray_amount=self.facial_stray_amount,
+            facial_crevice_shadow=self.facial_crevice_shadow,
+            facial_color_contrast=self.facial_color_contrast,
+            facial_lock_variation=self.facial_lock_variation,
             front_axis=self.front_axis,
             max_macro_locks=self.max_macro_locks,
             thread_count=self.thread_count,

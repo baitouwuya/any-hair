@@ -66,7 +66,16 @@ anyhair convert path/to/hair.glb -o out_dir \
 ## Facial hair and named glTF parts
 
 `groom` and `convert` default to `--groom-mode head`. Use `--groom-mode facial`
-(`beard` is an alias) with `--facial-preset stubble|short|full|long` (default `short`).
+(`beard` is an alias) with `--facial-preset stubble|scruffy|short|full|long` (default `short`).
+
+`scruffy` (Heavy Stubble / Scruffy, 重胡茬 / 短杂须) also accepts `heavy_stubble` and
+`heavy-stubble` on the command line. It uses facial v1's short beard (2), multiplying
+the requested length, density, and width scales by 0.78, 0.88, and 1.14 respectively.
+The plan shows the **relative** scales; the bridge applies these factors once at solve time.
+The scaled width must not exceed 16, so use `--facial-width-scale` at or below 16 / 1.14.
+Scruffy defaults to `--facial-clump 0.74 --facial-frizz 0.35 --facial-curl 0.35 --facial-edge-feather 0.90`.
+Override any of these independently with flags or JSON, including explicit zeroes.
+
 For example, export a beard and its binding surface from a multi-part GLB:
 
 ```powershell

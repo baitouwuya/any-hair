@@ -341,7 +341,7 @@ export class WebGPUGroomRenderer {
   private lightProjMat = new Float32Array(16);
   private lightViewMat = new Float32Array(16);
   private lightVpMat = new Float32Array(16);
-  private hairUboArr = new Float32Array(80);
+  private hairUboArr = new Float32Array(88);
   private shadowUboArr = new Float32Array(24);
   private meshUboArr = new Float32Array(36);
   private finishUboRaw0 = new ArrayBuffer(FINISH_UNIFORM_BYTES);
@@ -407,6 +407,7 @@ export class WebGPUGroomRenderer {
     showScalp: true,
     showSource: false,
     showGuides: false,
+    facialLookDev: { tipTaper: 0.5, strayAmount: 1, creviceShadow: 0.55, colorContrast: 0.5, lockVariation: 0.65 },
   };
 
   private camTarget: [number, number, number] = [0, 0, 0];
@@ -909,7 +910,7 @@ export class WebGPUGroomRenderer {
       multisample: { count: 4 },
     });
     this.hairUniformBuf = this.device.createBuffer({
-      size: 320, // 2 * mat4 (128) + 12 * vec4 (192)
+      size: 352, // 2 * mat4 + 14 * vec4; facial controls occupy two aligned vec4 slots
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -2076,6 +2077,12 @@ export class WebGPUGroomRenderer {
       u[68] = this.shaderParams.tipColor[0]; u[69] = this.shaderParams.tipColor[1]; u[70] = this.shaderParams.tipColor[2]; u[71] = 1.0 / Math.tan(this.fovY * 0.5);
       u[72] = this.aoBoundsMin[0]; u[73] = this.aoBoundsMin[1]; u[74] = this.aoBoundsMin[2]; u[75] = g.facial ? 0 : this.shaderParams.selfAoStrength;
       u[76] = this.aoBoundsInvSpan[0]; u[77] = this.aoBoundsInvSpan[1]; u[78] = this.aoBoundsInvSpan[2]; u[79] = this.aoVoxelSize;
+      const look = this.shaderParams.facialLookDev;
+      u[80] = g.facial ? look.tipTaper : 0.5;
+      u[81] = g.facial ? look.strayAmount : 1;
+      u[82] = g.facial ? look.creviceShadow : 1;
+      u[83] = g.facial ? look.colorContrast : 0;
+      u[84] = g.facial ? look.lockVariation : 0; u[85] = 0; u[86] = 0; u[87] = 0;
       this.device.queue.writeBuffer(this.hairUniformBuf, 0, u);
 
       // Match groom_setup.py ensure_matte_scalp root-shadow color formula

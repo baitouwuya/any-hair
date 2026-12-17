@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "addon"))
 
 from any_hair.core import native_bridge as abi  # noqa: E402
 from any_hair.core import ue_groom_export as ue  # noqa: E402
-from any_hair.core.types import GroomConfig  # noqa: E402
+from any_hair.core.types import FACIAL_PRESET_ITEMS, GroomConfig  # noqa: E402
 
 REMOVED_LEGACY_MODULES = frozenset({
     "strand_synthesis",
@@ -60,6 +60,8 @@ NATIVE_SOLVE_FIELDS = frozenset({
 })
 
 FINISH_GN_FIELDS = frozenset({
+    "facial_tip_taper",
+    "facial_stray_amount",
     "gn_children",
     "gn_density",
     "gn_radius_scale",
@@ -68,6 +70,9 @@ FINISH_GN_FIELDS = frozenset({
 })
 
 MATERIAL_FIELDS = frozenset({
+    "facial_crevice_shadow",
+    "facial_color_contrast",
+    "facial_lock_variation",
     "shader_mode",
     "root_color",
     "mid_color",
@@ -157,6 +162,81 @@ class GroomArchitectureContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             abi.make_facial_config(dataclasses.replace(raw, facial_forward_axis='NEG_Z'), 1.)
 
+    def test_facial_presets_keep_rna_ids_and_v1_payloads(self):
+        self.assertEqual([(item[0], item[-1]) for item in FACIAL_PRESET_ITEMS],
+                         [('STUBBLE', 0), ('SCRUFFY', 4), ('SHORT_BEARD', 1), ('FULL_BEARD', 2), ('LONG_BEARD', 3)])
+        for preset, native in [('STUBBLE', 1), ('SCRUFFY', 2), ('SHORT_BEARD', 2), ('FULL_BEARD', 3), ('LONG_BEARD', 4)]:
+            with self.subTest(preset=preset):
+                cfg = GroomConfig(groom_mode='FACIAL_HAIR', facial_preset=preset)
+                raw = abi.make_facial_config(cfg, 1.)
+                self.assertEqual((raw.version, raw.struct_size, raw.preset), (1, 112, native))
+                expected = ((.78, .88, 1.14, .74, .35, .35, .90) if preset == 'SCRUFFY' else
+                            (1., 1., 1., .52, .28, .32, .80))
+                np.testing.assert_array_equal([raw.length_scale, raw.density_scale, raw.width_scale,
+                                               raw.clump_strength, raw.frizz_strength, raw.curl_strength,
+                                               raw.edge_feather], np.asarray(expected, np.float32))
+        cfg = GroomConfig(facial_preset='SCRUFFY', facial_length_scale=2., facial_density_scale=.5,
+                          facial_width_scale=2., facial_clump_strength=.52, facial_frizz_strength=0.)
+        for _ in range(2):  # Replanning and solving must not compound the multipliers.
+            raw = abi.make_facial_config(cfg, 1.)
+            np.testing.assert_allclose([raw.length_scale, raw.density_scale, raw.width_scale,
+                                        raw.clump_strength, raw.frizz_strength], [1.56, .44, 2.28, .52, 0.])
+        with self.assertRaisesRegex(ValueError, 'width'):
+            abi.make_facial_config(dataclasses.replace(cfg, facial_width_scale=16.), 1.)
+
+    def test_facial_live_controls_are_non_solver_fields(self):
+        cfg = GroomConfig(groom_mode='FACIAL_HAIR')
+        defaults = dict(facial_tip_taper=.5, facial_stray_amount=1., facial_crevice_shadow=.55,
+                        facial_color_contrast=.5, facial_lock_variation=.65)
+        source = (ADDON_DIR / 'properties.py').read_text(encoding='utf-8')
+        group = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == 'AnyHairSettings')
+        props = {n.target.id: n.annotation for n in group.body if isinstance(n, ast.AnnAssign)}
+        to_config = next(n for n in group.body if isinstance(n, ast.FunctionDef) and n.name == 'to_config')
+        forwarded = {arg.arg: ast.unparse(arg.value) for arg in to_config.body[0].value.keywords}
+        for name, value in defaults.items():
+            self.assertEqual(getattr(cfg, name), value)
+            kw = {arg.arg: arg.value for arg in props[name].keywords}
+            self.assertEqual((ast.literal_eval(kw['min']), ast.literal_eval(kw['max'])), (0., 1.))
+            self.assertIn('update', kw)
+            self.assertEqual(forwarded[name], 'self.' + name)
+        edited = dataclasses.replace(cfg, **dict.fromkeys(defaults, 0.))
+        self.assertEqual(bytes(abi.make_facial_config(cfg, 1.)), bytes(abi.make_facial_config(edited, 1.)))
+        tree = ast.parse((ADDON_DIR / 'core' / 'groom_setup.py').read_text(encoding='utf-8'))
+        funcs = {n.name: ast.unparse(n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+        for token in ('Tip Taper', 'Stray Amount', 'volume_layer', 'flyaway_key', 'GeometryNodeSplineParameter'):
+            self.assertIn(token, funcs['_facial_finish'])
+        for token in ('Tip Taper', 'Stray Amount', *defaults):
+            self.assertNotIn(token, funcs['_modifiers'])
+
+    def test_live_facial_updates_are_targeted_and_do_not_solve(self):
+        from unittest.mock import Mock
+
+        tree = ast.parse((ADDON_DIR / 'operators.py').read_text(encoding='utf-8'))
+        helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'update_facial_look')
+        groom = {'mode': 'HEAD_HAIR'}
+        mod = SimpleNamespace(node_group=object())
+        shader, finish = Mock(), Mock()
+        ns = dict(GROOM_MODE_KEY='mode', resolve_active_groom=lambda ctx: groom, find_finish_modifier=lambda obj: mod,
+                  apply_hair_shader=shader, set_finish_modifier_input=finish)
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), '<live_facial>', 'exec'), ns)
+        update = ns['update_facial_look']
+        ctx = SimpleNamespace(view_layer=object())
+        cfg = GroomConfig(groom_mode='FACIAL_HAIR')
+        settings = SimpleNamespace(output_mode='CURVES', groom_mode=cfg.groom_mode, shader_mode='SOURCE_TEXTURE',
+                                   to_config=lambda: cfg)
+        update(settings, ctx)
+        update(settings, ctx, socket='Tip Taper', value=.4)
+        shader.assert_not_called()
+        finish.assert_not_called()
+        groom['mode'] = 'FACIAL'
+        update(settings, ctx, socket='Stray Amount', value=.3)
+        finish.assert_called_once_with(mod, 'Stray Amount', .3, context=ctx)
+        shader.assert_not_called()
+        update(settings, ctx)
+        settings.shader_mode = 'KEEP'
+        update(settings, ctx)
+        shader.assert_called_once_with(groom, cfg)
+
     def test_hidden_facial_proxy_policy(self):
         # Execute only the standalone policy helper without importing bpy.
         source = (ADDON_DIR / 'core' / 'groom_setup.py').read_text(encoding='utf-8')
@@ -201,7 +281,10 @@ class GroomArchitectureContractTests(unittest.TestCase):
         self.assertIn('inner_ao', facial_body)
         self.assertIn('strand_random', facial_body)
         self.assertIn('config.color_variation', facial_body)
-        for token in ('lock_id', 'ShaderNodeTexWhiteNoise', 'config.radial_roughness', 'config.coat'):
+        self.assertIn('source_color_reference', ast.get_source_segment(source, build))
+        for token in ('lock_id', 'parent_lock_id', 'ShaderNodeTexWhiteNoise', 'config.radial_roughness',
+                      'config.coat', 'white_guard', 'macro_tone', 'pivot - width', 'pivot + width',
+                      'facial_crevice_shadow', 'facial_color_contrast', 'facial_lock_variation'):
             self.assertIn(token, facial_body)
             self.assertNotIn(token, head_body)
         for token in ('base_abs = .105', 'depth_gain = .140', '_native_cavity_mask'):
@@ -212,11 +295,43 @@ class GroomArchitectureContractTests(unittest.TestCase):
         ops = {n.targets[0].id: n.value.args for stmt in facial.body for n in ast.walk(stmt)
                if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
                and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == 'g.math'}
-        for name, op, coefficients in (('depth', 'POWER', (1.35,)),
-                                       ('depth_light', 'MULTIPLY_ADD', (.70, .24)),
-                                       ('ao_light', 'MULTIPLY_ADD', (.72, .28))):
-            self.assertEqual(ast.literal_eval(ops[name][0]), op)
-            self.assertEqual(tuple(map(ast.literal_eval, ops[name][4:])), coefficients)
+        self.assertEqual(ast.literal_eval(ops['missing'][0]), 'LESS_THAN')
+        self.assertEqual(ast.literal_eval(ops['macro_id'][0]), 'MAXIMUM')
+        shares = [ast.literal_eval(ops[key][4]) for key in ('macro_tone', 'lock_tone', 'tone')]
+        self.assertAlmostEqual(sum(shares), 1.)
+        self.assertGreater(shares[0], shares[1] + shares[2])
+        self.assertEqual(ast.unparse(ops['tone'][3]), 'strand_random')
+        self.assertEqual(ast.literal_eval(ops['depth'][0]), 'POWER')
+        self.assertEqual(ast.literal_eval(ops['depth'][4]), 1.35)
+
+        # Exercise the actual material calibration without bpy or a render.
+        scalars = [stmt for stmt in facial.body if isinstance(stmt, ast.Assign)
+                   and isinstance(stmt.targets[0], ast.Name)
+                   and stmt.targets[0].id in {'luma', 'pivot', 'white_guard', 'contrast', 'variation', 'shadow', 'strength'}]
+        policy = compile(ast.Module(body=scalars, type_ignores=[]), '<facial_tone>', 'exec')
+        for reference, white in (((.18, .12, .09), False), ((.95, .91, .86), True)):
+            ns = dict(np=np, reference=reference, config=GroomConfig(color_variation=.4))
+            exec(policy, ns)
+            self.assertAlmostEqual(ns['pivot'], np.dot(reference, (.2126, .7152, .0722)))
+            self.assertEqual(ns['white_guard'], float(white))
+            self.assertEqual(ns['variation'] > 0, not white)
+            self.assertEqual(ns['contrast'] > 0, not white)
+            self.assertEqual(ns['contrast'], 0. if white else .26)
+            self.assertEqual(ns['variation'], 0. if white else .96)
+            for name, coefficients in [('depth_light', (.70, .24)), ('ao_light', (.72, .28))]:
+                self.assertEqual(ast.literal_eval(ops[name][0]), 'MULTIPLY_ADD')
+                actual = tuple(eval(compile(ast.Expression(arg), '<light>', 'eval'), ns) for arg in ops[name][4:])
+                self.assertEqual(actual, coefficients)
+            for value in (0., 1.):
+                ns['config'] = GroomConfig(color_variation=.4, facial_color_contrast=value,
+                                           facial_lock_variation=value, facial_crevice_shadow=value)
+                exec(policy, ns)
+                self.assertEqual(ns['strength'], 1.25 if value else 0.)
+                if white or not value:
+                    self.assertEqual((ns['contrast'], ns['variation']), (0., 0.))
+                else:
+                    self.assertGreater(ns['contrast'], .26)
+                    self.assertGreater(ns['variation'], .96)
 
     def test_native_bridge_attribute_contract(self):
         self.assertEqual(abi.MTG_ABI_VERSION, 101)
@@ -448,6 +563,34 @@ class BlenderGroomProcessingTests(unittest.TestCase):
                 self.assertAlmostEqual(hsv.inputs['Saturation'].default_value, 1.16)
                 self.assertEqual(hsv.inputs['Color'].links[0].from_node.attribute_name, 'source_color')
 
+        # Modern facial curves have both IDs. Trace the connected nodes to
+        # distinguish two useful hashes from unused attribute readers.
+        data.attributes.new('parent_lock_id', 'INT', 'CURVE')
+        cfg = GroomConfig(shader_mode='SOURCE_TEXTURE', color_variation=.4)
+        for facial, reference, hashes in ((True, (.18, .12, .09), 2),
+                                          (True, (.94, .91, .90), 0),
+                                          (False, (.18, .12, .09), 0)):
+            groom[setup.GROOM_MODE_KEY] = 'FACIAL' if facial else 'HEAD_HAIR'
+            groom['source_color_reference'] = reference
+            nodes = setup.build_or_update_hair_material(groom, cfg).node_tree.nodes
+            hair = next(n for n in nodes if n.bl_idname == 'ShaderNodeBsdfHairPrincipled')
+            pending = [hair.inputs['Color'].links[0].from_node]
+            connected = set()
+            while pending:
+                node = pending.pop()
+                if node in connected:
+                    continue
+                connected.add(node)
+                pending.extend(link.from_node for socket in node.inputs for link in socket.links)
+            attrs = {n.attribute_name for n in connected if n.bl_idname == 'ShaderNodeAttribute'}
+            self.assertEqual(attrs & {'parent_lock_id', 'lock_id'}, {'parent_lock_id', 'lock_id'} if hashes else set())
+            self.assertEqual(sum(n.bl_idname == 'ShaderNodeTexWhiteNoise' for n in connected), hashes)
+            if facial:
+                ramp = next(n for n in connected if n.bl_idname == 'ShaderNodeMapRange')
+                self.assertEqual(ramp.interpolation_type, 'SMOOTHERSTEP')
+                source = ramp.inputs['Value'].links[0].from_node
+                self.assertEqual(source.operation, 'DOT_PRODUCT' if hashes else 'MULTIPLY_ADD')
+
     def test_rebased_direct_binding_preserves_reflected_scalp_pins(self):
         from any_hair.core import groom_setup as setup
 
@@ -532,6 +675,42 @@ class BlenderGroomProcessingTests(unittest.TestCase):
                                 [[0, 0, 0], [0, -3, 0], [0, 0, 1], [0, -3, 1]])
         np.testing.assert_equal(strands.width, np.full(len(strands.xyz), .01, np.float32))
         np.testing.assert_equal(strands.rgb, np.full_like(strands.rgb, .4))
+
+    def test_live_facial_finish_preserves_radii_and_filters_only_halo(self):
+        from any_hair.core import groom_setup as setup
+
+        data = bpy.data.hair_curves.new('Facial Finish probe')
+        data.add_curves([4] * 6)
+        data.set_types(type='POLY')
+        points = np.zeros((24, 3), np.float32)
+        points[:, 0] = np.tile([0., .3, .7, 1.], 6)
+        points[:, 1] = np.repeat(np.arange(6), 4)
+        data.position_data.foreach_set('vector', points.ravel())
+        radii = np.tile(np.array([.01, .008, .005, .002], np.float32), 6)
+        abi._attribute(data, 'radius', 'POINT', 'FLOAT', radii)
+        abi._attribute(data, 'volume_layer', 'CURVE', 'INT', np.array([0, 1, 2, 3, 3, 3], np.int32))
+        abi._attribute(data, 'flyaway_key', 'CURVE', 'FLOAT', np.array([1., 1., 1., 0., .5, 1.], np.float32))
+        groom = bpy.data.objects.new('Facial Finish probe', data)
+        bpy.context.collection.objects.link(groom)
+        mod = setup._facial_finish(groom, GroomConfig(), [])
+        self.assertEqual(setup.get_finish_modifier_input(mod, 'Tip Taper'), .5)
+        self.assertEqual(setup.get_finish_modifier_input(mod, 'Stray Amount'), 1.)
+
+        def evaluated():
+            bpy.context.view_layer.update()
+            curves = groom.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            return abi._read(curves.attributes['radius'].data, 'value', 1, np.float32).reshape(-1, 4)
+
+        np.testing.assert_array_equal(evaluated().ravel(), radii)
+        for amount, count in ((.5, 5), (0., 3), (1., 6)):
+            setup.set_finish_modifier_input(mod, 'Stray Amount', amount)
+            np.testing.assert_array_equal(evaluated().ravel(), radii[:count * 4])
+        for taper, multiplier in ((0., 2.2), (1., .35), (.5, 1.)):
+            setup.set_finish_modifier_input(mod, 'Tip Taper', taper)
+            actual = evaluated()
+            np.testing.assert_array_equal(actual[:, :2], radii.reshape(-1, 4)[:, :2])
+            np.testing.assert_allclose(actual[:, -1], radii[3::4] * multiplier, rtol=1.e-6)
+        np.testing.assert_array_equal(evaluated().ravel(), radii)
 
     def test_finish_restricts_thick_child_offsets_only_near_roots(self):
         from any_hair.core import groom_setup as setup

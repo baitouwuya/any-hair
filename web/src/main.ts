@@ -648,10 +648,12 @@ async function bootstrap() {
     volumeLoft: Number($<HTMLInputElement>('inp-loft').value),
     headClearanceMm: 1.5,
     facial: isFacial() ? {
-      preset: facialValue('preset'), flags: facialValue('topology'), guideCount: facialValue('guides'),
+      preset: facialValue('preset') === 5 ? 2 : facialValue('preset'), flags: facialValue('topology'), guideCount: facialValue('guides'),
       upAxis: facialValue('up'), autoScaleNormalize: $<HTMLInputElement>('facial-autoScale').checked,
-      manualScaleMult: facialValue('scale'), lengthScale: facialValue('length'),
-      densityScale: facialValue('density'), widthScale: facialValue('width'),
+      manualScaleMult: facialValue('scale'),
+      lengthScale: facialValue('length') * (facialValue('preset') === 5 ? 0.78 : 1),
+      densityScale: facialValue('density') * (facialValue('preset') === 5 ? 0.88 : 1),
+      widthScale: facialValue('width') * (facialValue('preset') === 5 ? 1.14 : 1),
       launchAngleDeg: facialValue('launch'), clumpStrength: facialValue('clump'),
       frizzStrength: facialValue('frizz'), curlStrength: facialValue('curl'),
       edgeFeather: facialValue('feather'), mouthSetback: facialValue('mouth'),
@@ -689,6 +691,13 @@ async function bootstrap() {
     showScalp: $<HTMLInputElement>('chk-show-scalp').checked,
     showSource: $<HTMLInputElement>('chk-show-source').checked,
     showGuides: $<HTMLInputElement>('chk-show-guides').checked,
+    facialLookDev: {
+      tipTaper: Number($<HTMLInputElement>('facial-look-tip').value),
+      strayAmount: Number($<HTMLInputElement>('facial-look-stray').value),
+      creviceShadow: Number($<HTMLInputElement>('facial-look-shadow').value),
+      colorContrast: Number($<HTMLInputElement>('facial-look-contrast').value),
+      lockVariation: Number($<HTMLInputElement>('facial-look-lock').value),
+    },
   });
 
   const statusModule = document.querySelector<HTMLElement>('.bento-module[data-module="status"]');
@@ -1227,11 +1236,18 @@ async function bootstrap() {
     const defaults = [
       [600, 38000, 5, 47, 0.72], [850, 32000, 9, 28, 1],
       [950, 34000, 11, 32, 1.25], [1050, 34000, 15, 37, 1.55],
-    ][facialValue('preset') - 1];
+    ][facialValue('preset') === 5 ? 0 : facialValue('preset') - 1];
     ['guides', 'count', 'points', 'launch', 'mouth'].forEach((key, i) => {
       $<HTMLInputElement>(`facial-${key}`).value = String(defaults[i]);
     });
+    if (facialValue('preset') === 5) {
+      $<HTMLInputElement>('facial-clump').value = '0.74';
+      $<HTMLInputElement>('facial-frizz').value = '0.35';
+      $<HTMLInputElement>('facial-curl').value = '0.35';
+      $<HTMLInputElement>('facial-feather').value = '0.90';
+    }
   });
+  $('facial-lookdev').addEventListener('input', () => renderer.updateShader(readShaderParams()));
   $('facial-settings').addEventListener('input', markSolverSettingsPending);
   $('facial-settings').addEventListener('change', markSolverSettingsPending);
   collisionOptions.addEventListener('change', markSolverSettingsPending);

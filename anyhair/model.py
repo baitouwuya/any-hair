@@ -619,7 +619,8 @@ def _scalp_input(mesh, scalp, bridge, *, origin=None, facial=False):
 FACIAL_AXES = {f"{sign}{axis}": f"{prefix}_{axis.upper()}"
                for axis in "xyz" for sign, prefix in (("+", "POS"), ("-", "NEG"))}
 FACIAL_ENUMS = {
-    "facial_preset": {"stubble": "STUBBLE", "short": "SHORT_BEARD", "full": "FULL_BEARD", "long": "LONG_BEARD"},
+    "facial_preset": {"stubble": "STUBBLE", "scruffy": "SCRUFFY", "short": "SHORT_BEARD",
+                      "full": "FULL_BEARD", "long": "LONG_BEARD"},
     "facial_forward_axis": {"auto": "AUTO", **FACIAL_AXES},
     "facial_up_axis": FACIAL_AXES,
     "facial_topology": {"auto": "AUTO", "open": "OPEN_SHELL", "closed": "CLOSED_VOLUME"},

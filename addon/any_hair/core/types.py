@@ -9,12 +9,18 @@ GROOM_MODE_ITEMS = (
     ("HEAD_HAIR", "Head Hair", "Convert sculpted hair around the head"),
     ("FACIAL_HAIR", "Beard / Facial Hair", "Convert a sculpted beard, mustache, or sideburns"),
 )
+# Keep the RNA numbers stored in existing .blend files, independent of display order.
 FACIAL_PRESET_ITEMS = (
-    ("STUBBLE", "Stubble", "Short, upright bristles"),
-    ("SHORT_BEARD", "Short Beard", "Dense, short fibers following the facial sculpt"),
-    ("FULL_BEARD", "Full Beard", "Longer layered fibers with a fuller silhouette"),
-    ("LONG_BEARD", "Long Beard", "Long, layered beard locks"),
+    ("STUBBLE", "Stubble", "Short, upright bristles", 0),
+    ("SCRUFFY", "Heavy Stubble / Scruffy", "重胡茬 / 短杂须 · Coarse, irregular short beard", 4),
+    ("SHORT_BEARD", "Short Beard", "Dense, short fibers following the facial sculpt", 1),
+    ("FULL_BEARD", "Full Beard", "Longer layered fibers with a fuller silhouette", 2),
+    ("LONG_BEARD", "Long Beard", "Long, layered beard locks", 3),
 )
+SCRUFFY_DEFAULTS = {
+    "facial_clump_strength": .74, "facial_frizz_strength": .35,
+    "facial_curl_strength": .35, "facial_edge_feather": .90,
+}
 FACIAL_UP_ITEMS = tuple((key, label, f"Use {label} as the facial up direction") for key, label in (
     ("POS_X", "+X"), ("NEG_X", "-X"), ("POS_Y", "+Y"), ("NEG_Y", "-Y"), ("POS_Z", "+Z"), ("NEG_Z", "-Z"),
 ))
@@ -49,6 +55,10 @@ FLOW_PRECISION_ITEMS = (
 )
 FLOW_PRECISION_VALUES = tuple(item[0] for item in FLOW_PRECISION_ITEMS)
 FLOW_PRECISION_DEFAULT = "STANDARD"
+
+
+class _PresetDefault(float):
+    """Numeric RNA default, distinguishable from an explicit override of the same value."""
 
 
 @dataclass
@@ -110,12 +120,23 @@ class GroomConfig:
     facial_density_scale: float = 1.0
     facial_width_scale: float = 1.0
     facial_launch_angle_deg: float = 0.0
-    facial_clump_strength: float = 0.52
-    facial_frizz_strength: float = 0.28
-    facial_curl_strength: float = 0.32
-    facial_edge_feather: float = 0.80
+    facial_clump_strength: float = _PresetDefault(0.52)
+    facial_frizz_strength: float = _PresetDefault(0.28)
+    facial_curl_strength: float = _PresetDefault(0.32)
+    facial_edge_feather: float = _PresetDefault(0.80)
     facial_mouth_setback_mm: float = 0.0
     facial_topology_mode: str = "AUTO"
+    facial_tip_taper: float = 0.50
+    facial_stray_amount: float = 1.0
+    facial_crevice_shadow: float = 0.55
+    facial_color_contrast: float = 0.50
+    facial_lock_variation: float = 0.65
+
+    def __post_init__(self):
+        if self.facial_preset == "SCRUFFY":
+            for name, value in SCRUFFY_DEFAULTS.items():
+                if isinstance(getattr(self, name), _PresetDefault):
+                    setattr(self, name, value)
 
 
 @dataclass

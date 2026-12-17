@@ -190,8 +190,10 @@ def _groom_properties(*, sampling=True):
     return props
 
 
-def _mode_properties():
-    defaults = import_addon_core("types").GroomConfig()
+def _mode_properties(*, facial_preset=None):
+    types = import_addon_core("types")
+    # Resolve preset-dependent defaults before filling omissions, never over explicit JSON/flags.
+    defaults = types.GroomConfig(facial_preset="SCRUFFY") if facial_preset == "scruffy" else types.GroomConfig()
     props = {"groom_mode": dict(type="string", enum=list(GROOM_MODES), default="head"),
              "facial_auto_scale": dict(type="boolean", default=defaults.facial_auto_scale)}
     for name, choices in FACIAL_ENUMS.items():
@@ -199,16 +201,16 @@ def _mode_properties():
         props[name] = dict(type="string", enum=list(choices), default=next(k for k, v in choices.items() if v == value))
     for name, (low, high) in FACIAL_RANGES.items():
         props[name] = dict(type="number", minimum=low, maximum=high,
-                           default=getattr(defaults, FACIAL_FIELDS.get(name, name)))
+                           default=float(getattr(defaults, FACIAL_FIELDS.get(name, name))))
     for key in _GROOM_INPUT_KEYS:
         props[key] = dict(type="string", minLength=1)
     return props
 
 
-def _facial_properties():
+def _facial_properties(*, facial_preset=None):
     shared = _groom_properties()
     rules = {key: rule for key, rule in shared.items() if key in _SAMPLING_KEYS or key in ("seed", "thread_count")}
-    rules.update(_mode_properties())
+    rules.update(_mode_properties(facial_preset=facial_preset))
     rules["strand_count"].update(maximum=500000, default=0)
     rules["thread_count"]["maximum"] = 256
     rules["points_per_strand"] = dict(type="integer", minimum=4, maximum=64, default=0, zero_is_default=True,
@@ -355,7 +357,8 @@ def _groom_target_config(params, preset):
         raise _param_error("preset", "use --facial-preset instead of a head hair preset")
     if "strand_count" in values or "points_per_strand" in values:
         values.setdefault("auto_budget", False)
-    return _validated({**values, "groom_mode": "facial"}, _facial_properties())
+    rules = _facial_properties(facial_preset=values.get("facial_preset"))
+    return _validated({**values, "groom_mode": "facial"}, rules)
 
 
 def _cards_config(params, style, preset, abi):

@@ -1382,7 +1382,8 @@ class MeshSnapshot:
 FRONTS = ('AUTO', 'POS_X', 'NEG_X', 'POS_Y', 'NEG_Y')
 FACIAL_AXES = FRONTS + ('POS_Z', 'NEG_Z')
 _FACIAL_PRESETS = {
-    'STUBBLE': MTG_FACIAL_PRESET_STUBBLE, 'SHORT_BEARD': MTG_FACIAL_PRESET_SHORT_BEARD,
+    'STUBBLE': MTG_FACIAL_PRESET_STUBBLE, 'SCRUFFY': MTG_FACIAL_PRESET_SHORT_BEARD,
+    'SHORT_BEARD': MTG_FACIAL_PRESET_SHORT_BEARD,
     'FULL_BEARD': MTG_FACIAL_PRESET_FULL_BEARD, 'LONG_BEARD': MTG_FACIAL_PRESET_LONG_BEARD,
 }
 _FACIAL_TOPOLOGY_FLAGS = {'AUTO': 0, 'OPEN_SHELL': MTG_FACIAL_FLAG_FORCE_OPEN_SHELL,
@@ -1515,6 +1516,14 @@ def make_facial_config(options, meters_per_unit, *, base=None, collider=None):
     scale = options.facial_scale_mult * (1.0 if options.facial_auto_scale else meters_per_unit)
     if not 0 < scale <= 1000:
         raise ValueError('Facial scale multiplier is outside the native range (0, 1000]')
+    # Artist scales stay relative in the UI and CLI plan. Apply the baseline once, here.
+    length, density, width = options.facial_length_scale, options.facial_density_scale, options.facial_width_scale
+    if options.facial_preset == 'SCRUFFY':
+        length *= .78
+        density *= .88
+        width *= 1.14
+        if width > 16.:
+            raise ValueError('Scruffy width exceeds the facial v1 limit of 16 after the 1.14x multiplier')
     return MtgFacialGroomConfig(
         struct_size=C.sizeof(MtgFacialGroomConfig), version=MTG_FACIAL_GROOM_V1_VERSION,
         preset=_FACIAL_PRESETS[options.facial_preset], flags=_FACIAL_TOPOLOGY_FLAGS[options.facial_topology_mode],
@@ -1522,8 +1531,7 @@ def make_facial_config(options, meters_per_unit, *, base=None, collider=None):
         points_per_curve=0 if options.auto_budget else options.points_per_strand,
         seed=options.seed, forward_axis=forward, up_axis=up,
         auto_scale_normalize=options.facial_auto_scale, thread_count=min(options.thread_count, 256),
-        length_scale=options.facial_length_scale, density_scale=options.facial_density_scale,
-        width_scale=options.facial_width_scale, launch_angle_deg=options.facial_launch_angle_deg,
+        length_scale=length, density_scale=density, width_scale=width, launch_angle_deg=options.facial_launch_angle_deg,
         clump_strength=options.facial_clump_strength, frizz_strength=options.facial_frizz_strength,
         curl_strength=options.facial_curl_strength, edge_feather=options.facial_edge_feather,
         mouth_setback=options.facial_mouth_setback_mm, manual_scale_mult=scale,

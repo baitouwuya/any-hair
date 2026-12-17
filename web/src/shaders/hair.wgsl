@@ -24,6 +24,8 @@ struct RenderUniforms {
   tipColor: vec4<f32>,      // rgb = linear tip color, w = projScale (1 / tan(fov/2))
   aoBoundsMin: vec4<f32>,     // xyz = 3D AO voxel grid min, w = selfAoStrength (0..1.5)
   aoBoundsInvSpan: vec4<f32>, // xyz = 1 / AO grid span, w = AO voxel world size
+  facialLookDev: vec4<f32>, // x tip taper, y stray retention, z crevice shadow, w color contrast
+  facialColor: vec4<f32>, // x macro lock variation; remaining lanes padded
 };
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -140,6 +142,12 @@ fn vs_main(
     curRad = mix(e1.w, e2.w, t);
   }
 
+  let arc1 = select(encArc1, 1.0, isLast);
+  let arc2 = select(sp2.aux.w, 1.0, sp2.aux.w < 0.0);
+  let arc = mix(arc1, arc2, t);
+  let taper = 1.0 - (u.facialLookDev.x - 0.5) * 2.0 * arc;
+  curRad = max(curRad * taper, 1e-8);
+
   let toCam = u.cameraPos.xyz - curPos;
   let dist = max(length(toCam), 1e-4);
   let viewDir = toCam / dist;
@@ -156,9 +164,12 @@ fn vs_main(
 
   let finalPos = curPos + right * (side * halfWidth);
   let fiberSeed = fract(f32(childIdx) * 0.61803399 + sp1.surfNormalFly.w);
-  let arc1 = select(encArc1, 1.0, isLast);
-  let arc2 = select(sp2.aux.w, 1.0, sp2.aux.w < 0.0);
-  let arc = mix(arc1, arc2, t);
+  // flyawayKey supplies a stable per-strand key; thinning is deterministic and needs no re-solve.
+  let strayCut = 1.0 - u.facialLookDev.y;
+  if (fiberSeed < strayCut) {
+    out.clipPos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    return out;
+  }
 
   // Sample shadow map at TRUE physical centerline curPos (camera-distance invariant!)
   let lp = u.lightViewProj * vec4<f32>(curPos, 1.0);
@@ -291,7 +302,12 @@ fn evalBaseAlbedo(in: VsOut) -> vec3<f32> {
   let healedCol = refCol * mix(relLum, 0.62, darkOutlier);
   let cleanSrc = mix(srcCol, healedCol, cleanMask);
   let richSrc = pow(max(cleanSrc, vec3<f32>(0.003)), vec3<f32>(1.12));
-  return richSrc * (0.96 + 0.08 * seed2) * hueTint;
+  let luma = dot(richSrc, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let whiteGuard = 1.0 - smoothstep(0.82, 0.96, max(richSrc.r, max(richSrc.g, richSrc.b)));
+  let contrast = 1.0 + u.facialLookDev.w * 0.8 * whiteGuard;
+  let contrasted = max(vec3<f32>(0.0), vec3<f32>(luma) + (richSrc - vec3<f32>(luma)) * contrast);
+  let macroLock = 1.0 + (seed2 - 0.5) * u.facialColor.x * 0.42 * whiteGuard;
+  return contrasted * macroLock * (0.96 + 0.08 * seed2) * hueTint;
 }
 
 fn evalCavityFactor(worldPos: vec3<f32>, viewDir: vec3<f32>, rear: f32, cheek: f32) -> f32 {
@@ -454,8 +470,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
   let albedo = evalBaseAlbedo(in);
   let ao = select(1.0, mix(0.24, 1.0, clamp(in.attrs.y, 0.0, 1.0)), u.rootColor.w > 0.5);
+  let facialAo = mix(1.0, ao, u.facialLookDev.z);
   let cav = evalCavityFactor(in.worldPos, V, in.attrs.z, in.attrs.w);
-  let shadeMask = ao * cav;
+  let shadeMask = facialAo * cav;
 
   // Sub-pixel Specular AA: automatically broaden roughness when strands are <= 1px wide to eliminate pixel shimmer!
   let subpixelAa = (1.0 - smoothstep(0.15, 0.85, pixelRatio)) * 0.14;
