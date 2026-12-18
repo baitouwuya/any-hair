@@ -1,4 +1,6 @@
 """Compile native C++20 Mesh-to-Groom solver to WebAssembly (Emscripten)."""
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess

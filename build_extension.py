@@ -4,23 +4,16 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-try:
-    import tomllib
-except ModuleNotFoundError:
-    try:
-        import tomli as tomllib
-    except ModuleNotFoundError:
-        tomllib = None
+from build import ADDON as ADDON_DIR
+from build import LIBRARY_FILENAMES, ROOT, host_platform, package, parse_manifest, verify_desktop_binary
 
-ROOT = Path(__file__).resolve().parent
-ADDON_DIR = ROOT / "addon" / "any_hair"
 DIST_DIR = ROOT / "dist"
 DELIVERABLES_DIR = Path(os.environ.get("MTG_DELIVERABLES_DIR", r"D:\Output\Deliverables"))
 
@@ -49,55 +42,44 @@ def find_blender() -> Path:
     raise FileNotFoundError("Blender executable not found. Install Blender 5.0+ or set BLENDER_EXE.")
 
 
-def _parse_manifest(text: str) -> dict[str, str]:
-    if tomllib is not None:
-        return tomllib.loads(text)
-    pkg_id = re.search(r'^id\s*=\s*"([^"]+)"', text, flags=re.M)
-    version = re.search(r'^version\s*=\s*"([^"]+)"', text, flags=re.M)
-    if not pkg_id or not version:
-        raise ValueError("Unable to parse id/version from blender_manifest.toml")
-    return {"id": pkg_id.group(1), "version": version.group(1)}
-
-
 def main() -> int:
+    tag = host_platform()
+    binary = ADDON_DIR / "bin" / LIBRARY_FILENAMES[tag]
+    rebuild = f'Rebuild the native library with "{sys.executable}" "{ROOT / "build.py"}" --native-only.'
+    if not binary.is_file():
+        raise SystemExit(f"Missing native library: {binary}. {rebuild}")
+    try:
+        verify_desktop_binary(binary)
+    except subprocess.CalledProcessError:
+        raise SystemExit(f"Native library verification failed: {binary}. {rebuild}") from None
+
     blender_exe = find_blender()
-    manifest = _parse_manifest((ADDON_DIR / "blender_manifest.toml").read_text(encoding="utf-8"))
+    manifest = parse_manifest((ADDON_DIR / "blender_manifest.toml").read_text(encoding="utf-8"))
     pkg_id = manifest["id"]
-    version = manifest["version"]
+    stem = f'{pkg_id}-{manifest["version"]}-{tag}'
+    runtime = binary.with_name("tbb12.dll")
+    runtime_files = (runtime, runtime.with_name("oneTBB-LICENSE.txt")) if tag == "windows-x64" and runtime.is_file() else ()
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    out_zip = DIST_DIR / f"{pkg_id}-{version}.zip"
-
-    subprocess.run(
-        [str(blender_exe), "--command", "extension", "validate", str(ADDON_DIR)],
-        check=True,
-    )
-    subprocess.run(
-        [
-            str(blender_exe),
-            "--command",
-            "extension",
-            "build",
-            "--source-dir",
-            str(ADDON_DIR),
-            "--output-filepath",
-            str(out_zip),
-        ],
-        check=True,
-    )
+    with tempfile.TemporaryDirectory(dir=DIST_DIR) as scratch:
+        work = Path(scratch)
+        extension = work / f"{stem}.zip"
+        legacy = work / f"{stem}-legacy.zip"
+        package(binary, tag, extension, runtime_files)
+        subprocess.run([str(blender_exe), "--command", "extension", "validate", str(extension)], check=True)
+        # Reuse the verified host-specific package contents; only the install layout differs.
+        with ZipFile(extension) as source, ZipFile(legacy, "w", ZIP_DEFLATED) as archive:
+            for entry in source.infolist():
+                if not entry.is_dir():
+                    archive.writestr(f"{pkg_id}/{entry.filename}", source.read(entry))
+        out_zip = extension.replace(DIST_DIR / extension.name)
+        legacy_zip = legacy.replace(DIST_DIR / legacy.name)
     print(f"Built extension package: {out_zip} ({out_zip.stat().st_size:,} bytes)")
-
-    legacy_zip = DIST_DIR / f"{pkg_id}-{version}-legacy.zip"
-    # Reuse Blender's filtered package contents; only the install layout differs.
-    with ZipFile(out_zip) as extension, ZipFile(legacy_zip, "w", ZIP_DEFLATED) as legacy:
-        for entry in extension.infolist():
-            if not entry.is_dir():
-                legacy.writestr(f"{pkg_id}/{entry.filename}", extension.read(entry))
     print(f"Built legacy package: {legacy_zip} ({legacy_zip.stat().st_size:,} bytes)")
 
     if "--sync-deliverables" in sys.argv and DELIVERABLES_DIR.is_dir():
-        for package in (out_zip, legacy_zip):
-            dest = DELIVERABLES_DIR / package.name
-            shutil.copy2(package, dest)
+        for artifact in (out_zip, legacy_zip):
+            dest = DELIVERABLES_DIR / artifact.name
+            shutil.copy2(artifact, dest)
             print(f"Synced deliverable: {dest}")
     return 0
 

@@ -27,7 +27,7 @@ MTG_FRONT_POS_Y = 3
 MTG_FRONT_NEG_Y = 4
 
 
-def _make_wig_mesh(*, closed_two_wall: bool = True) -> tuple[np.ndarray, np.ndarray]:
+def _make_wig_mesh(*, closed_two_wall: bool = True, axial_pole: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Build a synthetic Z-up hair wig mesh whose facial opening faces +X."""
     radii = np.array([0.112, 0.104, 0.114], dtype=np.float64)
     segments = 64
@@ -40,8 +40,10 @@ def _make_wig_mesh(*, closed_two_wall: bool = True) -> tuple[np.ndarray, np.ndar
     for thickness in shells:
         start = len(verts)
         axes = radii + thickness
-        # Slight off-axis pole avoids an exact 64-way BVH traversal tie at (0, 0, z).
-        verts.append((0.0013, 0.0007, float(axes[2])))
+        # An axial pole puts all adjacent triangles on the same vertical ray;
+        # the off-axis fixture isolates front resolution from that shared vertex.
+        pole_x, pole_y = (0.0, 0.0) if axial_pole else (0.0013, 0.0007)
+        verts.append((pole_x, pole_y, float(axes[2])))
         for ring in range(1, rings + 1):
             for sector in range(segments):
                 # azimuth = 0 points along +X (facial opening has a smaller polar angle).
@@ -160,6 +162,7 @@ def _solve_raw(lib, pos: np.ndarray, tris: np.ndarray, *, front_axis: int,
             "macro_lock_count": int(out.stats.macro_lock_count),
             "rejected_render_curves": int(stats_json.get("rejected_render_curves", 0)),
             "points": points,
+            "root_triangles": np.ctypeslib.as_array(out.curves.root_triangle, shape=(out.curve_count,)).copy(),
         }
     finally:
         lib.mtg_free_groom(C.byref(out))
@@ -209,10 +212,8 @@ class FrontAutoBvh4Tests(unittest.TestCase):
                         explicit_res[key],
                         msg=f"{label} AUTO vs explicit mismatch on {key}",
                     )
-                np.testing.assert_array_equal(
-                    auto_res["points"],
-                    explicit_res["points"],
-                )
+                for field in ("points", "root_triangles"):
+                    np.testing.assert_array_equal(auto_res[field], explicit_res[field], err_msg=f"{label}: {field}")
 
     def test_closed_two_wall_all_cardinal_axes(self):
         """Exercises resolve_front() + filtered_tree() (exterior_bvh & cavity_barrier_bvh)."""
@@ -221,6 +222,16 @@ class FrontAutoBvh4Tests(unittest.TestCase):
     def test_single_wall_all_exterior_all_cardinal_axes(self):
         """Exercises resolve_front() moving raw BVH directly into exterior_bvh."""
         self._assert_all_four_axes_match_explicit(closed_two_wall=False)
+
+    def test_axial_pole_bindings_are_thread_count_deterministic(self):
+        """Exercise shared-vertex ties and cardinal ray probes through the public solve."""
+        pos, tris = _make_wig_mesh(axial_pole=True)
+        opts = dict(front_axis=MTG_FRONT_POS_X, strand_count=512, points_per_curve=16)
+        serial = _solve_raw(self.lib, pos, tris, thread_count=1, **opts)
+        parallel = _solve_raw(self.lib, pos, tris, thread_count=2, **opts)
+        self.assertGreater(serial["render_curve_count"], 0)
+        for field in ("points", "root_triangles"):
+            np.testing.assert_array_equal(serial[field], parallel[field], err_msg=field)
 
 
 if __name__ == "__main__":

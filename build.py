@@ -1,6 +1,9 @@
-"""Build, verify and package the host Blender extension. Run with Python 3.11+."""
+"""Build, verify and package the host Blender extension. Requires Python 3.9 or newer."""
+from __future__ import annotations
+
 import argparse
 import base64
+import ctypes
 import hashlib
 import os
 import platform
@@ -10,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 try:
     import tomllib
@@ -26,7 +29,6 @@ ADDON = ROOT / 'addon' / 'any_hair'
 CLI_PKG = ROOT / 'anyhair'
 WHEEL_TAGS = {
     'windows-x64': 'win_amd64',
-    'macos-arm64': 'macosx_13_0_arm64',
     'linux-x64': 'manylinux_2_17_x86_64',
 }
 SOURCES = (
@@ -44,8 +46,40 @@ SOURCES = (
     'facial_hair',
     'c_api',
 )
-sys.path.insert(0, str(ADDON.parent))
-from any_hair.core.native_bridge import library_filename, load_cards_library, load_library
+LIBRARY_FILENAMES = {
+    'windows-x64': 'any_hair_core.dll',
+    'linux-x64': 'libany_hair_core.so',
+    'macos-arm64': 'libany_hair_core.dylib',
+}
+# Desktop entry points in native/include's groom ABI 101 and Cards ABI v1 headers.
+GROOM_ABI = ('mtg_abi_version', 101, (
+    'mtg_last_error', 'mtg_free_groom', 'mtg_solve_groom', 'mtg_solve_groom_ex',
+    'mtg_solve_groom_with_prior', 'mtg_resolve_canonical_frame', 'mtg_solve_facial_groom_v1',
+))
+CARDS_ABI = ('ah_cards_abi_version', 1, (
+    'ah_cards_last_error', 'ah_solve_cards_v1', 'ah_free_cards_v1',
+))
+
+
+def verify_library(binary: Path, *, cards: bool) -> None:
+    # Use only stdlib here: the runtime bridge itself requires Python 3.10+.
+    library = ctypes.CDLL(str(binary.resolve()))
+    contracts = (GROOM_ABI, CARDS_ABI) if cards else (GROOM_ABI,)
+    for version_export, expected, exports in contracts:
+        missing = [name for name in (version_export, *exports) if not hasattr(library, name)]
+        if missing:
+            raise RuntimeError(f'missing native exports: {", ".join(missing)}')
+        version = getattr(library, version_export)
+        version.argtypes = []
+        version.restype = ctypes.c_uint32
+        actual = version()
+        if actual != expected:
+            raise RuntimeError(f'{version_export} returned {actual}, expected {expected}')
+
+
+def verify_desktop_binary(binary: Path) -> None:
+    # Isolate the DLL mapping so the verified file can be moved on Windows.
+    subprocess.run([sys.executable, __file__, '--verify-cards', binary], check=True)
 
 
 def host_platform():
@@ -107,7 +141,7 @@ def build(work, binary, tbb=None):
         if sys.platform == 'darwin':
             min_macos = os.environ.get('MACOSX_DEPLOYMENT_TARGET', '13.0')
             platform_flags = [
-                '-dynamiclib',
+                '-dynamiclib', '-arch', 'arm64',
                 f'-mmacosx-version-min={min_macos}',
                 f'-Wl,-install_name,@loader_path/{binary.name}',
             ]
@@ -120,24 +154,29 @@ def build(work, binary, tbb=None):
                 subprocess.run([codesign, '--force', '--sign', '-', str(binary)], check=True)
 
 
-def _parse_manifest(manifest):
+def parse_manifest(manifest):
     if tomllib is not None:
         return tomllib.loads(manifest)
+    pkg_id = re.search(r'^id\s*=\s*"([^"]+)"', manifest, flags=re.M)
     version = re.search(r'^version\s*=\s*"([^"]+)"', manifest, flags=re.M)
     platforms = re.search(r'^platforms\s*=\s*\[([^\]]*)\]', manifest, flags=re.M)
-    if not version or not platforms:
-        raise ValueError('Unable to parse version/platforms from blender_manifest.toml')
+    if not pkg_id or not version or not platforms:
+        raise ValueError('Unable to parse id/version/platforms from blender_manifest.toml')
     return {
+        'id': pkg_id.group(1),
         'version': version.group(1),
         'platforms': re.findall(r'"([^"]+)"', platforms.group(1)),
     }
 
 
-def package(binary, tag, dest, tbb=None):
+def package(binary, tag, dest, runtime_files=()):
     manifest = (ADDON / 'blender_manifest.toml').read_text(encoding='utf-8')
-    parsed = _parse_manifest(manifest)
+    parsed = parse_manifest(manifest)
     if parsed['version'] != VERSION or tag not in parsed['platforms']:
         raise ValueError('Manifest disagrees with build version/platform')
+    host_manifest, replacements = re.subn(r'^platforms[ \t]*=[ \t]*\[[^\]]*\]', f'platforms = ["{tag}"]', manifest, flags=re.M)
+    if replacements != 1:
+        raise ValueError('Unable to scope blender_manifest.toml to the build platform')
     with ZipFile(dest, 'w', ZIP_DEFLATED) as archive:
         for path in sorted(ADDON.rglob('*')):
             rel = path.relative_to(ADDON)
@@ -146,13 +185,12 @@ def package(binary, tag, dest, tbb=None):
             if path.suffix.lower() in {'.pyc', '.pdb', '.exp', '.lib', '.obj'} or rel.parts[0] == 'bin':
                 continue
             if rel.name == 'blender_manifest.toml':
-                archive.writestr(rel.as_posix(), re.sub(r'^platforms = .*$', f'platforms = ["{tag}"]', manifest, flags=re.M))
+                archive.writestr(rel.as_posix(), host_manifest)
             else:
                 archive.write(path, rel.as_posix())
         archive.write(binary, 'bin/' + binary.name)
-        if tbb:
-            archive.write(tbb[2], 'bin/tbb12.dll')
-            archive.write(tbb[3], 'bin/oneTBB-LICENSE.txt')
+        for runtime in runtime_files:
+            archive.write(runtime, 'bin/' + runtime.name)
 
 
 def _iter_package_files(base):
@@ -187,15 +225,63 @@ def package_cli_zip(binary, tag, dest, tbb=None):
                 '@echo off\r\nsetlocal\r\nset "PYTHONPATH=%~dp0;%PYTHONPATH%"\r\npython -B -m anyhair %*\r\n',
             )
         else:
-            archive.writestr(
-                'anyhair.sh',
-                '#!/usr/bin/env sh\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
-                'PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" exec python3 -B -m anyhair "$@"\n',
-            )
+            launcher = ZipInfo('anyhair.sh')
+            launcher.create_system = 3  # Unix permissions, even when generating on another host.
+            launcher.external_attr = 0o100755 << 16
+            archive.writestr(launcher, POSIX_CLI_LAUNCHER)
+
+
+POSIX_CLI_LAUNCHER = """\
+#!/usr/bin/env sh
+set -eu
+DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
+python_supported() {
+    "$1" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' >/dev/null 2>&1
+}
+if [ -n "${ANYHAIR_PYTHON:-}" ]; then
+    if python_supported "$ANYHAIR_PYTHON"; then
+        exec "$ANYHAIR_PYTHON" -B -m anyhair "$@"
+    fi
+    printf '%s\\n' 'ANYHAIR_PYTHON must point to a working Python 3.10 or newer.' >&2
+    exit 1
+fi
+for python in python3.13 python3.12 python3.11 python3.10; do
+    if python_supported "$python"; then
+        exec "$python" -B -m anyhair "$@"
+    fi
+done
+if [ "$(uname -s)" = Darwin ]; then
+    for app in /Applications/Blender.app "$HOME/Applications/Blender.app"; do
+        for python in "$app"/Contents/Resources/*/python/bin/python3.[0-9]*; do
+            if [ -x "$python" ] && python_supported "$python"; then
+                exec "$python" -B -m anyhair "$@"
+            fi
+        done
+    done
+fi
+if python_supported python3; then
+    exec python3 -B -m anyhair "$@"
+fi
+printf '%s\\n' 'AnyHair requires Python 3.10 or newer. Set ANYHAIR_PYTHON to its executable.' >&2
+exit 1
+"""
+
+
+def wheel_platform(binary: Path, tag: str) -> str:
+    if tag != 'macos-arm64':
+        return WHEEL_TAGS[tag]
+    # Derive from the linked Mach-O, including any compiler normalization of
+    # MACOSX_DEPLOYMENT_TARGET. Wheel platform tags cannot express patch levels.
+    metadata = subprocess.check_output(['xcrun', 'vtool', '-arch', 'arm64', '-show-build', binary], text=True)
+    match = re.search(r'^\s*minos\s+(\d+)(?:\.(\d+))?(?:\.(\d+))?\s*$', metadata, re.M)
+    if match is None or int(match[3] or 0) != 0:
+        raise RuntimeError('macOS wheel requires a Mach-O minimum OS expressible as major.minor')
+    return f'macosx_{int(match[1])}_{int(match[2] or 0)}_arm64'
 
 
 def package_cli_wheel(binary, tag, dest_dir, tbb=None):
-    wheel_plat = WHEEL_TAGS[tag]
+    wheel_plat = wheel_platform(binary, tag)
     wheel_path = dest_dir / f'anyhair-{VERSION}-py3-none-{wheel_plat}.whl'
     dist_info = f'anyhair-{VERSION}.dist-info'
     records = []
@@ -251,41 +337,44 @@ def package_cli_wheel(binary, tag, dest_dir, tbb=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     verify = parser.add_mutually_exclusive_group()
-    verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the ABI 101 exports')
-    verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify both native ABIs')
-    parser.add_argument('--native-only', action='store_true', help='build and install the DLL without packaging')
+    verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the v1.2.0 desktop groom exports and ABI')
+    verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify the v1.2.0 desktop groom and cards exports and ABIs')
+    parser.add_argument('--native-only', action='store_true', help='build and install the native library without packaging')
     parser.add_argument('--with-cli', action='store_true', help='also build compiled standalone CLI zip and wheel packages')
     args = parser.parse_args()
-    if args.verify:
-        load_library(args.verify.resolve())
-        return
-    if args.verify_cards:
-        load_cards_library(args.verify_cards.resolve())
+    binary = args.verify or args.verify_cards
+    if binary is not None:
+        try:
+            verify_library(binary, cards=args.verify_cards is not None)
+        except (OSError, RuntimeError) as exc:
+            raise SystemExit(f'{binary}: {exc}') from None
         return
     tag = host_platform()
     dist = ROOT / 'dist'
     dist.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=os.environ.get('MTG_BUILD_SCRATCH', dist)) as scratch:
         work = Path(scratch)
-        binary = work / library_filename()
+        binary = work / LIBRARY_FILENAMES[tag]
         tbb = windows_tbb() if os.name == 'nt' else None
         build(work, binary, tbb)
+        runtime_files = ()
         if tbb:
-            shutil.copy2(tbb[2], work / tbb[2].name)
-        # The verifier releases its DLL mapping on process exit (required on Windows).
-        subprocess.run([sys.executable, __file__, '--verify-cards', binary], check=True)
+            runtime_files = (work / tbb[2].name, work / 'oneTBB-LICENSE.txt')
+            shutil.copy2(tbb[2], runtime_files[0])
+            shutil.copy2(tbb[3], runtime_files[1])
+        verify_desktop_binary(binary)
         archive = work / f'any_hair-{VERSION}-{tag}.zip'
         cli_zip = None
         cli_wheel = None
         if not args.native_only:
-            package(binary, tag, archive, tbb)
+            package(binary, tag, archive, runtime_files)
             if args.with_cli and CLI_PKG.is_dir():
                 cli_zip = work / f'anyhair-cli-{VERSION}-{tag}.zip'
                 package_cli_zip(binary, tag, cli_zip, tbb)
                 cli_wheel = package_cli_wheel(binary, tag, work, tbb)
         (ADDON / 'bin').mkdir(exist_ok=True)
-        if tbb:
-            (work / tbb[2].name).replace(ADDON / 'bin' / tbb[2].name)
+        for runtime in runtime_files:
+            runtime.replace(ADDON / 'bin' / runtime.name)
         installed = binary.replace(ADDON / 'bin' / binary.name)
         if args.native_only:
             print(installed)

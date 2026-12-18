@@ -8,6 +8,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -261,7 +262,7 @@ struct SurfaceFilter {
     float min_normal_dot{-1.0f}; // -1 disables normal gating.
     ComponentId component{invalid_id};
     FeatureId feature{invalid_id};
-    std::span<const FeatureId> feature_by_face; // Required when feature is set.
+    std::span<const FeatureId> feature_by_face{}; // Required when feature is set.
 };
 
 struct PlaneSupport {

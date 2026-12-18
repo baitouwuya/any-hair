@@ -19,6 +19,9 @@
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
 #include <xmmintrin.h>
 #define MTG_HAS_SSE2 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define MTG_HAS_NEON 1
 #endif
 
 namespace mtg {
@@ -137,7 +140,27 @@ float area(const Aabb &b) {
     const auto d = b.max - b.min;
     return d.x * d.y + d.x * d.z + d.y * d.z;
 }
+#ifdef MTG_HAS_NEON
+inline float32x4_t neon_xyz(Vec3f v) noexcept {
+    const float lanes[4]{v.x, v.y, v.z, 0.f};
+    return vld1q_f32(lanes);
+}
+inline float32x4_t neon_box_gap(float32x4_t lo, float32x4_t hi, float32x4_t p) noexcept {
+    return vmaxq_f32(vmaxq_f32(vsubq_f32(lo, p), vsubq_f32(p, hi)), vdupq_n_f32(0.f));
+}
+inline int neon_lane_mask(uint32x4_t comparisons) noexcept {
+    const std::uint32_t bits[4]{1u, 2u, 4u, 8u};
+    return static_cast<int>(vaddvq_u32(vandq_u32(comparisons, vld1q_u32(bits))));
+}
+inline uint32x4_t neon_nonempty_lanes(const Bvh4Node &n) noexcept {
+    return vmvnq_u32(vceqq_u32(vld1q_u32(n.child), vdupq_n_u32(~0u)));
+}
+#endif
+
 inline float box_distance2(const Aabb &b, Vec3f p) noexcept {
+#ifdef __clang__
+#pragma clang fp contract(off)
+#endif
 #ifdef MTG_HAS_SSE2
     const __m128 vp = _mm_set_ps(0.f, p.z, p.y, p.x);
     const __m128 vmin = _mm_set_ps(0.f, b.min.z, b.min.y, b.min.x);
@@ -148,11 +171,15 @@ inline float box_distance2(const Aabb &b, Vec3f p) noexcept {
     alignas(16) float out[4];
     _mm_store_ps(out, sq);
     return out[0] + out[1] + out[2];
+#elif defined(MTG_HAS_NEON)
+    const float32x4_t d = neon_box_gap(neon_xyz(b.min), neon_xyz(b.max), neon_xyz(p));
+    const float32x4_t sq = vmulq_f32(d, d);
+    return vgetq_lane_f32(sq, 0) + vgetq_lane_f32(sq, 1) + vgetq_lane_f32(sq, 2);
 #else
     const Vec3f v{std::max({b.min.x - p.x, p.x - b.max.x, 0.f}),
                   std::max({b.min.y - p.y, p.y - b.max.y, 0.f}),
                   std::max({b.min.z - p.z, p.z - b.max.z, 0.f})};
-    return dot(v, v);
+    return v.x * v.x + v.y * v.y + v.z * v.z;
 #endif
 }
 Vec3f position(const CanonicalMesh &m, FaceId f, Vec3f w = mid_bary) {
@@ -548,6 +575,9 @@ inline void push_sorted4(std::array<Entry4, 128> &stack, int &top, Entry4 *hits,
 }
 
 inline int box4_distance2(const Bvh4Node &n, Vec3f p, float limit, float out_d2[4]) noexcept {
+#ifdef __clang__
+#pragma clang fp contract(off)
+#endif
 #ifdef MTG_HAS_SSE2
     const __m128 px = _mm_set1_ps(p.x), py = _mm_set1_ps(p.y), pz = _mm_set1_ps(p.z);
     const __m128 zero = _mm_setzero_ps();
@@ -557,6 +587,13 @@ inline int box4_distance2(const Bvh4Node &n, Vec3f p, float limit, float out_d2[
     const __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz));
     _mm_storeu_ps(out_d2, d2);
     return _mm_movemask_ps(_mm_cmple_ps(d2, _mm_set1_ps(limit)));
+#elif defined(MTG_HAS_NEON)
+    const float32x4_t dx = neon_box_gap(vld1q_f32(n.min_x), vld1q_f32(n.max_x), vdupq_n_f32(p.x));
+    const float32x4_t dy = neon_box_gap(vld1q_f32(n.min_y), vld1q_f32(n.max_y), vdupq_n_f32(p.y));
+    const float32x4_t dz = neon_box_gap(vld1q_f32(n.min_z), vld1q_f32(n.max_z), vdupq_n_f32(p.z));
+    const float32x4_t d2 = vaddq_f32(vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)), vmulq_f32(dz, dz));
+    vst1q_f32(out_d2, d2);
+    return neon_lane_mask(vandq_u32(vcleq_f32(d2, vdupq_n_f32(limit)), neon_nonempty_lanes(n)));
 #else
     int mask = 0;
     for (int k = 0; k < 4; ++k) {
@@ -572,9 +609,66 @@ inline int box4_distance2(const Bvh4Node &n, Vec3f p, float limit, float out_d2[
 #endif
 }
 
+// Signed zero is parallel. For a nonzero component with an overflowing
+// reciprocal, divide the deltas directly: a point on the slab must not form 0*inf.
+inline bool clip_ray_box(const Aabb &b, Vec3f origin, Vec3f dir, Vec3f inv_dir,
+                         float limit, float &lo) noexcept {
+    lo = 0.f;
+    float hi = limit;
+    for (int ax = 0; ax < 3; ++ax) {
+        const float x = axis(origin, ax), d = axis(dir, ax), a = axis(b.min, ax), c = axis(b.max, ax);
+        if (d == 0.f) {
+            if (x < a || x > c)
+                return false;
+            continue;
+        }
+        const float inv = axis(inv_dir, ax);
+        const bool multiply = std::isfinite(inv);
+        float u = multiply ? (a - x) * inv : (a - x) / d;
+        float v = multiply ? (c - x) * inv : (c - x) / d;
+        if (u > v)
+            std::swap(u, v);
+        lo = std::max(lo, u);
+        hi = std::min(hi, v);
+        if (lo > hi)
+            return false;
+    }
+    return lo <= hi;
+}
+
+#if defined(MTG_HAS_SSE2) || defined(MTG_HAS_NEON)
+inline bool can_multiply_all_slabs(Vec3f dir, Vec3f inv_dir) noexcept {
+    return dir.x != 0.f && dir.y != 0.f && dir.z != 0.f &&
+           std::isfinite(inv_dir.x) && std::isfinite(inv_dir.y) && std::isfinite(inv_dir.z);
+}
+#endif
+
 inline int ray_box4_entry(const Bvh4Node &n, Vec3f origin, Vec3f dir, Vec3f inv_dir, float limit, float out_t[4]) noexcept {
+#if defined(MTG_HAS_NEON)
+    float32x4_t lo = vdupq_n_f32(0.f), hi = vdupq_n_f32(limit);
+    uint32x4_t valid = neon_nonempty_lanes(n);
+    const auto clip_axis = [&](const float *min, const float *max, float x, float d, float inv) {
+        const float32x4_t lower = vld1q_f32(min), upper = vld1q_f32(max), o = vdupq_n_f32(x);
+        if (d == 0.f) {
+            valid = vandq_u32(valid, vandq_u32(vcleq_f32(lower, o), vcleq_f32(o, upper)));
+            return;
+        }
+        const float32x4_t a = vsubq_f32(lower, o), b = vsubq_f32(upper, o);
+        const bool multiply = std::isfinite(inv);
+        const float32x4_t u = multiply ? vmulq_n_f32(a, inv) : vdivq_f32(a, vdupq_n_f32(d));
+        const float32x4_t v = multiply ? vmulq_n_f32(b, inv) : vdivq_f32(b, vdupq_n_f32(d));
+        lo = vmaxq_f32(lo, vminq_f32(u, v));
+        hi = vminq_f32(hi, vmaxq_f32(u, v));
+    };
+    clip_axis(n.min_x, n.max_x, origin.x, dir.x, inv_dir.x);
+    clip_axis(n.min_y, n.max_y, origin.y, dir.y, inv_dir.y);
+    clip_axis(n.min_z, n.max_z, origin.z, dir.z, inv_dir.z);
+    const uint32x4_t hits = vandq_u32(valid, vcleq_f32(lo, hi));
+    vst1q_f32(out_t, vbslq_f32(hits, lo, vdupq_n_f32(inf)));
+    return neon_lane_mask(hits);
+#else
 #ifdef MTG_HAS_SSE2
-    if (dir.x != 0.f && dir.y != 0.f && dir.z != 0.f) {
+    if (can_multiply_all_slabs(dir, inv_dir)) {
         const __m128 ox = _mm_set1_ps(origin.x), oy = _mm_set1_ps(origin.y), oz = _mm_set1_ps(origin.z);
         const __m128 ix = _mm_set1_ps(inv_dir.x), iy = _mm_set1_ps(inv_dir.y), iz = _mm_set1_ps(inv_dir.z);
         const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(n.min_x), ox), ix);
@@ -598,32 +692,14 @@ inline int ray_box4_entry(const Bvh4Node &n, Vec3f origin, Vec3f dir, Vec3f inv_
             continue;
         }
         const Aabb b{{n.min_x[k], n.min_y[k], n.min_z[k]}, {n.max_x[k], n.max_y[k], n.max_z[k]}};
-        float lo = 0.f, hi = limit;
-        bool ok = true;
-        for (int ax = 0; ax < 3; ++ax) {
-            const float x = axis(origin, ax), d = axis(dir, ax), a = axis(b.min, ax), c = axis(b.max, ax);
-            if (d == 0.f) {
-                if (x < a || x > c) {
-                    ok = false;
-                    break;
-                }
-                continue;
-            }
-            float u = (a - x) * axis(inv_dir, ax), v = (c - x) * axis(inv_dir, ax);
-            if (u > v)
-                std::swap(u, v);
-            lo = std::max(lo, u);
-            hi = std::min(hi, v);
-            if (lo > hi) {
-                ok = false;
-                break;
-            }
-        }
-        out_t[k] = ok ? lo : inf;
-        if (ok)
+        float lo;
+        const bool hit = clip_ray_box(b, origin, dir, inv_dir, limit, lo);
+        out_t[k] = hit ? lo : inf;
+        if (hit)
             mask |= (1 << k);
     }
     return mask;
+#endif
 }
 
 template <class Accept>
@@ -948,7 +1024,7 @@ ManifoldTopology build_manifold_topology(const CanonicalMesh &m, std::span<const
 
 inline float ray_box_entry(Vec3f origin, Vec3f dir, Vec3f inv_dir, const Aabb &b, float limit) noexcept {
 #ifdef MTG_HAS_SSE2
-    if (dir.x != 0.f && dir.y != 0.f && dir.z != 0.f) {
+    if (can_multiply_all_slabs(dir, inv_dir)) {
         const __m128 vo = _mm_set_ps(0.f, origin.z, origin.y, origin.x);
         const __m128 vi = _mm_set_ps(0.f, inv_dir.z, inv_dir.y, inv_dir.x);
         const __m128 t0 = _mm_mul_ps(_mm_sub_ps(_mm_set_ps(0.f, b.min.z, b.min.y, b.min.x), vo), vi);
@@ -962,45 +1038,19 @@ inline float ray_box_entry(Vec3f origin, Vec3f dir, Vec3f inv_dir, const Aabb &b
         const float hi = std::min({limit, hi_arr[0], hi_arr[1], hi_arr[2]});
         return lo <= hi ? lo : inf;
     }
+#elif defined(MTG_HAS_NEON)
+    if (can_multiply_all_slabs(dir, inv_dir)) {
+        const float32x4_t o = neon_xyz(origin), inv = neon_xyz(inv_dir);
+        const float32x4_t u = vmulq_f32(vsubq_f32(neon_xyz(b.min), o), inv);
+        const float32x4_t v = vmulq_f32(vsubq_f32(neon_xyz(b.max), o), inv);
+        const float32x4_t near = vminq_f32(u, v), far = vmaxq_f32(u, v);
+        const float lo = std::max({0.f, vgetq_lane_f32(near, 0), vgetq_lane_f32(near, 1), vgetq_lane_f32(near, 2)});
+        const float hi = std::min({limit, vgetq_lane_f32(far, 0), vgetq_lane_f32(far, 1), vgetq_lane_f32(far, 2)});
+        return lo <= hi ? lo : inf;
+    }
 #endif
-    float lo = 0.f, hi = limit;
-    if (dir.x == 0.f) {
-        if (origin.x < b.min.x || origin.x > b.max.x)
-            return inf;
-    } else {
-        float u = (b.min.x - origin.x) * inv_dir.x, v = (b.max.x - origin.x) * inv_dir.x;
-        if (u > v)
-            std::swap(u, v);
-        lo = std::max(lo, u);
-        hi = std::min(hi, v);
-        if (lo > hi)
-            return inf;
-    }
-    if (dir.y == 0.f) {
-        if (origin.y < b.min.y || origin.y > b.max.y)
-            return inf;
-    } else {
-        float u = (b.min.y - origin.y) * inv_dir.y, v = (b.max.y - origin.y) * inv_dir.y;
-        if (u > v)
-            std::swap(u, v);
-        lo = std::max(lo, u);
-        hi = std::min(hi, v);
-        if (lo > hi)
-            return inf;
-    }
-    if (dir.z == 0.f) {
-        if (origin.z < b.min.z || origin.z > b.max.z)
-            return inf;
-    } else {
-        float u = (b.min.z - origin.z) * inv_dir.z, v = (b.max.z - origin.z) * inv_dir.z;
-        if (u > v)
-            std::swap(u, v);
-        lo = std::max(lo, u);
-        hi = std::min(hi, v);
-        if (lo > hi)
-            return inf;
-    }
-    return lo;
+    float lo;
+    return clip_ray_box(b, origin, dir, inv_dir, limit, lo) ? lo : inf;
 }
 
 bool ray_any_hit(const CanonicalMesh &m, const TriangleBvh &tree, Vec3f origin, Vec3f dir,
@@ -3338,7 +3388,6 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const Cra
         std::vector<float> roof(m.vertices.size());
         for (std::size_t i = 0; i < fitted.size(); ++i) {
             const auto p = fitted[i];
-            const auto knot = part.at(p.x);
             const float end = std::min(p.x - part.knots.front().x, part.knots.back().x - p.x);
             weight[i] = smooth((end / skull + .18f) / .36f) *
                 smooth((.54f - std::abs(part.distance(p)) / skull) / .43f) *
