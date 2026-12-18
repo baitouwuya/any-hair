@@ -20,7 +20,7 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         tomllib = None
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'any_hair'
 CLI_PKG = ROOT / 'anyhair'
@@ -39,7 +39,9 @@ SOURCES = (
     'precision_curve_refiner',
     'precision_postpass',
     'gpu_surface_accel_d3d11',
+    'structural_evidence',
     'card_geometry',
+    'facial_hair',
     'c_api',
 )
 sys.path.insert(0, str(ADDON.parent))

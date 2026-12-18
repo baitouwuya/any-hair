@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .types import GROOM_MODE_KEY
+
 
 def _unit(v):
     lengths = np.linalg.norm(v, axis=-1, keepdims=True)
@@ -320,7 +322,7 @@ def _braid_partition(points, offsets, regions, center, radius, front, updo, side
         # segment and leave temple curls and every gathered mount independent.
         plait = (regions == 2) & (tip[:, axis] * sign < -.25) & (tip[:, 2] < -.95)
         groups[plait] = 1
-    if side_braids:
+    if facial or side_braids:
         tail = (tip[:, 2] < -1.35) & (tip[:, axis] * sign < .40) & ~np.isin(regions, (0, 1))
         lateral = tip[:, 1 - axis]
         groups[tail & (lateral < -.69)] = 2
@@ -844,7 +846,8 @@ def attach_xpbd_hair_dynamics(
     bake_abi = getattr(package, 'HAIR_GUIDE_BAKE_ABI', 0)
     if bake_abi < 2:
         raise RuntimeError('Install the GPU XPBD World companion for native guide-proxy baking')
-    sculpted = 'scalp_gather_end' in groom_obj.data.attributes
+    facial = groom_obj.get(GROOM_MODE_KEY) == 'FACIAL'
+    sculpted = not facial and 'scalp_gather_end' in groom_obj.data.attributes
     if sculpted and bake_abi < 4:
         raise RuntimeError('Install the GPU XPBD World companion with sculpted structure support')
     xpbd_gn = importlib.import_module(package.__name__ + '.geonodes')
@@ -863,7 +866,7 @@ def attach_xpbd_hair_dynamics(
     guides_obj = groom_obj.get('any_hair_guide_object') if use_external_guides else None
     if use_external_guides and guides_obj is None:
         raise ValueError('This groom has no authored guide object')
-    if side_braids:
+    if facial or side_braids:
         for ob in (groom_obj, guides_obj):
             if ob is None:
                 continue
@@ -890,10 +893,17 @@ def attach_xpbd_hair_dynamics(
     if stage.has_baked_pc2_modifier():
         xpbd_gn.retire_hair_cache(stage, delete_file=False)
     motion_guide = groom_obj.get('any_hair_guide_object')
-    _configure_motion_fields(groom_obj, motion_guide, side_braids)
-    _author_sculpted_structures(groom_obj, motion_guide)
-    from .groom_setup import ensure_matte_scalp
-    ensure_matte_scalp(groom_obj)
+    if not facial:
+        _configure_motion_fields(groom_obj, motion_guide, side_braids)
+        _author_sculpted_structures(groom_obj, motion_guide)
+        from .groom_setup import ensure_matte_scalp
+        ensure_matte_scalp(groom_obj)
+    else:
+        root_pin_points = min(guide_points - 1, max(root_pin_points, 3))
+        spine_smoothing = 0.
+        shape_retention = max(shape_retention, .97)
+        linear_damping = max(linear_damping, .65)
+        constraint_damping = max(constraint_damping, .75)
     # The cache must see the exact render topology after density and UV deform.
     stack = groom_obj.modifiers
     stack.move(list(stack).index(stage.modifier), len(stack) - 1)
@@ -909,9 +919,9 @@ def attach_xpbd_hair_dynamics(
     cfg.hair_guide_points = int(guide_points)
     cfg.hair_root_pin_points = int(root_pin_points)
     cfg.hair_guide_spine_smoothing = float(spine_smoothing)
-    cfg.hair_root_stiffness = 0.85
+    cfg.hair_root_stiffness = .99 if facial else .85
     cfg.hair_shape_retention = float(shape_retention)
-    cfg.hair_tip_taper = 0.58
+    cfg.hair_tip_taper = .85 if facial else .58
     cfg.enable_self_collision = bool(self_collision)
     cfg.damping = float(linear_damping)
     cfg.constraint_damping = float(constraint_damping)
@@ -921,6 +931,7 @@ def attach_xpbd_hair_dynamics(
         cfg.collider_collection = collider_collection
         stage.set_value('Effectors Collection', collider_collection)
 
+    facial_sockets = (('Gravity', False),) if facial else ()
     for socket, value in (
         ('Guide Proxy', True),
         ('Max Guide Curves', int(max_guide_curves)),
@@ -937,7 +948,7 @@ def attach_xpbd_hair_dynamics(
         (xpbd_gn.HAIR_SPINE_SMOOTHING, float(spine_smoothing)),
         ('Deform on Surface', surface_deform),
         (xpbd_gn.HAIR_SOURCE, guides_obj),
-    ):
+    ) + facial_sockets:
         stage.set_value(socket, value)
         actual = stage.get_value(socket)
         if actual is None and value is None:

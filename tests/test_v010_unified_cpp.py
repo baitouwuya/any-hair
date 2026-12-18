@@ -35,6 +35,9 @@ class ContractTests(unittest.TestCase):
         self.assertRegex(header, r'#define MTG_ABI_VERSION 101u\b')
         primitives = {'int32_t': abi.I32, 'uint32_t': abi.U32, 'uint64_t': abi.U64,
                       'float': abi.F32, 'double': abi.F64, 'void*': C.c_void_p}
+        # Select the desktop pointer-width branch before reading literal ABI assertions.
+        header = re.sub(r'^#if UINTPTR_MAX == UINT64_MAX\n(.*?)^#else\n.*?^#endif$',
+                        r'\1', header, flags=re.M | re.S)
         checked = {}
         for name, size, align in re.findall(r'^MTG_LAYOUT\(([^,]+), (\d+), (\d+)\);', header, re.M):
             cls = primitives[name] if name in primitives else getattr(abi, name)
@@ -45,8 +48,8 @@ class ContractTests(unittest.TestCase):
 
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / 'addon/any_hair/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (1, 1, 0))
-        self.assertEqual(manifest['version'], '1.1.0')
+        self.assertEqual(addon.bl_info['version'], (1, 2, 0))
+        self.assertEqual(manifest['version'], '1.2.0')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 

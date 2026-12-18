@@ -497,6 +497,8 @@ struct FlowAndFeatures {
 // Group 1, spatial_and_manifold.cpp. Builders own their arrays. Const queries
 // can run concurrently. Use binned SAH with bounded depth and compact leaves.
 [[nodiscard]] TriangleBvh build_sah_bvh(const CanonicalMesh&, std::span<const FaceId> faces);
+// Use desktop parallel spatial construction. WASM reserves its pthreads for the solve range pool.
+[[nodiscard]] TriangleBvh build_sah_bvh(const CanonicalMesh&, std::span<const FaceId> faces, unsigned threads);
 [[nodiscard]] SurfaceCloud build_surface_cloud(std::vector<SurfaceSample> samples);
 [[nodiscard]] ManifoldTopology build_manifold_topology(const CanonicalMesh&, std::span<const FaceInfo>);
 [[nodiscard]] std::optional<SurfaceHit> ray_cast(const CanonicalMesh&, const TriangleBvh&,

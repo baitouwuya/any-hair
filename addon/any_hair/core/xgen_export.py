@@ -26,6 +26,7 @@ import numpy as np
 
 # Share the existing dependency-free Ogawa primitive encoding. The XGen
 # profile owns its schema, keys, and archive metadata independently of UE.
+from .types import FACIAL_BIND_CHART_KEY, FACIAL_BIND_VERTEX, GROOM_MODE_KEY
 from .ue_groom_export import _Ogawa, _BOOL, _DATA, _F32, _F64, _INT32, _UINT8
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ DEFAULT_GUIDE_CV_COUNT = 10
 MAYA_BASIS = np.array(((1., 0., 0.), (0., 0., 1.), (0., -1., 0.)))
 MAYA_BASIS.flags.writeable = False
 
+_INT8 = 2  # AbcGeom::ObjectVisibility uses a signed char.
 _UINT32 = 5  # Alembic Util::kUint32POD, required for indexed geom params.
 _CURVES = "AbcGeom_Curve_v2"
 _MESH = "AbcGeom_PolyMesh_v1"
@@ -294,7 +296,7 @@ def _polymesh_object(writer: _XGenOgawa, scalp: XGenScalpData):
 
 
 def _write_archive(stream: BinaryIO, curves: XGenCurveData | None, scalp: XGenScalpData | None,
-                   profile: str, root_name: str) -> None:
+                   profile: str, root_name: str, *, hidden_binding=False) -> None:
     writer = _XGenOgawa(stream)
     xform_meta = f"schema={_XFORM}"
     xform = writer.compound(".xform", (
@@ -302,7 +304,10 @@ def _write_archive(stream: BinaryIO, curves: XGenCurveData | None, scalp: XGenSc
         writer.leaf(".ops", _UINT8, 1, b"\x30"),  # Matrix operation.
         writer.leaf(".vals", _F64, 16, pack("<16d", *(float(i % 5 == 0) for i in range(16)))),
     ), xform_meta)
-    xform_props = writer.compound("", (xform,))
+    if hidden_binding and (curves is not None or scalp is None):
+        raise ValueError("Only a separate binding mesh archive may be hidden")
+    visibility = (writer.leaf("visible", _INT8, 1, b"\0"),) if hidden_binding else ()
+    xform_props = writer.compound("", (xform, *visibility))
 
     def transform(name, children):
         return writer.object(name, xform_meta + f";schemaObjTitle={_XFORM}:.xform", xform_props, children)
@@ -668,7 +673,7 @@ def _evaluation(context: bpy.types.Context, *objects: bpy.types.Object | None) -
         yield context.evaluated_depsgraph_get()
 
 
-def _extract_scalp(obj: bpy.types.Object, scale_cm: float, uv_name: str) -> XGenScalpData:
+def _extract_scalp(obj: bpy.types.Object, scale_cm: float, uv_name: str, *, skin=None) -> XGenScalpData:
     mesh = obj.data
     if not uv_name:
         raise ValueError(f"The groom has no surface UV map set for binding scalp {obj.name!r}")
@@ -684,6 +689,24 @@ def _extract_scalp(obj: bpy.types.Object, scale_cm: float, uv_name: str) -> XGen
     if not np.array_equal(starts, offsets - counts):
         raise ValueError(f"{obj.name!r} has noncontiguous scalp face loops")
     uv = _collection_values(layer.uv, "vector", np.float32, 2)
+    if skin is not None:
+        attr = mesh.attributes.get(FACIAL_BIND_VERTEX)
+        if attr is None or (attr.domain, attr.data_type) != ('POINT', 'INT'):
+            raise ValueError("Missing facial binding chart vertex correspondence")
+        indices = _collection_values(attr.data, "value", np.int32)
+        skin_points = _collection_values(skin.data.vertices, "co", np.float32, 3)
+        if len(indices) != len(mesh.vertices) or np.any((indices < 0) | (indices >= len(skin_points))):
+            raise ValueError("Facial binding chart no longer matches the skin vertices")
+        if np.any(counts != 3):
+            raise ValueError("The facial binding chart must contain triangles")
+        points = _world_points(skin_points[indices], _world_matrix(skin), scale_cm)
+        tri = points[corners].reshape(-1, 3, 3)
+        normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        length = np.linalg.norm(normals, axis=1)
+        if np.any(length <= 0.):
+            raise ValueError("An evaluated facial binding triangle collapsed")
+        return _validate_scalp(XGenScalpData(points, np.split(corners, offsets[:-1]), uv,
+                                             np.repeat(normals / length[:, None], 3, axis=0), uv_name=uv_name))
     local = _collection_values(mesh.vertices, "co", np.float32, 3)
     normals = _collection_values(mesh.corner_normals, "vector", np.float32, 3)
     if len(normals) != len(corners) or len(uv) != len(corners):
@@ -1141,8 +1164,12 @@ def main(scalp=None, directory=None):
         if not cmds.polyEvaluate(scalp, uvcoord=True):
             raise RuntimeError("Make the matching, populated UV set current on the binding scalp.")
         if classic:
-            return _classic(scalp, _import(curve_path, group, "nurbsCurve"), name, arnold)
-        return _interactive(scalp, curve_path, name)
+            result = _classic(scalp, _import(curve_path, group, "nurbsCurve"), name, arnold)
+        else:
+            result = _interactive(scalp, curve_path, name)
+        if include_scalp and globals().get("HIDE_IMPORTED_SCALP", False):
+            cmds.setAttr(scalp + ".visibility", False)
+        return result
     except _Cancelled:
         cmds.warning("AnyHair: Import canceled.")
         return None
@@ -1162,7 +1189,7 @@ if not globals().get("__file__") or globals().get("__name__") == "__main__":
 
 
 def _maya_loader_script(path: Path, *, profile: str, scalp_path: Path | None, group_name: str,
-                        curve_count: int) -> str:
+                        curve_count: int, hide_imported_scalp: bool = False) -> str:
     def py_literal(value: str | None) -> str:
         # Unicode literals also work in Maya 2020's Python 2.7 Script Editor.
         return "None" if value is None else "u" + ascii(value)
@@ -1173,6 +1200,7 @@ def _maya_loader_script(path: Path, *, profile: str, scalp_path: Path | None, gr
         f"SCALP_FILE = {py_literal(None if scalp_path is None else scalp_path.name)}\n"
         f"GROUP_NAME = {py_literal(group_name)}\nEXPORT_DIR_HINT = {py_literal(path.parent.as_posix())}\n"
         f"EXPECTED_CURVES = {curve_count}\n"
+        f"HIDE_IMPORTED_SCALP = {hide_imported_scalp!r}\n"
         + _MAYA_LOADER
     )
 
@@ -1227,6 +1255,9 @@ def export_xgen_groom(
     source = guide if guide is not None else groom_obj
     guide_fallback = profile == XGEN_GUIDES and guide is None and not source.get("any_hair_guides")
     surface = surface if export_scalp else None
+    chart = source.get(FACIAL_BIND_CHART_KEY) if surface is not None else None
+    binding_only = bool(surface is not None and groom_obj.get(GROOM_MODE_KEY) == 'FACIAL' and
+                        (chart is not None or surface.get('is_groom_scalp')))
     with _evaluation(context, source, surface) as depsgraph:
         use_evaluated = evaluate_modifiers and not guide_fallback
         evaluated = source.evaluated_get(depsgraph) if use_evaluated else source
@@ -1234,7 +1265,8 @@ def export_xgen_groom(
         curves = _limit_curves(authored, profile, cap, cv_limit)
         if surface is not None:
             evaluated_scalp = surface.evaluated_get(depsgraph) if use_evaluated else surface
-            scalp = _extract_scalp(evaluated_scalp, scale_cm, source.data.surface_uv_map)
+            scalp = (_extract_scalp(chart, scale_cm, 'UVMap', skin=evaluated_scalp) if chart is not None else
+                     _extract_scalp(evaluated_scalp, scale_cm, source.data.surface_uv_map))
         else:
             scalp = None
 
@@ -1244,10 +1276,11 @@ def export_xgen_groom(
     script_path = path.with_name(f"{path.stem}_maya_xgen.py") if export_maya_script else None
     outputs: list[tuple[Path, Callable[[BinaryIO], None]]] = []
     if scalp_path is not None:
-        outputs.append((scalp_path, lambda stream: _write_archive(stream, None, scalp, profile, group_name + "_scalp")))
+        outputs.append((scalp_path, lambda stream: _write_archive(
+            stream, None, scalp, profile, group_name + "_scalp", hidden_binding=binding_only)))
     if script_path is not None:
         script = _maya_loader_script(path, profile=profile, scalp_path=scalp_path, group_name=group_name,
-                                     curve_count=len(curves.n_vertices)).encode("utf-8")
+                                     curve_count=len(curves.n_vertices), hide_imported_scalp=binding_only).encode("utf-8")
 
         def write_script(stream: BinaryIO) -> None:
             stream.write(script)

@@ -90,9 +90,9 @@ def build_artifact_entry(path, kind, format):
     return dict(path=str(path), kind=kind, format=format, bytes=size, sha256=digest.hexdigest())
 
 
-def _finite(values, columns, label):
+def _finite(values, columns, label, *, dtype="<f4"):
     with np.errstate(over="ignore", invalid="ignore"):
-        data = np.ascontiguousarray(values, dtype="<f4")
+        data = np.ascontiguousarray(values, dtype=dtype)
     if data.ndim != 2 or data.shape[1] != columns or not len(data) or not np.isfinite(data).all():
         raise ValueError(f"{label} requires a nonempty finite array with {columns} columns")
     return data
@@ -115,7 +115,7 @@ def _units(meters_per_unit):
 
 def _groom_streams(groom):
     offsets = np.asarray(groom.curves["offsets"], dtype=np.int64)
-    points = _finite(groom.points["positions_xyz"], 3, "Groom CVs")
+    points = _finite(groom.points["positions_xyz"], 3, "Groom CVs", dtype=np.float64)
     if (offsets.ndim != 1 or len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != len(points)
             or np.any(np.diff(offsets) < 2) or len(points) > np.iinfo(np.int32).max):
         raise ValueError("Invalid groom curve offsets")
@@ -172,7 +172,7 @@ def export_ue_groom_abc(groom: GroomResult, output_path: Path, *, profile="UE_GR
 
 
 def _scalp(groom):
-    xyz = _finite(groom.scalp["positions_xyz"], 3, "Scalp positions")
+    xyz = _finite(groom.scalp["positions_xyz"], 3, "Scalp positions", dtype=np.float64)
     faces = _indices(groom.scalp["triangle_indices"], 3, len(xyz), "Scalp triangles")
     uv = _finite(groom.scalp["vertex_uv"], 2, "Scalp UVs")
     if len(uv) != len(xyz):
@@ -180,15 +180,15 @@ def _scalp(groom):
     return xyz, faces, uv
 
 
-def _obj_rows(stream, prefix, values):
-    np.savetxt(stream, values, fmt=prefix + " " + " ".join(["%.9g"] * values.shape[1]))
+def _obj_rows(stream, prefix, values, *, precision="%.9g"):
+    np.savetxt(stream, values, fmt=prefix + " " + " ".join([precision] * values.shape[1]))
 
 
 def _scalp_obj(stream, xyz, faces, uv):
     text = io.TextIOWrapper(stream, encoding="utf-8", newline="\n")
     try:
         text.write("o AnyHairScalp\n")
-        _obj_rows(text, "v", xyz)
+        _obj_rows(text, "v", xyz, precision="%.17g")
         _obj_rows(text, "vt", uv)
         for face in faces + 1:
             text.write("f " + " ".join(f"{i}/{i}" for i in face) + "\n")
@@ -232,14 +232,13 @@ def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", pr
         xyz, faces, scalp_uv = _scalp(groom)
         xyz = xgen.blender_to_maya_cm(xyz, cm)
         group = "AnyHair_XGen_" + (re.sub(r"[^A-Za-z0-9_]+", "_", abc.stem).strip("_") or "Groom")
-        script = xgen._maya_loader_script(abc, profile=profile, scalp_path=None, group_name=group, curve_count=len(counts))
-        entry_new = (
+        script = xgen._maya_loader_script(abc, profile=profile, scalp_path=None, group_name=group,
+                                           curve_count=len(counts))
+        _addon_entry = (
             '\ndef onMayaDroppedPythonFile(*args, **kwargs):\n    main()\n\n\n'
             'if not globals().get("__file__") or globals().get("__name__") == "__main__":\n    main()\n'
         )
-        entry_old = '\nif __name__ == "__main__":\n    main()\n'
-        marker = entry_new if entry_new in script else entry_old
-        script, launch, _ = script.rpartition(marker)
+        script, launch, _ = script.rpartition(_addon_entry)
         if not launch:
             raise ValueError("The addon XGen loader entry point has changed")
         # Pass the imported OBJ to the addon loader's existing scalp parameter.
@@ -648,7 +647,7 @@ def _blender_groom(payload):
                 bridge._attribute(hair, "nurbs_order", "CURVE", "INT8", np.full(len(counts), 4, np.int32))
                 bridge._attribute(hair, "knots_mode", "CURVE", "INT8", np.ones(len(counts), np.int32))
             span = slice(offsets[first], offsets[last])
-            hair.position_data.foreach_set("vector", data["positions"][span].ravel())
+            hair.position_data.foreach_set("vector", data["positions"][span].astype(np.float32).ravel())
             bridge._attribute(hair, "radius", "POINT", "FLOAT", data["radius"][span])
             bridge._attribute(hair, "source_color", "POINT", "FLOAT_COLOR", data["rgba"][span])
             bridge._attribute(hair, "lock_id", "CURVE", "INT", data["groups"][rows])

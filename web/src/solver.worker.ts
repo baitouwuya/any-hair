@@ -1,6 +1,14 @@
-import type { GpuPrepacked, GroomWithPreview, LoadedMesh, PreviewBudget, SolveParams } from './types';
+import type { GpuPrepacked, GroomWithPreview, SolverMeshPayload, SolverHeadPayload, PreviewBudget, SolveParams } from './types';
 
 type WasmPtr = number | bigint;
+
+type SourceArgs = [
+  vCount: number, tCount: number, pPos: WasmPtr, pIdx: WasmPtr, pUv: WasmPtr,
+  pCol: WasmPtr, colorDomain: number,
+  bTexW: number, bTexH: number, pBTex: WasmPtr,
+  nTexW: number, nTexH: number, pNTex: WasmPtr,
+  baseR: number, baseG: number, baseB: number,
+];
 
 interface MtgWasmModule {
   HEAPU8: Uint8Array;
@@ -12,16 +20,21 @@ interface MtgWasmModule {
   _mtg_wasm_last_error(): WasmPtr;
   _mtg_wasm_solve_out_of_memory?(): number;
   _mtg_wasm_abi_version(): number;
+  _mtg_wasm_solve_facial?(
+    ...args: [...SourceArgs,
+      baseVertices: number, baseTriangles: number, basePos: WasmPtr, baseIdx: WasmPtr, baseUv: WasmPtr,
+      colliderVertices: number, colliderTriangles: number, colliderPos: WasmPtr, colliderIdx: WasmPtr,
+      preset: number, flags: number, guides: number, renders: number, points: number, seed: number,
+      forward: number, up: number, autoScale: number, threads: number,
+      length: number, density: number, width: number, launch: number, clump: number, frizz: number,
+      curl: number, feather: number, setback: number, scale: number]
+  ): WasmPtr;
   _mtg_wasm_solve(
-    vCount: number, tCount: number, pPos: WasmPtr, pIdx: WasmPtr, pUv: WasmPtr,
-    pCol: WasmPtr, colorDomain: number,
-    bTexW: number, bTexH: number, pBTex: WasmPtr,
-    nTexW: number, nTexH: number, pNTex: WasmPtr,
-    baseR: number, baseG: number, baseB: number,
-    hVCount: number, hTCount: number, pHPos: WasmPtr, pHIdx: WasmPtr,
-    frontAxis: number, partingMode: number, seed: number,
-    strandCount: number, pointsPerCurve: number, flowPrecision: number, threadCount: number,
-    rootRadMm: number, tipRadMm: number, volumeLoft: number, headClearanceMm: number,
+    ...args: [...SourceArgs,
+      hVCount: number, hTCount: number, pHPos: WasmPtr, pHIdx: WasmPtr,
+      frontAxis: number, partingMode: number, seed: number,
+      strandCount: number, pointsPerCurve: number, flowPrecision: number, threadCount: number,
+      rootRadMm: number, tipRadMm: number, volumeLoft: number, headClearanceMm: number]
   ): WasmPtr;
   _mtg_wasm_pack_gpu(s: WasmPtr, tipRadiusMm: number, maxLosslessPts: number, worldUnitsPerMeter: number, headRadius: number): void;
   _mtg_wasm_pack_gpu_budgeted?(s: WasmPtr, tipRadiusMm: number, maxPoints: number, maxPackedBytes: number,
@@ -71,7 +84,7 @@ interface MtgWasmModule {
   _mtg_wasm_gpu_tip_radius_world(s: WasmPtr): number;
 }
 
-const WASM_BUILD_TAG = 'wasm64_20261215_0126';
+const WASM_BUILD_TAG = 'facial_v1_20261216';
 const DEFAULT_PREVIEW_BUDGET: PreviewBudget = { maxPoints: 1_800_000, maxPackedBytes: 384 * 1024 * 1024 };
 interface WasmAsset {
   readonly file: string;
@@ -255,8 +268,9 @@ function packPreview(mod: MtgWasmModule, session: WasmPtr, params: SolveParams, 
 
 export interface WorkerRequest {
   id: number;
-  mesh: LoadedMesh;
-  headMesh: LoadedMesh | null;
+  mesh: SolverMeshPayload;
+  headMesh: SolverHeadPayload | null;
+  baseMesh?: SolverHeadPayload & { triangleUv: Float32Array | null };
   params: SolveParams;
   wasmBaseUrl: string;
   previewBudget?: PreviewBudget;
@@ -264,10 +278,14 @@ export interface WorkerRequest {
 
 self.postMessage({ type: 'boot', tag: WASM_BUILD_TAG });
 self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
-  const { id, mesh, headMesh, params, wasmBaseUrl, previewBudget = DEFAULT_PREVIEW_BUDGET } = ev.data;
+  const { id, mesh, headMesh, baseMesh, params, wasmBaseUrl, previewBudget = DEFAULT_PREVIEW_BUDGET } = ev.data;
   try {
     self.postMessage({ id, type: 'progress', stage: 'init', percent: 4, message: '加载多线程 WASM 解算引擎...' });
     const mod = await getModule(wasmBaseUrl, id);
+    const facial = params.facial;
+    if (facial && typeof mod._mtg_wasm_solve_facial !== 'function') {
+      throw new Error('Facial solver unavailable in this WASM bundle. Rebuild with python build_wasm.py and refresh.');
+    }
     if (mod._mtg_wasm_gpu_physics_layout?.() !== 1) {
       throw new Error('WebGPU groom packing mismatch. Rebuild the WASM module with python build_wasm.py.');
     }
@@ -310,7 +328,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       const pHPos = allocAndCopy(mod, headMesh?.positions ?? null, allocs, nullPtr);
       const pHIdx = allocAndCopy(mod, headMesh?.indices ?? null, allocs, nullPtr);
 
-      session = mod._mtg_wasm_solve(
+      const source: SourceArgs = [
         mesh.vertexCount,
         mesh.triangleCount,
         pPos,
@@ -327,22 +345,27 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         mesh.baseColorLinear[0],
         mesh.baseColorLinear[1],
         mesh.baseColorLinear[2],
-        headMesh?.vertexCount ?? 0,
-        headMesh?.triangleCount ?? 0,
-        pHPos,
-        pHIdx,
-        params.frontAxis,
-        params.partingMode,
-        params.seed,
-        params.strandCount,
-        params.pointsPerCurve,
-        params.flowPrecision,
-        threadCount,
-        params.rootRadiusMm,
-        params.tipRadiusMm,
-        params.volumeLoft,
-        params.headClearanceMm,
-      );
+      ];
+      const collision = [headMesh?.vertexCount ?? 0, headMesh?.triangleCount ?? 0, pHPos, pHIdx] as const;
+      if (facial) {
+        const basePos = allocAndCopy(mod, baseMesh?.positions ?? null, allocs, nullPtr);
+        const baseIdx = allocAndCopy(mod, baseMesh?.indices ?? null, allocs, nullPtr);
+        const baseUv = allocAndCopy(mod, baseMesh?.triangleUv ?? null, allocs, nullPtr);
+        session = mod._mtg_wasm_solve_facial!(
+          ...source, baseMesh?.vertexCount ?? 0, baseMesh?.triangleCount ?? 0, basePos, baseIdx, baseUv,
+          ...collision, facial.preset, facial.flags, facial.guideCount, params.strandCount,
+          params.pointsPerCurve, params.seed, params.frontAxis, facial.upAxis,
+          Number(facial.autoScaleNormalize), threadCount, facial.lengthScale, facial.densityScale,
+          facial.widthScale, facial.launchAngleDeg, facial.clumpStrength, facial.frizzStrength,
+          facial.curlStrength, facial.edgeFeather, facial.mouthSetback, facial.manualScaleMult,
+        );
+      } else {
+        session = mod._mtg_wasm_solve(
+          ...source, ...collision, params.frontAxis, params.partingMode, params.seed,
+          params.strandCount, params.pointsPerCurve, params.flowPrecision, threadCount,
+          params.rootRadiusMm, params.tipRadiusMm, params.volumeLoft, params.headClearanceMm,
+        );
+      }
 
       for (const ptr of allocs) mod._mtg_wasm_free_buf(ptr);
       allocs.length = 0;
@@ -358,16 +381,23 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         mod._mtg_wasm_stats_json_len(session),
       )) as Record<string, unknown>;
       stats.wasm_mode = activeWasmMode;
-      const frontAxis = mod._mtg_wasm_frame_front_axis(session);
+      // The legacy frame cannot encode ±Z; the facial diagnostics can. Its canonical unit is 1 mm.
+      const frontAxis = facial && typeof stats.forward_axis === 'number'
+        ? stats.forward_axis : mod._mtg_wasm_frame_front_axis(session);
       const fittedCenter = stats.cranial_center_world;
       const headCenter: [number, number, number] = Array.isArray(fittedCenter) &&
           fittedCenter.length === 3 && fittedCenter.every(Number.isFinite)
         ? [fittedCenter[0], fittedCenter[1], fittedCenter[2]]
         : [mod._mtg_wasm_frame_origin_x(session), mod._mtg_wasm_frame_origin_y(session), mod._mtg_wasm_frame_origin_z(session)];
       const frameScale = mod._mtg_wasm_frame_scale(session);
-      const headRadius = typeof stats.skull_radius_world === 'number' && stats.skull_radius_world > 0
-        ? stats.skull_radius_world : 0.095 * frameScale;
-      const mm = stats.groom_mm_world;
+      // Facial packing uses a characteristic strand length for adaptive spline
+      // subdivision, not a fitted skull. Rendering uses the actual packed bounds.
+      const mm = facial ? stats.world_units_per_mm ?? frameScale : stats.groom_mm_world;
+      const medianMm = stats.strand_length_mm_p50;
+      const headRadius = facial
+        ? frameScale * (typeof medianMm === 'number' && medianMm > 0 ? medianMm : 1)
+        : typeof stats.skull_radius_world === 'number' && stats.skull_radius_world > 0
+          ? stats.skull_radius_world : 0.095 * frameScale;
       const worldUnitsPerMeter = typeof mm === 'number' && Number.isFinite(mm) && mm > 0 ? 1000 * mm : 1;
 
       const totalCurves = mod._mtg_wasm_curve_count(session);
@@ -455,6 +485,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       session = nullPtr;
 
       const groom: GroomWithPreview = {
+        facial: Boolean(facial),
         guideCount,
         renderCount,
         gpu,

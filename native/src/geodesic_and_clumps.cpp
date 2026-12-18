@@ -1,3 +1,5 @@
+#include <cmath> // INFINITY in groom_internal.hpp
+
 #include "geodesic_internal.hpp"
 #include <numbers>
 #if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
@@ -7,7 +9,6 @@
 #include <algorithm>
 #include <chrono>
 #include <ostream>
-#include <cmath>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -1785,6 +1786,37 @@ PlumeEnvelope measure_plume(const SourceAnalysis &a, const GeodesicField &g, con
     return plume;
 }
 
+// Render policy only. The raw measured cuts and the descending-apex policy
+// above also feed card witnesses; neither should inherit strand styling.
+struct PlumeTail {
+    float taper_from{1.f}, terminal_width{}, stagger{};
+    unsigned locks{};
+};
+
+PlumeTail plume_tail(const Lane &lane, const PlumeEnvelope &plume, float full, float mm) {
+    if (full <= 0.f || plume.widest <= 0.f)
+        return {};
+    // prepare_lane samples uniform arclength. Inspect the shoulder just
+    // before the last cut: open ends can have a missing (zero-width) cut.
+    const auto n = lane.points.size() - 1;
+    const auto &shoulder = plume.stations[9 * n / 10];
+    const float relative = (shoulder.right - shoulder.left) / plume.widest;
+    const float blunt = smooth((relative - .20f) / .55f);
+    const auto top = std::max_element(lane.points.begin(), lane.points.end(),
+        [](const auto &p, const auto &q) { return p.position.z < q.position.z; });
+    const float tip_z = lane.points.back().position.z;
+    const bool rising = top->position.z - tip_z < .045f * full || tip_z > lane.points[4 * n / 5].position.z;
+    const bool hooked = plume.taper_from < 1.f;
+    if (!rising && !hooked && blunt < .5f)
+        return {};
+    const float run = std::clamp(1.35f * plume.widest / full, .20f, .39f);
+    const float from = hooked ? plume.taper_from : 1.f - run;
+    const float width = hooked ? .28f : std::lerp(.76f, .32f, blunt);
+    const float stagger = std::min({.62f * (1.f - from), 18.f * mm / full, std::lerp(.11f, .23f, blunt)});
+    return {from, width, stagger, unsigned(std::clamp(std::round(plume.widest / (4.f * mm)), 3.f, 8.f))};
+}
+
+
 bool visible_rim(const SourceAnalysis &a, Vec3f point) {
     const auto relative = point - a.cranial.head_center;
     const auto r = a.cranial.skull_radius;
@@ -3449,14 +3481,15 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
     std::vector<double> cumulative;
     // Cache a depth profile per render lane rather than remeasuring its slab
     // for every variation. Raised sections have measured cross-sections.
-    struct DepthProfile { float loft{}; bool reversed{}; };
+    struct DepthProfile { float loft{}; bool reversed{}; PlumeTail tail; };
     std::vector<DepthProfile> depth_profiles(lanes.size());
     const float mm = a.frame.canonical_mm(1);
     double total = 0;
     for (auto index : eligible) {
         const auto &lane = lanes[index];
         // Local lanes retain their area allocation even when several share a lock.
-        const float arc = Arc(lane.points).s.back() / a.cranial.skull_radius;
+        const float full = Arc(lane.points).s.back();
+        const float arc = full / a.cranial.skull_radius;
         const auto ltype = kind(f, lane.feature);
         const double updo_boost =
             (f.has_updo_bun && (ltype == FeatureKind::sheet || ltype == FeatureKind::posterior)) ? 1.45 : 1.0;
@@ -3484,6 +3517,8 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
                 for (auto i : {n / 4, n / 2, 3 * n / 4})
                     outward += dot(cross(stations[i].tangent, stations[i].axis), lane.points[i].outward);
                 profile.reversed = outward < 0.f;
+                if (ltype != FeatureKind::braid_lobe && ltype != FeatureKind::updo_coil)
+                    profile.tail = plume_tail(lane, plumes[index], full, mm);
             }
         }
     }
@@ -3576,7 +3611,27 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
             const float start = (guide || c.stem_routed) ? 0.f : .077f * rand(7);
             const bool shaped_tip = type == FeatureKind::bang || type == FeatureKind::cheek_petal || accent(type);
             float end = 1.f;
-            if (!plume.empty() && !guide) {
+            const auto &tail = depth_profile.tail;
+            const bool free_plume = !legacy_mix && tail.locks && c.updo_region < 0;
+            float tip_width = width_u, tip_depth = section_depth;
+            if (free_plume) {
+                // Neighboring fibers share a swept sub-lock, not a random
+                // per-point displacement. The longest ridge is off center;
+                // its flanks and deeper fibers peel away at different lengths.
+                const auto lane_seed = hash32(o.seed ^ hash32(lane_row));
+                const float ridge = .30f + .40f * random01(lane_seed);
+                const auto cell = std::min(unsigned(width_u * tail.locks), tail.locks - 1);
+                const auto key = hash32(lane_seed ^ hash32(cell + 1));
+                const float center = (float(cell) + .28f + .44f * random01(key)) / tail.locks;
+                const float flank = std::abs(width_u - center) * tail.locks;
+                const float sweep = std::abs(width_u - ridge) / std::max(ridge, 1.f - ridge);
+                const float retreat = .38f * sweep + .26f * random01(key + 1) + .22f * flank +
+                    .14f * (1.f - plume_depth) + .14f * rand(8);
+                // Leave a sparse set of leading hairs near the measured edge.
+                end -= tail.stagger * (rand(10) < .07f ? .08f * rand(12) : std::min(retreat, 1.f));
+                tip_width = std::lerp(ridge, std::lerp(width_u, center, .42f), tail.terminal_width);
+                tip_depth = std::lerp(section_depth, .25f + .50f * random01(key + 2), .28f);
+            } else if (!plume.empty() && !guide) {
                 if (rand(10) > .12f)
                     end -= (.028f + .050f * std::abs(2.f * width_u - 1.f)) * rand(8);
             } else if (!guide && !c.stem_routed && rand(10) >= (shaped_tip ? .54f : .22f)) {
@@ -3591,12 +3646,18 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
                 const auto t = s - float(k0);
                 auto p = blend(lane.points[k0], lane.points[k0 + 1], t);
                 if (!guide && !plume.empty()) {
-                    const auto left = plume[k0].offset(width_u, section_depth);
-                    const auto right = plume[k0 + 1].offset(width_u, section_depth);
+                    // Contract in the transported cut, not in world XY or
+                    // about the rail. Re-sample both depth bounds at the new
+                    // width; even the last cross-section retains real loft.
+                    const float close = free_plume ? smooth((v - tail.taper_from) / (end - tail.taper_from)) : 0.f;
+                    const float w = std::lerp(width_u, tip_width, close);
+                    const float h = std::lerp(section_depth, tip_depth, close);
+                    const auto left = plume[k0].offset(w, h);
+                    const auto right = plume[k0 + 1].offset(w, h);
                     // Start inside the cranial attachment, then converge to
                     // the actual cross-section. No reset at the gather exit.
                     const float open = std::lerp(.80f, 1.f, smooth(v / .085f));
-                    const float taper = plume_envelope.taper_from < 1.f ?
+                    const float taper = !free_plume && plume_envelope.taper_from < 1.f ?
                         std::lerp(1.f, .28f, smooth((v - plume_envelope.taper_from) / (1.f - plume_envelope.taper_from))) : 1.f;
                     p.position = p.position + mix(left, right, t) * (open * taper);
                 } else if (!guide) {

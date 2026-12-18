@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -10,12 +11,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from anyhair.export_io import export_cards_glb, export_cards_obj
+from anyhair import import_addon_core
+from anyhair.export_io import (export_cards_glb, export_cards_obj, export_scalp_obj,
+                               export_ue_groom_abc, export_xgen_bundle)
 from anyhair.mesh_io import inspect_mesh, load_mesh
-from anyhair.model import CardsResult, ExitCode, find_native_library
+from anyhair.model import CardsResult, ExitCode, find_native_library, solve_groom_mesh
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLUE_HAIR_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "blue_hair_3d_model.glb"
@@ -43,7 +47,7 @@ def _parse_single_json(stdout: str) -> dict:
 
 def _write_minimal_glb(path: Path, positions: np.ndarray, indices: np.ndarray,
                        uvs: np.ndarray | None = None,
-                       matrix: list[float] | None = None) -> Path:
+                       matrix: list[float] | None = None, *, named_parts=False) -> Path:
     pos_bytes = np.ascontiguousarray(positions, dtype=np.float32).tobytes()
     idx_bytes = np.ascontiguousarray(indices, dtype=np.uint32).tobytes()
     chunks = [pos_bytes, idx_bytes]
@@ -94,6 +98,18 @@ def _write_minimal_glb(path: Path, positions: np.ndarray, indices: np.ndarray,
         "bufferViews": buffer_views,
         "accessors": accessors,
     }
+    if named_parts:
+        # A parent mesh with instanced children tests inherited transforms, name
+        # aliases, and selection without duplicating an instance or its faces.
+        node.update(name="Beard", children=[1, 2, 3])
+        gltf["meshes"][0]["name"] = "Shell"
+        gltf["meshes"].append({**gltf["meshes"][0], "name": "Skin"})
+        gltf["nodes"].extend({"mesh": 1, "name": name, "translation": [0, y, 0]}
+                             for name, y in (("Base", .005), ("Neck", .10), ("Lips", .12)))
+    if path.suffix == ".gltf":
+        gltf["buffers"][0]["uri"] = "data:application/octet-stream;base64," + base64.b64encode(bin_blob).decode()
+        path.write_text(json.dumps(gltf), encoding="utf-8")
+        return path
     json_blob = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     if len(json_blob) % 4:
         json_blob += b" " * (4 - (len(json_blob) % 4))
@@ -119,6 +135,63 @@ def _has_live_native_dll() -> bool:
         return False
 
 
+def _write_groom_fixture(directory, offset=(0, 0, 0)):
+    """Closed hair shell and head, plus a UV-mapped cap cut from the head."""
+    sectors, rings = 24, 14
+    angles = 2 * np.pi * np.arange(sectors) / sectors
+
+    def patch(radii, center, stop, rows):
+        x, y, z = radii
+        vertices, triangles = [(0., 0., center + z)], []
+        for ring in range(1, rows + 1):
+            theta = stop * ring / rows
+            vertices.extend(zip(x * np.sin(theta) * np.cos(angles),
+                                y * np.sin(theta) * np.sin(angles), np.full(sectors, center + z * np.cos(theta))))
+            for k in range(sectors):
+                a = 1 + (ring - 1) * sectors + k
+                b = 1 + (ring - 1) * sectors + (k + 1) % sectors
+                if ring == 1:
+                    triangles.append((0, a, b))
+                else:
+                    triangles.extend(((a - sectors, a, b), (a - sectors, b, b - sectors)))
+        return vertices, triangles
+
+    def rim(size):
+        last = list(range(size - sectors, size))
+        return zip(last, last[1:] + last[:1])
+
+    def write(name, vertices, faces, with_uv=False):
+        path = directory / f"{name}.obj"
+        # Binary-grid fixture positions allow exactly representable translation at the test offset.
+        xyz = np.rint(np.asarray(vertices) * 2**20) / 2**20
+        lines = ["v " + " ".join(format(value, ".17g") for value in point) for point in xyz + offset]
+        if with_uv:
+            lines.extend(("vt 0 0", "vt 1 0", "vt 0 1"))
+        for face in faces:
+            rows = [f"{vertex + 1}/{corner + 1}" if with_uv else str(vertex + 1)
+                    for corner, vertex in enumerate(face)]
+            lines.append("f " + " ".join(rows))
+        path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        return path
+
+    outer, outer_faces = patch((.116, .101, .132), .15, 1.70, rings)
+    inner, inner_faces = patch((.109, .096, .132), .105, 1.70, rings)
+    n = len(outer)
+    lining = [tuple(v + n for v in reversed(face)) for face in inner_faces]
+    bridge = [(b, a, a + n) for a, b in rim(n)] + [(b, a + n, b + n) for a, b in rim(n)]
+    head, head_faces = patch((.097, .086, .106), .15, np.pi * rings / (rings + 1), rings)
+    cap_rings = 6
+    cap = write("scalp", head[:1 + cap_rings * sectors], head_faces[:(2 * cap_rings - 1) * sectors], with_uv=True)
+    bottom = len(head)
+    head_path = write("head", head + [(0., 0., .044)], head_faces + [(b, a, bottom) for a, b in rim(bottom)])
+    hair = write("hair", outer + inner, outer_faces + lining + bridge)
+    return hair, head_path, cap
+
+
+_GROOM_ARGS = ("--front-axis", "NEG_Y", "--strand-count", "750", "--points-per-curve", "12",
+               "--params-json", '{"thread_count":1}')
+
+
 class TestAnyHairCliContract(unittest.TestCase):
     def test_doctor_presets_schema_json_positions(self):
         for argv in (
@@ -137,16 +210,13 @@ class TestAnyHairCliContract(unittest.TestCase):
         rc, stdout, _ = _run_cli("schema", "--json")
         self.assertEqual(rc, int(ExitCode.OK))
         schema = _parse_single_json(stdout)
-        self.assertEqual(set(schema["commands"]), {"doctor", "presets", "schema", "inspect", "groom", "convert"})
+        self.assertTrue({"doctor", "presets", "schema", "inspect", "groom", "convert"} <= set(schema["commands"]))
         self.assertNotIn("cards", schema["commands"])
-        self.assertEqual(schema["hair_cards"], {"status": "in_development"})
+        self.assertEqual(schema["hair_cards"]["status"], "in_development")
         self.assertIn("exit_codes", schema)
         self.assertIn("formats", schema)
         self.assertIn("params_schema", schema["commands"]["groom"])
-
-        # Hair cards subcommand is not exposed publicly in v1.0.1
-        rc, stdout, _ = _run_cli("cards", "--help", "--json")
-        self.assertEqual(rc, int(ExitCode.USAGE))
+        self.assertIn("params_schema", schema["commands"]["convert"])
 
     def test_deterministic_error_exit_codes_and_json_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -240,6 +310,15 @@ class TestAnyHairCliContract(unittest.TestCase):
             np.testing.assert_allclose(ref_mesh.corner_uvs[1], [0.75, 0.2], atol=1e-6)
             np.testing.assert_allclose(ref_mesh.corner_uvs[2], [0.25, 0.8], atol=1e-6)
 
+            # The node translation must not erase local float32 accessor detail during baking.
+            translation = np.array([2.**28, -2.**28, 2.**28])
+            reflect_x[12:15] = translation.tolist()
+            path = _write_minimal_glb(tmp_path / "reflected_far.glb", positions, indices, uvs, reflect_x)
+            translated = load_mesh(path)
+            np.testing.assert_array_equal(translated.positions, ref_mesh.positions + translation[[0, 2, 1]] * [1, -1, 1])
+            np.testing.assert_array_equal(translated.indices, ref_mesh.indices)
+            np.testing.assert_array_equal(translated.corner_uvs, ref_mesh.corner_uvs)
+
             # OBJ preserves bottom-left V without glTF V-flip
             obj_path = tmp_path / "tri.obj"
             obj_path.write_text(
@@ -330,6 +409,315 @@ class TestAnyHairCliContract(unittest.TestCase):
             self.assertTrue(data["dry_run"])
             self.assertFalse(out_dir.exists())
 
+    def test_named_gltf_instances_and_missing_part(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for suffix in (".glb", ".gltf"):
+                with self.subTest(suffix=suffix):
+                    matrix = np.eye(4)
+                    matrix[:3, 3] = (10., 20., 30.)
+                    path = _write_minimal_glb(Path(tmp) / ("face" + suffix), np.eye(3), np.array([[0, 1, 2]]),
+                                              matrix=matrix.T.ravel().tolist(), named_parts=True)
+                    self.assertEqual(len(load_mesh(path).indices), 4)
+                    self.assertEqual(len(load_mesh(path, part="Beard,Shell").indices), 1)
+                    skin = load_mesh(path, part="Skin", up_axis="z")
+                    self.assertEqual(len(skin.indices), 3)
+                    np.testing.assert_allclose(skin.positions[::3, 1], [20.005, 20.10, 20.12])
+                    rc, stdout, _ = _run_cli("inspect", str(path), "--part", "Beard,Missing", "--json")
+                    self.assertEqual(rc, ExitCode.INPUT, stdout)
+                    error = _parse_single_json(stdout)["error"]
+                    self.assertEqual(error["code"], "gltf_part_not_found")
+                    for name in ("Missing", "Beard", "Shell", "Base", "Skin", "Neck", "Lips"):
+                        self.assertIn(name, error["message"])
+
+    def test_facial_preset_flags_plan_and_native_descriptor(self):
+        from anyhair.cli import _dispatch, build_parser
+        from anyhair.model import _facial_config
+
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _write_minimal_glb(root / "face.glb", np.eye(3), np.array([[0, 1, 2]]))
+
+            def plan(command, preset, *args):
+                cmd = [command, str(path), str(root / "out"), "--dry-run", "--groom-mode", "facial",
+                       "--facial-preset", preset, *args]
+                return _dispatch(parser.parse_args(cmd))["plan"]["config"]["groom"]
+
+            for preset, native in [("stubble", 1), ("scruffy", 2), ("heavy-stubble", 2), ("heavy_stubble", 2),
+                                   ("short", 2), ("full", 3), ("long", 4)]:
+                with self.subTest(preset=preset):
+                    config = plan("groom", preset)
+                    scruffy = preset in {"scruffy", "heavy-stubble", "heavy_stubble"}
+                    self.assertEqual(config["facial_preset"], "scruffy" if scruffy else preset)
+                    raw = _facial_config(config, 1.)
+                    self.assertEqual((raw.version, raw.struct_size, raw.preset), (1, 112, native))
+                    np.testing.assert_allclose([raw.length_scale, raw.density_scale, raw.width_scale],
+                                               [.78, .88, 1.14] if scruffy else [1., 1., 1.])
+                    np.testing.assert_allclose([raw.clump_strength, raw.frizz_strength, raw.curl_strength,
+                                                raw.edge_feather], [.74, .35, .35, .90] if scruffy else [.52, .28, .32, .80])
+            config = plan("convert", "scruffy", "--facial-length-scale", "2", "--facial-density-scale", ".5",
+                          "--facial-width-scale", "2", "--params-json", '{"groom":{"facial_clump":0.2,"facial_curl":0.32}}',
+                          "--facial-clump", ".52", "--facial-frizz", "0", "--facial-edge-feather", ".8")
+            self.assertEqual(config["facial_length_scale"], 2.)
+            raw = _facial_config(config, 1.)
+            np.testing.assert_allclose([raw.length_scale, raw.density_scale, raw.width_scale, raw.clump_strength,
+                                        raw.frizz_strength, raw.curl_strength, raw.edge_feather],
+                                       [1.56, .44, 2.28, .52, 0., .32, .80])
+
+    def test_head_hair_style_cli_aliases_and_explicit_overrides(self):
+        from anyhair.cli import _dispatch, build_parser
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _write_minimal_glb(root / "hair.glb", np.eye(3), np.array([[0, 1, 2]]))
+            for style, expected in (("default", (.108, .028)), ("realistic-fine", (.055, .012)),
+                                    ("realistic", (.055, .012)), ("fine", (.055, .012)),
+                                    ("tousled", (.060, .013)), ("weathered", (.060, .013))):
+                args = parser.parse_args(["groom", str(path), str(root / "out"), "--dry-run", "--hair-style", style])
+                config = _dispatch(args)["plan"]["config"]["groom"]
+                self.assertEqual((config["root_radius_mm"], config["tip_radius_mm"]), expected)
+            args = parser.parse_args(["groom", str(path), str(root / "out"), "--dry-run", "--hair-style",
+                                     "realistic", "--root-radius-mm", ".07"])
+            config = _dispatch(args)["plan"]["config"]["groom"]
+            self.assertEqual(config["root_radius_mm"], .07)
+            self.assertEqual(config["hair_style_preset"], "REALISTIC_FINE")
+
+    def test_facial_flags_schema_and_json_dry_run(self):
+        from anyhair.cli import _dispatch, build_parser
+        from anyhair.commands import get_schema
+        from anyhair.model import CliError
+
+        schema = get_schema()["commands"]
+        props = schema["groom"]["params_schema"]["properties"]
+        self.assertEqual(props["groom_mode"]["default"], "head")
+        self.assertEqual(props["facial_preset"]["enum"], ["stubble", "scruffy", "short", "full", "long"])
+        self.assertTrue(props["facial_auto_scale"]["default"])
+        self.assertEqual(schema["convert"]["params_schema"]["properties"]["groom"]["properties"], props)
+        self.assertNotIn("cards", schema)
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _write_minimal_glb(root / "face.glb", np.eye(3), np.array([[0, 1, 2]]), named_parts=True)
+            out = root / "plan"
+            common = [str(path), str(out), "--dry-run", "--part", "Shell", "--base-part", "Base",
+                      "--collider-part", "Neck,Lips"]
+            overrides = {"facial_scale_mult": .5, "facial_length_scale": 1.3, "facial_density_scale": .25,
+                         "facial_width_scale": 1.2, "facial_launch_angle": 28, "facial_clump": .2,
+                         "facial_frizz": .6, "facial_curl": .7, "facial_edge_feather": .9, "facial_mouth_setback": 2}
+            flags = [arg for k, v in overrides.items() for arg in ("--" + k.replace("_", "-"), str(v))]
+            for command in ("groom", "convert"):
+                params = {"groom_mode": "beard", "facial_preset": "long", "facial_auto_scale": True, "facial_clump": .1}
+                if command == "convert":
+                    params = {"groom": params}
+                args = [command, *common, "--params-json", json.dumps(params), "--facial-preset", "full",
+                        "--facial-forward-axis", "-y", "--facial-up-axis", "+z", "--facial-topology", "open",
+                        "--no-facial-auto-scale", *flags]
+                result = _dispatch(parser.parse_args(args))
+                cfg = result["plan"]["config"]["groom"]
+                self.assertEqual(cfg["groom_mode"], "facial")
+                self.assertEqual(cfg["facial_preset"], "full")
+                self.assertFalse(cfg["facial_auto_scale"])
+                self.assertEqual(cfg["facial_forward_axis"], "-y")
+                self.assertEqual(cfg["facial_topology"], "open")
+                self.assertEqual({k: cfg[k] for k in overrides}, overrides)
+                self.assertEqual(result["input"]["triangle_count"], 1)
+                self.assertEqual(result["facial_base"]["uv_coverage"], 0)
+                self.assertEqual(result["facial_collider"]["triangle_count"], 2)
+                self.assertFalse(out.exists())
+            result = _dispatch(parser.parse_args(["convert", *common, "--target", "groom", "--groom-mode", "beard",
+                                                  "--facial-base", str(path), "--facial-collider", str(path)]))
+            configs = result["plan"]["config"]
+            self.assertEqual(configs["groom"]["facial_preset"], "short")
+            self.assertTrue(configs["groom"]["facial_auto_scale"])
+            for invalid in (["--facial-forward-axis", "-z"], ["--facial-curl", "2"], ["--points-per-curve", "3"],
+                            ["--params-json", '{"facial_auto_scale":1}', "--facial-auto-scale"]):
+                with self.subTest(invalid=invalid), self.assertRaises(CliError) as error:
+                    _dispatch(parser.parse_args(["groom", *common, "--groom-mode", "facial", *invalid]))
+                self.assertEqual(error.exception.exit_code, ExitCode.USAGE)
+
+    @unittest.skipUnless(_has_live_native_dll(), "Native DLL unavailable")
+    def test_facial_solve_uv_free_binding_exports_and_manifest(self):
+        from tests.test_facial_groom import open_annulus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = _write_minimal_glb(root / "beard.glb", *open_annulus(), named_parts=True)
+            out = root / "bundle"
+            rc, stdout, stderr = _run_cli(
+                "convert", str(source), str(out), "--up-axis", "z", "--groom-mode", "beard", "--part", "Beard",
+                "--base-part", "Base", "--collider-part", "Neck,Lips", "--facial-forward-axis", "-y",
+                "--facial-preset", "short", "--strand-count", "256", "--points-per-curve", "12",
+                "--format", "ue-abc,xgen,scalp-obj", "--json")
+            self.assertEqual(rc, ExitCode.OK, stdout + stderr)
+            result = _parse_single_json(stdout)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["plan"], result["plan"])
+            self.assertEqual(manifest["plan"]["config"]["groom"]["groom_mode"], "facial")
+            self.assertEqual(manifest["facial_collider"]["part"], "Neck,Lips")
+            info = manifest["results"]["groom"]
+            self.assertEqual(info["stats"]["solver_mode"], "facial")
+            self.assertEqual(info["stats"]["binding_kind"], "explicit")
+            self.assertGreater(info["curve_count"], 0)
+            self.assertEqual(info["point_count"], info["curve_count"] * 12)
+            paths = {item["format"]: Path(item["path"]) for item in manifest["artifacts"]}
+            for fmt in ("ue-abc", "xgen"):
+                self.assertEqual(paths[fmt].read_bytes()[:5], b"Ogawa")
+            self.assertGreater(len(load_mesh(paths["scalp-obj"]).indices), 0)
+            for item in manifest["artifacts"]:
+                self.assertEqual(hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest(), item["sha256"])
+
+    @unittest.skipUnless(_has_live_native_dll(), "Native DLL unavailable")
+    def test_facial_external_meshes_share_far_world_origin(self):
+        from tests.test_facial_groom import open_annulus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            transform = np.eye(4)
+            offset = np.array([2.**24, -2.**24, 2.**25])
+            transform[:3, 3] = offset
+            matrix = transform.T.ravel().tolist()
+            vertices, triangles = open_annulus()
+            source = _write_minimal_glb(root / "beard.glb", vertices, triangles, matrix=matrix)
+            skin = _write_minimal_glb(root / "face.gltf", vertices, triangles, matrix=matrix, named_parts=True)
+            params = root / "facial.json"
+            params.write_text(json.dumps({"groom_mode": "facial", "facial_base": str(skin), "base_part": "Base",
+                                          "facial_auto_scale": False, "facial_forward_axis": "-y"}), encoding="utf-8")
+            obj = root / "binding.obj"
+            rc, stdout, stderr = _run_cli("groom", str(source), str(obj), "--up-axis", "z", "--params-file", str(params),
+                                          "--facial-auto-scale", "--facial-collider", str(skin), "--collider-part", "Neck",
+                                          "--strand-count", "128", "--json")
+            self.assertEqual(rc, ExitCode.OK, stdout + stderr)
+            result = _parse_single_json(stdout)
+            self.assertTrue(result["plan"]["config"]["groom"]["facial_auto_scale"])
+            self.assertEqual(result["results"]["groom"]["stats"]["binding_kind"], "explicit")
+            bound = load_mesh(obj).positions - offset
+            expected = vertices.astype(np.float64) + [0, .005, 0]
+            np.testing.assert_allclose(bound.min(axis=0), expected.min(axis=0), atol=1e-7)
+            np.testing.assert_allclose(bound.max(axis=0), expected.max(axis=0), atol=1e-7)
+
+    def test_explicit_scalp_flags_and_dry_run_validation(self):
+        from anyhair.cli import _dispatch, build_parser, parser_options
+        from anyhair.model import CliError
+
+        schema = parser_options()
+        for command in ("groom", "convert"):
+            self.assertTrue(any(option["flags"] == ["--scalp"] for option in schema[command]["options"]))
+        self.assertNotIn("cards", schema)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hair = root / "hair.obj"
+            scalp = root / "scalp.obj"
+            missing = root / "missing.obj"
+            output = root / "dry"
+            vertices = "v 0 0 0\nv 2 0 0\nv 0 2 0\n"
+            hair.write_text(vertices + "f 1 2 3\n", encoding="ascii")
+            args = (str(hair), str(output), "--dry-run", "--up-axis", "y", "--scale", ".01")
+            parser = build_parser()
+            with patch("anyhair.commands.solve_groom_mesh") as solve:
+                for command in ("groom", "convert"):
+                    scalp.write_text(vertices + "vt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n", encoding="ascii")
+                    options = parser.parse_args([command, *args, "--scalp", str(scalp)])
+                    self.assertEqual(options.scalp_path, str(scalp))
+                    result = _dispatch(options)
+                    self.assertTrue(result["dry_run"])
+                    self.assertEqual(result["plan"]["inputs"]["scalp"], "standalone")
+                    self.assertEqual(result["scalp"]["uv_coverage"], 1.)
+                    self.assertEqual(result["scalp"]["source_up_axis"], "y")
+                    self.assertEqual(result["scalp"]["meters_per_unit"], .01)
+                solve.assert_not_called()
+            self.assertFalse(output.exists())
+            for face, error_code in (("f 1/1 2/2 3", "scalp_uv_required"),
+                                     ("f 1/1 2/1 3/1", "invalid_scalp_uv")):
+                with self.subTest(error=error_code):
+                    scalp.write_text(vertices + f"vt 0 0\nvt 1 0\n{face}\n", encoding="ascii")
+                    rc, stdout, _ = _run_cli("groom", *args, "--scalp", str(scalp), "--json")
+                    self.assertEqual(rc, int(ExitCode.INPUT), stdout)
+                    self.assertEqual(_parse_single_json(stdout)["error"]["code"], error_code)
+            rc, stdout, _ = _run_cli("convert", *args, "--scalp", str(missing), "--json")
+            self.assertEqual(rc, int(ExitCode.INPUT), stdout)
+            self.assertEqual(_parse_single_json(stdout)["error"]["code"], "input_file_not_found")
+            with self.assertRaises(CliError) as error:
+                _dispatch(parser.parse_args(("groom", str(hair), str(scalp), "--scalp", str(scalp), "--dry-run")))
+            self.assertEqual(error.exception.exit_code, ExitCode.USAGE)
+            self.assertEqual(error.exception.code, "output_path_conflict")
+
+    @unittest.skipUnless(_has_live_native_dll(), "Native DLL unavailable")
+    def test_explicit_scalp_groom_at_far_world_origin(self):
+        from anyhair.cli import _dispatch, build_parser
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            offset = np.array([2.**26, -2.**25, 2.**24])
+            results = []
+            for label, translation, command in (("near", np.zeros(3), "groom"), ("far", offset, "convert")):
+                inputs = root / label
+                inputs.mkdir()
+                hair, head, scalp = _write_groom_fixture(inputs, translation)
+                out = inputs / "out"
+                flags = ("--groom-format",) if command == "convert" else ("--format",)
+                args = [command, str(hair), str(out), "--head", str(head), "--scalp", str(scalp),
+                        *flags, "scalp-obj", *_GROOM_ARGS]
+                # Use real CLI parsing, native solve and export, while retaining the owned curves for precision checks.
+                def capture(*args, **kwargs):
+                    result = solve_groom_mesh(*args, **kwargs)
+                    results.append(result)
+                    return result
+
+                with patch("anyhair.commands.solve_groom_mesh", side_effect=capture) as solve:
+                    response = _dispatch(build_parser().parse_args(args))
+                    self.assertIs(solve.call_args.kwargs["full_fields"], False)
+                detail = response["results"]["groom"]
+                self.assertEqual(detail["stats"]["scalp_mode"], "explicit_object")
+                self.assertEqual(detail["stats"]["head_barrier_mode"], "closed")
+                self.assertGreater(detail["curve_count"], 0)
+                obj = load_mesh(response["artifacts"][0]["path"])
+                np.testing.assert_array_equal(obj.positions, results[-1].scalp["positions_xyz"])
+                np.testing.assert_array_equal(obj.corner_uvs,
+                                              results[-1].scalp["vertex_uv"][obj.indices].reshape(-1, 2))
+            near, far = results
+            self.assertEqual(far.points["positions_xyz"].dtype, np.float64)
+            np.testing.assert_array_equal(far.curves["offsets"], near.curves["offsets"])
+            np.testing.assert_array_equal(far.curves["root_uv"], near.curves["root_uv"])
+            np.testing.assert_array_equal(far.points["positions_xyz"], near.points["positions_xyz"] + offset)
+            np.testing.assert_array_equal(far.scalp["positions_xyz"], near.scalp["positions_xyz"] + offset)
+            for key in ("triangle_indices", "vertex_uv"):
+                np.testing.assert_array_equal(far.scalp[key], near.scalp[key])
+            np.testing.assert_array_equal(far.frame["origin_world"], near.frame["origin_world"] + offset)
+            np.testing.assert_array_equal(far.stats["cranial_center_world"], near.stats["cranial_center_world"] + offset)
+
+    @unittest.skipUnless(_has_live_native_dll(), "Native DLL unavailable")
+    def test_lean_groom_extraction_preserves_export_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hair, head, scalp = map(load_mesh, _write_groom_fixture(root))
+            config = dict(front_axis="NEG_Y", strand_count=750, points_per_strand=12, thread_count=1)
+            bridge = import_addon_core("native_bridge")
+
+            # Count every ABI view, including any arrays that might subsequently be discarded.
+            def extract(**kwargs):
+                with patch.object(bridge, "_view", wraps=bridge._view) as view:
+                    groom = solve_groom_mesh(hair, config, scalp=scalp, head=head, **kwargs)
+                return groom, view.call_count
+
+            full, full_views = extract()
+            lean, lean_views = extract(full_fields=False)
+            omitted = {"ribbon_spread_xyz", "ribbon_finish", "ribbon_normal_xyz", "flyaway_gain", "parent_point_u"}
+            self.assertEqual(full.points.keys() - lean.points.keys(), omitted)
+            self.assertEqual(full_views - lean_views, len(omitted))
+            self.assertEqual(sum(full.points[key].nbytes for key in omitted), 36 * full.point_count)
+            for key, values in lean.points.items():
+                np.testing.assert_array_equal(values, full.points[key])
+
+            def export_hashes(groom):
+                # The Maya loader embeds the export directory, so use the same paths for both modes.
+                directory = root / "exports"
+                files = [export_ue_groom_abc(groom, directory / "ue.abc"),
+                         *export_xgen_bundle(groom, directory),
+                         export_scalp_obj(groom, directory / "scalp.obj")]
+                return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+
+            self.assertEqual(export_hashes(full), export_hashes(lean))
+
     @unittest.skipUnless(_has_live_native_dll() and BLUE_HAIR_FIXTURE.is_file(),
                          "Native DLL or fixture unavailable")
     def test_live_end_to_end_groom_and_convert(self):
@@ -353,7 +741,7 @@ class TestAnyHairCliContract(unittest.TestCase):
             manifest_path = Path(data["manifest_path"])
             self.assertTrue(manifest_path.is_file())
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            self.assertGreaterEqual(len(data["artifacts"]), 4)
+            self.assertGreaterEqual(len(data["artifacts"]), 5)
             self.assertEqual(manifest["artifacts"], data["artifacts"])
 
             for art in data["artifacts"]:
@@ -373,6 +761,10 @@ class TestAnyHairCliContract(unittest.TestCase):
             self.assertTrue(_parse_single_json(stdout)["ok"])
             self.assertTrue(abc_single.is_file())
             self.assertEqual(abc_single.read_bytes()[:5], b"Ogawa")
+
+            # 3. Cards subcommand remains hidden (in development)
+            rc, stdout, _ = _run_cli("cards", str(BLUE_HAIR_FIXTURE), str(tmp_path / "c.glb"), "--json")
+            self.assertEqual(rc, int(ExitCode.USAGE), stdout)
 
 
 if __name__ == "__main__":

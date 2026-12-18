@@ -1,3 +1,5 @@
+#include <cmath> // INFINITY in groom_internal.hpp
+
 #include "precision_internal.hpp"
 
 namespace mtg {
@@ -231,11 +233,15 @@ void CurveRefiner::trim_return(const DraftCurve &curve, unsigned pre, bool prese
     terminal = std::min(terminal, support_cap);
     if (terminal + 1 < work.size()) {
         const auto current = work[terminal].radius;
-        const auto taper = work.back().radius;
+        // A nonmonotone tip may be thicker than its replacement. Trimming
+        // must never inflate that control or any of its upstream neighbors.
+        const float taper = std::min(current, work.back().radius);
         const auto begin = terminal > 7 ? std::max(unsigned(pre), terminal - 7) : pre;
-        for (unsigned j = begin; j <= terminal; ++j) {
-            work[j].radius *= std::lerp(1.f, taper / std::max(current, 1e-9f),
-                                        ease(float(j - begin) / (terminal - begin)));
+        if (taper < current) {
+            const float ratio = taper / current;
+            for (unsigned j = begin; j < terminal; ++j)
+                work[j].radius *= std::lerp(1.f, ratio, ease(float(j - begin) / (terminal - begin)));
+            work[terminal].radius = taper;
         }
         work[terminal].stream_u = 1.f;
         work.resize(terminal + 1);

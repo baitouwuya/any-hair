@@ -66,14 +66,19 @@ def _transform(positions: np.ndarray, triangles: np.ndarray, world: np.ndarray):
     parity, _ = np.linalg.slogdet(basis)
     if parity == 0:
         raise ValueError("Mesh node transform must be nonsingular")
-    xyz = np.empty((len(positions), 3), dtype=np.float32)
+    return _transform_positions(positions, world), triangles[:, ::-1] if parity < 0 else triangles
+
+
+def _transform_positions(positions: np.ndarray, world: np.ndarray) -> np.ndarray:
+    # Keep authored world offsets and transformed local detail until native marshalling.
+    xyz = np.empty((len(positions), 3), dtype=np.float64)
     with np.errstate(over="ignore", invalid="ignore"):
         for start in range(0, len(positions), 131072):
             block = slice(start, start + 131072)
-            xyz[block] = positions[block] @ basis.T + world[:3, 3]
+            xyz[block] = positions[block] @ world[:3, :3].T + world[:3, 3]
     if not np.isfinite(xyz).all():
-        raise ValueError("Transformed positions exceed the finite float32 coordinate range")
-    return xyz, triangles[:, ::-1] if parity < 0 else triangles
+        raise ValueError("Transformed positions must be finite")
+    return xyz
 
 
 @dataclass
@@ -294,6 +299,30 @@ def _compressed(extensions):
                              details={"extensions": names, "warnings": ["compressed_geometry_requires_blender"]})
 
 
+def _select_parts(entries, part):
+    """Match node or mesh names once per instance, before reading primitives."""
+    if part is None:
+        for _, _, instance in entries:
+            yield instance
+        return
+    requested = {name.strip() for name in part.split(",")}
+    if "" in requested:
+        raise CliError("invalid_part", ExitCode.USAGE, "Provide comma-separated, non-empty glTF part names.")
+    available = set()
+    selected = []
+    for node_name, mesh_name, instance in entries:
+        names = {name for name in (node_name, mesh_name) if name}
+        available.update(names)
+        if names & requested:
+            selected.append(instance)
+    missing = sorted(requested - available)
+    if missing:
+        raise _input_error("gltf_part_not_found", f"Missing glTF part(s): {', '.join(missing)}. "
+                           f"Available node/mesh names: {', '.join(sorted(available)) or '(none)'}.",
+                           details={"missing": missing, "available": sorted(available)})
+    yield from selected
+
+
 class _Gltf:
     def __init__(self, path: Path):
         doc, binary = _gltf_document(path)
@@ -457,7 +486,7 @@ class _Gltf:
             raise ValueError("glTF UV values must be finite")
         return uv
 
-    def parts(self, axis: str):
+    def instances(self, axis: str):
         nodes = self.doc.get("nodes", [])
         scenes = self.doc.get("scenes", [])
         if scenes:
@@ -481,9 +510,13 @@ class _Gltf:
                 stack.append((child, world))
             if "mesh" not in node:
                 continue
+            mesh = _item(self.doc.get("meshes", []), node["mesh"], "node.mesh")
+            yield node.get("name"), mesh.get("name"), (node, mesh, world)
+
+    def parts(self, axis: str, part=None):
+        for node, mesh, world in _select_parts(self.instances(axis), part):
             if "skin" in node or "EXT_mesh_gpu_instancing" in node.get("extensions", {}):
                 raise _needs_blender("evaluated_gltf_required", "Skinning or GPU instancing requires evaluated mesh data.")
-            mesh = _item(self.doc.get("meshes", []), node["mesh"], "node.mesh")
             if any(node.get("weights", mesh.get("weights", []))):
                 raise _needs_blender("evaluated_gltf_required", "Active glTF morph targets require evaluated mesh data.")
             for primitive in mesh["primitives"]:
@@ -557,9 +590,9 @@ def _node_matrix(node):
     return world
 
 
-def _load_gltf(path, axis, units):
+def _load_gltf(path, axis, units, part=None):
     gltf = _Gltf(path)
-    return _combine(list(gltf.parts(axis)), materials=gltf.materials, textures=gltf.textures, warnings=gltf.warnings,
+    return _combine(list(gltf.parts(axis, part)), materials=gltf.materials, textures=gltf.textures, warnings=gltf.warnings,
                     kind=path.suffix.lower()[1:], axis=axis, units=units, path=path)
 
 
@@ -718,7 +751,7 @@ def _load_obj(path, axis, units):
                 raise ValueError(f"OBJ line {line_number}: {exc}") from exc
     if not triangles:
         raise _input_error("no_mesh", "The OBJ contains no mesh faces.")
-    xyz = np.asarray(positions, dtype=np.float32).reshape(-1, 3)
+    xyz = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
     if axis == "y":
         xyz = xyz[:, (0, 2, 1)].copy()
         xyz[:, 1] *= -1  # (x, -z, y), a proper rotation
@@ -886,7 +919,7 @@ def _load_ply(path, axis, units):
             if name == "vertex":
                 if not {"x", "y", "z"} <= props.keys():
                     raise ValueError("PLY vertices need x, y and z properties")
-                positions = np.column_stack([data[key] for key in ("x", "y", "z")]).astype(np.float32)
+                positions = np.column_stack([data[key] for key in ("x", "y", "z")]).astype(np.float64, copy=False)
                 for pair in (("u", "v"), ("s", "t"), ("texture_u", "texture_v"), ("texture_s", "texture_t")):
                     if set(pair) <= props.keys():
                         vertex_uv = np.column_stack([data[key] for key in pair]).astype(np.float32)
@@ -961,7 +994,7 @@ def _prepare_blender_gltf_materials(materials, bridge):
     return factors, strengths
 
 
-def _write_blender_payload(path: Path, kind: str, axis: str, output: Path):
+def _write_blender_payload(path: Path, kind: str, axis: str, output: Path, part=None):
     """Run inside Blender's Python. Reuse the evaluated mesh and material snapshot."""
     import bpy
     import ctypes as C
@@ -992,18 +1025,27 @@ def _write_blender_payload(path: Path, kind: str, axis: str, output: Path):
     elif kind in {"obj", "ply"} and axis == "y":
         conversion = _Y_UP_TO_Z_UP
 
-    for obj in bpy.context.scene.objects:
-        if obj.type != "MESH":
-            continue
+    objects = ((obj.name, obj.data.name, obj) for obj in bpy.context.scene.objects if obj.type == "MESH")
+    try:
+        selected = list(_select_parts(objects, part))
+    except CliError as exc:
+        (output / "selection_error.json").write_text(json.dumps(exc.to_dict()), encoding="utf-8")
+        return
+    for obj in selected:
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.data
         if not len(mesh.polygons):
             continue
         snapshot = bridge.MeshSnapshot(depsgraph, obj)
         data = snapshot.data
-        positions = bridge._view(data.positions_xyz, data.vertex_count, 3)
+        # MeshSnapshot supplies the parity-corrected corner streams. Bake its
+        # evaluated local vertices separately to avoid rounding world XYZ to float32.
+        positions = bridge._read(mesh.vertices, "co", 3, np.float32)
+        world = np.asarray(evaluated.matrix_world, dtype=np.float64)
+        if conversion is not None:
+            world = conversion @ world[:3, :]
+        xyz = _transform_positions(positions, world)
         triangles = bridge._view(data.triangle_indices, data.triangle_count, 3).copy()
-        xyz = positions.astype(np.float64) @ conversion.T if conversion is not None else positions.copy()
         corner_count = 3 * data.triangle_count
         uvs = bridge._view(data.triangle_uv, corner_count, 2).copy() if data.triangle_uv else None
         normal_uvs = bridge._view(data.normal_triangle_uv, corner_count, 2).copy() if data.normal_triangle_uv else None
@@ -1078,7 +1120,7 @@ def _checked_path(path) -> Path:
     return path.resolve()
 
 
-def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit=None, timeout=120) -> MeshData:
+def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit=None, timeout=120, part=None) -> MeshData:
     """Extract a canonical world-space mesh in an isolated Blender background process."""
     path = _checked_path(path)
     kind = path.suffix.lower()[1:]
@@ -1101,16 +1143,16 @@ def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit
     except CliError as exc:
         raise CliError("blender_addon_not_found", ExitCode.BACKEND_UNAVAILABLE, exc.message, hint=exc.hint,
                        details=exc.details) from exc
-    expression = ("import sys; from pathlib import Path; p, kind, axis, out, package = "
+    expression = ("import sys, json; from pathlib import Path; p, kind, axis, out, package, part = "
                   "sys.argv[sys.argv.index('--') + 1:]; sys.path.insert(0, package); "
                   "from anyhair.mesh_io import _write_blender_payload; "
-                  "_write_blender_payload(Path(p), kind, axis, Path(out))")
+                  "_write_blender_payload(Path(p), kind, axis, Path(out), json.loads(part))")
     try:
         with tempfile.TemporaryDirectory(prefix="anyhair-import-") as temp:
             scratch = Path(temp)
             command = [str(executable), "--background", "--factory-startup", "--disable-autoexec",
                        "--python-exit-code", "1", "--python-expr", expression, "--", str(path), kind, axis,
-                       str(scratch), str(Path(__file__).resolve().parents[1])]
+                       str(scratch), str(Path(__file__).resolve().parents[1]), json.dumps(part)]
             try:
                 process = subprocess.run(command, capture_output=True, timeout=timeout, check=False,
                                          env={**os.environ, "ANYHAIR_ADDON_DIR": str(addon), "PYTHONDONTWRITEBYTECODE": "1"})
@@ -1125,6 +1167,10 @@ def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit
                 raise _input_error("blender_import_failed", f"Blender failed to import {path.name!r}.",
                                    hint="Check the mesh in Blender and inspect the captured import diagnostics.",
                                    details={"returncode": process.returncode, "blender_output": output[-4000:]})
+            error = scratch / "selection_error.json"
+            if error.exists():
+                info = json.loads(error.read_text(encoding="utf-8"))
+                raise CliError(info["code"], ExitCode(info["exit_code"]), info["message"], details=info["details"])
             meta = json.loads((scratch / "mesh.json").read_text(encoding="utf-8"))
             with np.load(scratch / "mesh.npz", allow_pickle=False) as archive:
                 names = ("positions", "indices", "corner_uvs", "corner_colors", "tri_material_indices",
@@ -1140,25 +1186,28 @@ def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit
 
 
 def load_mesh(path, *, up_axis="auto", backend="standalone", blender=None, meters_per_unit=None,
-              timeout=120) -> MeshData:
+              timeout=120, part=None) -> MeshData:
     """Read a mesh into Z-up space. Blender runs only when explicitly requested."""
     if backend not in {"standalone", "blender", "auto"}:
         raise CliError("invalid_backend", ExitCode.USAGE, "backend must be standalone, auto or blender.")
     path = _checked_path(path)
+    kind = path.suffix.lower()[1:]
+    if part is not None and kind not in {"glb", "gltf"}:
+        raise CliError("invalid_part", ExitCode.USAGE, "Named mesh parts require a GLB or glTF input.")
     if backend == "blender":
         return load_mesh_via_blender(path, blender=blender, up_axis=up_axis, meters_per_unit=meters_per_unit,
-                                     timeout=timeout)
-    kind = path.suffix.lower()[1:]
+                                     timeout=timeout, part=part)
     if kind in _BLENDER_ONLY:
         raise _needs_blender("blender_backend_required", f"{path.suffix} input requires Blender.")
     axis = _source_axis(kind, up_axis)
     units = _scale(meters_per_unit)
-    reader = {"glb": _load_gltf, "gltf": _load_gltf, "obj": _load_obj, "ply": _load_ply}.get(kind)
-    if reader is None:
+    if kind not in _STANDALONE:
         raise _input_error("unsupported_input_format", f"Unsupported mesh input format {path.suffix!r}.",
                            hint="Supply GLB, glTF, OBJ or PLY, or use the Blender backend for FBX or BLEND.")
     try:
-        return reader(path, axis, units)
+        if kind in {"glb", "gltf"}:
+            return _load_gltf(path, axis, units, part)
+        return {"obj": _load_obj, "ply": _load_ply}[kind](path, axis, units)
     except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError, OverflowError, struct.error) as exc:
         raise _input_error("invalid_mesh_file", f"Cannot read {path.name!r}: {exc}",
                            hint="Check the file and its local sidecar resources, or re-export the mesh.",
@@ -1218,7 +1267,7 @@ def inspect_mesh(mesh: MeshData) -> dict:
     for start in range(0, len(mesh.indices), 131072):
         stop = min(start + 131072, len(mesh.indices))
         indices = mesh.indices[start:stop]
-        tri = mesh.positions[indices].astype(np.float64)
+        tri = mesh.positions[indices]
         with np.errstate(invalid="ignore"):
             area = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
         degenerate[start:stop] = finite_tri[start:stop] & (area == 0).all(axis=1)
@@ -1226,7 +1275,7 @@ def inspect_mesh(mesh: MeshData) -> dict:
     bounds, height_m = None, None
     if valid_xyz.any():
         points = mesh.positions if valid_xyz.all() else mesh.positions[valid_xyz]
-        minimum, maximum = points.min(axis=0).astype(np.float64), points.max(axis=0).astype(np.float64)
+        minimum, maximum = points.min(axis=0), points.max(axis=0)
         with np.errstate(over="ignore"):
             bounds_array = np.array([minimum, maximum, maximum - minimum]) * mesh.meters_per_unit
         if np.isfinite(bounds_array).all():

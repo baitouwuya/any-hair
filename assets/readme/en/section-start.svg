@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="108" viewBox="0 0 1200 108" role="img" aria-labelledby="title desc">
+  <title id="title">03 Try in browser, Blender 5.3+, or CLI</title>
+  <desc id="desc">Section header for installation and first use</desc>
+  <defs>
+    <linearGradient id="strandGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D99B52" stop-opacity="0.85"/>
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0E1219"/>
+      <stop offset="100%" stop-color="#141A24"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="108" rx="18" fill="url(#bgGrad)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="106.5" rx="17.25" fill="none" stroke="#252E3D" stroke-width="1.5"/>
+
+  <!-- Subtle hair guide strand motif on the right -->
+  <g fill="none" stroke-linecap="round" opacity="0.55">
+    <path d="M 850 86 C 950 28, 1065 24, 1170 46" stroke="url(#strandGrad)" stroke-width="2.2"/>
+    <path d="M 885 92 C 980 42, 1082 40, 1174 62" stroke="#D99B52" stroke-opacity="0.32" stroke-width="1.4"/>
+    <path d="M 920 96 C 1012 58, 1102 58, 1176 78" stroke="#3B82F6" stroke-opacity="0.28" stroke-width="1.2"/>
+  </g>
+
+  <!-- Section index pill -->
+  <rect x="34" y="24" width="66" height="60" rx="14" fill="#1B2230" stroke="#2E3A4E" stroke-width="1.5"/>
+  <text x="67" y="63" text-anchor="middle" fill="#D99B52" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="26" font-weight="700">03</text>
+
+  <!-- Eyebrow and title -->
+  <text x="122" y="38" fill="#8C9AB0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17.5" font-weight="600" letter-spacing="1.0">QUICK START</text>
+  <text x="122" y="81" fill="#F4F6F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="38" font-weight="700">Try in browser, Blender 5.3+, or CLI</text>
+</svg>

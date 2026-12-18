@@ -11,14 +11,22 @@ from bpy.props import (
     StringProperty,
 )
 
+from .core.card_setup import CardConfig
 from .core.types import (
     AUTO_BUDGET_DEFAULT,
-    GroomConfig,
+    FACIAL_FORWARD_ITEMS,
+    FACIAL_PRESET_ITEMS,
+    HAIR_STYLE_PRESET_ITEMS,
+    HAIR_STYLE_PRESET_DEFAULTS,
+    FACIAL_TOPOLOGY_ITEMS,
+    FACIAL_UP_ITEMS,
+    GROOM_MODE_ITEMS,
     FLOW_PRECISION_DEFAULT,
     FLOW_PRECISION_ITEMS,
     GroomConfig,
     PARTING_MODE_ITEMS,
     PARTING_MODE_DEFAULT,
+    SCRUFFY_DEFAULTS,
 )
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY
 from .core.xgen_export import (
@@ -44,7 +52,119 @@ def _poll_mesh_object(_self, obj: bpy.types.Object) -> bool:
     return obj is not None and obj.type == "MESH"
 
 
+def _update_facial_preset(self, _context):
+    # Keep the artist's previous non-Scruffy settings across a preset audition.
+    backup = "_before_scruffy"
+    if self.facial_preset == "SCRUFFY":
+        if backup not in self:
+            self[backup] = {key: getattr(self, key) for key in SCRUFFY_DEFAULTS}
+            for key, value in SCRUFFY_DEFAULTS.items():
+                setattr(self, key, value)
+    elif backup in self:
+        for key in SCRUFFY_DEFAULTS:
+            setattr(self, key, self[backup][key])
+        del self[backup]
+
+
+def _update_hair_style_preset(self, _context):
+    keys = set().union(*(values.keys() for values in HAIR_STYLE_PRESET_DEFAULTS.values()))
+    backup = "_before_hair_style_preset"
+    if self.hair_style_preset == "DEFAULT":
+        if backup in self:
+            for key, value in self[backup].items():
+                setattr(self, key, value)
+            del self[backup]
+        return
+    if backup not in self:
+        self[backup] = {key: getattr(self, key) for key in keys}
+    for key, value in HAIR_STYLE_PRESET_DEFAULTS[self.hair_style_preset].items():
+        setattr(self, key, value)
+
+
+def _live_head_finish(field, socket):
+    def update(self, context):
+        from .operators import update_head_hair_look
+        update_head_hair_look(self, context, socket=socket, value=getattr(self, field))
+    return update
+
+
+def _live_head_shader(self, context):
+    from .operators import update_head_hair_look
+    update_head_hair_look(self, context)
+
+
+def _live_finish(field, socket):
+    def update(self, context):
+        from .operators import update_facial_look
+        update_facial_look(self, context, socket=socket, value=getattr(self, field))
+    return update
+
+
+def _live_facial_shader(self, context):
+    from .operators import update_facial_look
+    update_facial_look(self, context)
+
+
 class AnyHairSettings(bpy.types.PropertyGroup):
+    groom_mode: EnumProperty(name="Groom Type", items=GROOM_MODE_ITEMS, default=GroomConfig.groom_mode)
+    hair_style_preset: EnumProperty(name="头发风格 / Hair Style", items=HAIR_STYLE_PRESET_ITEMS,
+        default=GroomConfig.hair_style_preset, update=_update_hair_style_preset)
+    hair_tip_taper: FloatProperty(name="Tip Taper", default=.50, min=0., max=1., update=_live_head_finish("hair_tip_taper", "Tip Taper"))
+    hair_frizz_wave: FloatProperty(name="Frizz / Wave", default=0., min=0., max=1., update=_live_head_finish("hair_frizz_wave", "Frizz / Wave"))
+    hair_root_shadow: FloatProperty(name="Root Shadow", default=.50, min=0., max=1., update=_live_head_shader)
+    hair_color_contrast: FloatProperty(name="Color Contrast", default=.50, min=0., max=1., update=_live_head_shader)
+    hair_saturation: FloatProperty(name="Saturation", default=1., min=.5, max=1.5, update=_live_head_shader)
+    hair_lock_variation: FloatProperty(name="Lock Variation", default=.25, min=0., max=1., update=_live_head_shader)
+    facial_preset: EnumProperty(name="Beard Preset", items=FACIAL_PRESET_ITEMS, default=GroomConfig.facial_preset,
+        update=_update_facial_preset)
+    facial_base_mesh: PointerProperty(name="Binding Skin", type=bpy.types.Object, poll=_poll_mesh_object,
+        description="Optional facial skin. If empty, use the Head Mesh when set, or fit a hidden binding surface")
+    facial_collider_mesh: PointerProperty(name="Face / Lip Collider", type=bpy.types.Object, poll=_poll_mesh_object,
+        description="Optional face, neck, and lip collision mesh in the same scene")
+    facial_forward_axis: EnumProperty(name="Facial Forward", items=FACIAL_FORWARD_ITEMS,
+        default=GroomConfig.facial_forward_axis)
+    facial_up_axis: EnumProperty(name="Facial Up", items=FACIAL_UP_ITEMS, default=GroomConfig.facial_up_axis)
+    facial_auto_scale: BoolProperty(name="Normalize Facial Scale", default=GroomConfig.facial_auto_scale,
+        description="Calibrate strand lengths and widths against a 145 mm facial width")
+    facial_scale_mult: FloatProperty(name="Physical Scale Multiplier", default=GroomConfig.facial_scale_mult,
+        min=.001, max=1000., soft_min=.25, soft_max=4.,
+        description="Multiply the effective meters per Blender unit")
+    facial_length_scale: FloatProperty(name="Strand Length", default=GroomConfig.facial_length_scale,
+        min=.05, max=16., soft_min=.2, soft_max=3.)
+    facial_density_scale: FloatProperty(name="Strand Density", default=GroomConfig.facial_density_scale,
+        min=.01, max=16., soft_min=.1, soft_max=3.)
+    facial_width_scale: FloatProperty(name="Strand Width", default=GroomConfig.facial_width_scale,
+        min=.05, max=16., soft_min=.25, soft_max=3.)
+    facial_launch_angle_deg: FloatProperty(name="Follicle Exit Angle (°)", default=GroomConfig.facial_launch_angle_deg,
+        min=0., max=85., description="Angle above the skin tangent, with zero using the selected preset")
+    facial_clump_strength: FloatProperty(name="Clumping", default=GroomConfig.facial_clump_strength,
+        min=0., max=1., subtype="FACTOR")
+    facial_frizz_strength: FloatProperty(name="Frizz", default=GroomConfig.facial_frizz_strength,
+        min=0., max=1., subtype="FACTOR")
+    facial_curl_strength: FloatProperty(name="Curl", default=GroomConfig.facial_curl_strength,
+        min=0., max=1., subtype="FACTOR")
+    facial_edge_feather: FloatProperty(name="Cheek / Neck Feathering", default=GroomConfig.facial_edge_feather,
+        min=0., max=1., subtype="FACTOR")
+    facial_mouth_setback_mm: FloatProperty(name="Lip Clearance (mm)", default=GroomConfig.facial_mouth_setback_mm,
+        min=0., max=25., soft_max=6., description="Keep fibers away from the mouth aperture. Zero uses the preset")
+    facial_topology_mode: EnumProperty(name="Beard Sculpt Topology", items=FACIAL_TOPOLOGY_ITEMS,
+        default=GroomConfig.facial_topology_mode)
+    facial_tip_taper: FloatProperty(name="Tip Taper", default=GroomConfig.facial_tip_taper,
+        min=0., max=1., subtype="FACTOR", update=_live_finish("facial_tip_taper", "Tip Taper"),
+        description="Blunt to sharp bristles; 0.5 preserves the native tips")
+    facial_stray_amount: FloatProperty(name="Stray Amount", default=GroomConfig.facial_stray_amount,
+        min=0., max=1., subtype="FACTOR", update=_live_finish("facial_stray_amount", "Stray Amount"),
+        description="Fraction of the outer HALO fibers to retain")
+    facial_crevice_shadow: FloatProperty(name="Crevice Shadow", default=GroomConfig.facial_crevice_shadow,
+        min=0., max=1., subtype="FACTOR", update=_live_facial_shader,
+        description="Darken roots and gaps between locks")
+    facial_color_contrast: FloatProperty(name="Color Contrast", default=GroomConfig.facial_color_contrast,
+        min=0., max=1., subtype="FACTOR", update=_live_facial_shader,
+        description="Expand source luminance around the measured beard color")
+    facial_lock_variation: FloatProperty(name="Lock Variation", default=GroomConfig.facial_lock_variation,
+        min=0., max=1., subtype="FACTOR", update=_live_facial_shader,
+        description="Salt-and-pepper separation between locks and individual fibers")
+
     output_mode: EnumProperty(
         name="输出类型",
         description="选择将源发块转换为原生 Hair Curves 发丝曲线（发片头发待开发中）",
@@ -379,14 +499,23 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="发片输出集合名称",
         default="AnyHair · 发片头发",
     )
+    card_style: EnumProperty(
+        name="发片风格分支",
+        description="基于 C++ Stage 0-2 共享结构核心直出：VRoid 动漫闭合 3D 发束管（不透明）或 MetaHuman 写实多层发片（16-20 格梯度图集）",
+        items=[
+            ("ANIME", "动漫发束 (VRoid / VRM / MMD)", "原生 Stage 0-2 动漫后端：生成 75-100 条闭合 4 面菱形 3D 发束管 + 全不透明渐变贴图，零 Alpha 排序穿帮，天然适配 VRM MToon / SpringBone"),
+            ("REALISTIC", "写实发片 (MetaHuman / UE)", "原生 Stage 0-2 写实后端：2-3 列高片数四层发片 + 宽平/多叉发尾 + 16-20 格含 2-5 根飞丝密度梯度图集，无需等待 Groom 发丝合成"),
+        ],
+        default="REALISTIC",
+    )
     card_triangle_budget: IntProperty(
         name="发片三角面预算",
-        description="目标发片网格三角面总数（典型档位：轻量 5k / 标准 15k / 高精 35k）",
+        description="目标发片/发束网格三角面总数（范围 5k–80k；推荐动漫 16k / 写实 25k–40k）",
         default=15000,
-        min=1500,
-        max=120000,
+        min=5000,
+        max=80000,
         soft_min=5000,
-        soft_max=35000,
+        soft_max=40000,
         step=1000,
     )
     card_profile: EnumProperty(
@@ -406,17 +535,18 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     )
     card_atlas_resolution: EnumProperty(
         name="内置图集分辨率",
-        description="内置程序化多族发片贴图集（BaseColor+Alpha / Normal / Data）的边长像素",
+        description="内置程序化贴图集（BaseColor+Alpha / Normal / Data）的分辨率",
         items=[
-            ("512", "512 × 512", "快速预览与轻量导出"),
-            ("1024", "1024 × 1024", "标准清晰度（推荐）"),
-            ("2048", "2048 × 2048", "高精近景贴图"),
+            ("512", "512 (轻量 / VRoid 512×1024)", "快速预览与轻量导出"),
+            ("1024", "1024 × 1024", "标准清晰度"),
+            ("2048", "2048 × 2048", "高精近景贴图（推荐）"),
+            ("4096", "4096 × 4096", "MetaHuman 级 4K 20 格梯度图集"),
         ],
-        default="1024",
+        default=str(CardConfig.atlas_resolution),
     )
     card_external_atlas: StringProperty(
         name="外部发片图集（可选）",
-        description="留空则由 C++ 核心自动生成内置 6 族发片贴图集；指定 RGBA 图片路径则改用外部图集",
+        description="留空则自动生成内置 6 族发片贴图集；指定 RGBA 图片路径则改用外部图集",
         subtype="FILE_PATH",
         default="",
     )
@@ -424,7 +554,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="透明裁剪模式",
         description="发片透明通道渲染与导出方式",
         items=[
-            ("MASK", "镂空裁剪 (MASK)", "写深度的确定性 Alpha Cutoff，EEVEE / Cycles / glTF 2.0 行为一致"),
+            ("MASK", "镂空裁剪 (MASK)", "Blender 中使用柔化的内置发丝边缘，glTF 2.0 使用确定性的 Alpha Cutoff"),
             ("DITHERED", "柔边抖动 (Dithered)", "直接使用软 Alpha（EEVEE Dithered / Cycles 柔和边缘）"),
         ],
         default="MASK",
@@ -478,9 +608,8 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     depth_step_mm: FloatProperty(name="Curl depth step (mm)", default=2.5, min=0.01)
 
     def to_card_config(self):
-        from .core.card_setup import CardConfig
-
         return CardConfig(
+            style=self.card_style,
             triangle_budget=int(self.card_triangle_budget),
             profile=self.card_profile,
             include_undercoat_cap=bool(self.card_include_undercoat_cap),
@@ -498,6 +627,34 @@ class AnyHairSettings(bpy.types.PropertyGroup):
 
     def to_config(self) -> GroomConfig:
         return GroomConfig(
+            groom_mode=self.groom_mode,
+            hair_style_preset=self.hair_style_preset,
+            hair_tip_taper=self.hair_tip_taper,
+            hair_frizz_wave=self.hair_frizz_wave,
+            hair_root_shadow=self.hair_root_shadow,
+            hair_color_contrast=self.hair_color_contrast,
+            hair_saturation=self.hair_saturation,
+            hair_lock_variation=self.hair_lock_variation,
+            facial_preset=self.facial_preset,
+            facial_forward_axis=self.facial_forward_axis,
+            facial_up_axis=self.facial_up_axis,
+            facial_auto_scale=self.facial_auto_scale,
+            facial_scale_mult=self.facial_scale_mult,
+            facial_length_scale=self.facial_length_scale,
+            facial_density_scale=self.facial_density_scale,
+            facial_width_scale=self.facial_width_scale,
+            facial_launch_angle_deg=self.facial_launch_angle_deg,
+            facial_clump_strength=self.facial_clump_strength,
+            facial_frizz_strength=self.facial_frizz_strength,
+            facial_curl_strength=self.facial_curl_strength,
+            facial_edge_feather=self.facial_edge_feather,
+            facial_mouth_setback_mm=self.facial_mouth_setback_mm,
+            facial_topology_mode=self.facial_topology_mode,
+            facial_tip_taper=self.facial_tip_taper,
+            facial_stray_amount=self.facial_stray_amount,
+            facial_crevice_shadow=self.facial_crevice_shadow,
+            facial_color_contrast=self.facial_color_contrast,
+            facial_lock_variation=self.facial_lock_variation,
             front_axis=self.front_axis,
             max_macro_locks=self.max_macro_locks,
             thread_count=self.thread_count,

@@ -1,15 +1,28 @@
 export type MeshWarningKind = 'hair_cards' | 'open_sheets' | 'low_poly' | 'full_body' | null;
 
 export interface MeshDiagnostics {
-  boundaryRatio: number;
-  componentCount: number;
+  boundaryRatio: number | null;
+  componentCount: number | null;
   alphaCutoutRatio: number;
   repairedSeams: number;
   repairedWindingTris: number;
   warningKind: MeshWarningKind;
 }
 
+/** Contiguous visible glTF node in the merged, world-space vertex/index streams. */
+export interface MeshPart {
+  name: string;
+  firstVertex: number;
+  vertexCount: number;
+  firstTriangle: number;
+  triangleCount: number;
+  hasUv: boolean;
+  hasColor: boolean;
+  material: Pick<LoadedMesh, 'baseColorLinear' | 'baseColorTex' | 'normalTex'>;
+}
+
 export interface LoadedMesh {
+  parts?: MeshPart[];
   name: string;
   vertexCount: number;
   triangleCount: number;
@@ -57,8 +70,38 @@ export interface SolverHeadPayload {
 
 export type ThreadMode = 'auto' | 'max' | 'half' | 'single';
 
+export type FacialPreset = 'stubble' | 'scruffy' | 'short' | 'full' | 'long';
+
+export interface FacialLookDevParams {
+  tipTaper: number;
+  strayAmount: number;
+  creviceShadow: number;
+  colorContrast: number;
+  lockVariation: number;
+}
+
+export interface FacialParams {
+  preset: number;
+  flags: number;
+  guideCount: number;
+  upAxis: number;
+  autoScaleNormalize: boolean;
+  lengthScale: number;
+  densityScale: number;
+  widthScale: number;
+  launchAngleDeg: number;
+  clumpStrength: number;
+  frizzStrength: number;
+  curlStrength: number;
+  edgeFeather: number;
+  mouthSetback: number;
+  manualScaleMult: number;
+}
+
 export interface SolveParams {
-  frontAxis: number;     // 0=Auto, 1=+X, 2=-X, 3=+Y, 4=-Y
+  /** Absent for the original head-hair solver. Facial counts of zero use preset budgets. */
+  facial?: FacialParams;
+  frontAxis: number;     // 0=Auto, 1=+X, 2=-X, 3=+Y, 4=-Y, facial only: 5=+Z, 6=-Z
   partingMode: number;   // 0=Auto, 1=Center, 2=Left, 3=Right, 4=Whorl
   seed: number;
   strandCount: number;
@@ -71,7 +114,33 @@ export interface SolveParams {
   headClearanceMm: number;
 }
 
+export type HeadHairStyleId = 'default' | 'realistic-fine' | 'tousled';
+
+interface HeadHairShading {
+  hairRootShadow: number;
+  hairColorContrast: number;
+  hairSaturation: number;
+  hairLockVariation: number;
+  radialRoughness: number;
+  coat: number;
+}
+
+export interface HeadHairStyle extends HeadHairShading {
+  rootRadiusMm: number;
+  tipRadiusMm: number;
+  gnChildren: number;
+  gnClump: number;
+  gnFlyaways: number;
+  roughness: number;
+  hairTipTaper: number;
+  hairFrizzWave: number;
+}
+
 export interface FinishParams {
+  hairTipTaper: number;
+  hairFrizzWave: number;
+  rootRadiusRatio: number; // preview relative to the last committed solve
+  tipRadiusRatio: number;
   children: number;      // 1..5
   density: number;       // 0.05..1.0
   radiusScale: number;   // 0.2..3.0
@@ -79,7 +148,8 @@ export interface FinishParams {
   flyaways: number;      // 0.0..2.0
 }
 
-export interface ShaderParams {
+export interface ShaderParams extends HeadHairShading {
+  facialLookDev: FacialLookDevParams;
   mode: number;          // 0=Source, 1=DarkBrown, 2=Champagne, 3=Custom
   rootColor: [number, number, number];
   midColor: [number, number, number];
@@ -136,6 +206,7 @@ export interface GpuPrepacked {
 }
 
 export interface GroomBuffers {
+  facial: boolean;
   /** Total curves = guideCount + renderCount */
   guideCount: number;
   renderCount: number;

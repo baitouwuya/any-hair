@@ -1,4 +1,7 @@
+#include <cmath> // INFINITY in groom_internal.hpp
+
 #include "geodesic_internal.hpp"
+#include "explicit_root_support.hpp"
 
 #include <limits>
 #include <numbers>
@@ -458,6 +461,10 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
     const auto n = knots.size();
     if (join < 1 || join + 1 >= n)
         return false;
+    // Keep projections available to route construction and collision queries.
+    // Only a fitted follicle needs a cranial seat; a failed lane can still graft.
+    if (a.scalp.is_explicit && !cranial_follicle(a, knots.front().sample.position))
+        return false;
     const bool can_use_tail = tls_tail_cache_active && !arch && !shell_entry &&
                               !profile.stem && !profile.scalp_fill &&
                               tls_tail_cache.matches(knots, join);
@@ -811,8 +818,13 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
                 tls_prefix_memo.saved_points.assign(points.begin(), points.end());
             }
         }
-        if (j == join)
+        if (j == join) {
+            // Both ordinary gathers and authored gap entries pass here, before
+            // a master is committed or a follower can bypass its donor.
+            if (a.scalp.is_explicit && !supported_lower_launch(a, points))
+                return false;
             fiber.gather = fiber.surface_rail_start = std::uint32_t(points.size() - 1);
+        }
     }
     return !near_return(points, profile.return_clearance, fold_zone(a, fiber.gather),
                         used_cached_tail ? cached_tail_start : std::numeric_limits<std::size_t>::max());
@@ -1335,13 +1347,16 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
     // Use the local projection before following the interior channel. Spread
     // neighboring follicles along the scalp without moving the emergence.
     const auto inset = inset_core(a, exterior.front().sample);
-    if (const auto direct = local_scalp_pin(a, exterior.front().sample, inset)) {
+    if (const auto direct = local_scalp_pin(a, exterior.front().sample, inset);
+        direct && (!a.scalp.is_explicit || cranial_follicle(a, scalp_pin_position(a.scalp, *direct)))) {
         if (const auto pin = attempt(*direct, heading, .15f * radius, {}))
             return pin;
         if (grow_rooted(a, curve, *direct, *direct, {}, exterior, profile, fiber, true))
             return direct;
     }
-    if (route.core.size() < 2)
+    // A route may have been provisionally seeded on the neck. Do not
+    // scatter that seed across the hairline or retry it as a narrow tie.
+    if (route.core.size() < 2 || (a.scalp.is_explicit && !cranial_follicle(a, route.core.front())))
         return {};
     const auto takeoff = route.core.front();
     const auto rail = std::span(route.core).subspan(1);
@@ -3487,9 +3502,10 @@ bool geodesic_detail::offset_rooted_master(const SourceAnalysis &a, const Rooted
             diverged = true;
         }
     }
-    const float scale = radius / std::max(original[master.gather].radius, 1e-12f);
+    // Only borrow geometry. Neither the bound shoulder nor the follicle is
+    // a shaft gauge. The caller resamples the full profile after stem repair.
     for (auto &p : points) {
-        p.radius *= scale;
+        p.radius = radius;
         p.volume_depth = depth;
     }
     return diverged && !near_return(points, profile.return_clearance, fold_zone(a, fiber.gather));
@@ -3671,14 +3687,8 @@ bool geodesic_detail::rebuild_stem_offsets(const SourceAnalysis &a, const Rooted
     return false;
 }
 
-namespace {
-
-
-// Overlapping plait lobes can have a valid exterior stroke whose single
-// geodesic parent chain cannot negotiate the buried tie. Continue the
-// stroke from a nearby rooted rail with the same direction and surface layer.
-} // namespace
-
+// A detached hanging lock or overlapping plait lobe can have a valid stroke
+// without a usable follicle. Continue a nearby rooted rail on the same layer.
 void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &o,
                           const GroomDraft &d, const ExteriorLaneLimits &limits,
                           std::span<const std::vector<std::size_t>> lanes, std::span<MasterStream> streams) {
@@ -3696,9 +3706,14 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
             const auto &points = donor.fiber.points;
             for (unsigned j = donor.fiber.gather + 1; j < points.size(); ++j) {
                 const auto p = points[j].sample.position;
-                if (p.z > head.z + .23f * r || std::abs(p.y - head.y) < .47f * r)
+                if (p.z > head.z + .23f * r)
                     continue;
                 const auto dir = unit(p - points[j - 1].sample.position);
+                // The lateral plait bands miss the center of the back. Add
+                // descending posterior rails, not midline bangs or crossflow.
+                const bool posterior = a.scalp.is_explicit && p.x < head.x - .35f * r && dir.z < -.35f;
+                if (!posterior && std::abs(p.y - head.y) < .47f * r)
+                    continue;
                 field[cell_at(p, 1.f / pitch)].push_back({i, j, p, dir});
             }
         }
@@ -3720,11 +3735,15 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                     if (curve.stem_routed || curve.updo_region == MTG_UPDO_COIL || curve.pin.triangle >= 0)
                         continue;
                     const auto input = std::span(d.points).subspan(curve.points.first, curve.points.count);
-                    if (input.size() < 5 || input.back().sample.position.z > head.z - .93f * r)
+                    if (input.size() < 5 || (!a.scalp.is_explicit && input.back().sample.position.z > head.z - .93f * r))
                         continue;
                     ++attempted;
                     const auto profile = fiber_profile(a, f, curve, input);
                     if (!repair_stream(a, input, curve, limits, profile, exterior))
+                        continue;
+                    // A rejected explicit launch can be just below the ear.
+                    // Judge its distal arm after repair has trimmed/reversed it.
+                    if (a.scalp.is_explicit && exterior.back().sample.position.z > head.z - .65f * r)
                         continue;
                     struct Choice { const Site *site{}; unsigned local{}; float cost = INFINITY; };
                     std::array<Choice, 6> choices{};
@@ -3786,8 +3805,9 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                         stream.curve.scalp_gather_end = fiber.gather;
                         stream.curve.authored_shell_entry = fiber.authored_shell_entry;
                         stream.exterior = exterior;
+                        // Both sweeps consume geometry only. fit_root_masters
+                        // restores the recipient profile before binding once.
                         stream.grafted = true;
-                        bind_fiber(a, o, stream.curve, fiber, gather_fraction(fiber));
                         break;
                     }
                     if (stream.grafted)
@@ -3798,9 +3818,74 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
     }
 }
 
-
 bool distal_tube_contains(const SourceAnalysis &a, Vec3f p, const SurfaceHit &wall, float reach) {
     return enclosed_fiber_probe(a, p, wall, reach, a.faces[wall.ref.face].component);
+}
+
+// The selected chart, not the optional collision head, must span the skull
+// and continue below it. A local patch is not evidence of a neck. Work at
+// the barycentric seat so a coarse triangle can straddle the hairline.
+bool cranial_follicle(const SourceAnalysis &a, Vec3f root) {
+    const auto h = a.cranial.head_center;
+    const float r = a.cranial.skull_radius;
+    const auto &box = a.scalp.bvh.nodes.front().bounds;
+    if (root.z >= h.z - .88f * r || box.min.z >= h.z - 1.05f * r || box.max.z < h.z + .25f * r ||
+        box.min.y > h.y - .5f * r || box.max.y < h.y + .5f * r)
+        return true;
+
+    // A tucked-in throat loses eligibility sooner than the broad sides of
+    // the skull. Only the projecting occiput gets the lower nape allowance
+    // (canonical +X is forward, independent of the selected front axis).
+    const float back = (h.x - root.x) / r, side = (root.y - h.y) / r;
+    const float flare = std::clamp((std::hypot(back, side) - .55f) / .25f, 0.f, 1.f);
+    const float nape = std::clamp((back - .55f) / .25f, 0.f, 1.f);
+    if (h.z - root.z > r * (.88f + .17f * flare + .20f * nape))
+        return false;
+
+    // A broad or offset neck may project as far back as the nape, but
+    // continues straight down where the underside of the skull recedes.
+    return !near_scalp(a.scalp, {root.x, root.y, root.z - .32f * r}, .04f * r);
+}
+
+// Clearance alone cannot certify a buried launch. Follow the actual prefix
+// rather than cutting a chord across the skull. An outward run must stay
+// near the bed, near the source, or inside a measured, closed lock.
+bool supported_lower_launch(const SourceAnalysis &a, std::span<const DraftPoint> prefix) {
+    const float r = a.cranial.skull_radius;
+    const float lower = a.cranial.head_center.z - .62f * r;
+    const float gap = std::min(.16f * r, a.frame.canonical_mm(12.f));
+    // A close nape launch cannot span the gap. Accumulate XY travel so
+    // subdividing a bridge or bending it back does not defeat the check.
+    float travel = 0.f;
+    for (std::size_t i = 1; i < prefix.size() && travel <= gap; ++i) {
+        const auto p = prefix[i - 1].sample.position, q = prefix[i].sample.position;
+        if (std::min(p.z, q.z) <= lower)
+            travel += std::hypot(q.x - p.x, q.y - p.y);
+    }
+    if (travel <= gap)
+        return true;
+    const auto stem = prefix.back().sample.position - prefix.front().sample.position;
+    const bool across = std::hypot(stem.x, stem.y) > std::abs(stem.z);
+    for (std::size_t i = 1; i < prefix.size(); ++i) {
+        const auto p = prefix[i - 1].sample.position, q = prefix[i].sample.position;
+        if (std::min(p.z, q.z) > lower)
+            continue;
+        const auto delta = q - p;
+        if (!across && std::hypot(delta.x, delta.y) <= std::abs(delta.z))
+            continue;
+        // Two surface tolerances plus one sample pitch cover at most `gap`.
+        const int steps = std::max(1, int(std::ceil(length(delta) / (.20f * gap))));
+        for (int j = 0; j < steps; ++j) {
+            const auto x = mix(p, q, (j + .5f) / steps);
+            if (x.z > lower || near_scalp(a.scalp, x, .40f * gap) || has_exterior_within(a, x, .40f * gap))
+                continue;
+            const float reach = .32f * r;
+            const auto wall = nearest_exterior(a, x, reach);
+            if (!wall || !distal_tube_contains(a, x, *wall, reach))
+                return false;
+        }
+    }
+    return true;
 }
 
 } // namespace mtg

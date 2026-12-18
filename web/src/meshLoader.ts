@@ -7,6 +7,7 @@ import { getLang } from './i18n';
 import type {
   LoadedMesh,
   MeshDiagnostics,
+  MeshPart,
   MeshWarningKind,
   SolverHeadPayload,
   SolverMeshPayload,
@@ -233,14 +234,14 @@ function repairAndDiagnoseUserMesh(
   const bboxVol = Math.max(dx * dy * dz, 1e-12);
   const aspectTallRatio = dz / Math.max(dx, dy, 1e-6);
 
-  // Skip heavy topology passes on ultra-dense (>500k tri) uploads to stay instant & memory-safe
+  // Leave dense topology to the native solver; unknown is not evidence of a closed shell.
   if (tCount > 500_000 || diag <= 1e-9) {
     const warningKind: MeshWarningKind =
       alphaCutoutRatio > 0.14 ? 'hair_cards' : aspectTallRatio > 2.65 ? 'full_body' : null;
     return {
       diagnostics: {
-        boundaryRatio: 0,
-        componentCount: 1,
+        boundaryRatio: null,
+        componentCount: null,
         alphaCutoutRatio,
         repairedSeams: 0,
         repairedWindingTris: 0,
@@ -777,10 +778,64 @@ export function prepareHeadMeshForSolver(mesh: LoadedMesh): SolverHeadPayload {
   return payload;
 }
 
-function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repairUserMesh = false): LoadedMesh {
+// Copy only the chosen node. Subarrays would clone the entire GLB backing
+// buffers when posted to the solver worker. Indices are global in the preview.
+export function selectMeshPart(mesh: LoadedMesh, id: number): LoadedMesh {
+  const part = mesh.parts?.[id];
+  if (!part) return mesh;
+  const { firstVertex: v, vertexCount, firstTriangle: t, triangleCount } = part;
+  const positions = mesh.positions.slice(3 * v, 3 * (v + vertexCount));
+  const indices = mesh.indices.slice(3 * t, 3 * (t + triangleCount));
+  for (let i = 0; i < indices.length; i++) indices[i] -= v;
+  const boundsMin: LoadedMesh['boundsMin'] = [Infinity, Infinity, Infinity];
+  const boundsMax: LoadedMesh['boundsMax'] = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < positions.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      boundsMin[k] = Math.min(boundsMin[k], positions[i + k]);
+      boundsMax[k] = Math.max(boundsMax[k], positions[i + k]);
+    }
+  }
+  return {
+    name: `${mesh.name.replace(/\.gl(?:b|tf)$/i, '')}_${part.name.replace(/[\\/:*?"<>|]/g, '_')}.${mesh.name.split('.').pop()}`,
+    vertexCount, triangleCount, positions, indices, boundsMin, boundsMax, ...part.material,
+    normals: mesh.normals?.slice(3 * v, 3 * (v + vertexCount)),
+    vertexUv: part.hasUv ? mesh.vertexUv?.slice(2 * v, 2 * (v + vertexCount)) : null,
+    triangleUv: part.hasUv ? mesh.triangleUv?.slice(6 * t, 6 * (t + triangleCount)) ?? null : null,
+    vertexColors: part.hasColor ? mesh.vertexColors?.slice(4 * v, 4 * (v + vertexCount)) ?? null : null,
+  };
+}
+
+/** Merge geometry only, without allocating a textured mesh for every barrier. */
+export function prepareColliders(mesh: LoadedMesh, ids: number[], external: LoadedMesh | null): SolverHeadPayload | null {
+  const head = external ? prepareHeadMeshForSolver(external) : null;
+  if (!ids.length) return head;
+  const parts = ids.map((i) => mesh.parts![i]);
+  const vertexCount = parts.reduce((n, p) => n + p.vertexCount, head?.vertexCount ?? 0);
+  const triangleCount = parts.reduce((n, p) => n + p.triangleCount, head?.triangleCount ?? 0);
+  const positions = new Float32Array(vertexCount * 3);
+  const indices = new Int32Array(triangleCount * 3);
+  if (head) {
+    positions.set(head.positions);
+    indices.set(head.indices);
+  }
+  let v = head?.vertexCount ?? 0, offset = head?.indices.length ?? 0;
+  for (const part of parts) {
+    const start = part.firstVertex;
+    positions.set(mesh.positions.subarray(3 * start, 3 * (start + part.vertexCount)), 3 * v);
+    const end = 3 * (part.firstTriangle + part.triangleCount);
+    for (let i = 3 * part.firstTriangle; i < end; i++) indices[offset++] = mesh.indices[i] - start + v;
+    v += part.vertexCount;
+  }
+  return { vertexCount, triangleCount, positions, indices, originalVertexCount: vertexCount };
+}
+
+async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repairUserMesh = false,
+  nodeFor?: (mesh: THREE.Mesh) => THREE.Object3D): Promise<LoadedMesh> {
   root.updateMatrixWorld(true);
 
   const meshNodes: THREE.Mesh[] = [];
+  // GLTFLoader may split a single named node into several material primitives.
+  const spans: (Omit<MeshPart, 'material'> & { node: THREE.Object3D; mat: THREE.Material; weight: number })[] = [];
   let totalVerts = 0;
   let totalTris = 0;
   let hasAllNormals = true;
@@ -817,6 +872,21 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
       }
     }
 
+    if (nodeFor) {
+      const node = nodeFor(obj);
+      let span = spans[spans.length - 1];
+      if (!span || span.node !== node) {
+        span = { node, name: String(node.userData.name || node.name || obj.name || `Mesh ${spans.length + 1}`),
+          firstVertex: totalVerts, firstTriangle: totalTris, vertexCount: 0, triangleCount: 0,
+          hasUv: false, hasColor: false, mat, weight: 0 };
+        spans.push(span);
+      }
+      span.vertexCount += posAttr.count;
+      span.triangleCount += triCount;
+      span.hasUv ||= Boolean(geom.getAttribute('uv'));
+      span.hasColor ||= Boolean(geom.getAttribute('color'));
+      if (triCount > span.weight) { span.mat = mat; span.weight = triCount; }
+    }
     totalVerts += posAttr.count;
     totalTris += triCount;
     meshNodes.push(obj);
@@ -846,6 +916,14 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
   const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
   const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
 
+  // Avoid a single long main-thread task on million-triangle scans. Check the
+  // clock only at chunk boundaries, and keep the Three.js resources alive until done.
+  const dense = totalTris > 500_000;
+  let deadline = performance.now() + 12;
+  const yieldForPaint = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    deadline = performance.now() + 12;
+  };
   for (const obj of meshNodes) {
     const geom = obj.geometry as THREE.BufferGeometry;
     const posAttr = geom.getAttribute('position');
@@ -862,6 +940,7 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
 
     const vCount = posAttr.count;
     for (let i = 0; i < vCount; i++) {
+      if (dense && i % 65536 === 0 && performance.now() >= deadline) await yieldForPaint();
       v.fromBufferAttribute(posAttr, i).applyMatrix4(world);
       const o3 = (baseVertex + i) * 3;
       positions[o3] = v.x;
@@ -906,7 +985,8 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
     const indexAttr = geom.getIndex();
     const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(vCount / 3);
     for (let t = 0; t < triCount; t++) {
-      let i0 = indexAttr ? indexAttr.getX(3 * t) : 3 * t;
+      if (dense && t % 65536 === 0 && performance.now() >= deadline) await yieldForPaint();
+      const i0 = indexAttr ? indexAttr.getX(3 * t) : 3 * t;
       let i1 = indexAttr ? indexAttr.getX(3 * t + 1) : 3 * t + 1;
       let i2 = indexAttr ? indexAttr.getX(3 * t + 2) : 3 * t + 2;
       if (flipped) {
@@ -936,28 +1016,27 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
     triOffset += triCount;
   }
 
-  let baseColorLinear: [number, number, number] = [0.08, 0.06, 0.05];
-  let baseColorTex: LoadedMesh['baseColorTex'] = null;
-  let normalTex: LoadedMesh['normalTex'] = null;
-  let alphaCutoutRatio = 0;
-
-  if (dominantMat) {
-    const m = dominantMat as THREE.MeshStandardMaterial;
-    if (m.color) {
-      baseColorLinear = [m.color.r, m.color.g, m.color.b];
-    }
-    if (m.map) {
-      const extracted = extractTextureRgba8(m.map, 1024, repairUserMesh);
-      if (extracted) {
-        baseColorTex = { width: extracted.width, height: extracted.height, rgba8: extracted.rgba8 };
-        alphaCutoutRatio = extracted.alphaCutoutRatio;
-      }
-    }
-    if (m.normalMap) {
-      const extracted = extractTextureRgba8(m.normalMap, 1024, false);
-      if (extracted) {
-        normalTex = { width: extracted.width, height: extracted.height, rgba8: extracted.rgba8 };
-      }
+  // Capture materials before disposing Three.js resources. Shared maps are decoded once.
+  const maps = new Map<THREE.Texture, ReturnType<typeof extractTextureRgba8>>();
+  const texture = (map: THREE.Texture | null, bleed: boolean) => {
+    if (!map) return null;
+    if (!maps.has(map)) maps.set(map, extractTextureRgba8(map, 1024, bleed));
+    return maps.get(map) ?? null;
+  };
+  const materialFor = (material: THREE.Material | null) => {
+    const m = material as THREE.MeshStandardMaterial | null;
+    const baseColorLinear: LoadedMesh['baseColorLinear'] = m?.color
+      ? [m.color.r, m.color.g, m.color.b] : [0.08, 0.06, 0.05];
+    return { baseColorLinear, baseColorTex: texture(m?.map ?? null, repairUserMesh),
+      normalTex: texture(m?.normalMap ?? null, false) };
+  };
+  const { baseColorLinear, baseColorTex, normalTex } = materialFor(dominantMat);
+  const alphaCutoutRatio = baseColorTex?.alphaCutoutRatio ?? 0;
+  const parts: MeshPart[] | undefined = spans.length > 1 ? [] : undefined;
+  if (parts) {
+    for (const { node, mat, weight, ...span } of spans) {
+      if (dense && performance.now() >= deadline) await yieldForPaint();
+      parts.push({ ...span, material: materialFor(mat) });
     }
   }
 
@@ -981,6 +1060,7 @@ function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repa
 
   return {
     name,
+    parts,
     vertexCount: totalVerts,
     triangleCount: totalTris,
     positions,
@@ -1018,7 +1098,7 @@ export async function loadMeshFromArrayBuffer(
     const group = loader.parse(text);
     try {
       // OBJ files from Maya/ZBrush/Blender default OBJ exporter are +Y up; convert to +Z up
-      return parseObject3D(group, filename, true, repairUserMesh);
+      return await parseObject3D(group, filename, true, repairUserMesh);
     } finally {
       disposeObject3D(group);
     }
@@ -1030,7 +1110,12 @@ export async function loadMeshFromArrayBuffer(
   try {
     const gltf = await loader.parseAsync(buffer, '');
     try {
-      return parseObject3D(gltf.scene, filename, true, repairUserMesh);
+      return await parseObject3D(gltf.scene, filename, true, repairUserMesh, (mesh) => {
+        for (let node: THREE.Object3D | null = mesh; node; node = node.parent) {
+          if (gltf.parser.associations.get(node)?.nodes !== undefined) return node;
+        }
+        return mesh;
+      });
     } finally {
       disposeObject3D(gltf.scene);
     }
@@ -1046,15 +1131,19 @@ const MAX_MESH_CACHE = 3;
 const MAX_MESH_CACHE_BYTES = 120 * 1024 * 1024;
 
 function estimateMeshBytes(m: LoadedMesh): number {
+  const textures = new Set([m.baseColorTex, m.normalTex]);
+  for (const { material } of m.parts ?? []) {
+    textures.add(material.baseColorTex);
+    textures.add(material.normalTex);
+  }
   return (
+    Array.from(textures).reduce((n, tex) => n + (tex?.rgba8.byteLength ?? 0), 0) +
     m.positions.byteLength +
     (m.normals?.byteLength ?? 0) +
     m.indices.byteLength +
     (m.vertexUv?.byteLength ?? 0) +
     (m.triangleUv?.byteLength ?? 0) +
-    (m.vertexColors?.byteLength ?? 0) +
-    (m.baseColorTex?.rgba8.byteLength ?? 0) +
-    (m.normalTex?.rgba8.byteLength ?? 0)
+    (m.vertexColors?.byteLength ?? 0)
   );
 }
 

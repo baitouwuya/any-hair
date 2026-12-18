@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="324" viewBox="0 0 1200 324" role="img" aria-labelledby="title desc">
+  <title id="title">AnyHair 4-Stage Production Pipeline</title>
+  <desc id="desc">Input hair mesh to C++20 and GPU solver, live sculpting and physics, and multi-engine export.</desc>
+  <defs>
+    <linearGradient id="wfBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0C1017"/>
+      <stop offset="100%" stop-color="#131924"/>
+    </linearGradient>
+    <linearGradient id="flowLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#D99B52" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.45"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="324" rx="22" fill="url(#wfBg)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="322.5" rx="21.25" fill="none" stroke="#242D3D" stroke-width="1.5"/>
+
+  <!-- Continuous volumetric strand flow arc beneath cards -->
+  <path d="M 48 304 C 310 286, 610 318, 1152 298" fill="none" stroke="url(#flowLine)" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M 88 310 C 370 296, 680 322, 1112 306" fill="none" stroke="url(#flowLine)" stroke-width="1.3" stroke-opacity="0.55" stroke-linecap="round"/>
+
+  <g id="stage-1" transform="translate(38 32)">
+    <rect width="266" height="248" rx="18" fill="#151B25" stroke="#283244" stroke-width="1.5"/>
+    <rect x="18" y="18" width="42" height="32" rx="9" fill="#1F2838"/>
+    <text x="39" y="40" text-anchor="middle" fill="#3B82F6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">01</text>
+    <text x="72" y="40" fill="#8C9AB0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="0.6">INPUT MESH</text>
+    <text x="18" y="94" fill="#F4F6F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700">Any Hair Mesh</text>
+    <line x1="18" y1="112" x2="248" y2="112" stroke="#253042" stroke-width="1.5"/>
+    <circle cx="22" cy="146" r="3.5" fill="#3B82F6" opacity="0.9"/>
+    <text x="35" y="152" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Tripo / ZBrush / Sculpt</text>
+    <circle cx="22" cy="180" r="3.5" fill="#3B82F6" opacity="0.9"/>
+    <text x="35" y="186" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">.glb · .fbx · .obj (5M)</text>
+    <circle cx="22" cy="214" r="3.5" fill="#3B82F6" opacity="0.9"/>
+    <text x="35" y="220" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Optional head mesh</text>
+  </g>
+  <path d="M 307 156 L 320 156 M 315 150 L 321 156 L 315 162" fill="none" stroke="#D99B52" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <g id="stage-2" transform="translate(324 32)">
+    <rect width="266" height="248" rx="18" fill="#151B25" stroke="#283244" stroke-width="1.5"/>
+    <rect x="18" y="18" width="42" height="32" rx="9" fill="#1F2838"/>
+    <text x="39" y="40" text-anchor="middle" fill="#D99B52" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">02</text>
+    <text x="72" y="40" fill="#8C9AB0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="0.6">NATIVE CORE</text>
+    <text x="18" y="94" fill="#F4F6F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700">C++20 + GPU Core</text>
+    <line x1="18" y1="112" x2="248" y2="112" stroke="#253042" stroke-width="1.5"/>
+    <circle cx="22" cy="146" r="3.5" fill="#D99B52" opacity="0.9"/>
+    <text x="35" y="152" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Inner-cavity culling</text>
+    <circle cx="22" cy="180" r="3.5" fill="#D99B52" opacity="0.9"/>
+    <text x="35" y="186" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">4-layer volume guides</text>
+    <circle cx="22" cy="214" r="3.5" fill="#D99B52" opacity="0.9"/>
+    <text x="35" y="220" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Scalp root clearance</text>
+  </g>
+  <path d="M 593 156 L 606 156 M 601 150 L 607 156 L 601 162" fill="none" stroke="#D99B52" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <g id="stage-3" transform="translate(610 32)">
+    <rect width="266" height="248" rx="18" fill="#151B25" stroke="#283244" stroke-width="1.5"/>
+    <rect x="18" y="18" width="42" height="32" rx="9" fill="#1F2838"/>
+    <text x="39" y="40" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">03</text>
+    <text x="72" y="40" fill="#8C9AB0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="0.6">LIVE GROOM</text>
+    <text x="18" y="94" fill="#F4F6F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700">Sculpt &amp; Physics</text>
+    <line x1="18" y1="112" x2="248" y2="112" stroke="#253042" stroke-width="1.5"/>
+    <circle cx="22" cy="146" r="3.5" fill="#38BDF8" opacity="0.9"/>
+    <text x="35" y="152" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Blender 5.3+ CURVES</text>
+    <circle cx="22" cy="180" r="3.5" fill="#38BDF8" opacity="0.9"/>
+    <text x="35" y="186" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">GPU XPBD World bake</text>
+    <circle cx="22" cy="214" r="3.5" fill="#38BDF8" opacity="0.9"/>
+    <text x="35" y="220" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Live WebGPU preview</text>
+  </g>
+  <path d="M 879 156 L 892 156 M 887 150 L 893 156 L 887 162" fill="none" stroke="#D99B52" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <g id="stage-4" transform="translate(896 32)">
+    <rect width="266" height="248" rx="18" fill="#151B25" stroke="#283244" stroke-width="1.5"/>
+    <rect x="18" y="18" width="42" height="32" rx="9" fill="#1F2838"/>
+    <text x="39" y="40" text-anchor="middle" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">04</text>
+    <text x="72" y="40" fill="#8C9AB0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="0.6">EXPORT</text>
+    <text x="18" y="94" fill="#F4F6F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700">Engine Export</text>
+    <line x1="18" y1="112" x2="248" y2="112" stroke="#253042" stroke-width="1.5"/>
+    <circle cx="22" cy="146" r="3.5" fill="#34D399" opacity="0.9"/>
+    <text x="35" y="152" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">UE 5 / Blender .abc</text>
+    <circle cx="22" cy="180" r="3.5" fill="#34D399" opacity="0.9"/>
+    <text x="35" y="186" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Editable Maya XGen</text>
+    <circle cx="22" cy="214" r="3.5" fill="#34D399" opacity="0.9"/>
+    <text x="35" y="220" fill="#C7D0DF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500">Standalone CLI batch</text>
+  </g>
+</svg>

@@ -240,11 +240,11 @@
                 </div>
                 <div class="field compact">
                   <label><span data-i18n="finish.clump">聚束 Clump</span> <span id="val-clump">0.35</span></label>
-                  <input id="inp-clump" type="range" min="0.0" max="1.5" step="0.05" value="0.35" />
+                  <input id="inp-clump" type="range" min="0.0" max="1.5" step="0.01" value="0.35" />
                 </div>
                 <div class="field compact">
                   <label><span data-i18n="finish.flyaways">碎发 Flyaways</span> <span id="val-flyaways">0.25</span></label>
-                  <input id="inp-flyaways" type="range" min="0.0" max="2.0" step="0.05" value="0.25" />
+                  <input id="inp-flyaways" type="range" min="0.0" max="2.0" step="0.01" value="0.25" />
                 </div>
               </div>
             </div>
@@ -499,7 +499,172 @@
       <section id="bottom-solver-module" class="bento-module bento-bottom collapsed" data-slot="bottom" data-side="bottom" data-module="solver">
         <div class="bento-body">
           <div class="bento-grid">
-            <div class="bento-tile span-2">
+            <div class="bento-tile span-2 field compact">
+              <label for="sel-groom-mode" data-i18n="facial.mode">梳理模式</label>
+              <select id="sel-groom-mode">
+                <option value="head" data-i18n="facial.head">头发</option>
+                <option value="facial" data-i18n="facial.beard">胡须 / 面部毛发</option>
+              </select>
+            </div>
+            <div id="part-picker" class="bento-tile span-2 field compact hidden">
+              <label for="sel-source-part" data-i18n="facial.source">毛发来源部件</label>
+              <select id="sel-source-part"></select>
+              <small id="part-hint" data-i18n="facial.pick">选择单个来源部件后，可将其他部件用于碰撞。</small>
+              <details id="collision-parts" class="hidden">
+                <summary data-i18n="facial.colliders">碰撞部件（可多选）</summary>
+                <div id="collision-options"></div>
+              </details>
+            </div>
+            <div id="facial-settings" class="bento-tile span-2 facial-only">
+              <div class="field compact span-2 hidden" id="skin-picker">
+                <label for="sel-base-part" data-i18n="facial.base">生长皮肤（可选）</label>
+                <select id="sel-base-part"></select>
+              </div>
+              <div class="field compact">
+                <label for="facial-preset" data-i18n="facial.preset">胡须预设</label>
+                <select id="facial-preset">
+                  <option value="1" data-i18n="facial.stubble">胡茬</option>
+                  <option value="5" data-i18n="facial.scruffy">重胡茬 / 短杂须</option>
+                  <option value="2" data-i18n="facial.short" selected>短胡须</option>
+                  <option value="3" data-i18n="facial.full">浓密胡须</option>
+                  <option value="4" data-i18n="facial.long">长胡须</option>
+                </select>
+              </div>
+              <div class="field compact">
+                <label for="facial-topology" data-i18n="facial.topology">拓扑模式</label>
+                <select id="facial-topology">
+                  <option value="0" data-i18n="solver.auto">auto</option>
+                  <option value="1" data-i18n="facial.open">开放薄壳</option>
+                  <option value="2" data-i18n="facial.closed">闭合体积</option>
+                </select>
+              </div>
+              <div class="field compact">
+                <label for="facial-forward" data-i18n="facial.forward">正面轴</label>
+                <select id="facial-forward">
+                  <option value="0" data-i18n="solver.auto">auto</option>
+                  <option value="5">+Z</option>
+                  <option value="6">-Z</option>
+                  <option value="4">-Y</option>
+                  <option value="3">+Y</option>
+                  <option value="1">+X</option>
+                  <option value="2">-X</option>
+                </select>
+              </div>
+              <div class="field compact">
+                <label for="facial-up" data-i18n="facial.up">上方轴</label>
+                <select id="facial-up">
+                  <option value="5">+Z</option>
+                  <option value="6">-Z</option>
+                  <option value="4">-Y</option>
+                  <option value="3">+Y</option>
+                  <option value="1">+X</option>
+                  <option value="2">-X</option>
+                </select>
+              </div>
+              <label class="chk"><input id="facial-autoScale" type="checkbox" checked /> <span data-i18n="facial.autoScale">自动归一化比例</span></label>
+              <div class="field compact">
+                <label for="facial-scale" data-i18n="facial.scale">比例倍数</label>
+                <input id="facial-scale" type="number" min="0.001" max="1000" step="any" value="1" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-guides" data-i18n="facial.guides">引导线</label>
+                <input id="facial-guides" type="number" min="1" max="32768" step="1" value="850" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-count" data-i18n="facial.count">渲染毛发</label>
+                <input id="facial-count" type="number" min="1" max="500000" step="1" value="32000" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-points" data-i18n="facial.points">每根控制点</label>
+                <input id="facial-points" type="number" min="4" max="64" step="1" value="9" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-length" data-i18n="facial.length">长度倍数</label>
+                <input id="facial-length" type="number" min="0.01" max="16" step="0.01" value="1" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-density" data-i18n="facial.density">密度倍数</label>
+                <input id="facial-density" type="number" min="0.01" max="16" step="0.01" value="1" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-width" data-i18n="facial.width">粗细倍数</label>
+                <input id="facial-width" type="number" min="0.01" max="16" step="0.01" value="1" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-launch" data-i18n="facial.launch">出射角 (°)</label>
+                <input id="facial-launch" type="number" min="0" max="85" step="0.1" value="28" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-mouth" data-i18n="facial.mouth">嘴部退距 (mm)</label>
+                <input id="facial-mouth" type="number" min="0" max="25" step="0.01" value="1" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-clump" data-i18n="facial.clump">聚束</label>
+                <input id="facial-clump" type="number" min="0" max="1" step="0.01" value="0.52" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-frizz" data-i18n="facial.frizz">毛躁</label>
+                <input id="facial-frizz" type="number" min="0" max="1" step="0.01" value="0.28" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-curl" data-i18n="facial.curl">卷曲</label>
+                <input id="facial-curl" type="number" min="0" max="1" step="0.01" value="0.32" required />
+              </div>
+              <div class="field compact">
+                <label for="facial-feather" data-i18n="facial.feather">边缘羽化</label>
+                <input id="facial-feather" type="number" min="0" max="1" step="0.01" value="0.8" required />
+              </div>
+              <details id="facial-lookdev" class="facial-lookdev" open>
+                <summary data-i18n="facial.lookdev">实时胡须微调</summary>
+                <div class="facial-lookdev-grid">
+                  <label><span data-i18n="facial.tipTaper">发梢收尖</span><input id="facial-look-tip" type="range" min="0" max="1" step="0.01" value="0.50"></label>
+                  <label><span data-i18n="facial.strayAmount">轮廓翘须</span><input id="facial-look-stray" type="range" min="0" max="1" step="0.01" value="1"></label>
+                  <label><span data-i18n="facial.creviceShadow">根部缝隙暗影</span><input id="facial-look-shadow" type="range" min="0" max="1" step="0.01" value="0.55"></label>
+                  <label><span data-i18n="facial.colorContrast">花白反差</span><input id="facial-look-contrast" type="range" min="0" max="1" step="0.01" value="0.50"></label>
+                  <label><span data-i18n="facial.lockVariation">毛簇色块对比</span><input id="facial-look-lock" type="range" min="0" max="1" step="0.01" value="0.65"></label>
+                </div>
+              </details>
+            </div>
+            <div class="bento-tile span-2 head-only">
+              <div class="field compact">
+                <label for="hair-style" data-i18n="hair.style">头发风格预设</label>
+                <select id="hair-style">
+                  <option value="default" data-i18n="hair.default">默认 / 风格化</option>
+                  <option value="realistic-fine" data-i18n="hair.realisticFine">写实细丝</option>
+                  <option value="tousled" data-i18n="hair.tousled">沧桑凌乱</option>
+                </select>
+              </div>
+              <div class="tile-head">
+                <span class="tile-label" id="hair-lookdev-label" data-i18n="hair.lookdev">实时头发微调</span>
+              </div>
+              <div class="field-2col" id="hair-lookdev" role="group" aria-labelledby="hair-lookdev-label">
+                <div class="field compact">
+                  <label for="hairTipTaper"><span data-i18n="hair.tipTaper">发梢收尖</span> <span id="val-hairTipTaper">0.50</span></label>
+                  <input id="hairTipTaper" type="range" min="0" max="1" step="0.01" value="0.50" />
+                </div>
+                <div class="field compact">
+                  <label for="hairFrizzWave"><span data-i18n="hair.frizzWave">自然微卷/凌乱</span> <span id="val-hairFrizzWave">0.00</span></label>
+                  <input id="hairFrizzWave" type="range" min="0" max="1" step="0.01" value="0.00" />
+                </div>
+                <div class="field compact">
+                  <label for="hairRootShadow"><span data-i18n="hair.rootShadow">发根内层暗影</span> <span id="val-hairRootShadow">0.50</span></label>
+                  <input id="hairRootShadow" type="range" min="0" max="1" step="0.01" value="0.50" />
+                </div>
+                <div class="field compact">
+                  <label for="hairColorContrast"><span data-i18n="hair.colorContrast">明暗反差</span> <span id="val-hairColorContrast">0.50</span></label>
+                  <input id="hairColorContrast" type="range" min="0" max="1" step="0.01" value="0.50" />
+                </div>
+                <div class="field compact">
+                  <label for="hairSaturation"><span data-i18n="hair.saturation">饱和度</span> <span id="val-hairSaturation">1.00</span></label>
+                  <input id="hairSaturation" type="range" min="0.5" max="1.5" step="0.01" value="1.00" />
+                </div>
+                <div class="field compact">
+                  <label for="hairLockVariation"><span data-i18n="hair.lockVariation">发束色差层次</span> <span id="val-hairLockVariation">0.25</span></label>
+                  <input id="hairLockVariation" type="range" min="0" max="1" step="0.01" value="0.25" />
+                </div>
+              </div>
+            </div>
+            <div class="bento-tile span-2 head-only">
               <div class="tile-head">
                 <span class="tile-label" data-i18n="solver.spec">WASM C++20 规格</span>
               </div>
@@ -509,20 +674,20 @@
                 <button class="btn btn-preset" data-preset="hero" data-i18n="solver.presetHero">影视 64k</button>
               </div>
             </div>
-            <div class="bento-tile">
+            <div class="bento-tile head-only">
               <div class="field compact">
                 <label><span data-i18n="solver.strands">发丝</span> <span id="val-strands">20000</span></label>
                 <input id="inp-strands" type="range" min="4000" max="64000" step="2000" value="20000" />
               </div>
             </div>
-            <div class="bento-tile">
+            <div class="bento-tile head-only">
               <div class="field compact">
                 <label><span data-i18n="solver.points">点数</span> <span id="val-points">24</span></label>
                 <input id="inp-points" type="range" min="12" max="32" step="2" value="24" />
               </div>
             </div>
             <div class="bento-tile span-2">
-              <div class="field-2col">
+              <div class="field-2col head-only">
                 <div class="field compact">
                   <label data-i18n="solver.front">正脸朝向</label>
                   <select id="sel-front">
@@ -545,7 +710,7 @@
                 </div>
               </div>
               <div class="field-2col" style="margin-top:6px;">
-                <div class="field compact">
+                <div class="field compact head-only">
                   <label data-i18n="solver.flow">流场精度</label>
                   <select id="sel-flow">
                     <option value="2" selected>Standard (10mm)</option>
@@ -564,7 +729,7 @@
                   </select>
                 </div>
               </div>
-              <div class="field compact" style="margin-top:6px;">
+              <div class="field compact head-only" style="margin-top:6px;">
                 <label><span data-i18n="solver.loft">体积蓬松 Loft</span> <span id="val-loft">1.00</span></label>
                 <input id="inp-loft" type="range" min="0.4" max="1.8" step="0.05" value="1.0" />
               </div>
@@ -673,7 +838,7 @@
     <div id="release-modal" class="release-modal hidden" role="dialog" aria-modal="true" aria-labelledby="release-title">
       <div class="release-card">
         <div class="release-head">
-          <span id="release-kicker" class="release-kicker">AnyHair · v1.1.0</span>
+          <span id="release-kicker" class="release-kicker">AnyHair · v1.0.0</span>
           <button id="release-close" type="button" class="release-close" aria-label="关闭弹窗">×</button>
         </div>
         <h2 id="release-title" class="release-title">欢迎使用 AnyHair WebGPU Studio</h2>

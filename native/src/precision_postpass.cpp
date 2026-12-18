@@ -1,4 +1,8 @@
+#include <cmath> // INFINITY in groom_internal.hpp
+#include <utility>
+
 #include "precision_internal.hpp"
+#include "explicit_root_support.hpp"
 
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #  include "gpu_surface_accel.hpp"
@@ -586,6 +590,8 @@ AuthoredClearance clear_authored_tube(const SourceAnalysis &a, const DraftCurve 
             return {TubeClearance::blocked_pin, true};
         checks.island = scalp.face_binding[face].island;
         checks.root = scalp_pin_position(scalp, curve.pin);
+        if (!cranial_follicle(a, checks.root))
+            return {TubeClearance::blocked_pin};
         const auto normal = face_normal(scalp.mesh, face);
         const auto verified = project_explicit_scalp(scalp, checks.root, .12f * mm,
             {checks.island, normal, .65f, pin_tolerance});
@@ -2886,6 +2892,15 @@ void RootedRefinement::clear_and_compact() {
                             }
                         }
                         if (!valid)
+                            results[i] = TubeClearance::no_clear_prefix;
+                    }
+                    // Refill and sibling recovery can shift the pin, and tube
+                    // clearance can move controls or shorten the final gather.
+                    if (a.scalp.is_explicit && results[i] != TubeClearance::blocked_pin &&
+                        results[i] != TubeClearance::no_clear_prefix) {
+                        const auto size = keeps[i] ? keeps[i] : curve.points.count;
+                        const auto join = std::min(curve.scalp_gather_end, size - 2);
+                        if (!supported_lower_launch(a, path.first(join + 1)))
                             results[i] = TubeClearance::no_clear_prefix;
                     }
                     pin_diagnostics[i] = std::uint8_t(result.invalid_pin) | (std::uint8_t(result.head_launch) << 1);

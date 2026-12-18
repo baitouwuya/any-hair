@@ -4,9 +4,9 @@ import { exportXGenBundleZip } from './xgenExport';
 import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
 import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangChange, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
-import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis } from './meshLoader';
+import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareColliders, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
-import type { FinishParams, GroomBuffers, GroomWithPreview, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
+import type { FinishParams, GroomBuffers, GroomWithPreview, HeadHairStyle, HeadHairStyleId, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
 import { WebGPUGroomRenderer } from './webgpuRenderer';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -20,7 +20,32 @@ function hexToLinearRgb(hex: string): [number, number, number] {
   return [toLin((n >> 16) & 255), toLin((n >> 8) & 255), toLin(n & 255)];
 }
 
-const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y' };
+const FRONT_LABELS: Record<number, string> = { 1: '+X', 2: '-X', 3: '+Y', 4: '-Y', 5: '+Z', 6: '-Z' };
+
+const HEAD_STYLES: Record<HeadHairStyleId, HeadHairStyle> = {
+  default: {
+    rootRadiusMm: 0.108, tipRadiusMm: 0.028, gnChildren: 2, gnClump: 0.35, gnFlyaways: 0.25,
+    roughness: 0.28, radialRoughness: 0.32, coat: 0,
+    hairTipTaper: 0.50, hairFrizzWave: 0, hairRootShadow: 0.50,
+    hairColorContrast: 0.50, hairSaturation: 1, hairLockVariation: 0.25,
+  },
+  'realistic-fine': {
+    rootRadiusMm: 0.055, tipRadiusMm: 0.012, gnChildren: 3, gnClump: 0.28, gnFlyaways: 0.36,
+    roughness: 0.26, radialRoughness: 0.28, coat: 0.14,
+    hairTipTaper: 0.60, hairFrizzWave: 0.12, hairRootShadow: 0.58,
+    hairColorContrast: 0.56, hairSaturation: 1.06, hairLockVariation: 0.35,
+  },
+  tousled: {
+    rootRadiusMm: 0.060, tipRadiusMm: 0.013, gnChildren: 3, gnClump: 0.24, gnFlyaways: 0.48,
+    roughness: 0.26, radialRoughness: 0.30, coat: 0.12,
+    hairTipTaper: 0.68, hairFrizzWave: 0.38, hairRootShadow: 0.68,
+    hairColorContrast: 0.68, hairSaturation: 1.12, hairLockVariation: 0.55,
+  },
+};
+
+const HEAD_LOOK_KEYS = [
+  'hairTipTaper', 'hairFrizzWave', 'hairRootShadow', 'hairColorContrast', 'hairSaturation', 'hairLockVariation',
+] as const;
 
 async function bootstrap() {
   initRuntimeDiagnostics();
@@ -47,6 +72,8 @@ async function bootstrap() {
   const btnRotateUp = document.getElementById('btn-rotate-up') as HTMLButtonElement | null;
   const btnSolve = $<HTMLButtonElement>('btn-solve');
   const btnDockSolve = document.getElementById('btn-dock-solve') as HTMLButtonElement | null;
+  const groomMode = $<HTMLSelectElement>('sel-groom-mode');
+  const isFacial = () => groomMode.value === 'facial';
   const bottomSolverModule = document.getElementById('bottom-solver-module');
   const solverBottomLabel = document.getElementById('solver-bottom-label');
   const btnExportAbc = $<HTMLButtonElement>('btn-export-abc');
@@ -164,16 +191,20 @@ async function bootstrap() {
   let solverSettingsPending = false;
   const setDockSolveLabel = (busyText: string | null) => {
     const isBusy = busyText !== null;
-    const idleBtn = solverSettingsPending ? t('solver.regen') : t('solver.confirm');
+    const triggerText = t(isFacial() ? 'facial.trigger' : 'solver.trigger');
+    const settings = bottomSolverModule?.querySelector<HTMLElement>('.bento-body');
+    if (settings) settings.inert = isBusy;
+    const stylePending = currentGroom && !currentGroom.facial && !isFacial() && committedStyle !== headStyle();
+    const idleBtn = solverSettingsPending || stylePending ? t('solver.regen') : t('solver.confirm');
     if (btnDockSolve) {
       const span = btnDockSolve.querySelector('span');
-      const dockText = isBusy ? busyText : t('solver.trigger');
+      const dockText = isBusy ? busyText : triggerText;
       if (span) span.textContent = dockText;
       else btnDockSolve.textContent = dockText;
     }
     btnSolve.textContent = isBusy ? busyText : idleBtn;
     if (solverBottomLabel) {
-      solverBottomLabel.textContent = isBusy ? busyText : t('solver.trigger');
+      solverBottomLabel.textContent = isBusy ? busyText : triggerText;
     }
   };
 
@@ -277,7 +308,7 @@ async function bootstrap() {
           break;
         }
       }
-      setStatus(`${t(phaseKey)} (${threadCount}T)`, false, pct, phaseIdx);
+      setStatus(`${t(isFacial() ? 'facial.solving' : phaseKey)} (${threadCount}T)`, false, pct, phaseIdx);
     }, 90);
   };
 
@@ -300,7 +331,14 @@ async function bootstrap() {
     }
   });
 
+  const sourcePart = $<HTMLSelectElement>('sel-source-part');
+  const basePart = $<HTMLSelectElement>('sel-base-part');
+  const collisionOptions = $('collision-options');
+  const checkedParts = () => Array.from(collisionOptions.querySelectorAll<HTMLInputElement>('input:checked'),
+    (input) => Number(input.value));
+  let sourceAsset: LoadedMesh | null = null;
   let sourceMesh: LoadedMesh | null = null;
+  let loadRevision = 0;
   let lastLocalModelFile: File | null = null;
   let headMesh: LoadedMesh | null = null;
   let currentGroom: GroomBuffers | null = null;
@@ -329,15 +367,7 @@ async function bootstrap() {
     lastErrorRaw: lastActiveError ? (lastActiveError.raw instanceof Error ? lastActiveError.raw.message : String(lastActiveError.raw ?? '')) : null,
     gpuInfo: gpuInitialized ? renderer.getDeviceInfo() : null,
     solveParams: sourceMesh
-      ? {
-          frontAxis: Number(($<HTMLSelectElement>('sel-front')?.value) ?? 0),
-          partingMode: Number(($<HTMLSelectElement>('sel-parting')?.value) ?? 0),
-          strandCount: Number(($<HTMLInputElement>('inp-strands')?.value) ?? 20000),
-          pointsPerCurve: Number(($<HTMLInputElement>('inp-points')?.value) ?? 24),
-          flowPrecision: Number(($<HTMLSelectElement>('sel-flow')?.value) ?? 0),
-          volumeLoft: Number(($<HTMLInputElement>('inp-loft')?.value) ?? 1.0),
-          hasHeadMesh: Boolean(headMesh),
-        }
+      ? { ...readSolveParams(), hasHeadMesh: Boolean(headMesh || checkedParts().length) }
       : null,
     captureRenderCanvas: () => (gpuInitialized ? renderer.captureRenderCanvas(512) : Promise.resolve(null)),
   }));
@@ -358,6 +388,15 @@ async function bootstrap() {
     return;
   }
 
+  const styleSelect = $<HTMLSelectElement>('hair-style');
+  const headStyle = () => HEAD_STYLES[styleSelect.value as HeadHairStyleId];
+  let solvingStyle = HEAD_STYLES.default;
+  let committedStyle = HEAD_STYLES.default;
+  // Split the shared slider only once a head preset overrides it. The preview may
+  // still be facial while the user is configuring the next head solve.
+  const roughnessInput = $<HTMLInputElement>('inp-roughness');
+  let styleRoughness: { head: string; facial: string } | undefined;
+  const previewMode = () => (currentGroom?.facial ?? isFacial()) ? 'facial' : 'head';
   let pendingPresetChildren: number | null = null;
   let solving = false;
   let autoFrontRetried = false;
@@ -501,35 +540,30 @@ async function bootstrap() {
       // Exporters retain the lossless arrays. The staging payload can now be collected.
       const { gpu: _uploadedPreview, ...exportGroom } = next;
       currentGroom = exportGroom;
+      committedStyle = solvingStyle;
       solving = false;
       solverSettingsPending = false;
       btnSolve.disabled = false;
       if (btnDockSolve) btnDockSolve.disabled = false;
       setDockSolveLabel(null);
-      if (pendingPresetChildren !== null) {
+      if (!next.facial && pendingPresetChildren !== null) {
         $<HTMLInputElement>('inp-children').value = String(pendingPresetChildren);
         pendingPresetChildren = null;
         $('val-children').textContent = $<HTMLInputElement>('inp-children').value;
-        const fpSync = readFinishParams();
-        $('sum-finish').textContent = getLang() === 'en'
-          ? `×${fpSync.children} · Den ${Math.round(fpSync.density * 100)}% · Clump ${fpSync.clump.toFixed(2)}`
-          : `×${fpSync.children} · 密度 ${Math.round(fpSync.density * 100)}% · 聚束 ${fpSync.clump.toFixed(2)}`;
       }
-      renderer.updateFinish(readFinishParams());
-      renderer.updateShader(readShaderParams());
-      renderer.updateXpbd(readXpbdParams());
+      syncPreviewMode();
       btnExportAbc.disabled = false;
       btnExportGuides.disabled = false;
       btnExportScalp.disabled = false;
       btnExportXgenGuides.disabled = false;
       btnExportXgenInteractive.disabled = false;
-      btnHeadShake.disabled = false;
-      if (btnDockShake) btnDockShake.disabled = false;
-      btnXpbdReset.disabled = false;
+      btnHeadShake.disabled = next.facial;
+      if (btnDockShake) btnDockShake.disabled = next.facial;
+      btnXpbdReset.disabled = next.facial;
       syncExportSummary();
       const fallbackAxisLabel = autoFrontNoticeAxis !== null ? (FRONT_LABELS[autoFrontNoticeAxis] ?? '+X') : null;
       const sparseThreshold = Math.max(200, Math.round(lastSolveTargetStrands * 0.15));
-      const isSeverelySparse = currentGroom.renderCount < sparseThreshold;
+      const isSeverelySparse = !next.facial && currentGroom.renderCount < sparseThreshold;
       const doneMsg = isSeverelySparse
         ? (getLang() === 'en'
           ? `Only ${currentGroom.renderCount.toLocaleString()} strands generated (target ${lastSolveTargetStrands.toLocaleString()}).\nTry switching Front Axis (+X / -X / +Y / -Y) in bottom "Solve Hair", or click ↻90° if sideways. (Click to dismiss)`
@@ -564,7 +598,7 @@ async function bootstrap() {
     } else if (data.type === 'error') {
       const errText = String(data.error ?? '');
       if (
-        !autoFrontRetried &&
+        !isFacial() && !autoFrontRetried &&
         lastSolveFrontAxis === 0 &&
         /Facial aperture is ambiguous|select the world front axis/i.test(errText)
       ) {
@@ -635,21 +669,38 @@ async function bootstrap() {
   };
   syncThreadOptions();
 
+  const facialValue = (field: string) => Number($<HTMLInputElement | HTMLSelectElement>(`facial-${field}`).value);
   const readSolveParams = (): SolveParams => ({
-    frontAxis: Number($<HTMLSelectElement>('sel-front').value),
+    frontAxis: isFacial() ? facialValue('forward') : Number($<HTMLSelectElement>('sel-front').value),
     partingMode: Number($<HTMLSelectElement>('sel-parting').value),
     seed: 519201,
-    strandCount: Number($<HTMLInputElement>('inp-strands').value),
-    pointsPerCurve: Number($<HTMLInputElement>('inp-points').value),
+    strandCount: isFacial() ? facialValue('count') : Number($<HTMLInputElement>('inp-strands').value),
+    pointsPerCurve: isFacial() ? facialValue('points') : Number($<HTMLInputElement>('inp-points').value),
     flowPrecision: Number($<HTMLSelectElement>('sel-flow').value),
     threadMode: selThreads.value as ThreadMode,
-    rootRadiusMm: 0.108,
-    tipRadiusMm: 0.028,
+    rootRadiusMm: isFacial() ? HEAD_STYLES.default.rootRadiusMm : headStyle().rootRadiusMm,
+    tipRadiusMm: isFacial() ? HEAD_STYLES.default.tipRadiusMm : headStyle().tipRadiusMm,
     volumeLoft: Number($<HTMLInputElement>('inp-loft').value),
     headClearanceMm: 1.5,
+    facial: isFacial() ? {
+      preset: facialValue('preset') === 5 ? 2 : facialValue('preset'), flags: facialValue('topology'), guideCount: facialValue('guides'),
+      upAxis: facialValue('up'), autoScaleNormalize: $<HTMLInputElement>('facial-autoScale').checked,
+      manualScaleMult: facialValue('scale'),
+      lengthScale: facialValue('length') * (facialValue('preset') === 5 ? 0.78 : 1),
+      densityScale: facialValue('density') * (facialValue('preset') === 5 ? 0.88 : 1),
+      widthScale: facialValue('width') * (facialValue('preset') === 5 ? 1.14 : 1),
+      launchAngleDeg: facialValue('launch'), clumpStrength: facialValue('clump'),
+      frizzStrength: facialValue('frizz'), curlStrength: facialValue('curl'),
+      edgeFeather: facialValue('feather'), mouthSetback: facialValue('mouth'),
+    } : undefined,
   });
 
   const readFinishParams = (): FinishParams => ({
+    hairTipTaper: $<HTMLInputElement>('hairTipTaper').valueAsNumber,
+    hairFrizzWave: $<HTMLInputElement>('hairFrizzWave').valueAsNumber,
+    // Preview a different style on already-solved hair without baking the change twice.
+    rootRadiusRatio: headStyle().rootRadiusMm / committedStyle.rootRadiusMm,
+    tipRadiusRatio: headStyle().tipRadiusMm / committedStyle.tipRadiusMm,
     children: Number($<HTMLInputElement>('inp-children').value),
     density: Number($<HTMLInputElement>('inp-density').value),
     radiusScale: Number($<HTMLInputElement>('inp-radius').value),
@@ -671,7 +722,13 @@ async function bootstrap() {
     midColor: hexToLinearRgb($<HTMLInputElement>('col-mid').value),
     tipColor: hexToLinearRgb($<HTMLInputElement>('col-tip').value),
     lightAngleDeg: Number($<HTMLInputElement>('inp-light').value),
-    roughness: Number($<HTMLInputElement>('inp-roughness').value),
+    roughness: roughnessInput.valueAsNumber,
+    radialRoughness: headStyle().radialRoughness,
+    coat: headStyle().coat,
+    hairRootShadow: $<HTMLInputElement>('hairRootShadow').valueAsNumber,
+    hairColorContrast: $<HTMLInputElement>('hairColorContrast').valueAsNumber,
+    hairSaturation: $<HTMLInputElement>('hairSaturation').valueAsNumber,
+    hairLockVariation: $<HTMLInputElement>('hairLockVariation').valueAsNumber,
     shadowStrength: Number($<HTMLInputElement>('inp-shadow').value),
     selfAoStrength: Number($<HTMLInputElement>('inp-self-ao').value),
     enableAo: $<HTMLInputElement>('chk-ao').checked,
@@ -680,6 +737,13 @@ async function bootstrap() {
     showScalp: $<HTMLInputElement>('chk-show-scalp').checked,
     showSource: $<HTMLInputElement>('chk-show-source').checked,
     showGuides: $<HTMLInputElement>('chk-show-guides').checked,
+    facialLookDev: {
+      tipTaper: Number($<HTMLInputElement>('facial-look-tip').value),
+      strayAmount: Number($<HTMLInputElement>('facial-look-stray').value),
+      creviceShadow: Number($<HTMLInputElement>('facial-look-shadow').value),
+      colorContrast: Number($<HTMLInputElement>('facial-look-contrast').value),
+      lockVariation: Number($<HTMLInputElement>('facial-look-lock').value),
+    },
   });
 
   const statusModule = document.querySelector<HTMLElement>('.bento-module[data-module="status"]');
@@ -765,6 +829,40 @@ async function bootstrap() {
     $('sum-input').textContent = `${shortName} · ${triBadge}`;
   };
 
+  // Rebuild localized options by stable index, never by (possibly duplicate) node name.
+  const syncPartPicker = (reset = false) => {
+    const parts = sourceAsset?.parts ?? [];
+    const selected = reset ? '-1' : sourcePart.value || '-1';
+    const skin = reset ? '' : basePart.value;
+    const checked = new Set(reset ? [] : checkedParts());
+    sourcePart.replaceChildren(new Option(t('facial.all'), '-1'));
+    basePart.replaceChildren(new Option(t('facial.none'), ''));
+    if (headMesh) basePart.add(new Option(`${t('facial.external')} · ${headMesh.name}`, 'external'));
+    collisionOptions.replaceChildren();
+    parts.forEach((part, i) => {
+      const text = `${part.name} · ${formatTriCount(part.triangleCount)}`;
+      sourcePart.add(new Option(text, String(i)));
+      if (selected === '-1' || selected === String(i)) return;
+      basePart.add(new Option(text, String(i)));
+      if (isFacial() && skin === String(i)) return;
+      const label = document.createElement('label');
+      label.className = 'chk';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = String(i);
+      box.checked = checked.has(i);
+      label.append(box, text);
+      collisionOptions.append(label);
+    });
+    sourcePart.value = selected;
+    basePart.value = skin;
+    if (basePart.selectedIndex < 0) basePart.selectedIndex = 0;
+    $('part-picker').classList.toggle('hidden', parts.length < 2);
+    $('skin-picker').classList.toggle('hidden', basePart.options.length < 2);
+    $('part-hint').classList.toggle('hidden', selected !== '-1');
+    $('collision-parts').classList.toggle('hidden', !collisionOptions.childElementCount);
+  };
+
   const runSolve = (isAutoFrontRetry = false) => {
     if (!sourceMesh || solving) return;
     if (workerBootError) {
@@ -775,7 +873,16 @@ async function bootstrap() {
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
     }
+    if (isFacial()) {
+      const invalid = $('facial-settings').querySelector<HTMLInputElement>('input:invalid');
+      if (invalid) {
+        if (bottomSolverModule) setModuleExpanded(bottomSolverModule, true);
+        invalid.reportValidity();
+        return;
+      }
+    }
     const params = readSolveParams();
+    solvingStyle = params.facial ? HEAD_STYLES.default : headStyle();
     lastSolveFrontAxis = params.frontAxis;
     lastSolveTargetStrands = params.strandCount;
     if (bottomSolverModule) setModuleExpanded(bottomSolverModule, false);
@@ -793,19 +900,9 @@ async function bootstrap() {
       ? (getLang() === 'en'
         ? `Symmetric hair · retrying with view front (${retryAxisLabel})`
         : `模型轮廓对称 · 已按当前视角正脸 (${retryAxisLabel}) 自动求解`)
-      : t('solver.stage1');
+      : t(params.facial ? 'facial.solving' : 'solver.stage1');
     setStatus(initialStageMsg, false, 2, 1);
     const id = ++reqId;
-    const solverMesh = prepareMeshForSolver(sourceMesh);
-    const solverHead = headMesh ? prepareHeadMeshForSolver(headMesh) : null;
-    const compactNote =
-      solverMesh.vertexCount < solverMesh.originalVertexCount
-        ? `, compact=${solverMesh.originalVertexCount}v->${solverMesh.vertexCount}v`
-        : '';
-    recordLog(
-      'solve_start',
-      `#${id} ${sourceMesh.name} (${sourceMesh.triangleCount}t${compactNote}, strands=${params.strandCount}, pts=${params.pointsPerCurve}, loft=${params.volumeLoft.toFixed(2)}, front=${params.frontAxis}${headMesh ? ', head=1' : ''}${isAutoFrontRetry ? ', retry=1' : ''})`,
-    );
     clearWorkerAckTimer();
     workerAckTimer = window.setTimeout(() => {
       if (solving && id === reqId) {
@@ -816,37 +913,72 @@ async function bootstrap() {
       }
     }, 10000);
     try {
+      const solverMesh = prepareMeshForSolver(sourceMesh);
+      const asset = sourceAsset ?? sourceMesh;
+      const skin = params.facial ? basePart.value : '';
+      const base = skin === 'external' ? headMesh : skin ? selectMeshPart(asset, Number(skin)) : null;
+      const baseMesh = base ? { ...prepareHeadMeshForSolver(base), triangleUv: base.triangleUv } : undefined;
+      const collisionIds = checkedParts();
+      const solverHead = prepareColliders(asset, collisionIds, skin === 'external' ? null : headMesh);
+      const compactNote =
+        solverMesh.vertexCount < solverMesh.originalVertexCount
+          ? `, compact=${solverMesh.originalVertexCount}v->${solverMesh.vertexCount}v`
+          : '';
+      recordLog(
+        'solve_start',
+        `#${id} ${sourceMesh.name} (${sourceMesh.triangleCount}t${compactNote}, strands=${params.strandCount}, pts=${params.pointsPerCurve}, loft=${params.volumeLoft.toFixed(2)}, front=${params.frontAxis}${solverHead ? ', collider=1' : ''}${params.facial ? ', facial=1' : ''}${isAutoFrontRetry ? ', retry=1' : ''})`,
+      );
+      // Only transfer freshly extracted geometry. Cached assets must stay usable
+      // for retries, part switches, rotation and the next solve.
+      const transfer: Transferable[] = [];
+      if (solverHead && collisionIds.length) transfer.push(solverHead.positions.buffer, solverHead.indices.buffer);
+      if (baseMesh && skin !== 'external') {
+        transfer.push(baseMesh.positions.buffer, baseMesh.indices.buffer);
+        if (baseMesh.triangleUv) transfer.push(baseMesh.triangleUv.buffer);
+      }
       const w = ensureSolverWorker();
       w.postMessage({
         id,
         mesh: solverMesh,
         headMesh: solverHead,
+        baseMesh,
         params,
         wasmBaseUrl: new URL(`${import.meta.env.BASE_URL}wasm/`, document.baseURI).href,
         previewBudget: renderer.getPreviewBudget(),
-      });
+      }, transfer);
     } catch (err) {
       failSolve(err, true);
     }
   };
 
-  const loadSource = async (loader: Promise<LoadedMesh>, autoSolve = false, filename?: string) => {
+  const cancelActiveSolve = () => {
+    if (!solving) return;
+    ++reqId;
+    clearWorkerAckTimer();
+    stopProgressTimers();
+    solving = false;
+    setDockSolveLabel(null);
+    releaseSolverWorker();
+  };
+
+  const loadSource = async (loader: Promise<LoadedMesh>, autoSolve = false, filename?: string, switchingPart = false) => {
+    const revision = ++loadRevision;
     lastActiveError = null;
     try {
-      if (solving) {
-        ++reqId;
-        clearWorkerAckTimer();
-        stopProgressTimers();
-        solving = false;
-        setDockSolveLabel(null);
-        releaseSolverWorker();
-      }
+      cancelActiveSolve();
       const fromLanding = app.dataset.stage === 'landing';
       if (!fromLanding) {
         setStatus(getLang() === 'en' ? 'Parsing 3D hair mesh...' : '解析三维发模中...');
       }
-      sourceMesh = await loader;
+      const loaded = await loader;
+      if (revision !== loadRevision) return;
+      // A new solve may have started while a dense file was decoding.
+      cancelActiveSolve();
+      if (!switchingPart) sourceAsset = loaded;
+      sourceMesh = loaded;
+      syncPartPicker(!switchingPart);
       currentGroom = null;
+      syncPreviewMode();
       solverSettingsPending = false;
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
@@ -878,7 +1010,7 @@ async function bootstrap() {
       if (btnRotateUp) btnRotateUp.disabled = false;
       updateMeshMeta();
       updateHud();
-      const warnKind = sourceMesh.diagnostics?.warningKind ?? null;
+      const warnKind = isFacial() || sourceMesh.parts ? null : sourceMesh.diagnostics?.warningKind ?? null;
       const texTags: string[] = [];
       if (sourceMesh.baseColorTex) texTags.push(`baseColor(${sourceMesh.baseColorTex.width}x${sourceMesh.baseColorTex.height})`);
       if (sourceMesh.normalTex) texTags.push(`normal(${sourceMesh.normalTex.width}x${sourceMesh.normalTex.height})`);
@@ -903,7 +1035,11 @@ async function bootstrap() {
         setStatus(null);
       }
     } catch (err) {
-      showAppError('load', err, { filename });
+      if (revision === loadRevision) {
+        btnSolve.disabled = !sourceMesh;
+        if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
+        showAppError('load', err, { filename });
+      }
     }
   };
 
@@ -930,6 +1066,8 @@ async function bootstrap() {
     try {
       setStatus(getLang() === 'en' ? 'Parsing head collision mesh...' : '解析头模网格...');
       headMesh = await loadMeshFromArrayBuffer(await f.arrayBuffer(), f.name);
+      syncPartPicker();
+      markSolverSettingsPending();
       recordLog('head_load', `${headMesh.name} (${headMesh.vertexCount}v, ${headMesh.triangleCount}t)`);
       updateMeshMeta();
       lastActiveError = null;
@@ -941,14 +1079,19 @@ async function bootstrap() {
 
   $('btn-clear-head').addEventListener('click', () => {
     headMesh = null;
+    syncPartPicker();
+    markSolverSettingsPending();
     updateMeshMeta();
   });
 
   btnRotateUp?.addEventListener('click', () => {
     if (!sourceMesh || solving) return;
     try {
-      sourceMesh = rotateMeshUpAxis(sourceMesh);
+      // Keep every selectable node (including skin and barriers) in the same frame.
+      sourceAsset = rotateMeshUpAxis(sourceAsset ?? sourceMesh);
+      sourceMesh = selectMeshPart(sourceAsset, Number(sourcePart.value));
       currentGroom = null;
+      syncPreviewMode();
       solverSettingsPending = false;
       autoFrontRetried = false;
       autoFrontNoticeAxis = null;
@@ -989,7 +1132,7 @@ async function bootstrap() {
           : (isEn
             ? 'Rotated mesh 90° · If solving fails, try manually setting Front Axis (+X/-X/+Y/-Y) in Solve Hair'
             : '已旋转模型 90° · 若解算失败请在底部「发丝解算」→「正脸朝向」手动切换 +X/-X/+Y/-Y');
-      setStatus(rotateHint, 'info');
+      setStatus(isFacial() ? (isEn ? 'Rotated mesh 90° · Check Forward and Up axes' : '已旋转模型 90° · 请检查正面轴和上方轴') : rotateHint, 'info');
       solveDoneHideTimer = window.setTimeout(() => {
         if (!solving && !lastActiveError) setStatus(null);
       }, 3600);
@@ -1124,6 +1267,55 @@ async function bootstrap() {
       btnSolve.textContent = t('solver.regen');
     }
   };
+  const syncAxes = () => {
+    const forward = $<HTMLSelectElement>('facial-forward');
+    const up = Math.ceil(facialValue('up') / 2);
+    for (const option of Array.from(forward.options)) {
+      option.disabled = Math.ceil(Number(option.value) / 2) === up;
+    }
+    if (forward.selectedOptions[0]?.disabled) forward.value = '0';
+  };
+  syncAxes();
+  bottomSolverModule?.classList.toggle('facial-mode', isFacial());
+  $('facial-up').addEventListener('change', syncAxes);
+  $('facial-preset').addEventListener('change', () => {
+    // Preset budgets, launch and clearance mirror facial_hair.cpp; keep styling overrides.
+    const defaults = [
+      [600, 38000, 5, 47, 0.72], [850, 32000, 9, 28, 1],
+      [950, 34000, 11, 32, 1.25], [1050, 34000, 15, 37, 1.55],
+    ][facialValue('preset') === 5 ? 0 : facialValue('preset') - 1];
+    ['guides', 'count', 'points', 'launch', 'mouth'].forEach((key, i) => {
+      $<HTMLInputElement>(`facial-${key}`).value = String(defaults[i]);
+    });
+    if (facialValue('preset') === 5) {
+      $<HTMLInputElement>('facial-clump').value = '0.74';
+      $<HTMLInputElement>('facial-frizz').value = '0.35';
+      $<HTMLInputElement>('facial-curl').value = '0.35';
+      $<HTMLInputElement>('facial-feather').value = '0.90';
+    }
+  });
+  $('facial-lookdev').addEventListener('input', () => renderer.updateShader(readShaderParams()));
+  $('facial-settings').addEventListener('input', markSolverSettingsPending);
+  $('facial-settings').addEventListener('change', markSolverSettingsPending);
+  collisionOptions.addEventListener('change', markSolverSettingsPending);
+  basePart.addEventListener('change', () => syncPartPicker());
+  groomMode.addEventListener('change', () => {
+    bottomSolverModule?.classList.toggle('facial-mode', isFacial());
+    if (!currentGroom && styleRoughness) {
+      roughnessInput.value = styleRoughness[previewMode()];
+      syncShader();
+    }
+    syncPartPicker();
+    if (isFacial() && activeWarnKind) setStatus(null);
+    markSolverSettingsPending();
+    setDockSolveLabel(null);
+  });
+  sourcePart.addEventListener('change', () => {
+    if (!sourceAsset || solving) return;
+    const asset = sourceAsset;
+    const id = Number(sourcePart.value);
+    void loadSource(Promise.resolve().then(() => selectMeshPart(asset, id)), false, asset.name, true);
+  });
   const syncSolverLabels = () => {
     const strands = Number($<HTMLInputElement>('inp-strands').value);
     const pts = $<HTMLInputElement>('inp-points').value;
@@ -1174,7 +1366,7 @@ async function bootstrap() {
     $('val-radius').textContent = fp.radiusScale.toFixed(2);
     $('val-clump').textContent = fp.clump.toFixed(2);
     $('val-flyaways').textContent = fp.flyaways.toFixed(2);
-    $('sum-finish').textContent = getLang() === 'en'
+    $('sum-finish').textContent = currentGroom?.facial ? t('facial.preview') : getLang() === 'en'
       ? `×${fp.children} · Den ${Math.round(fp.density * 100)}% · Clump ${fp.clump.toFixed(2)}`
       : `×${fp.children} · 密度 ${Math.round(fp.density * 100)}% · 聚束 ${fp.clump.toFixed(2)}`;
     renderer.updateFinish(fp);
@@ -1199,6 +1391,7 @@ async function bootstrap() {
     return t(keys[mode] ?? 'shader.short0');
   };
   const syncShader = () => {
+    if (styleRoughness) styleRoughness[previewMode()] = roughnessInput.value;
     const sp = readShaderParams();
     $('val-light').textContent = `${sp.lightAngleDeg}°`;
     $('val-roughness').textContent = sp.roughness.toFixed(2);
@@ -1216,6 +1409,35 @@ async function bootstrap() {
     $(id).addEventListener('change', syncShader);
   });
 
+  const syncHeadLookLabel = (input: HTMLInputElement) => {
+    $(`val-${input.id}`).textContent = input.valueAsNumber.toFixed(2);
+  };
+  $('hair-lookdev').addEventListener('input', (event) => {
+    const input = event.target as HTMLInputElement;
+    syncHeadLookLabel(input);
+    if (currentGroom?.facial) return;
+    if (input.id === 'hairTipTaper' || input.id === 'hairFrizzWave') syncFinish();
+    else syncShader();
+  });
+  styleSelect.addEventListener('change', () => {
+    const style = headStyle();
+    pendingPresetChildren = null;
+    $<HTMLInputElement>('inp-children').value = String(style.gnChildren);
+    $<HTMLInputElement>('inp-clump').value = String(style.gnClump);
+    $<HTMLInputElement>('inp-flyaways').value = String(style.gnFlyaways);
+    styleRoughness = { head: String(style.roughness), facial: styleRoughness?.facial ?? roughnessInput.value };
+    if (!currentGroom?.facial) roughnessInput.value = styleRoughness.head;
+    for (const key of HEAD_LOOK_KEYS) {
+      const input = $<HTMLInputElement>(key);
+      input.valueAsNumber = style[key];
+      syncHeadLookLabel(input);
+    }
+    syncFinish();
+    syncShader();
+    // The exact radii are also passed to the next explicit solve for export.
+    if (!solving) setDockSolveLabel(null);
+  });
+
   // Real-time WebGPU XPBD physics controls
   const syncXpbd = () => {
     const xp = readXpbdParams();
@@ -1223,7 +1445,7 @@ async function bootstrap() {
     $('val-stiffness').textContent = xp.stiffness.toFixed(2);
     $('val-damping').textContent = xp.damping.toFixed(3);
     $('val-wind').textContent = xp.wind.toFixed(2);
-    $('sum-xpbd').textContent = xp.enabled
+    $('sum-xpbd').textContent = currentGroom?.facial ? t('physics.off') : xp.enabled
       ? (getLang() === 'en' ? `XPBD On · Inertia ${xp.inertia.toFixed(2)}` : `XPBD 开启 · 惯性 ${xp.inertia.toFixed(2)}`)
       : t('physics.off');
     renderer.updateXpbd(xp);
@@ -1232,6 +1454,18 @@ async function bootstrap() {
     $(id).addEventListener('input', syncXpbd);
     $(id).addEventListener('change', syncXpbd);
   });
+  // The committed preview, not the mode being edited, owns the live controls.
+  const syncPreviewMode = () => {
+    const facial = Boolean(currentGroom?.facial);
+    for (const id of ['inp-children', 'inp-clump', 'inp-flyaways', 'inp-self-ao', 'chk-cavity',
+      'chk-xpbd', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind']) {
+      $<HTMLInputElement>(id).disabled = facial;
+    }
+    if (styleRoughness) roughnessInput.value = styleRoughness[previewMode()];
+    syncFinish();
+    syncShader();
+    syncXpbd();
+  };
   const triggerShake = () => {
     $<HTMLInputElement>('chk-xpbd').checked = true;
     syncXpbd();
@@ -1327,6 +1561,7 @@ async function bootstrap() {
   updateMeshMeta();
   updateHud();
   onLangChange(() => {
+    syncPartPicker();
     syncThreadOptions();
     syncSampleCountSummary();
     syncFinish();

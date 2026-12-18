@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.1.0';
+export const CORE_VERSION = '1.2.0';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.15-0550';
+export const WEB_VERSION = '2026.12.18-1630';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -114,27 +114,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次 v1.1.0 带来显存预算化 WASM/WebGPU 预览重构、64 位指针安全与着色器派发加速，并同步原生内核升级：',
+    subtitle: '本次重大升级新增原生面部毛发/胡须求解器、头发风格预设、实时 Look-dev 调参与多部件 GLB 选择：',
     items: [
       {
-        badge: '显存',
-        title: '预算化 WASM64/32 预览打包与即时释放',
-        desc: '新增 _mtg_wasm_pack_gpu_budgeted 按显存与点数硬上限智能打包，GPU 上传完成后立即释放浏览器暂存数组，显著降低高发量 OOM 风险。',
+        badge: '胡须',
+        title: '新增面部毛发 / 胡须模式（Facial Hair）与 SCRUFFY 重胡茬预设',
+        desc: '原生 C++20/WASM 新增胡须与胡茬求解器，支持宏观发簇粗犷度、浮雕沟壑雕刻、脸颊斑驳羽化过渡与实时面部毛发 Look-dev 调节。',
       },
       {
-        badge: '渲染',
-        title: '子发与 64³ Self-AO 精确派发优化',
-        desc: 'finish.wgsl 与 hairAo.wgsl 改按活跃曲线/点数与父步长直接派发，消除低效密度过滤分支，实时调节更流畅。',
+        badge: '预设',
+        title: '新增头发风格预设与实时 Look-dev 精修控件',
+        desc: '支持 Default / Realistic Fine / Tousled 头发风格预设，并可 60 FPS 实时微调发梢锥度、毛躁波动、根部阴影、对比度与发簇色彩变化。',
+      },
+      {
+        badge: '网格',
+        title: '新增多部件 GLB 选择器与显式头皮生根增强',
+        desc: '支持在包含头模、头发与胡须的单个 .glb 中直接选择目标部件及绑定基底，并进一步优化显式头皮贴合与悬垂区生根质量。',
       },
       {
         badge: '内核',
-        title: '原生 C++20 核心模块化与 D3D11 GPU 加速',
-        desc: '桌面插件与 CLI 同步完成模块化拆分、Windows D3D11 表面加速、发根 8mm 净空保护及 5 µm 精确三次 Bézier UE Groom 导出。',
-      },
-      {
-        badge: '稳定',
-        title: 'WASM64 指针规范化与堆扩容视图安全',
-        desc: '统一处理 wasm64 (bigint) / wasm32 (i32) 内存偏移与堆增长后的视图刷新，高面数 5M 模型切换更稳健。',
+        title: '同步 v1.2.0 C++20/WASM64 内核与显存预算化打包',
+        desc: '集成最新 WASM64/WASM32 求解内核、预算化 GPU 预览打包与可编辑 Maya XGen / UE 5 µm 精确三次 Bézier .abc 导出。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -147,27 +147,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'v1.1.0 brings budgeted WASM/WebGPU preview packing, 64-bit pointer safety, faster WGSL dispatch, and the modular C++20 core:',
+    subtitle: 'This release adds the native facial hair / beard solver, head-hair style presets, real-time look-dev controls, and multi-part GLB selection:',
     items: [
       {
-        badge: 'VRAM',
-        title: 'Budgeted WASM64/32 Preview Packing & Instant Reclaim',
-        desc: 'Added _mtg_wasm_pack_gpu_budgeted to respect strict point/VRAM budgets and immediately release staging buffers after GPU upload, reducing OOM crashes.',
+        badge: 'BEARD',
+        title: 'Facial Hair / Beard Mode & SCRUFFY Heavy-Stubble Preset',
+        desc: 'New native C++20/WASM facial solver with macro-lock ruggedness, relief valley carving, patchy cheek feathering, and real-time facial look-dev controls.',
       },
       {
-        badge: 'GPU',
-        title: 'Active-Stride Finish & 64³ Self-AO Shaders',
-        desc: 'Refactored finish.wgsl and hairAo.wgsl to dispatch strictly over active points and parent strides, removing redundant density branches.',
+        badge: 'STYLE',
+        title: 'Head-Hair Style Presets & Live Look-Dev Sliders',
+        desc: 'Switch Default / Realistic Fine / Tousled presets and tune tip taper, frizz wave, root shadow, contrast, saturation, and lock variation at 60 FPS.',
+      },
+      {
+        badge: 'GLB',
+        title: 'Multi-Part GLB Selector & Explicit-Scalp Rooting Fixes',
+        desc: 'Pick individual hair, beard, and head meshes from multi-part .glb files directly in browser, backed by upgraded explicit-scalp rooting accuracy.',
       },
       {
         badge: 'CORE',
-        title: 'Modular C++20 Core, D3D11 Accel & Exact Bézier UE Export',
-        desc: 'Desktop add-on and CLI ship with Windows D3D11 surface acceleration, 8 mm Finish root clearance, and 5 µm cubic Bézier UE Groom export.',
-      },
-      {
-        badge: 'SAFE',
-        title: 'Normalized WASM64/32 Pointers & Heap-Growth Safety',
-        desc: 'Safely handles bigint/i32 pointers and refreshed HEAP views across memory growth when switching 5M-triangle assets.',
+        title: 'v1.2.0 C++20/WASM64 Core & Budgeted WebGPU Preview',
+        desc: 'Updated WASM64/WASM32 solver bundles with budgeted GPU preview packing and exact UE .abc / editable Maya XGen export.',
       },
     ],
     noticeLabel: 'Note',
@@ -182,12 +182,12 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'AnyHair v1.1.0 已上线：预算化 WASM64/WebGPU 预览打包、活跃步长着色器加速与原生内核升级',
+    summary: 'Web 端已升级至 v1.2.0：新增面部毛发/胡须模式、头发预设实时微调与多部件 GLB 选择',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'AnyHair v1.1.0 live: budgeted WASM64/WebGPU preview packing, active-stride shaders & modular C++20 core',
+    summary: 'Web updated to v1.2.0: facial hair mode, head-hair style presets & multi-part GLB selector',
     closeAria: 'Dismiss web update notice',
   },
 };

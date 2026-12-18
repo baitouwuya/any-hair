@@ -901,8 +901,12 @@ def main(scalp=None, directory=None):
         if not cmds.polyEvaluate(scalp, uvcoord=True):
             raise RuntimeError("Make the matching, populated UV set current on the binding scalp.")
         if classic:
-            return _classic(scalp, _import(curve_path, group, "nurbsCurve"), name, arnold)
-        return _interactive(scalp, curve_path, name)
+            result = _classic(scalp, _import(curve_path, group, "nurbsCurve"), name, arnold)
+        else:
+            result = _interactive(scalp, curve_path, name)
+        if include_scalp and globals().get("HIDE_IMPORTED_SCALP", False):
+            cmds.setAttr(scalp + ".visibility", False)
+        return result
     except _Cancelled:
         cmds.warning("AnyHair: Import canceled.")
         return None

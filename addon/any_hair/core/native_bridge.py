@@ -14,6 +14,22 @@ if TYPE_CHECKING:
 MTG_ABI_VERSION = 101
 MTG_SCALP_INPUT_V1_VERSION = 1
 MTG_SCALP_FLAG_FLIP_NORMALS = 1 << 0
+MTG_FACIAL_GROOM_V1_VERSION = 1
+MTG_FACIAL_PRESET_AUTO = 0
+MTG_FACIAL_PRESET_STUBBLE = 1
+MTG_FACIAL_PRESET_SHORT_BEARD = 2
+MTG_FACIAL_PRESET_FULL_BEARD = 3
+MTG_FACIAL_PRESET_LONG_BEARD = 4
+MTG_FACIAL_AXIS_AUTO = 0
+MTG_FACIAL_AXIS_POS_X = 1
+MTG_FACIAL_AXIS_NEG_X = 2
+MTG_FACIAL_AXIS_POS_Y = 3
+MTG_FACIAL_AXIS_NEG_Y = 4
+MTG_FACIAL_AXIS_POS_Z = 5
+MTG_FACIAL_AXIS_NEG_Z = 6
+MTG_FACIAL_FLAG_FORCE_OPEN_SHELL = 1 << 0
+MTG_FACIAL_FLAG_FORCE_CLOSED_VOLUME = 1 << 1
+MTG_FACIAL_FLAG_REQUIRE_EXPLICIT_FRONT = 1 << 2
 ATTR_XPBD_BIND_U = 'xpbd_bind_u'
 U32, I32, U64, F32, F64 = C.c_uint32, C.c_int32, C.c_uint64, C.c_float, C.c_double
 PF, PI = C.POINTER(F32), C.POINTER(I32)
@@ -74,6 +90,19 @@ class MtgScalpInputV1(C.Structure):
         ("face_mask_count", U32),
         ("flags", U32),
         ("face_mask", C.POINTER(C.c_uint8)),
+    ]
+
+
+class MtgFacialGroomConfig(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ("struct_size", U32), ("version", U32), ("preset", U32), ("flags", U32),
+        ("guide_count", U32), ("render_count", U32), ("points_per_curve", U32), ("seed", U32),
+        ("forward_axis", U32), ("up_axis", U32), ("auto_scale_normalize", U32), ("thread_count", U32),
+        ("length_scale", F32), ("density_scale", F32), ("width_scale", F32), ("launch_angle_deg", F32),
+        ("clump_strength", F32), ("frizz_strength", F32), ("curl_strength", F32), ("edge_feather", F32),
+        ("mouth_setback", F32), ("manual_scale_mult", F32), ("reserved", U32 * 2),
+        ("base_mesh", C.POINTER(MtgScalpInputV1)), ("collider_mesh", C.POINTER(MtgInputMesh)),
     ]
 
 
@@ -252,6 +281,14 @@ class MtgOutputGroom(C.Structure):
 
 # Pinned independently of ctypes. The source-tree test also checks these against the C header.
 ABI_LAYOUT = {
+    MtgFacialGroomConfig: (112, 8, {
+        "struct_size": 0, "version": 4, "preset": 8, "flags": 12, "guide_count": 16,
+        "render_count": 20, "points_per_curve": 24, "seed": 28, "forward_axis": 32,
+        "up_axis": 36, "auto_scale_normalize": 40, "thread_count": 44, "length_scale": 48,
+        "density_scale": 52, "width_scale": 56, "launch_angle_deg": 60, "clump_strength": 64,
+        "frizz_strength": 68, "curl_strength": 72, "edge_feather": 76, "mouth_setback": 80,
+        "manual_scale_mult": 84, "reserved": 88, "base_mesh": 96, "collider_mesh": 104,
+    }),
     I32: (4, 4, {
     }),
     U32: (4, 4, {
@@ -488,6 +525,10 @@ def load_library(path=None):
         func = getattr(lib, name, None)
         if func is not None:
             func.argtypes, func.restype = mesh_args + args, I32
+    facial = getattr(lib, 'mtg_solve_facial_groom_v1', None)
+    if facial is not None:
+        facial.argtypes = [C.POINTER(MtgInputMesh), C.POINTER(MtgFacialGroomConfig), output_arg]
+        facial.restype = I32
     return lib
 
 
@@ -721,19 +762,19 @@ class ScalpBindingSnapshot(NamedTuple):
     Triangle rows follow Blender's evaluated loop-triangle order. The three
     corners of each row use the marshaled order, including reflection correction.
     """
-    uv_layer_name: str
+    uv_layer_name: str | None
     reflected: bool
     eval_vertex_count: int
     eval_tri_verts: 'np.ndarray'
     eval_tri_loops: 'np.ndarray'
     eval_tri_polygons: 'np.ndarray'
-    eval_tri_uv: 'np.ndarray'
+    eval_tri_uv: 'np.ndarray | None'
 
 
 class MeshSnapshot:
     """Own every pointed-to allocation through synchronous solve, including per-slot images."""
     def __init__(self, depsgraph, obj, *, geometry_only=False, explicit_scalp=False,
-                 scalp_vertex_group=None, origin=None, center_origin=False):
+                 scalp_vertex_group=None, origin=None, center_origin=False, require_scalp_uv=True):
         import numpy as np
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.data
@@ -777,7 +818,7 @@ class MeshSnapshot:
             ids = np.ascontiguousarray(ids[:, ::-1])
         self.data.triangle_indices = self.pointer(ids, PI)
         if explicit_scalp:
-            self._capture_scalp(evaluated, ids, bool(det < 0), scalp_vertex_group)
+            self._capture_scalp(evaluated, ids, bool(det < 0), scalp_vertex_group, require_scalp_uv)
             return
         if geometry_only:
             return
@@ -850,18 +891,18 @@ class MeshSnapshot:
             self.data.color_domain = 1 if color.domain == 'POINT' else 2
             self.data.colors_rgba = self.pointer(rgba, PF)
 
-    def _capture_scalp(self, evaluated, ids, reflected, group_name):
+    def _capture_scalp(self, evaluated, ids, reflected, group_name, require_uv):
         import numpy as np
 
         mesh = evaluated.data
         tri = mesh.loop_triangles
         layer = next((layer for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers.active)
-        if layer is None:
+        if layer is None and require_uv:
             raise ValueError(f'{evaluated.name}: evaluated scalp needs an active render or active UV layer')
         loops = _read(tri, 'loops', 3, np.int32)
         if reflected:
             loops = np.ascontiguousarray(loops[:, ::-1])
-        uv = _read(layer.uv, 'vector', 2, np.float32)[loops]
+        uv = _read(layer.uv, 'vector', 2, np.float32)[loops] if layer is not None else None
 
         self.face_mask = None
         if group_name is not None:
@@ -873,24 +914,25 @@ class MeshSnapshot:
                 (any(member.group == group_index and member.weight >= 0.5 for member in vertex.groups)
                  for vertex in mesh.vertices), dtype=np.bool_, count=len(mesh.vertices))
             self.face_mask = selected[ids].all(axis=1).astype(np.uint8)
-            eligible_uv = uv[self.face_mask != 0]
-            if not len(eligible_uv):
+            if not self.face_mask.any():
                 raise ValueError(f'{evaluated.name}: group {group_name!r} selects no evaluated triangles '
                                  '(all three vertices must have weight >= 0.5)')
-        else:
-            eligible_uv = uv
-
-        if not np.isfinite(eligible_uv).all():
-            raise ValueError(f'{evaluated.name}: UV layer {layer.name!r} has non-finite UVs on selected triangles')
-        # Match native's exact-zero signed double-area test on authored float32 UVs.
-        corners = eligible_uv.astype(np.float64)
-        ab = corners[:, 1] - corners[:, 0]
-        ac = corners[:, 2] - corners[:, 0]
-        if np.any(ab[:, 0] * ac[:, 1] == ab[:, 1] * ac[:, 0]):
-            raise ValueError(f'{evaluated.name}: UV layer {layer.name!r} has zero-area UVs on selected triangles')
-        self.data.triangle_uv = self.pointer(uv, PF)
+        if uv is not None:
+            eligible_uv = uv if self.face_mask is None else uv[self.face_mask != 0]
+            corners = eligible_uv.astype(np.float64)
+            ab = corners[:, 1] - corners[:, 0]
+            ac = corners[:, 2] - corners[:, 0]
+            finite = np.isfinite(corners).all()
+            if not finite or np.any(ab[:, 0] * ac[:, 1] == ab[:, 1] * ac[:, 0]):
+                if require_uv:
+                    issue = 'zero-area UVs' if finite else 'non-finite UVs'
+                    raise ValueError(f'{evaluated.name}: UV layer {layer.name!r} has {issue} on selected triangles')
+                layer = uv = None
+            else:
+                self.data.triangle_uv = self.pointer(uv, PF)
         polygons = _read(tri, 'polygon_index', 1, np.int32).ravel()
-        self.scalp_binding = ScalpBindingSnapshot(layer.name, reflected, len(mesh.vertices), ids, loops, polygons, uv)
+        self.scalp_binding = ScalpBindingSnapshot(layer.name if layer is not None else None, reflected,
+                                                  len(mesh.vertices), ids, loops, polygons, uv)
 
     def pointer(self, array, kind):
         self._owners.append(array)
@@ -929,6 +971,14 @@ class MeshSnapshot:
 
 
 FRONTS = ('AUTO', 'POS_X', 'NEG_X', 'POS_Y', 'NEG_Y')
+FACIAL_AXES = FRONTS + ('POS_Z', 'NEG_Z')
+_FACIAL_PRESETS = {
+    'STUBBLE': MTG_FACIAL_PRESET_STUBBLE, 'SCRUFFY': MTG_FACIAL_PRESET_SHORT_BEARD,
+    'SHORT_BEARD': MTG_FACIAL_PRESET_SHORT_BEARD,
+    'FULL_BEARD': MTG_FACIAL_PRESET_FULL_BEARD, 'LONG_BEARD': MTG_FACIAL_PRESET_LONG_BEARD,
+}
+_FACIAL_TOPOLOGY_FLAGS = {'AUTO': 0, 'OPEN_SHELL': MTG_FACIAL_FLAG_FORCE_OPEN_SHELL,
+                          'CLOSED_VOLUME': MTG_FACIAL_FLAG_FORCE_CLOSED_VOLUME}
 
 
 @contextmanager
@@ -1041,6 +1091,90 @@ def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp
         out.diagnostics = _read_diagnostics(out)
         # Native input borrows have ended. Only the Python binding provenance is retained.
         del source, head, head_mesh, cfg, scalp, scalp_input
+        yield out
+    finally:
+        lib.mtg_free_groom(C.byref(out))
+
+
+def make_facial_config(options, meters_per_unit, *, base=None, collider=None):
+    if not 0 < meters_per_unit < float('inf'):
+        raise ValueError('Scene scale must be finite and positive')
+    forward = FACIAL_AXES.index(options.facial_forward_axis)
+    up = FACIAL_AXES.index(options.facial_up_axis)
+    if forward and up and (forward - 1) // 2 == (up - 1) // 2:
+        raise ValueError('Facial forward and up must use different axes')
+    # Automatic calibration already measures the sculpt in world units.
+    scale = options.facial_scale_mult * (1.0 if options.facial_auto_scale else meters_per_unit)
+    if not 0 < scale <= 1000:
+        raise ValueError('Facial scale multiplier is outside the native range (0, 1000]')
+    # Artist scales stay relative in the UI and CLI plan. Apply the baseline once, here.
+    length, density, width = options.facial_length_scale, options.facial_density_scale, options.facial_width_scale
+    if options.facial_preset == 'SCRUFFY':
+        length *= .78
+        density *= .88
+        width *= 1.14
+        if width > 16.:
+            raise ValueError('Scruffy width exceeds the facial v1 limit of 16 after the 1.14x multiplier')
+    return MtgFacialGroomConfig(
+        struct_size=C.sizeof(MtgFacialGroomConfig), version=MTG_FACIAL_GROOM_V1_VERSION,
+        preset=_FACIAL_PRESETS[options.facial_preset], flags=_FACIAL_TOPOLOGY_FLAGS[options.facial_topology_mode],
+        guide_count=options.max_macro_locks, render_count=0 if options.auto_budget else options.strand_count,
+        points_per_curve=0 if options.auto_budget else options.points_per_strand,
+        seed=options.seed, forward_axis=forward, up_axis=up,
+        auto_scale_normalize=options.facial_auto_scale, thread_count=min(options.thread_count, 256),
+        length_scale=length, density_scale=density, width_scale=width, launch_angle_deg=options.facial_launch_angle_deg,
+        clump_strength=options.facial_clump_strength, frizz_strength=options.facial_frizz_strength,
+        curl_strength=options.facial_curl_strength, edge_feather=options.facial_edge_feather,
+        mouth_setback=options.facial_mouth_setback_mm, manual_scale_mult=scale,
+        base_mesh=C.pointer(base) if base is not None else None,
+        collider_mesh=C.pointer(collider) if collider is not None else None,
+    )
+
+
+@contextmanager
+def solve_facial(context, source_object, options, *, base_object=None, base_vertex_group=None,
+                 base_flip_normals=False, collider_object=None):
+    """Yield ABI 101 output in the source's shared rebased frame."""
+    for role, obj in (('binding skin', base_object), ('collider', collider_object)):
+        if obj is not None and (obj == source_object or obj.type != 'MESH'):
+            raise ValueError(f'Choose a {role} mesh separate from the source sculpt')
+    if base_object is None and (base_vertex_group is not None or base_flip_normals):
+        raise ValueError('A facial skin mesh is required for a vertex group or normal flip')
+    lib = load_library()
+    solve_native = getattr(lib, 'mtg_solve_facial_groom_v1', None)
+    if solve_native is None:
+        raise RuntimeError('This native library lacks Facial Hair support. Update the AnyHair native library.')
+    depsgraph = context.evaluated_depsgraph_get()
+    source = MeshSnapshot(depsgraph, source_object, center_origin=True)
+    base = base_input = collider = None
+    if base_object is not None:
+        base = MeshSnapshot(depsgraph, base_object, explicit_scalp=True, require_scalp_uv=False,
+                            scalp_vertex_group=base_vertex_group, origin=source.origin)
+        mask = base.face_mask
+        base_input = MtgScalpInputV1(
+            struct_size=C.sizeof(MtgScalpInputV1), version=MTG_SCALP_INPUT_V1_VERSION,
+            mesh=C.pointer(base.data), face_mask_count=mask.size if mask is not None else 0,
+            flags=MTG_SCALP_FLAG_FLIP_NORMALS if base_flip_normals else 0,
+            face_mask=base.pointer(mask, C.POINTER(C.c_uint8)) if mask is not None else None,
+        )
+    if collider_object is not None:
+        collider = MeshSnapshot(depsgraph, collider_object, geometry_only=True, origin=source.origin)
+    cfg = make_facial_config(options, context.scene.unit_settings.scale_length, base=base_input,
+                             collider=collider.data if collider is not None else None)
+    out = MtgOutputGroom(struct_size=C.sizeof(MtgOutputGroom), abi_version=MTG_ABI_VERSION)
+    try:
+        status = solve_native(C.byref(source.data), C.byref(cfg), C.byref(out))
+        if status:
+            error = (lib.mtg_last_error() or b'').decode('utf-8', 'replace')
+            raise RuntimeError(f'mtg_solve_facial_groom_v1 returned {status}: {error}')
+        if not out.stats_json or not out.owner:
+            raise RuntimeError('ABI 101 success returned an incomplete owned facial groom')
+        out.scalp_binding = base.scalp_binding if base is not None else None
+        out.origin = source.origin
+        out.diagnostics = _read_diagnostics(out)
+        if out.diagnostics.get('solver_mode') != 'facial':
+            raise RuntimeError('Native facial solve returned invalid mode diagnostics')
+        del source, base, base_input, collider, cfg
         yield out
     finally:
         lib.mtg_free_groom(C.byref(out))
@@ -1166,6 +1300,26 @@ def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_lengt
     return station, hold
 
 
+def facial_dynamics_fields(station, offsets, gather_end=None):
+    """Keep the native guide stations and hold the first part of every bristle."""
+    import numpy as np
+
+    roots, tips = offsets[:-1], offsets[1:] - 1
+    if gather_end is not None and (gather_end.shape != roots.shape or np.any(gather_end < 2)
+                                   or np.any(gather_end >= tips - roots)):
+        raise ValueError('Native facial groom has invalid gather boundaries')
+    if (not np.isfinite(station).all() or np.any((station < 0.) | (station > 1.))
+            or np.any(station[roots] != 0.) or np.any(station[tips] != 1.)):
+        raise ValueError('Native facial groom has invalid bind stations')
+    decreases = station[1:] < station[:-1]
+    decreases[roots[1:] - 1] = False
+    if np.any(decreases):
+        raise ValueError('Native facial groom has nonmonotone bind stations')
+    t = np.clip((station - .14) / .51, 0., 1.)
+    hold = 1. - t * t * (3. - 2. * t)
+    return station, hold
+
+
 # Reserved compatibility buffers remain in the ABI. The current Finish
 # graph uses surf_normal and finish_allowance for its cross-section.
 _LEGACY_FINISH_FIELDS = frozenset(('ribbon_spread_xyz', 'ribbon_normal_xyz', 'ribbon_finish', 'flyaway_gain'))
@@ -1231,11 +1385,14 @@ def write_curves(hair, out, *, guides, diagnostics=None):
     regions = _view(out.curves.updo_region, total)[a:b, 0]
     gather_end = _view(out.curves.scalp_gather_end, total)[a:b, 0]
     station = _view(out.points.xpbd_bind_u, out.point_count)[start:stop, 0]
-    bind_u, hold = dynamics_fields(
-        station, local, regions, xyz_local, has_mount='updo_mount_world' in info,
-        emergence_length=info['skull_radius_world'] * .05, scalp_gather_end=gather_end,
-        hold_through_emergence=True, reuse_station=True,
-    )
+    if info.get('solver_mode') == 'facial':
+        bind_u, hold = facial_dynamics_fields(station, local, gather_end)
+    else:
+        bind_u, hold = dynamics_fields(
+            station, local, regions, xyz_local, has_mount='updo_mount_world' in info,
+            emergence_length=info['skull_radius_world'] * .05, scalp_gather_end=gather_end,
+            hold_through_emergence=True, reuse_station=True,
+        )
     _attribute(hair, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
     _attribute(hair, ATTR_XPBD_BIND_U, 'POINT', 'FLOAT', bind_u)
     return reference

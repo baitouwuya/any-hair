@@ -19,8 +19,10 @@ from .core import (
     setup_xpbd_hair_dynamics,
 )
 from .core.card_setup import is_hair_cards
-from .core.groom_setup import find_groom_guides, is_guide_groom, is_render_groom
-from .core.types import GroomConfig
+from .core.groom_setup import (
+    find_finish_modifier, find_groom_guides, is_guide_groom, is_render_groom, set_finish_modifier_input,
+)
+from .core.types import GROOM_MODE_KEY, GroomConfig
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
 from .core.xgen_export import (
     DEFAULT_GUIDE_CAP,
@@ -63,6 +65,47 @@ def resolve_active_groom(context: bpy.types.Context) -> bpy.types.Object | None:
     if active is not None and active.get("is_groom_scalp"):
         return next((obj for obj in context.view_layer.objects if is_render_groom(obj) and obj.parent == active), None)
     return next((obj for obj in context.view_layer.objects if is_render_groom(obj)), None)
+
+
+def update_facial_look(settings, context, *, socket=None, value=None):
+    """Edit only the active facial output, never the solver or a head-hair fallback."""
+    if (settings.output_mode != "CURVES" or settings.groom_mode != "FACIAL_HAIR"
+            or getattr(context, "view_layer", None) is None):
+        return
+    groom = resolve_active_groom(context)
+    if groom is None or groom.get(GROOM_MODE_KEY) != 'FACIAL':
+        return
+    if socket is None:
+        if settings.shader_mode == "SOURCE_TEXTURE":
+            apply_hair_shader(groom, settings.to_config())
+        return
+    mod = find_finish_modifier(groom)
+    if mod is not None and mod.node_group is not None:
+        try:
+            set_finish_modifier_input(mod, socket, value, context=context)
+        except KeyError:
+            # Older .blend files have only Density and Radius Scale.
+            return
+
+
+def update_head_hair_look(settings, context, *, socket=None, value=None):
+    """Update only the active head-hair output; never invoke the solver."""
+    if (settings.output_mode != "CURVES" or settings.groom_mode != "HEAD_HAIR"
+            or getattr(context, "view_layer", None) is None):
+        return
+    groom = resolve_active_groom(context)
+    if groom is None or groom.get(GROOM_MODE_KEY) == "FACIAL":
+        return
+    if socket is None:
+        if settings.shader_mode == "SOURCE_TEXTURE":
+            apply_hair_shader(groom, settings.to_config())
+        return
+    mod = find_finish_modifier(groom)
+    if mod is not None and mod.node_group is not None:
+        try:
+            set_finish_modifier_input(mod, socket, value, context=context)
+        except KeyError:
+            return
 
 
 class MESH_TO_GROOM_OT_import_mesh(bpy.types.Operator, ImportHelper):
@@ -180,6 +223,23 @@ def groom_scalp_kwargs(settings, source):
     return dict(scalp_obj=scalp, scalp_vertex_group=group, scalp_flip_normals=settings.scalp_flip_normals)
 
 
+def facial_binding_kwargs(settings, source):
+    head = settings.head_mesh
+    base = settings.facial_base_mesh
+    collider = settings.facial_collider_mesh
+    group = None
+    if base is None and head is not None:
+        group = settings.scalp_vertex_group.strip() or None
+    binding = base if base is not None else head
+    for name, obj in (("Binding Skin", binding), ("Face / Lip Collider", collider)):
+        if obj is not None and (obj == source or obj.type != "MESH" or not len(obj.data.polygons)):
+            raise ValueError(f"{name} must be a separate mesh with faces")
+    if group is not None and head.vertex_groups.get(group) is None:
+        raise ValueError(f"{head.name} has no vertex group {group!r}")
+    return dict(facial_base_obj=base, facial_collider_obj=collider, scalp_vertex_group=group,
+                scalp_flip_normals=binding is not None and settings.scalp_flip_normals)
+
+
 class ANY_HAIR_OT_fit_prefab_scalp(bpy.types.Operator):
     bl_idname = "any_hair.fit_prefab_scalp"
     bl_label = "Fit Prefab Scalp"
@@ -189,7 +249,8 @@ class ANY_HAIR_OT_fit_prefab_scalp(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         settings = context.scene.any_hair
-        return context.mode == "OBJECT" and settings.output_mode == "CURVES" and resolve_source_mesh(context) is not None
+        return (context.mode == "OBJECT" and settings.output_mode == "CURVES"
+                and settings.groom_mode == "HEAD_HAIR" and resolve_source_mesh(context) is not None)
 
     def execute(self, context):
         settings = context.scene.any_hair
@@ -226,7 +287,8 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
 
         settings = context.scene.any_hair
         try:
-            scalp_kwargs = groom_scalp_kwargs(settings, src)
+            scalp_kwargs = (facial_binding_kwargs(settings, src) if settings.groom_mode == "FACIAL_HAIR"
+                            else groom_scalp_kwargs(settings, src))
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -262,6 +324,8 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
         summary = (f"{result.curve_count:,}/{requested:,} fibers | {result.stats['macro_lock_count']:,} locks | "
                    f"{result.stats['elapsed_ms']:.0f} ms native | {dt:.2f} s total")
         stats = result.stats
+        if stats.get("solver_mode") == "facial":
+            summary += f" | {stats['topology_kind']} | median {stats['strand_length_mm_p50']:.1f} mm"
         if stats.get("scalp_mode") in {"explicit_object", "explicit_subset"} and "explicit_scalp_surviving_pins" in stats:
             summary += f" | 头皮根部绑定 {stats['explicit_scalp_surviving_pins']:,}"
         warnings = []
@@ -334,7 +398,7 @@ class MESH_TO_GROOM_OT_bind_to_head(bpy.types.Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         groom = resolve_active_groom(context)
-        return groom is not None and (
+        return groom is not None and groom.get(GROOM_MODE_KEY) != 'FACIAL' and (
             context.scene.any_hair.head_mesh is not None or groom.data.surface is not None
         )
 
@@ -441,7 +505,7 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
     export_scalp: BoolProperty(name="导出绑定头皮 (_scalp.abc)", default=True)
     export_maya_script: BoolProperty(name="生成 Maya 导入脚本 (.py)", default=True)
     evaluate_modifiers: BoolProperty(name="包含 Finish 修改器展开", default=True)
-    guide_count: IntProperty(name="Classic 导发数量", default=DEFAULT_GUIDE_CAP, min=0, max=2000)
+    guide_count: IntProperty(name="Classic 导发数量 (0=全部)", default=DEFAULT_GUIDE_CAP, min=0, max=2000)
     guide_cv_count: IntProperty(name="导发控制点数 (CV)", default=DEFAULT_GUIDE_CV_COUNT, min=4, max=32)
 
     @classmethod
@@ -508,6 +572,7 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
                 evaluate_modifiers=eval_mods,
                 max_curves=guide_count if profile == XGEN_GUIDES else 0,
                 guide_cv_count=guide_cv_count,
+                scale_cm=float(context.scene.unit_settings.scale_length) * 100.0,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             self.report({"ERROR"}, f"Maya XGen 导出失败: {exc}")
@@ -576,6 +641,9 @@ class ANY_HAIR_OT_apply_card_preset(bpy.types.Operator):
         elif self.preset == "HIGH":
             s.card_triangle_budget = 35000
             s.card_profile = "ARCH"
+        elif self.preset == "ULTRA":
+            s.card_triangle_budget = 75000
+            s.card_profile = "ARCH"
         else:
             s.card_triangle_budget = 15000
             s.card_profile = "ARCH"
@@ -584,7 +652,7 @@ class ANY_HAIR_OT_apply_card_preset(bpy.types.Operator):
 
 class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
     bl_idname = "any_hair.generate_cards"
-    bl_label = "一键生成发片头发 (Hair Cards)"
+    bl_label = "一键生成发片头发 (Beta)"
     bl_description = "将源发块网格转换为多层立体拱形/V折发片网格、UV 与内置/外部发片贴图集"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -630,7 +698,7 @@ class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
         dt = time.perf_counter() - t0
         l0, l1, l2, _ = result.layer_counts
         summary = (
-            f"{result.card_count:,} cards ({l0}/{l1}/{l2}) | "
+            f"Hair Cards (Beta) | {result.card_count:,} cards ({l0}/{l1}/{l2}) | "
             f"{result.triangle_count:,} tris | {result.atlas_size[0]}px | {dt:.2f} s"
         )
         settings.last_summary = summary

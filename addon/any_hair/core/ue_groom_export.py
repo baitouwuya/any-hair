@@ -18,6 +18,8 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from .types import FACIAL_BIND_UV_PREFIX, GROOM_MODE_KEY
+
 
 UE_GROOM_FULL = "UE_GROOM_FULL"
 UE_GUIDES_ONLY = "UE_GUIDES_ONLY"
@@ -502,20 +504,27 @@ def _pin_payload(guides, abc, scalp, cm_per_unit, scalp_matrix, *, sidecar=True,
     position_mesh = evaluated_mesh if evaluated_mesh is not None else mesh
     xyz = np.empty((len(position_mesh.vertices), 3), "<f4")
     position_mesh.vertices.foreach_get("co", xyz.ravel())
-    layer = mesh.uv_layers.get(guides.data.surface_uv_map)
-    if layer is None:
-        raise ValueError("The XPBD binding scalp is missing its UV map")
-    uv = np.empty((len(mesh.loops), 2), "<f4")
-    layer.uv.foreach_get("vector", uv.ravel())
-    pinned_uv = uv[corner[index]]
-    if evaluated_mesh is not None:
-        evaluated_layer = evaluated_mesh.uv_layers.get(guides.data.surface_uv_map)
-        if evaluated_layer is None:
-            raise ValueError("The evaluated XPBD binding scalp is missing its UV map")
-        evaluated_uv = np.empty((len(evaluated_mesh.loops), 2), "<f4")
-        evaluated_layer.uv.foreach_get("vector", evaluated_uv.ravel())
-        if not np.array_equal(pinned_uv, evaluated_uv[corner[index]]):
-            raise ValueError("Evaluated scalp UVs differ from the pinned UVs. Regenerate the groom.")
+    uv_name = guides.data.surface_uv_map
+    if guides.get(GROOM_MODE_KEY) == 'FACIAL' and not uv_name:
+        pinned_uv = np.stack([
+            _attribute(guides.data, f'{FACIAL_BIND_UV_PREFIX}{k}', 'CURVE', 'FLOAT2', 'vector', n, 2)
+            for k in range(3)
+        ], axis=1)
+    else:
+        layer = mesh.uv_layers.get(uv_name)
+        if layer is None:
+            raise ValueError("The XPBD binding scalp is missing its UV map")
+        uv = np.empty((len(mesh.loops), 2), "<f4")
+        layer.uv.foreach_get("vector", uv.ravel())
+        pinned_uv = uv[corner[index]]
+        if evaluated_mesh is not None:
+            evaluated_layer = evaluated_mesh.uv_layers.get(uv_name)
+            if evaluated_layer is None:
+                raise ValueError("The evaluated XPBD binding scalp is missing its UV map")
+            evaluated_uv = np.empty((len(evaluated_mesh.loops), 2), "<f4")
+            evaluated_layer.uv.foreach_get("vector", evaluated_uv.ravel())
+            if not np.array_equal(pinned_uv, evaluated_uv[corner[index]]):
+                raise ValueError("Evaluated scalp UVs differ from the pinned UVs. Regenerate the groom.")
     # Scalp transforms affect points only. Fiber widths use the curve object's scale.
     local = np.einsum("ij,ijk->ik", bary, xyz[faces[index]].astype(np.float64))
     if evaluated_mesh is not None:

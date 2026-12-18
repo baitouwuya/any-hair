@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import ctypes as C
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, replace, fields
 from enum import IntEnum
 import json
 import math
@@ -141,6 +141,7 @@ class MeshData:
 
     A validity mask is needed only when an attribute is absent on some corners.
     Source axis records the mesh's pre-conversion basis. Unit scale does not change XYZ.
+    Positions retain float64 precision until native marshalling.
     """
 
     positions: np.ndarray
@@ -162,7 +163,7 @@ class MeshData:
     corner_color_valid: np.ndarray | None = None
 
     def __post_init__(self):
-        self.positions = _dense(self.positions, np.float32)
+        self.positions = _dense(self.positions, np.float64)
         indices = np.asarray(self.indices)
         if self.positions.ndim != 2 or self.positions.shape[1] != 3 or len(self.positions) < 3:
             raise _mesh_error("Positions need shape (N, 3) with at least three vertices.")
@@ -241,7 +242,7 @@ class ScalpMeshData:
 
 @dataclass
 class GroomResult:
-    """Owned arrays indexed by the ABI buffer field names."""
+    """Owned arrays indexed by ABI field name, with world positions in float64."""
 
     curves: dict[str, np.ndarray]
     points: dict[str, np.ndarray]
@@ -389,10 +390,17 @@ def _scaled_texture(texture, factor, normal_scale):
     return pixels, _TEXTURE_ENCODINGS[encoding]
 
 
-def _marshal_mesh(mesh: MeshData, bridge, *, role="source", fallback_color=None):
+def _marshal_mesh(mesh: MeshData, bridge, *, role="source", fallback_color=None, origin=None):
     """Pin the complete input allocation graph on the descriptor for one synchronous call."""
-    if not np.isfinite(mesh.positions).all():
-        raise _mesh_error(f"The {role} mesh has non-finite vertex coordinates.")
+    with np.errstate(over="ignore", invalid="ignore"):
+        if origin is None:
+            xyz = _dense(mesh.positions, np.float32)
+        else:
+            # Subtract in float64 and write directly into the ABI buffer.
+            xyz = np.empty(mesh.positions.shape, dtype=np.float32)
+            np.subtract(mesh.positions, origin, out=xyz, dtype=np.float64)
+    if not np.isfinite(xyz).all():
+        raise _mesh_error(f"The {role} mesh has non-finite vertex coordinates in native space.")
     desc = bridge.MtgInputMesh(struct_size=C.sizeof(bridge.MtgInputMesh), abi_version=bridge.MTG_ABI_VERSION,
                                vertex_count=len(mesh.positions), triangle_count=len(mesh.indices))
     owners = desc._buffers = []
@@ -401,7 +409,7 @@ def _marshal_mesh(mesh: MeshData, bridge, *, role="source", fallback_color=None)
         owners.append(array)
         return array.ctypes.data_as(kind)
 
-    desc.positions_xyz = pointer(mesh.positions, bridge.PF)
+    desc.positions_xyz = pointer(xyz, bridge.PF)
     desc.triangle_indices = pointer(mesh.indices.view(np.int32), bridge.PI)
     if role == "head":
         return desc
@@ -522,7 +530,7 @@ def _positive_units(source: MeshData, auxiliary: MeshData, role: str) -> None:
                        hint="Normalize source and auxiliary coordinates to the same world space and units.")
 
 
-def _solve_config(mesh, config, head, bridge, *, cards_v2=False):
+def _solve_config(mesh, config, head, bridge, *, cards_v2=False, origin=None):
     types = import_addon_core("types")
     if isinstance(config, bridge.MtgSolveConfig):
         if config.struct_size != C.sizeof(type(config)) or config.abi_version != bridge.MTG_ABI_VERSION:
@@ -545,9 +553,12 @@ def _solve_config(mesh, config, head, bridge, *, cards_v2=False):
                 if "points_per_strand" in overrides:
                     raise _parameter_error("Use one of points_per_curve and points_per_strand.")
                 overrides["points_per_strand"] = overrides.pop("points_per_curve")
-            keys = {*enums, *integers, *reals, "auto_budget", "points_per_strand", "root_color"}
-            if overrides.keys() - keys:
-                raise _parameter_error(f"Unknown standalone groom options: {sorted(overrides.keys() - keys)}.")
+            # Look-dev values travel with CLI plans but never enter the fixed native ABI.
+            dataclass_keys = {item.name for item in fields(types.GroomConfig)}
+            if overrides.keys() - dataclass_keys:
+                raise _parameter_error(f"Unknown standalone groom options: {sorted(overrides.keys() - dataclass_keys)}.")
+            if "hair_style_preset" in overrides and overrides["hair_style_preset"] not in {"DEFAULT", "REALISTIC_FINE", "TOUSLED"}:
+                raise _parameter_error("Invalid hair_style_preset.")
             if "strand_count" in overrides:
                 overrides.setdefault("auto_budget", False)
             options = types.GroomConfig(**overrides)
@@ -578,29 +589,66 @@ def _solve_config(mesh, config, head, bridge, *, cards_v2=False):
                                        meters_per_world_unit=mesh.meters_per_unit, fallback_color_linear_rgb=root_color)
     if head is not None:
         _positive_units(mesh, head, "head")
-        native._head = _marshal_mesh(head, bridge, role="head")
+        native._head = _marshal_mesh(head, bridge, role="head", origin=origin)
         native.head_mesh = C.pointer(native._head)
     return native
 
 
-def _scalp_input(mesh, scalp, bridge):
+def _scalp_input(mesh, scalp, bridge, *, origin=None, facial=False):
     if scalp is None:
         return None
-    if isinstance(scalp, MeshData):
+    if isinstance(scalp, MeshData) and not facial:
         scalp = ScalpMeshData(scalp)
-    if not isinstance(scalp, ScalpMeshData):
+    if isinstance(scalp, ScalpMeshData):
+        surface, mask, flip = scalp.mesh, scalp.tri_mask, scalp.flip_normals
+    elif facial and isinstance(scalp, MeshData):
+        # Facial binding generates a chart when authored UVs are absent.
+        surface, mask, flip = scalp, None, False
+    else:
         raise _parameter_error("Expected ScalpMeshData or a mesh with authored scalp UVs.")
-    _positive_units(mesh, scalp.mesh, "scalp")
-    desc = _marshal_mesh(scalp.mesh, bridge, role="scalp")
-    mask = scalp.tri_mask
+    _positive_units(mesh, surface, "scalp")
+    desc = _marshal_mesh(surface, bridge, role="scalp", origin=origin)
     native = bridge.MtgScalpInputV1(
         C.sizeof(bridge.MtgScalpInputV1), bridge.MTG_SCALP_INPUT_V1_VERSION, C.pointer(desc),
         0 if mask is None else mask.size,
-        bridge.MTG_SCALP_FLAG_FLIP_NORMALS if scalp.flip_normals else 0,
+        bridge.MTG_SCALP_FLAG_FLIP_NORMALS if flip else 0,
         None if mask is None else mask.ctypes.data_as(C.POINTER(C.c_uint8)),
     )
     native._buffers = (desc, mask)
     return native
+
+
+# Public CLI spellings map to the addon's GroomConfig, never to ABI numbers.
+FACIAL_AXES = {f"{sign}{axis}": f"{prefix}_{axis.upper()}"
+               for axis in "xyz" for sign, prefix in (("+", "POS"), ("-", "NEG"))}
+FACIAL_ENUMS = {
+    "facial_preset": {"stubble": "STUBBLE", "scruffy": "SCRUFFY", "short": "SHORT_BEARD",
+                      "full": "FULL_BEARD", "long": "LONG_BEARD"},
+    "facial_forward_axis": {"auto": "AUTO", **FACIAL_AXES},
+    "facial_up_axis": FACIAL_AXES,
+    "facial_topology": {"auto": "AUTO", "open": "OPEN_SHELL", "closed": "CLOSED_VOLUME"},
+}
+FACIAL_FIELDS = {
+    "facial_topology": "facial_topology_mode", "facial_launch_angle": "facial_launch_angle_deg",
+    "facial_mouth_setback": "facial_mouth_setback_mm",
+    **{f"facial_{name}": f"facial_{name}_strength" for name in ("clump", "frizz", "curl")},
+}
+
+
+def _facial_config(config, meters_per_unit, *, base=None, collider=None):
+    """Use the same addon validation and descriptor for planning and solving."""
+    types = import_addon_core("types")
+    bridge = import_addon_core("native_bridge")
+    try:
+        if isinstance(config, Mapping):
+            values = {FACIAL_FIELDS.get(k, k): FACIAL_ENUMS[k][v] if k in FACIAL_ENUMS else v
+                      for k, v in config.items() if k != "groom_mode"}
+            if "strand_count" in values:
+                values.setdefault("auto_budget", False)
+            config = types.GroomConfig(groom_mode="FACIAL_HAIR", **values)
+        return bridge.make_facial_config(config, meters_per_unit, base=base, collider=collider)
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        raise _parameter_error(f"Invalid facial groom settings: {exc}") from exc
 
 
 def _solve_failure(status: int, native_error: str) -> CliError:
@@ -621,16 +669,46 @@ def _frame_dict(frame):
     return fields
 
 
+# ABI 101 still carries these streams, but none of the CLI exporters uses them.
+_LEAN_OMIT_POINT_FIELDS = frozenset({"ribbon_spread_xyz", "ribbon_normal_xyz", "ribbon_finish",
+                                    "flyaway_gain", "parent_point_u"})
+
+
 def solve_groom_mesh(mesh: MeshData, config=None, scalp: ScalpMeshData | MeshData | None = None,
-                     native_lib=None, *, head: MeshData | None = None) -> GroomResult:
-    """Solve with GroomConfig, standalone overrides, or a fully initialized MtgSolveConfig."""
+                     native_lib=None, *, head: MeshData | None = None, full_fields: bool = True) -> GroomResult:
+    """Solve to owned world-space arrays. Pass full_fields=False for CLI export streams."""
     bridge, lib, _ = _load_native(native_lib)
-    cfg = _solve_config(mesh, config, head, bridge)
-    source = _marshal_mesh(mesh, bridge, fallback_color=cfg.fallback_color_linear_rgb)
-    scalp_arg = _scalp_input(mesh, scalp, bridge)
+    if not np.isfinite(mesh.positions).all():
+        raise _mesh_error("The source mesh has non-finite vertex coordinates.")
+    # The groom's bounds define the working origin. Use the same translation
+    # for the head and scalp so their alignment and authored UVs are preserved.
+    origin = mesh.positions.min(axis=0) * .5 + mesh.positions.max(axis=0) * .5
+    mode = config.get("groom_mode", "head") if isinstance(config, Mapping) else getattr(config, "groom_mode", "HEAD_HAIR")
+    facial = mode in ("facial", "beard", "FACIAL_HAIR")
+    scalp_arg = _scalp_input(mesh, scalp, bridge, origin=origin, facial=facial)
+    if facial:
+        solve_facial = getattr(lib, "mtg_solve_facial_groom_v1", None)
+        if solve_facial is None:
+            raise CliError("native_facial_export_missing", ExitCode.NATIVE_ABI,
+                           "The native library lacks mtg_solve_facial_groom_v1.")
+        collider = None
+        if head is not None:
+            _positive_units(mesh, head, "collider")
+            collider = _marshal_mesh(head, bridge, role="head", origin=origin)
+        cfg = _facial_config(config, mesh.meters_per_unit, base=scalp_arg, collider=collider)
+        fallback = import_addon_core("types").GroomConfig.root_color
+    else:
+        if isinstance(config, Mapping) and mode == "head" and "groom_mode" in config:
+            config = dict(config)
+            del config["groom_mode"]
+        cfg = _solve_config(mesh, config, head, bridge, origin=origin)
+        fallback = cfg.fallback_color_linear_rgb
+    source = _marshal_mesh(mesh, bridge, fallback_color=fallback, origin=origin)
     out = bridge.MtgOutputGroom(C.sizeof(bridge.MtgOutputGroom), bridge.MTG_ABI_VERSION)
     try:
-        if scalp_arg is None:
+        if facial:
+            status = solve_facial(C.byref(source), C.byref(cfg), C.byref(out))
+        elif scalp_arg is None:
             status = lib.mtg_solve_groom(C.byref(source), C.byref(cfg), C.byref(out))
         else:
             try:
@@ -647,32 +725,47 @@ def solve_groom_mesh(mesh: MeshData, config=None, scalp: ScalpMeshData | MeshDat
             raise CliError("invalid_native_result", ExitCode.NATIVE_ABI,
                            "Groom ABI success returned an incomplete owned result.")
 
-        def copy_fields(structure, count, formats):
+        def world_positions(view):
+            return np.add(view, origin, dtype=np.float64)
+
+        def copy_fields(structure, count, formats, omit=()):
             arrays = {}
             for name, _ in type(structure)._fields_:
+                if name in omit:
+                    continue
                 width = formats[name][2] if name in formats else 1
                 size = count + 1 if name == "offsets" else count
                 shape = (size,) if width == 1 else (size, width)
-                arrays[name] = bridge._view(getattr(structure, name), size, width).reshape(shape).copy()
+                view = bridge._view(getattr(structure, name), size, width).reshape(shape)
+                arrays[name] = world_positions(view) if name == "positions_xyz" else view.copy()
             return arrays
 
         try:
             curves = copy_fields(out.curves, out.curve_count, bridge._CURVE_FORMAT)
             # Blender handles positions separately from its point attribute table.
             point_formats = {**bridge._POINT_FORMAT, "positions_xyz": ("position", "FLOAT_VECTOR", 3)}
-            points = copy_fields(out.points, out.point_count, point_formats)
+            omit = () if full_fields else _LEAN_OMIT_POINT_FIELDS
+            points = copy_fields(out.points, out.point_count, point_formats, omit)
             surface = out.scalp
             scalp_data = {
-                "positions_xyz": bridge._view(surface.positions_xyz, surface.vertex_count, 3).copy(),
+                "positions_xyz": world_positions(bridge._view(surface.positions_xyz, surface.vertex_count, 3)),
                 "triangle_indices": bridge._view(surface.triangle_indices, surface.triangle_count, 3).copy(),
                 "vertex_uv": bridge._view(surface.vertex_uv, surface.vertex_count, 2).copy(),
             }
             stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            if facial and stats.get("solver_mode") != "facial":
+                raise ValueError("Missing facial solver diagnostics")
             stats.update({key: getattr(out.stats, key) for key, _ in bridge.MtgSolveStats._fields_})
+            # These diagnostics are positions. World lengths and directions stay unchanged.
+            for key in ("cranial_center_world", "crown_parting_world", "updo_mount_world"):
+                if key in stats and len(stats[key]):
+                    stats[key] = world_positions(stats[key]).tolist()
+            frame = _frame_dict(out.frame)
+            frame["origin_world"] = tuple(world_positions(frame["origin_world"]).tolist())
         except (ValueError, TypeError) as exc:
             raise CliError("invalid_native_result", ExitCode.NATIVE_ABI,
                            f"Groom solver returned an invalid result: {exc}") from exc
-        return GroomResult(curves, points, scalp_data, stats, _frame_dict(out.frame), list(mesh.warnings),
+        return GroomResult(curves, points, scalp_data, stats, frame, list(mesh.warnings),
                            {key: value for key, value in stats.items() if key.endswith("_ms")},
                            mesh.meters_per_unit, out.abi_version)
     finally:

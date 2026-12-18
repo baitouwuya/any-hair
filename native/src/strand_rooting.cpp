@@ -1,3 +1,5 @@
+#include <cmath> // INFINITY in groom_internal.hpp
+
 #include "geodesic_internal.hpp"
 
 #include <chrono>
@@ -982,6 +984,43 @@ struct Batch {
     std::vector<DraftPoint> points;
 };
 
+// A transplant can change the number and spacing of controls, and a donor
+// may already have a follicle, shoulder and feathered tip. Transfer only the
+// recipient's unbound profile, matching gather..tip to the whole input arc.
+void restore_exterior_profile(std::span<const DraftPoint> input, RootedFiber &fiber) {
+    auto path = std::span(fiber.points);
+    const auto arc_length = [](std::span<const DraftPoint> points) {
+        float total = 0.f;
+        for (std::size_t j = 1; j < points.size(); ++j)
+            total += length(points[j].sample.position - points[j - 1].sample.position);
+        return total;
+    };
+    const auto exterior = path.subspan(fiber.gather);
+    const float source_length = arc_length(input), target_length = arc_length(exterior);
+    for (auto &p : path.first(fiber.gather + 1)) {
+        p.radius = input.front().radius;
+        p.volume_depth = input.front().volume_depth;
+    }
+    float distance = 0.f, lo = 0.f, hi = 0.f;
+    std::size_t right = 0;
+    for (std::size_t j = 1; j + 1 < exterior.size(); ++j) {
+        distance += length(exterior[j].sample.position - exterior[j - 1].sample.position);
+        const float u = target_length > 0.f ? distance / target_length : float(j) / float(exterior.size() - 1);
+        const float at = u * source_length;
+        while (right + 1 < input.size() && hi <= at) {
+            lo = hi;
+            ++right;
+            hi += length(input[right].sample.position - input[right - 1].sample.position);
+        }
+        const auto &a = input[right ? right - 1 : 0], &b = input[right];
+        const float t = hi > lo ? std::clamp((at - lo) / (hi - lo), 0.f, 1.f) : 1.f;
+        exterior[j].radius = std::lerp(a.radius, b.radius, t);
+        exterior[j].volume_depth = std::lerp(a.volume_depth, b.volume_depth, t);
+    }
+    exterior.back().radius = input.back().radius;
+    exterior.back().volume_depth = input.back().volume_depth;
+}
+
 void fit_root_masters(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                       const SolveOptions &o, const GroomDraft &d, const ExteriorLaneLimits &limits,
                       std::size_t bridge_offset, const std::vector<std::vector<std::size_t>> &lanes,
@@ -1113,6 +1152,14 @@ void fit_root_masters(const SourceAnalysis &a, const FlowAndFeatures &f, const G
         }
     });
     graft_distal_streams(a, f, o, d, limits, lanes, streams);
+    // The original candidate spans still refer to d until arena compaction.
+    for (auto &stream : streams) {
+        if (!stream.grafted)
+            continue;
+        const auto span = stream.curve.points;
+        restore_exterior_profile(std::span(d.points).subspan(span.first, span.count), stream.fiber);
+        bind_fiber(a, o, stream.curve, stream.fiber, gather_fraction(stream.fiber));
+    }
 }
 
 template <class StreamIndex>
@@ -1258,8 +1305,11 @@ void fit_render_batches(const SourceAnalysis &a, const FlowAndFeatures &f, const
                     pin = root_on_route(a, route, exterior, curve, profile, fiber);
                 if (pin)
                     compact_fiber(a, o, profile, fiber);
-                if (!pin) {
+                const bool transplant = !pin;
+                if (transplant) {
                     exterior = stream.exterior;
+                    // root_on_route uses the leading gauge for scalp lift.
+                    exterior.front().radius = input.front().radius;
                     const float offset = (curve.flyaway_key - .5f) * a.frame.canonical_mm(profile.stem ? .65f : 1.2f);
                     for (std::size_t j = 0; j < exterior.size(); ++j) {
                         auto &p = exterior[j];
@@ -1277,17 +1327,14 @@ void fit_render_batches(const SourceAnalysis &a, const FlowAndFeatures &f, const
                     pin = stream.curve.pin;
                 if (!pin && stream.grafted) {
                     fiber = stream.fiber;
-                    const float radius_scale = input.front().radius / std::max(fiber.points.front().radius, 1e-12f);
-                    for (auto &p : fiber.points) {
-                        p.radius *= radius_scale;
-                        p.volume_depth = input.front().volume_depth;
-                    }
                     pin = stream.curve.pin;
                 }
                 if (!pin)
                     continue;
                 if (profile.stem && !fiber.authored_shell_entry && has_sharp_joint(fiber.points))
                     rebuild_stem_offsets(a, stream.fiber, profile, fiber, curve.plume_width_axis);
+                if (transplant)
+                    restore_exterior_profile(input, fiber);
                 if (a.scalp.is_explicit && a.scalp.face_binding[pin->triangle].island !=
                     a.scalp.face_binding[stream.curve.pin.triangle].island)
                     continue;

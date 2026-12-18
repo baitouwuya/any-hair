@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import bpy
 
-from .operators import groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh
-from .core.groom_setup import find_groom_guides
+from .operators import (
+    facial_binding_kwargs, groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh,
+)
+from .core.groom_setup import find_finish_modifier, find_groom_guides
+from .core.types import GROOM_MODE_KEY
 from .core.ue_groom_export import UE_GUIDES_ONLY
 from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
 
@@ -35,7 +38,9 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
         row.label(text="输入模型与朝向", icon="OUTLINER_OB_MESH")
         row.operator("any_hair.import_mesh", text="导入模型", icon="IMPORT")
 
-        box.prop(s, "source_mesh", text="源发块")
+        facial = s.groom_mode == "FACIAL_HAIR"
+        box.prop(s, "groom_mode")
+        box.prop(s, "source_mesh", text="Beard Sculpt" if facial else "源发块")
         if s.source_mesh is None and src is not None:
             sub = box.row()
             sub.enabled = False
@@ -45,30 +50,58 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
             sub.alert = True
             sub.label(text="请选中或导入一个发片网格物体", icon="INFO")
 
-        box.prop(s, "head_mesh")
-        box.prop(s, "scalp_mode")
-        row = box.row(align=True)
-        row.prop(s, "prefab_scalp_preset", text="")
-        row.operator("any_hair.fit_prefab_scalp", icon="MOD_SHRINKWRAP")
-        if s.scalp_mode == "SCALP_OBJECT":
-            box.prop(s, "scalp_mesh")
-            box.prop(s, "scalp_flip_normals")
-        elif s.scalp_mode == "HEAD_VERTEX_GROUP" and s.head_mesh is not None:
-            box.prop_search(s, "scalp_vertex_group", s.head_mesh, "vertex_groups", text="头皮顶点组")
-            box.prop(s, "scalp_flip_normals")
-        try:
-            groom_scalp_kwargs(s, src)
-        except ValueError as exc:
-            sub = box.row()
-            sub.alert = True
-            sub.label(text=str(exc), icon="ERROR")
-        box.prop(s, "front_axis")
-        box.prop(s, "parting_mode")
-        box.prop(s, "flow_precision")
+        if facial:
+            box.prop(s, "facial_preset")
+            if s.facial_preset == "SCRUFFY":
+                box.label(text="重胡茬 / 短杂须 · 0.78× 长度 · 0.88× 密度 · 1.14× 粗细")
+            box.prop(s, "facial_base_mesh")
+            if s.facial_base_mesh is None:
+                box.prop(s, "head_mesh", text="Head Mesh (Skin Fallback)")
+                if s.head_mesh is not None:
+                    box.prop_search(s, "scalp_vertex_group", s.head_mesh, "vertex_groups", text="Skin Vertex Group")
+            if s.facial_base_mesh is not None or s.head_mesh is not None:
+                box.prop(s, "scalp_flip_normals", text="Flip Skin Normals")
+            box.prop(s, "facial_collider_mesh")
+            row = box.row(align=True)
+            row.prop(s, "facial_forward_axis")
+            row.prop(s, "facial_up_axis")
+            box.prop(s, "facial_topology_mode")
+            try:
+                facial_binding_kwargs(s, src)
+            except ValueError as exc:
+                row = box.row()
+                row.alert = True
+                row.label(text=str(exc), icon="ERROR")
+        else:
+            box.prop(s, "hair_style_preset")
+            box.prop(s, "head_mesh")
+            box.prop(s, "scalp_mode")
+            row = box.row(align=True)
+            row.prop(s, "prefab_scalp_preset", text="")
+            row.operator("any_hair.fit_prefab_scalp", icon="MOD_SHRINKWRAP")
+            if s.scalp_mode == "SCALP_OBJECT":
+                box.prop(s, "scalp_mesh")
+                box.prop(s, "scalp_flip_normals")
+            elif s.scalp_mode == "HEAD_VERTEX_GROUP" and s.head_mesh is not None:
+                box.prop_search(s, "scalp_vertex_group", s.head_mesh, "vertex_groups", text="头皮顶点组")
+                box.prop(s, "scalp_flip_normals")
+            try:
+                groom_scalp_kwargs(s, src)
+            except ValueError as exc:
+                sub = box.row()
+                sub.alert = True
+                sub.label(text=str(exc), icon="ERROR")
+        if not facial:
+            box.prop(s, "front_axis")
+            box.prop(s, "parting_mode")
+            box.prop(s, "flow_precision")
 
         col = layout.column(align=True)
         col.scale_y = 1.45
-        col.operator("any_hair.generate", icon="CURVES")
+        if facial:
+            col.operator("any_hair.generate", text="Generate Beard Groom", icon="CURVES")
+        else:
+            col.operator("any_hair.generate", icon="CURVES")
 
         status = layout.row()
         status.enabled = False
@@ -83,7 +116,7 @@ class VIEW3D_PT_any_hair_cards(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "AnyHair"
-    bl_label = "发片参数、图集与 glTF 导出"
+    bl_label = "发片参数、图集与 glTF 导出 (Beta)"
     bl_parent_id = "VIEW3D_PT_any_hair_main"
 
     def draw(self, context: bpy.types.Context) -> None:
@@ -91,13 +124,18 @@ class VIEW3D_PT_any_hair_cards(bpy.types.Panel):
         s = context.scene.any_hair
         cards = resolve_active_cards(context)
 
+        if s.output_mode == "CARDS":
+            beta = layout.row()
+            beta.label(text="Beta 测试功能：发片模式正在持续优化，支持 glTF 导出", icon="INFO")
+
         row = layout.row(align=True)
         row.label(text="面数预设:")
-        for code, title in (("LOW", "5k"), ("MEDIUM", "15k"), ("HIGH", "35k")):
+        for code, title in (("LOW", "5k"), ("MEDIUM", "15k"), ("HIGH", "35k"), ("ULTRA", "75k")):
             op = row.operator("any_hair.apply_card_preset", text=title)
             op.preset = code
 
         col = layout.column(align=True)
+        col.prop(s, "card_style")
         col.prop(s, "card_triangle_budget")
         col.prop(s, "card_profile")
         col.prop(s, "card_include_undercoat_cap")
@@ -145,6 +183,22 @@ class VIEW3D_PT_any_hair_volume(bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         s = context.scene.any_hair
+
+        if s.output_mode == "CURVES" and s.groom_mode == "FACIAL_HAIR":
+            col = layout.column(align=True)
+            col.prop(s, "facial_auto_scale")
+            col.prop(s, "facial_scale_mult")
+            col.separator()
+            for name in ("length_scale", "density_scale", "width_scale", "launch_angle_deg", "clump_strength",
+                         "frizz_strength", "curl_strength", "edge_feather", "mouth_setback_mm"):
+                col.prop(s, f"facial_{name}")
+            col.separator()
+            col.prop(s, "auto_budget", text="Use Preset Budgets")
+            if not s.auto_budget:
+                col.prop(s, "strand_count", text="Render Strands")
+                col.prop(s, "points_per_strand", text="Control Points per Strand")
+            col.prop(s, "seed", text="Seed")
+            return
 
         layout.prop(s, "auto_budget", toggle=True)
         row = layout.row(align=True)
@@ -234,18 +288,52 @@ class VIEW3D_PT_any_hair_live(bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         groom = resolve_active_groom(context)
+        s = context.scene.any_hair
+        facial = s.output_mode == "CURVES" and s.groom_mode == "FACIAL_HAIR"
+        finish_mod = find_finish_modifier(groom)
+        head_hair = s.output_mode == "CURVES" and s.groom_mode == "HEAD_HAIR"
+        if head_hair:
+            box = layout.box()
+            box.label(text="实时头发微调 / Head Hair Look-Dev (Live)", icon="CURVES_DATA")
+            if groom is not None and groom.get(GROOM_MODE_KEY) == "FACIAL":
+                box.label(text="Select a head-hair groom for live updates", icon="INFO")
+            elif groom is not None and not any(item.name == "Tip Taper" for item in _iter_gn_input_sockets(finish_mod)):
+                box.label(text="Regenerate to add live head-hair Finish inputs", icon="INFO")
+            col = box.column(align=True)
+            col.prop(s, "hair_tip_taper", slider=True)
+            col.prop(s, "hair_frizz_wave", slider=True)
+            if s.shader_mode == "SOURCE_TEXTURE":
+                col.separator()
+                col.prop(s, "hair_root_shadow", slider=True)
+                col.prop(s, "hair_color_contrast", slider=True)
+                col.prop(s, "hair_saturation", slider=True)
+                col.prop(s, "hair_lock_variation", slider=True)
+
+        if facial:
+            box = layout.box()
+            box.label(text="实时胡须微调 / Facial Look-Dev (Live)", icon="CURVES_DATA")
+            if groom is not None and groom.get(GROOM_MODE_KEY) != 'FACIAL':
+                box.label(text="Select a facial groom for live updates", icon="INFO")
+            elif groom is not None and not any(item.name == "Tip Taper" for item in _iter_gn_input_sockets(finish_mod)):
+                box.label(text="Regenerate to add live facial Finish inputs", icon="INFO")
+            col = box.column(align=True)
+            col.prop(s, "facial_tip_taper", slider=True)
+            col.prop(s, "facial_stray_amount", slider=True)
+            if s.shader_mode == "SOURCE_TEXTURE":
+                col.separator()
+                col.prop(s, "facial_crevice_shadow", slider=True)
+                col.prop(s, "facial_color_contrast", slider=True)
+                col.prop(s, "facial_lock_variation", slider=True)
 
         if groom is not None:
             box = layout.box()
             box.label(text=f"当前毛发: {groom.name} ({len(groom.data.curves):,} 根)", icon="CURVES_DATA")
-            finish_mod = next(
-                (m for m in groom.modifiers if m.type == "NODES" and "Deform" not in m.name),
-                None,
-            )
             if finish_mod is not None:
                 col = box.column(align=True)
                 inputs_rna = getattr(getattr(finish_mod, "properties", None), "inputs", None)
                 for item in _iter_gn_input_sockets(finish_mod):
+                    if (facial and item.name in {"Tip Taper", "Stray Amount"}) or (head_hair and item.name in {"Tip Taper", "Frizz / Wave"}):
+                        continue
                     label = _GN_LABELS.get(item.name, item.name)
                     if inputs_rna is not None:
                         inp_prop = getattr(inputs_rna, item.identifier, None)

@@ -934,6 +934,14 @@ ManifoldTopology topology(const CanonicalMesh &m, std::span<const FaceInfo> face
 TriangleBvh build_sah_bvh(const CanonicalMesh &m, std::span<const FaceId> faces) {
     return make_bvh(m, faces, 1);
 }
+TriangleBvh build_sah_bvh(const CanonicalMesh &m, std::span<const FaceId> faces, unsigned threads) {
+#ifdef __EMSCRIPTEN__
+    (void)threads;
+    return make_bvh(m, faces, 1);
+#else
+    return make_bvh(m, faces, threads);
+#endif
+}
 ManifoldTopology build_manifold_topology(const CanonicalMesh &m, std::span<const FaceInfo> faces) {
     return topology(m, faces, 1);
 }
@@ -2961,43 +2969,63 @@ float cranial_radial_vote(const SourceAnalysis &s, Vec3f p, Vec3f normal, float 
 
 void orient_scalp_island(const SourceAnalysis &s, const CanonicalMesh &mesh,
                          std::vector<ScalpBuildFace> &faces, std::span<const FaceId> island, bool flip) {
+    bool closed_island = !island.empty();
     double total_area = 0.;
-    for (auto id : island)
-        total_area += length(faces[id].area_normal);
-    // Deterministic area-stratified witnesses. An island's tessellation density
-    // does not give its small faces more influence over the outward sign.
-    const auto samples = std::min<std::size_t>(64, island.size());
-    std::vector<std::pair<Vec3f, Vec3f>> witnesses;
-    witnesses.reserve(samples);
-    double cumulative = 0.;
     for (auto id : island) {
-        const auto &face = faces[id];
-        const auto area = length(face.area_normal);
-        cumulative += area;
-        while (witnesses.size() < samples && cumulative >= (witnesses.size() + .5) * total_area / samples) {
-            const auto t = face.vertices;
-            const auto a = mesh.vertices[t[0]], b = mesh.vertices[t[1]], c = mesh.vertices[t[2]];
-            const auto center = a + (b - a) * (1.f / 3) + (c - a) * (1.f / 3);
-            witnesses.emplace_back(center, face.area_normal * (float(face.orientation) / area));
-        }
+        if (faces[id].binding.boundary_edges != 0)
+            closed_island = false;
+        total_area += length(faces[id].area_normal);
     }
-    const auto decide = [&](auto vote, float reach) {
-        double balance = 0., support = 0.;
-        for (const auto &[p, normal] : witnesses) {
-            const auto v = vote(s, p, normal, reach);
-            balance += v;
-            support += std::abs(v);
+    int outward = 0;
+    if (closed_island) {
+        const auto origin = mesh.vertices[faces[island.front()].vertices[0]];
+        double signed_vol6 = 0.;
+        for (auto id : island) {
+            const auto &face = faces[id];
+            const auto a = mesh.vertices[face.vertices[0]] - origin;
+            const auto b = mesh.vertices[face.vertices[1]] - origin;
+            const auto c = mesh.vertices[face.vertices[2]] - origin;
+            signed_vol6 += double(face.orientation) * double(dot(a, cross(b, c)));
         }
-        const auto threshold = std::max(.35, .30 * support);
-        return balance >= threshold ? 1 : (balance <= -threshold ? -1 : 0);
-    };
-    auto outward = decide(head_orientation_vote, .22f * s.cranial.skull_radius);
-    if (!outward)
-        outward = decide(roof_orientation_vote, .48f * s.cranial.skull_radius);
-    if (!outward)
-        outward = decide(roof_ray_orientation_vote, 1.8f * s.cranial.skull_radius);
-    if (!outward)
-        outward = decide(cranial_radial_vote, 2.2f * s.cranial.skull_radius);
+        if (std::abs(signed_vol6) > 1e-12)
+            outward = signed_vol6 > 0. ? 1 : -1;
+    }
+    if (!outward) {
+        // Deterministic area-stratified witnesses. An island's tessellation density
+        // does not give its small faces more influence over the outward sign.
+        const auto samples = std::min<std::size_t>(64, island.size());
+        std::vector<std::pair<Vec3f, Vec3f>> witnesses;
+        witnesses.reserve(samples);
+        double cumulative = 0.;
+        for (auto id : island) {
+            const auto &face = faces[id];
+            const auto area = length(face.area_normal);
+            cumulative += area;
+            while (witnesses.size() < samples && cumulative >= (witnesses.size() + .5) * total_area / samples) {
+                const auto t = face.vertices;
+                const auto a = mesh.vertices[t[0]], b = mesh.vertices[t[1]], c = mesh.vertices[t[2]];
+                const auto center = a + (b - a) * (1.f / 3) + (c - a) * (1.f / 3);
+                witnesses.emplace_back(center, face.area_normal * (float(face.orientation) / area));
+            }
+        }
+        const auto decide = [&](auto vote, float reach) {
+            double balance = 0., support = 0.;
+            for (const auto &[p, normal] : witnesses) {
+                const auto v = vote(s, p, normal, reach);
+                balance += v;
+                support += std::abs(v);
+            }
+            const auto threshold = std::max(.35, .30 * support);
+            return balance >= threshold ? 1 : (balance <= -threshold ? -1 : 0);
+        };
+        outward = decide(head_orientation_vote, .22f * s.cranial.skull_radius);
+        if (!outward)
+            outward = decide(roof_orientation_vote, .48f * s.cranial.skull_radius);
+        if (!outward)
+            outward = decide(roof_ray_orientation_vote, 1.8f * s.cranial.skull_radius);
+        if (!outward)
+            outward = decide(cranial_radial_vote, 2.2f * s.cranial.skull_radius);
+    }
     if (!outward)
         throw SolveError(MTG_INVALID_ARGUMENT, "Cannot resolve explicit scalp island outward orientation from head or hair exterior");
     for (auto id : island)

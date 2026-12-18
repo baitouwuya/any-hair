@@ -368,6 +368,50 @@ typedef struct MtgNeuralFlowPriorV1 {
     /* Slot 3*f+k is opposite corner k, directed from (k+1)%3 to (k+2)%3. */
 } MtgNeuralFlowPriorV1;
 
+/* Facial axes 0..4 match MtgFrontAxis. +Z and -Z are facial-only choices. */
+typedef uint32_t MtgFacialAxis;
+enum { MTG_FACIAL_AXIS_POS_Z = 5, MTG_FACIAL_AXIS_NEG_Z = 6 };
+enum {
+    MTG_FACIAL_PRESET_AUTO = 0, MTG_FACIAL_PRESET_STUBBLE = 1,
+    MTG_FACIAL_PRESET_SHORT_BEARD = 2, MTG_FACIAL_PRESET_FULL_BEARD = 3,
+    MTG_FACIAL_PRESET_LONG_BEARD = 4
+};
+#define MTG_FACIAL_GROOM_V1_VERSION 1u
+#define MTG_FACIAL_FLAG_FORCE_OPEN_SHELL (1u << 0)
+#define MTG_FACIAL_FLAG_FORCE_CLOSED_VOLUME (1u << 1)
+#define MTG_FACIAL_FLAG_REQUIRE_EXPLICIT_FRONT (1u << 2)
+
+/* NULL config uses Short Beard, automatic scale/front and +Z up. Counts are
+ * budgets, excluding guides from render_count. Clearance/spacing can lower
+ * the actual counts. A zero count selects the preset default. */
+typedef struct MtgFacialGroomConfig {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t preset;
+    uint32_t flags;
+    uint32_t guide_count;
+    uint32_t render_count;
+    uint32_t points_per_curve;
+    uint32_t seed;                 /* 0 selects the default seed. */
+    MtgFacialAxis forward_axis;    /* AUTO or signed world axis. */
+    MtgFacialAxis up_axis;         /* 0 means +Z. Must be perpendicular to explicit forward. */
+    uint32_t auto_scale_normalize; /* 1 fits facial width to .145 m, 0 starts at 1 m/BU. */
+    uint32_t thread_count;         /* 0 automatic, 1 serial. */
+    float length_scale;            /* Zero defaults to 1. */
+    float density_scale;           /* Zero defaults to 1. Applies to render_count. */
+    float width_scale;             /* Zero defaults to 1. */
+    float launch_angle_deg;        /* Angle above local tangent, zero uses the preset. */
+    float clump_strength;          /* [0,1]. */
+    float frizz_strength;          /* [0,1]. */
+    float curl_strength;           /* [0,1]. */
+    float edge_feather;            /* [0,1]. */
+    float mouth_setback;           /* Physical mm, 0 uses preset clearance. */
+    float manual_scale_mult;       /* Multiplies effective m/BU, zero defaults to 1. */
+    uint32_t reserved[2];          /* Both zero. */
+    const MtgScalpInputV1* base_mesh; /* Optional borrowed skin, optional UVs/mask. */
+    const MtgInputMesh* collider_mesh; /* Optional borrowed face/lips/neck barrier. */
+} MtgFacialGroomConfig;
+
 #pragma pack(pop)
 
 /* Resolve the same source frame used by the solve (including AUTO and cranial fit).
@@ -406,6 +450,14 @@ MTG_API MtgStatus MTG_CALL mtg_solve_groom_ex(const MtgInputMesh* source,
                                             const MtgScalpInputV1* scalp,
                                             MtgOutputGroom* out_groom) MTG_NOEXCEPT;
 
+/* Same output ownership and empty-initialized ABI 101 header requirements as
+ * mtg_solve_groom. Release through mtg_free_groom. Source is the isolated
+ * facial groom sculpt. Explicit-skin face/corner provenance and actual facial
+ * axes are in stats_json. All output geometry is in the original world space. */
+MTG_API MtgStatus MTG_CALL mtg_solve_facial_groom_v1(const MtgInputMesh* source,
+                                                   const MtgFacialGroomConfig* config,
+                                                   MtgOutputGroom* out_groom) MTG_NOEXCEPT;
+
 /* Releases one result via its originating DLL and clears all payload fields,
  * preserving a valid header. NULL, mismatched headers, and already empty
  * outputs are no-ops. Do not race a reader/solve/free on the same result. */
@@ -438,6 +490,38 @@ MTG_LAYOUT(float, 4, 4);
 MTG_LAYOUT(double, 8, 8);
 MTG_STATIC_ASSERT(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&
                   DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024, "ABI 101 requires binary32/binary64");
+
+MTG_OFFSET(MtgFacialGroomConfig, struct_size, 0);
+MTG_OFFSET(MtgFacialGroomConfig, version, 4);
+MTG_OFFSET(MtgFacialGroomConfig, preset, 8);
+MTG_OFFSET(MtgFacialGroomConfig, flags, 12);
+MTG_OFFSET(MtgFacialGroomConfig, guide_count, 16);
+MTG_OFFSET(MtgFacialGroomConfig, render_count, 20);
+MTG_OFFSET(MtgFacialGroomConfig, points_per_curve, 24);
+MTG_OFFSET(MtgFacialGroomConfig, seed, 28);
+MTG_OFFSET(MtgFacialGroomConfig, forward_axis, 32);
+MTG_OFFSET(MtgFacialGroomConfig, up_axis, 36);
+MTG_OFFSET(MtgFacialGroomConfig, auto_scale_normalize, 40);
+MTG_OFFSET(MtgFacialGroomConfig, thread_count, 44);
+MTG_OFFSET(MtgFacialGroomConfig, length_scale, 48);
+MTG_OFFSET(MtgFacialGroomConfig, density_scale, 52);
+MTG_OFFSET(MtgFacialGroomConfig, width_scale, 56);
+MTG_OFFSET(MtgFacialGroomConfig, launch_angle_deg, 60);
+MTG_OFFSET(MtgFacialGroomConfig, clump_strength, 64);
+MTG_OFFSET(MtgFacialGroomConfig, frizz_strength, 68);
+MTG_OFFSET(MtgFacialGroomConfig, curl_strength, 72);
+MTG_OFFSET(MtgFacialGroomConfig, edge_feather, 76);
+MTG_OFFSET(MtgFacialGroomConfig, mouth_setback, 80);
+MTG_OFFSET(MtgFacialGroomConfig, manual_scale_mult, 84);
+MTG_OFFSET(MtgFacialGroomConfig, reserved, 88);
+MTG_OFFSET(MtgFacialGroomConfig, base_mesh, 96);
+#if UINTPTR_MAX == UINT64_MAX
+MTG_LAYOUT(MtgFacialGroomConfig, 112, 8);
+MTG_OFFSET(MtgFacialGroomConfig, collider_mesh, 104);
+#else
+MTG_LAYOUT(MtgFacialGroomConfig, 104, 4);
+MTG_OFFSET(MtgFacialGroomConfig, collider_mesh, 100);
+#endif
 
 #if !defined(__EMSCRIPTEN__)
 MTG_LAYOUT(void*, 8, 8);

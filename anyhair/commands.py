@@ -20,7 +20,8 @@ import numpy as np
 from . import __version__, _addon_directory, import_addon_core
 from . import export_io as export
 from .mesh_io import inspect_mesh, load_mesh
-from .model import CliError, ExitCode, find_blender_executable, find_native_library, solve_cards_mesh, solve_groom_mesh
+from .model import (FACIAL_ENUMS, FACIAL_FIELDS, CliError, ExitCode, ScalpMeshData, _facial_config,
+                    find_blender_executable, find_native_library, solve_cards_mesh, solve_groom_mesh)
 
 GROOM_FORMATS = {"ue-abc": ".abc", "xgen": ".abc", "scalp-obj": ".obj", "blend": ".blend"}
 CARD_FORMATS = {"glb": ".glb", "gltf": ".gltf", "obj": ".obj", "blend": ".blend"}
@@ -37,6 +38,22 @@ _V1_TRIANGLES = (5000, 35000)  # ABI v1 limits in any_hair_cards_c_api.h.
 _MAX_MACRO_LOCKS = 32768  # MTG_MAX_MACRO_LOCKS in mesh_to_groom_c_api.h.
 _GROOM_ALIASES = {"points_per_curve": "points_per_strand"}
 _SAMPLING_KEYS = {"strand_count", "points_per_strand", "auto_budget", "max_macro_locks"}
+GROOM_MODES = ("head", "facial", "beard")
+HAIR_STYLE_ALIASES = {"default": "DEFAULT", "realistic-fine": "REALISTIC_FINE", "realistic_fine": "REALISTIC_FINE",
+                      "realistic": "REALISTIC_FINE", "fine": "REALISTIC_FINE", "tousled": "TOUSLED", "weathered": "TOUSLED"}
+HAIR_STYLE_VALUES = ("default", "realistic-fine", "tousled", "realistic", "fine", "weathered")
+FACIAL_RANGES = {
+    "facial_scale_mult": (.001, 1000), "facial_length_scale": (.05, 16),
+    "facial_density_scale": (.01, 16), "facial_width_scale": (.05, 16),
+    "facial_launch_angle": (0, 85), "facial_clump": (0, 1), "facial_frizz": (0, 1),
+    "facial_curl": (0, 1), "facial_edge_feather": (0, 1), "facial_mouth_setback": (0, 25),
+}
+_GROOM_INPUT_KEYS = ("part", "base_part", "collider_part", "facial_base", "facial_collider")
+GROOM_MODE_FLAGS = ("root_radius_mm", "tip_radius_mm", "gn_children", "gn_clump_factor", "gn_flyaway_strength",
+                    "roughness", "radial_roughness", "coat", "hair_style_preset", "hair_tip_taper",
+                    "hair_frizz_wave", "hair_root_shadow", "hair_color_contrast", "hair_saturation",
+                    "hair_lock_variation", "groom_mode", "facial_auto_scale", *FACIAL_ENUMS, *FACIAL_RANGES, *_GROOM_INPUT_KEYS)
+_GROOM_ONLY = {*_SAMPLING_KEYS, *GROOM_MODE_FLAGS}
 
 
 def _usage(code, message, *, hint=None, details=None):
@@ -161,6 +178,19 @@ def _groom_properties(*, sampling=True):
         "volume_loft": dict(type="number", minimum=.3, maximum=2.),
         "scalp_inset_ratio": dict(type="number", minimum=0., exclusiveMaximum=1.),
         "root_color": dict(type="array", minItems=3, maxItems=3, items=dict(type="number", minimum=0., maximum=1.)),
+        "hair_style_preset": dict(type="string", enum=["DEFAULT", "REALISTIC_FINE", "TOUSLED"]),
+        "hair_tip_taper": dict(type="number", minimum=0., maximum=1.),
+        "hair_frizz_wave": dict(type="number", minimum=0., maximum=1.),
+        "hair_root_shadow": dict(type="number", minimum=0., maximum=1.),
+        "hair_color_contrast": dict(type="number", minimum=0., maximum=1.),
+        "hair_saturation": dict(type="number", minimum=.5, maximum=1.5),
+        "hair_lock_variation": dict(type="number", minimum=0., maximum=1.),
+        "gn_children": dict(type="integer", minimum=1, maximum=5),
+        "gn_clump_factor": dict(type="number", minimum=0., maximum=1.5),
+        "gn_flyaway_strength": dict(type="number", minimum=0., maximum=2.),
+        "roughness": dict(type="number", minimum=.02, maximum=.80),
+        "radial_roughness": dict(type="number", minimum=.02, maximum=.90),
+        "coat": dict(type="number", minimum=0., maximum=1.),
     }
     for key in ("root_radius_mm", "tip_radius_mm", "depth_step_mm", "head_clearance_mm"):
         low = {"minimum" if key == "head_clearance_mm" else "exclusiveMinimum": 0.}
@@ -176,6 +206,34 @@ def _groom_properties(*, sampling=True):
         if key == "root_color":
             rule["default"] = list(rule["default"])
     return props
+
+
+def _mode_properties(*, facial_preset=None):
+    types = import_addon_core("types")
+    # Resolve preset-dependent defaults before filling omissions, never over explicit JSON/flags.
+    defaults = types.GroomConfig(facial_preset="SCRUFFY") if facial_preset == "scruffy" else types.GroomConfig()
+    props = {"groom_mode": dict(type="string", enum=list(GROOM_MODES), default="head"),
+             "facial_auto_scale": dict(type="boolean", default=defaults.facial_auto_scale)}
+    for name, choices in FACIAL_ENUMS.items():
+        value = getattr(defaults, FACIAL_FIELDS.get(name, name))
+        props[name] = dict(type="string", enum=list(choices), default=next(k for k, v in choices.items() if v == value))
+    for name, (low, high) in FACIAL_RANGES.items():
+        props[name] = dict(type="number", minimum=low, maximum=high,
+                           default=float(getattr(defaults, FACIAL_FIELDS.get(name, name))))
+    for key in _GROOM_INPUT_KEYS:
+        props[key] = dict(type="string", minLength=1)
+    return props
+
+
+def _facial_properties(*, facial_preset=None):
+    shared = _groom_properties()
+    rules = {key: rule for key, rule in shared.items() if key in _SAMPLING_KEYS or key in ("seed", "thread_count")}
+    rules.update(_mode_properties(facial_preset=facial_preset))
+    rules["strand_count"].update(maximum=500000, default=0)
+    rules["thread_count"]["maximum"] = 256
+    rules["points_per_strand"] = dict(type="integer", minimum=4, maximum=64, default=0, zero_is_default=True,
+                                      description="Zero selects the preset, otherwise 4 to 64.")
+    return rules
 
 
 def _card_properties(abi):
@@ -236,6 +294,8 @@ def _check_value(key, value, rule):
             raise _param_error(key, "expected a finite number") from exc
     if "enum" in rule and value not in rule["enum"]:
         raise _param_error(key, f"expected one of {rule['enum']}")
+    if kind == "string" and rule.get("minLength") and not value.strip():
+        raise _param_error(key, "expected a non-empty string")
     if value in rule.get("not_values", ()):
         raise _param_error(key, rule["description"].rstrip("."))
     if value == 0 and rule.get("zero_is_default"):
@@ -253,16 +313,20 @@ def _validated(params, properties, *, apply_defaults=True):
         raise _usage("unknown_parameters", f"Unknown parameter(s): {', '.join(sorted(unknown))}.",
                      hint="Run anyhair schema <command> --json for accepted parameter keys.", details={"keys": sorted(unknown)})
     keys = properties if apply_defaults else params
-    return {key: _check_value(key, params.get(key, properties[key]["default"]), properties[key]) for key in keys}
+    return {key: _check_value(key, params.get(key, properties[key].get("default")), properties[key])
+            for key in keys if key in params or "default" in properties[key]}
 
 
 def _parameter_patch(target, params, edits, cards_abi):
     """Check supplied JSON values before CLI flags replace them, then merge the flags."""
     params = _canonical_keys(_as_parameters(params, allow_none=False), _GROOM_ALIASES)
     if edits and params:
-        properties = _groom_properties(sampling=target == "groom" or cards_abi == 1)
         if target == "cards":
-            properties.update(_card_properties(cards_abi))
+            properties = {**_groom_properties(sampling=cards_abi == 1), **_card_properties(cards_abi)}
+        elif edits.get("groom_mode", params.get("groom_mode")) in ("facial", "beard"):
+            properties = _facial_properties()
+        else:
+            properties = {**_groom_properties(), **_mode_properties()}
         _validated(params, properties, apply_defaults=False)
     return {**params, **edits}
 
@@ -295,6 +359,32 @@ def _groom_config(params, preset=None, *, sampling=True):
         if (max(count, 1) + 1) * points > _MAX_I32:
             raise _param_error("strand_count", "the curve and CV budgets exceed the signed point domain")
     return config
+
+
+def _groom_target_config(params, preset):
+    values = _canonical_keys(_as_parameters(params), _GROOM_ALIASES)
+    mode = _name(values.pop("groom_mode", "head"), GROOM_MODES, "groom_mode")
+    if mode == "head":
+        if any(k.startswith("facial_") for k in values):
+            raise _param_error("groom_mode", "facial options require --groom-mode facial or beard")
+        style = values.get("hair_style_preset", "DEFAULT")
+        style_key = HAIR_STYLE_ALIASES.get(str(style).lower())
+        if style_key is None:
+            raise _param_error("hair_style_preset", f"unknown head-hair style {style!r}")
+        values["hair_style_preset"] = style_key
+        if style_key != "DEFAULT":
+            types = import_addon_core("types")
+            values = {**types.HAIR_STYLE_PRESET_DEFAULTS[style_key], **values}
+        inputs = {key: values.pop(key) for key in _GROOM_INPUT_KEYS if key in values}
+        if inputs:
+            inputs = _validated(inputs, _mode_properties(), apply_defaults=False)
+        return {"groom_mode": mode, **_groom_config(values, preset), **inputs}
+    if preset is not None:
+        raise _param_error("preset", "use --facial-preset instead of a head hair preset")
+    if "strand_count" in values or "points_per_strand" in values:
+        values.setdefault("auto_budget", False)
+    rules = _facial_properties(facial_preset=values.get("facial_preset"))
+    return _validated({**values, "groom_mode": "facial"}, rules)
 
 
 def _cards_config(params, style, preset, abi):
@@ -352,17 +442,32 @@ def get_schema(command="all"):
     tables = parser_options()
     selected = {name: tables[name] for name in names}
     if {"groom", "convert"} & selected.keys():
-        rules = _groom_properties()
+        mode_rules = _mode_properties()
+        rules = {**_groom_properties(), **mode_rules}
         rules["points_per_curve"] = {**rules["points_per_strand"], "description": "Alias of points_per_strand."}
         groom = _config_schema(rules)
-        groom["allOf"] = [{"not": {"required": ["points_per_curve", "points_per_strand"]}}]
-        groom["x-invariants"] = ["tip_radius_mm <= root_radius_mm", "The curve/CV budget must fit int32."]
+        facial = _facial_properties()
+        facial["points_per_curve"] = facial["points_per_strand"]
+        facial["groom_mode"] = {"type": "string", "enum": ["facial", "beard"]}
+        groom["allOf"] = [
+            {"not": {"required": ["points_per_curve", "points_per_strand"]}},
+            {"if": {"required": ["groom_mode"], "properties": {"groom_mode": facial["groom_mode"]}},
+             "then": _config_schema(facial), "else": {"properties": {k: False for k in rules if k.startswith("facial_")}}},
+        ]
+        for name in ("groom", "convert"):
+            if name in selected:
+                for option in selected[name]["options"]:
+                    rule = mode_rules.get(option["name"], {})
+                    if "default" in rule:
+                        option["default"] = rule["default"]
+        groom["x-invariants"] = ["tip_radius_mm <= root_radius_mm", "The curve/CV budget must fit int32.",
+                                 "Facial forward and up must use different axes."]
         if "groom" in selected:
             selected["groom"]["params_schema"] = groom
     if "convert" in selected:
         selected["convert"].update(
             params_schema={"type": "object", "additionalProperties": False, "properties": {"groom": groom}},
-            params_note="Accepts either flat groom keys or a {'groom': {...}} namespace. Hair Cards is currently in development.",
+            params_note="Accepts flat groom keys or a groom namespace. Hair cards are currently in development.",
         )
     return dict(schema_version="anyhair.cli.v1", version=__version__, scope=command, commands=selected,
                 hair_cards={"status": "in_development"},
@@ -437,31 +542,39 @@ def cmd_doctor(native_lib=None, blender=None):
                 formats=formats_by_backend())
 
 
-def _load_one(path, up_axis, scale, backend, blender):
+def _load_one(path, up_axis, scale, backend, blender, part=None):
+    options = dict(up_axis=up_axis, meters_per_unit=scale, part=part)
     if backend != "auto":
-        return load_mesh(path, up_axis=up_axis, meters_per_unit=scale, backend=backend, blender=blender), backend
+        return load_mesh(path, **options, backend=backend, blender=blender), backend
     try:
-        return load_mesh(path, up_axis=up_axis, meters_per_unit=scale, backend="standalone"), "standalone"
+        return load_mesh(path, **options, backend="standalone"), "standalone"
     except CliError as exc:
         if exc.code not in _BLENDER_INPUT_CODES:
             raise
-        mesh = load_mesh(path, up_axis=up_axis, meters_per_unit=scale, backend="blender", blender=blender)
+        mesh = load_mesh(path, **options, backend="blender", blender=blender)
         mesh.warnings.append(f"blender_input: {exc.message}")
         return mesh, "blender"
 
 
-def _load_inputs(input_path, head_path, up_axis, scale, backend, blender):
+def _load_inputs(input_path, head_path, up_axis, scale, backend, blender, part=None, collider_part=None,
+                 collision_role="head"):
     _name(backend, BACKENDS, "backend")
-    mesh, used = _load_one(input_path, up_axis, scale, backend, blender)
-    head, head_backend = (None, None) if head_path is None else _load_one(head_path, up_axis, scale, backend, blender)
+    mesh, used = _load_one(input_path, up_axis, scale, backend, blender, part)
     report = {"input": inspect_mesh(mesh), "input_backend": used}
-    if head is not None:
-        report.update(head=inspect_mesh(head), head_backend=head_backend)
+    if part is not None:
+        report["input"]["part"] = part
+    head = None
+    if head_path is not None:
+        head, head_backend = _load_one(head_path, up_axis, scale, backend, blender, collider_part)
+        report[collision_role] = inspect_mesh(head)
+        report[collision_role + "_backend"] = head_backend
+        if collider_part is not None:
+            report[collision_role]["part"] = collider_part
     return mesh, head, report
 
 
-def cmd_inspect(input_path, head_path=None, up_axis="auto", scale=1.0, backend="auto", blender=None):
-    _, _, report = _load_inputs(input_path, head_path, up_axis, scale, backend, blender)
+def cmd_inspect(input_path, head_path=None, up_axis="auto", scale=1.0, backend="auto", blender=None, part=None):
+    _, _, report = _load_inputs(input_path, head_path, up_axis, scale, backend, blender, part)
     return report
 
 
@@ -610,20 +723,56 @@ def _artifacts(output, files):
 
 
 def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend, up_axis, scale, native_lib, blender,
-              dry_run, manifest_path, card_options):
+              dry_run, manifest_path, card_options, scalp_path=None, part=None):
+    groom = parameters.get("groom", {})
+    facial = groom.get("groom_mode") == "facial"
+    part = groom.get("part", part)
+    base_part, collider_part = groom.get("base_part"), groom.get("collider_part")
+    if scalp_path is not None and "facial_base" in groom:
+        raise _param_error("facial_base", "choose either --scalp or --facial-base")
+    if head_path is not None and "facial_collider" in groom:
+        raise _param_error("facial_collider", "choose either --head or --facial-collider")
+    scalp_path = groom.get("facial_base", scalp_path) or (input_path if base_part else None)
+    head_path = groom.get("facial_collider", head_path) or (input_path if collider_part else None)
+    solve_options = {k: v for k, v in groom.items() if k not in _GROOM_INPUT_KEYS}
     manifest = Path(manifest_path).expanduser().absolute() if manifest_path is not None else None
     atlas_pngs, motion_rig = card_options["export_atlas_pngs"], card_options["export_motion_rig"]
-    _verify_destinations(outputs, atlas_pngs, motion_rig, manifest, (input_path, head_path))
+    _verify_destinations(outputs, atlas_pngs, motion_rig, manifest, (input_path, head_path, scalp_path))
     if any(output.backend == "blender" for output in outputs):
         blender = export.require_blender(blender)
-    mesh, head, report = _load_inputs(input_path, head_path, up_axis, scale, backend, blender)
+    collision_role = "facial_collider" if facial else "head"
+    mesh, head, report = _load_inputs(input_path, head_path, up_axis, scale, backend, blender,
+                                      part, collider_part, collision_role)
+    if facial:
+        if dry_run:
+            _facial_config(solve_options, mesh.meters_per_unit)
+        collider = report.get(collision_role)
+        if collider and (collider["non_finite_vertex_count"] or not collider["connected_component_count"]):
+            raise CliError("invalid_facial_collider", ExitCode.INPUT, "The collider needs a finite, non-degenerate surface.")
     if head is not None and head.meters_per_unit != mesh.meters_per_unit:
         raise CliError("auxiliary_unit_mismatch", ExitCode.INPUT, "Hair and head meshes use different meters per unit.",
                        hint="Normalize both meshes to the same units or set --scale explicitly.")
     if report["input"]["connected_component_count"] < 1 or report["input"]["non_finite_vertex_count"]:
         raise CliError("invalid_solve_surface", ExitCode.INPUT, "The source mesh needs a finite non-degenerate surface.",
                        hint="Run anyhair inspect to review the geometry diagnostics.")
-    plan = dict(backend=backend, inputs={"hair": report["input_backend"], "head": report.get("head_backend")},
+    scalp = None
+    inputs = {"hair": report["input_backend"], collision_role: report.get(collision_role + "_backend")}
+    if scalp_path is not None:
+        scalp_mesh, scalp_backend = _load_one(scalp_path, up_axis, scale, backend, blender, base_part)
+        if scalp_mesh.meters_per_unit != mesh.meters_per_unit:
+            raise CliError("auxiliary_unit_mismatch", ExitCode.INPUT, "Hair and scalp meshes use different meters per unit.",
+                           hint="Normalize both meshes to the same units or set --scale explicitly.")
+        scalp = scalp_mesh if facial else ScalpMeshData(scalp_mesh)
+        scalp_report = inspect_mesh(scalp_mesh)
+        if base_part is not None:
+            scalp_report["part"] = base_part
+        if scalp_report["non_finite_vertex_count"] or scalp_report["degenerate_triangle_count"]:
+            raise CliError("invalid_scalp_surface", ExitCode.INPUT,
+                           "The explicit scalp needs finite vertices and non-degenerate triangles.")
+        role = "facial_base" if facial else "scalp"
+        report[role], report[role + "_backend"] = scalp_report, scalp_backend
+        inputs[role] = scalp_backend
+    plan = dict(backend=backend, inputs=inputs,
                 outputs=[output.to_dict(atlas_pngs, motion_rig) for output in outputs], native_library=None,
                 blender=str(blender) if blender is not None else None,
                 manifest=str(manifest) if manifest is not None else None, config=parameters)
@@ -641,7 +790,8 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
         return summary
     results = {}
     if "groom" in parameters:
-        results["groom"] = solve_groom_mesh(mesh, parameters["groom"], native_lib=native_lib, head=head)
+        results["groom"] = solve_groom_mesh(mesh, solve_options, scalp=scalp, native_lib=native_lib,
+                                            head=head, full_fields=False)
     if "cards" in parameters:
         results["cards"] = solve_cards_mesh(mesh, parameters["cards"], native_lib=native_lib, abi_version=cards_abi,
                                              solve_config=parameters["cards_solver"], head=head)
@@ -682,43 +832,59 @@ def _card_export_options(mode="MASK", cutoff=0.5, atlas=False, motion=False, abi
 
 
 def cmd_groom(input_path, output_path, *, formats=None, preset=None, params=None, head_path=None, up_axis="auto",
-              scale=1.0, backend="auto", native_lib=None, blender=None, dry_run=False, manifest_path=None):
-    parameters = {"groom": _groom_config(params, preset)}
+              scale=1.0, backend="auto", native_lib=None, blender=None, dry_run=False, manifest_path=None,
+              scalp_path=None):
+    parameters = {"groom": _groom_target_config(params, preset)}
     outputs = _output_plan("groom", input_path, output_path, formats, backend)
     return _pipeline(input_path, head_path, outputs=outputs, parameters=parameters, cards_abi=None, backend=backend,
                      up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender, dry_run=dry_run,
-                     manifest_path=manifest_path, card_options=_card_export_options(abi=1))
+                     manifest_path=manifest_path, card_options=_card_export_options(), scalp_path=scalp_path)
 
 
 def cmd_cards(*_args, **_kwargs):
     raise CliError("cards_in_development", ExitCode.USAGE,
-                   "Hair cards generation is currently in development and not exposed in v1.1.0.",
+                   "Hair cards generation is currently in development and not exposed in v1.2.0.",
                    hint="Use `anyhair groom` or `anyhair convert --target groom`.")
 
 
 def cmd_convert(input_path, output_dir, *, target="groom", groom_formats=None, card_formats=None, preset=None,
-                groom_preset=None, card_preset=None, style=None, params=None, cards_abi=None, head_path=None,
+                groom_preset=None, card_preset=None, style=None, params=None, cards_abi=2, head_path=None,
                 up_axis="auto", scale=1.0, backend="auto", native_lib=None, blender=None,
                 alpha_mode="MASK", alpha_cutoff=0.5, export_atlas_pngs=False, export_motion_rig=False,
-                dry_run=False, manifest_path=None):
+                dry_run=False, manifest_path=None, scalp_path=None, part=None):
     target = _name(target, TARGETS, "target")
+    if scalp_path is not None and target == "cards":
+        raise _param_error("scalp", "--scalp requires --target groom or both")
     values = _as_parameters(params)
+    active = ("groom", "cards") if target == "both" else (target,)
     if preset is not None:
-        if groom_preset is not None:
-            raise _param_error("preset", "pass either --preset or --groom-preset, not both")
-        groom_preset = preset
-    if "groom" in values:
-        unknown = values.keys() - {"groom"}
+        if target == "both" or (groom_preset if target == "groom" else card_preset) is not None:
+            raise _param_error("preset", "use distinct --groom-preset and --card-preset flags")
+        if target == "groom":
+            groom_preset = preset
+        else:
+            card_preset = preset
+    if target == "both" or values.keys() & {"groom", "cards"}:
+        unknown = values.keys() - set(active)
         if unknown:
             raise _param_error("params", f"unexpected namespaces or keys {sorted(unknown)}")
-        groom_params = _as_parameters(values.get("groom", {}), allow_none=False)
+        by_target = {name: _as_parameters(values.get(name, {}), allow_none=False) for name in active}
     else:
-        groom_params = values
+        by_target = {target: values}
     output_dir = Path(output_dir).expanduser().absolute()
-    parameters = {"groom": _groom_config(groom_params, groom_preset)}
-    outputs = _output_plan("groom", input_path, output_dir, groom_formats, backend, directory=True)
-    options = _card_export_options(alpha_mode, alpha_cutoff, export_atlas_pngs, export_motion_rig, 1)
-    return _pipeline(input_path, head_path, outputs=outputs, parameters=parameters, cards_abi=None,
+    outputs, parameters = [], {}
+    if "groom" in active:
+        parameters["groom"] = _groom_target_config(by_target["groom"], groom_preset)
+        outputs.extend(_output_plan("groom", input_path, output_dir, groom_formats, backend, directory=True))
+    elif groom_formats is not None or groom_preset is not None:
+        raise _param_error("groom", "groom options require --target groom or both")
+    if "cards" in active:
+        parameters["cards"], parameters["cards_solver"] = _cards_config(by_target["cards"], style, card_preset, cards_abi)
+        outputs.extend(_output_plan("cards", input_path, output_dir, card_formats, backend, directory=True))
+    elif any(item is not None for item in (style, card_preset, card_formats)) or export_atlas_pngs or export_motion_rig:
+        raise _param_error("cards", "card options require --target cards or both")
+    options = _card_export_options(alpha_mode, alpha_cutoff, export_atlas_pngs, export_motion_rig, cards_abi)
+    return _pipeline(input_path, head_path, outputs=outputs, parameters=parameters, cards_abi=cards_abi,
                      backend=backend, up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender,
                      dry_run=dry_run, manifest_path=output_dir / "manifest.json" if manifest_path is None else manifest_path,
-                     card_options=options)
+                     card_options=options, scalp_path=scalp_path, part=part)

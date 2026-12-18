@@ -16,6 +16,7 @@ SOURCES = (
     "precision_edits",
     "precision_curve_refiner",
     "precision_postpass",
+    "facial_hair",
     "c_api",
     "wasm_api",
 )

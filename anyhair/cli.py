@@ -17,6 +17,16 @@ from .model import CliError, ExitCode
 
 
 class _Parser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        # argparse otherwise reads a separate negative axis (e.g. -y) as a flag.
+        normalized = []
+        for token in (sys.argv[1:] if args is None else args):
+            if (token.lower() in ("-x", "-y", "-z") and normalized and "--" not in normalized
+                    and normalized[-1] in ("--facial-forward-axis", "--facial-up-axis")):
+                token = f"{normalized.pop()}={token}"
+            normalized.append(token)
+        return super().parse_args(normalized, namespace)
+
     def error(self, message):
         raise CliError("invalid_arguments", ExitCode.USAGE, message,
                        hint="Run anyhair <command> --help for supported arguments.")
@@ -30,11 +40,67 @@ def _json_option(parser):
 
 def _input_options(parser):
     parser.add_argument("input_path", metavar="INPUT", help="Source polygon hair mesh.")
+    parser.add_argument("--part", metavar="NAME[,NAME...]", help="Select glTF source nodes by node or mesh name.")
     parser.add_argument("--head", dest="head_path", metavar="PATH", help="Optional collision head mesh in the same world space.")
     parser.add_argument("--up-axis", type=str.lower, choices=("auto", "y", "z"), default="auto", help="Authored input up axis.")
     parser.add_argument("--scale", type=float, metavar="METERS", help="Meters per world unit. By default use the input's unit convention.")
     parser.add_argument("--backend", choices=commands.BACKENDS, default="auto", help="Geometry import and export backend.")
     parser.add_argument("--blender", metavar="PATH", help="Path to the Blender executable.")
+
+
+def _hair_style(value):
+    aliases = {"default": "DEFAULT", "realistic-fine": "REALISTIC_FINE", "realistic": "REALISTIC_FINE",
+               "fine": "REALISTIC_FINE", "tousled": "TOUSLED", "weathered": "TOUSLED"}
+    try:
+        return aliases[value.lower()]
+    except KeyError as exc:
+        raise argparse.ArgumentTypeError(f"unknown hair style {value!r}") from exc
+
+
+def _facial_preset(value):
+    value = value.lower()
+    return "scruffy" if value in ("heavy-stubble", "heavy_stubble") else value
+
+
+def _groom_options(parser):
+    parser.add_argument("--scalp", dest="scalp_path", metavar="PATH",
+                        help="Optional groom root surface in the same world space, with authored face-corner UVs.")
+    parser.add_argument("--groom-mode", type=str.lower, choices=commands.GROOM_MODES,
+                        help="Head hair (default) or facial hair (alias: beard).")
+    for role in ("base", "collider"):
+        parser.add_argument(f"--{role}-part", metavar="NAME[,NAME...]",
+                            help=f"Select glTF {role} parts from the auxiliary file or, if omitted, INPUT.")
+    numeric_options = {
+        "root_radius_mm": (float, "MM"), "tip_radius_mm": (float, "MM"),
+        "gn_children": (int, "COUNT"), "gn_clump_factor": (float, "VALUE"),
+        "gn_flyaway_strength": (float, "VALUE"), "roughness": (float, "VALUE"),
+        "radial_roughness": (float, "VALUE"), "coat": (float, "VALUE"),
+        "hair_tip_taper": (float, "VALUE"), "hair_frizz_wave": (float, "VALUE"),
+        "hair_root_shadow": (float, "VALUE"), "hair_color_contrast": (float, "VALUE"),
+        "hair_saturation": (float, "VALUE"), "hair_lock_variation": (float, "VALUE"),
+    }
+    for key, (value_type, metavar) in numeric_options.items():
+        parser.add_argument("--" + key.replace("_", "-"), type=value_type, metavar=metavar,
+                            help=f"Override {key.replace('_', ' ')} after applying --hair-style.")
+    parser.add_argument("--hair-style", dest="hair_style_preset", type=_hair_style,
+                        choices=("DEFAULT", "REALISTIC_FINE", "TOUSLED"),
+                        help="Head-hair style defaults: default, realistic-fine (aliases realistic/fine), or tousled (weathered).")
+    group = parser.add_argument_group("facial hair")
+    group.add_argument("--facial-base", metavar="PATH", help="Authored binding skin; UVs optional.")
+    group.add_argument("--facial-collider", metavar="PATH", help="Face or lip collision mesh.")
+    for key, choices in commands.FACIAL_ENUMS.items():
+        group.add_argument("--" + key.replace("_", "-"), choices=tuple(choices),
+                           type=_facial_preset if key == "facial_preset" else str.lower,
+                           help={"facial_preset": "Beard style (default: short; heavy-stubble and heavy_stubble alias scruffy).",
+                                 "facial_forward_axis": "Outward axis after import (default: auto).",
+                                 "facial_up_axis": "Up axis after import (default: +z).",
+                                 "facial_topology": "Sculpt topology (default: auto)."}[key])
+    group.add_argument("--facial-auto-scale", action=argparse.BooleanOptionalAction,
+                       help="Calibrate using facial width (enabled by default).")
+    for key, (low, high) in commands.FACIAL_RANGES.items():
+        unit = {"facial_launch_angle": " degrees", "facial_mouth_setback": " mm"}.get(key, "")
+        group.add_argument("--" + key.replace("_", "-"), type=float, metavar="VALUE",
+                           help=f"{key.removeprefix('facial_').replace('_', ' ').capitalize()} ({low} to {high}{unit}).")
 
 
 def _solve_options(parser, *, sampling=True):
@@ -63,7 +129,7 @@ def _cards_options(parser):
 
 
 def build_parser():
-    parser = _Parser(prog="anyhair", description="Convert polygon hair meshes to volumetric grooms (Hair Cards in development).", allow_abbrev=False)
+    parser = _Parser(prog="anyhair", description="Convert polygon hair and facial hair meshes to volumetric grooms (Hair Cards in development).", allow_abbrev=False)
     _json_option(parser)
     parser.add_argument("--version", action="version", version=f"anyhair {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -81,18 +147,20 @@ def build_parser():
     schema = add("schema", "Describe command options, solver parameter types and exit codes.")
     schema.add_argument("schema_command", nargs="?", default="all", choices=("all", *commands.COMMANDS))
     _input_options(add("inspect", "Report geometry, topology and hair-readiness diagnostics."))
-    groom = add("groom", "Solve and export a volumetric groom.")
+    groom = add("groom", "Solve and export a volumetric groom (head hair or facial hair).")
     _input_options(groom)
     groom.add_argument("output_path", nargs="?", metavar="OUTPUT", help="Output filename or directory (or pass -o/--output).")
     groom.add_argument("-o", "--output", dest="output_option", metavar="OUTPUT", help="Output filename or directory.")
     groom.add_argument("--format", dest="formats", action="append", metavar="FORMAT",
                        help=f"Export format ({', '.join(commands.GROOM_FORMATS)}). Repeat or separate names with commas.")
     _solve_options(groom, sampling=True)
+    _groom_options(groom)
     convert = add("convert", "Solve and write a deliverable directory and manifest.")
     _input_options(convert)
+    _groom_options(convert)
     convert.add_argument("output_dir", nargs="?", metavar="OUTPUT_DIR", help="Directory for the requested deliverables (or pass -o/--output).")
     convert.add_argument("-o", "--output", dest="output_option", metavar="OUTPUT_DIR", help="Directory for the requested deliverables.")
-    convert.add_argument("--target", choices=commands.TARGETS, default="groom", help="Asset type to generate (Hair Cards in development).")
+    convert.add_argument("--target", choices=commands.TARGETS, default="groom", help="Asset type to generate (groom; hair cards in development).")
     convert.add_argument("--groom-format", dest="groom_formats", action="append", metavar="FORMAT",
                          help="Groom format. Repeat or separate names with commas.")
     convert.add_argument("--format", dest="target_formats", action="append", metavar="FORMAT",
@@ -112,7 +180,7 @@ def parser_options():
             if action.dest == argparse.SUPPRESS:
                 continue
             positional = not action.option_strings
-            boolean = isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction))
+            boolean = isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction))
             entry = dict(name=action.dest, flags=action.option_strings, positional=positional,
                          required=action.required, description=action.help or "",
                          type="boolean" if boolean else {int: "integer", float: "number"}.get(action.type, "string"))
@@ -175,12 +243,16 @@ def _dispatch(namespace):
         params = _read_parameters(values.pop("params_json"), values.pop("params_file"))
         flags = {"strand_count": "strand_count", "points_per_curve": "points_per_strand", "front_axis": "front_axis",
                  "parting": "parting_mode", "flow_mode": "flow_precision"}
+        target = values["target"] if command == "convert" else command
+        if command in {"groom", "convert"}:
+            for key in commands.GROOM_MODE_FLAGS:
+                if key != "part" or target != "cards":
+                    flags[key] = key
         overrides = {}
         for dest, key in flags.items():
             value = values.pop(dest, None)
             if value is not None:
                 overrides[key] = value
-        target = values["target"] if command == "convert" else command
         abi = values.get("cards_abi", 2)
         if command == "convert":
             formats = values.pop("target_formats")
@@ -195,7 +267,7 @@ def _dispatch(namespace):
             for kind in active:
                 edits = overrides
                 if target == "both" and kind == "cards":
-                    edits = {name: value for name, value in overrides.items() if name not in commands._SAMPLING_KEYS}
+                    edits = {name: value for name, value in overrides.items() if name not in commands._GROOM_ONLY}
                 if edits or kind in params:
                     params[kind] = commands._parameter_patch(kind, params.get(kind, {}), edits, abi)
         else:
@@ -213,7 +285,6 @@ def _human(command, result):
             print(f"  {name} ABI {abi['version']}" if abi["ok"] else f"  {name} ABI unavailable")
         blender = result["blender"]
         print(f"Blender {blender['version']} ({blender['path']})" if blender["available"] else "Blender unavailable")
-        print("Hair cards: in development")
     elif command == "presets":
         for target, presets in result["presets"].items():
             print(f"{target.capitalize()} presets")
