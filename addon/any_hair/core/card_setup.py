@@ -29,6 +29,7 @@ CARD_PROFILE_FLAGS = {
 
 @dataclass
 class CardConfig:
+    style: str = "REALISTIC"
     triangle_budget: int = native_bridge.AH_CARD_DEFAULT_TRIANGLE_BUDGET
     profile: str = "ARCH"
     include_undercoat_cap: bool = True
