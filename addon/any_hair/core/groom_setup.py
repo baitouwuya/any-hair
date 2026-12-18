@@ -1524,17 +1524,14 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
             f"Requested {requested:,} render fibers but solver emitted only {emitted:,} "
             f"({100.0 * emitted / max(requested, 1):.1f}%)"
         )
-    dll_path = Path(native_bridge.__file__).resolve().parent.parent / "bin" / "any_hair_core.dll"
-    dll_sha = ""
-    if dll_path.is_file():
-        dll_sha = hashlib.sha256(dll_path.read_bytes()).hexdigest()[:16]
+    library_path = Path(native_bridge.load_library()._name)
     stats.update(
         guide_object_name=guide.name,
         guide_count=stats['guide_curve_count'],
         requested_strand_count=requested,
         shortfall_warning=shortfall_warning,
         addon_file=str(Path(__file__).resolve()),
-        native_dll_sha256=dll_sha,
+        native_dll_sha256=hashlib.sha256(library_path.read_bytes()).hexdigest()[:16],
     )
     if progress_cb:
         progress_cb(100)

@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 import numpy as np
 
@@ -499,24 +500,20 @@ def cmd_doctor(native_lib=None, blender=None):
     except (CliError, OSError, ImportError, RuntimeError) as exc:
         native["layout_error"] = _probe_error(exc)
     if bridge is not None:
-        checks = (
-            ("groom", bridge.verify_layout, bridge.load_library, "mtg_abi_version"),
-        )
-        for name, verify, load, abi_function in checks:
+        try:
+            native["layout"]["groom"] = {"ok": True, "version": bridge.verify_layout()}
+        except (OSError, ValueError, RuntimeError) as exc:
+            native["layout"]["groom"] = {"ok": False, "error": _probe_error(exc)}
+        abi = {"ok": False}
+        if path is not None and native["layout"]["groom"]["ok"]:
             try:
-                native["layout"][name] = {"ok": True, "version": verify()}
-            except (OSError, ValueError, RuntimeError) as exc:
-                native["layout"][name] = {"ok": False, "error": _probe_error(exc)}
-            abi = {"ok": False}
-            if path is not None and native["layout"][name]["ok"]:
-                try:
-                    lib = load(path)
-                    abi = {"ok": True, "version": getattr(lib, abi_function)()}
-                    if name == "groom":
-                        native["available"] = True
-                except (OSError, ValueError, RuntimeError, AttributeError) as exc:
-                    abi["error"] = _probe_error(exc)
-            native["abi"][name] = abi
+                lib = bridge.load_library(path, require_desktop_exports=True)
+                abi = {"ok": True, "version": lib.mtg_abi_version()}
+                native["available"] = True
+            except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+                abi["error"] = _probe_error(exc)
+                print(exc, file=sys.stderr)
+        native["abi"]["groom"] = abi
     blender_status = dict(path=None, available=False, version=None)
     try:
         executable = find_blender_executable(blender)
@@ -659,7 +656,25 @@ def _output_plan(target, input_path, output_path, formats, backend, *, directory
 
 
 def _key(path):
-    return os.path.normcase(str(Path(path).resolve()))
+    """Identify an existing inode, or an unwritten path relative to its nearest existing ancestor."""
+    ancestor = Path(path).resolve()
+    suffix = []
+    while True:
+        try:
+            info = ancestor.stat()
+            break
+        except (FileNotFoundError, NotADirectoryError):
+            if ancestor == ancestor.parent:
+                raise
+            suffix.append(ancestor.name)
+            ancestor = ancestor.parent
+    if suffix and sys.platform == "darwin":
+        # Darwin <sys/unistd.h>: _PC_CASE_SENSITIVE = 11 (unnamed in Python's pathconf_names).
+        if os.pathconf(ancestor, 11) == 0:
+            suffix = [unicodedata.normalize("NFD", part.casefold()) for part in suffix]
+    else:
+        suffix = [os.path.normcase(part) for part in suffix]
+    return info.st_dev, info.st_ino, tuple(reversed(suffix))
 
 
 def _verify_destinations(outputs, atlas_pngs, motion_rig, manifest, inputs):

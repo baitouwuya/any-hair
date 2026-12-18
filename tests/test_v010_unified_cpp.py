@@ -1,6 +1,7 @@
 """Host checks: python tests/test_v010_unified_cpp.py
 Full integration: blender -b -noaudio --factory-startup --python-exit-code 1 -P tests/test_v010_unified_cpp.py
-Override fixtures with MTG_P2_GLB, MTG_P2_BRAID_GLB, MTG_BLUE_GLB and MTG_H35_GLB. Inside Blender missing fixtures/binary fail the suite.
+Override fixtures with MTG_P2_GLB, MTG_P2_BRAID_GLB, MTG_BLUE_GLB and MTG_H35_GLB.
+The twin-braid test needs the external ex08 hairstyle and skips if it is unavailable.
 """
 import ctypes as C
 import json
@@ -16,6 +17,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'addon'))
+sys.path.insert(0, str(ROOT / 'tests'))
+from test_cards_contract import resolve_fixture
 import any_hair as addon
 from any_hair.core import native_bridge as abi
 from any_hair.core.xpbd_conformal_adapter import (
@@ -811,9 +814,9 @@ class BlenderTests(unittest.TestCase):
         self.assertLess(len(np.unique(curve[1:-1][violations])) / len(counts), .025,
                         'Curvature spikes at the handoff or on the shaft')
 
-    def _fixture(self, env, default, interval):
+    def _fixture(self, env, default, sample, interval):
         from any_hair.core import GroomConfig, generate_volumetric_groom
-        path = Path(os.environ.get(env, default))
+        path = resolve_fixture(env, default, sample)
         self.assertTrue(path.is_file(), f'Set {env} to a real GLB fixture; missing {path}')
         bpy.ops.import_scene.gltf(filepath=str(path))
         scene = bpy.context.scene
@@ -968,7 +971,7 @@ class BlenderTests(unittest.TestCase):
         from any_hair.core import GroomConfig
 
         source, front_axis, fitted_radius = self._fixture(
-            'MTG_P2_GLB', 'D:/Staging/mesh-to-groom/TestSet-12/work/ex07/model.glb', (40000, 70000))
+            'MTG_P2_GLB', 'D:/Staging/mesh-to-groom/TestSet-12/work/ex07/model.glb', 'p2_ex07.glb', (40000, 70000))
         config = GroomConfig(front_axis=front_axis, auto_budget=False, strand_count=3072, points_per_strand=16)
 
         def measure(target_radius):
@@ -996,6 +999,8 @@ class BlenderTests(unittest.TestCase):
 
         path = Path(os.environ.get('MTG_P2_BRAID_GLB',
             'D:/Staging/mesh-to-groom/tripo-smart-uv-eval/ex08/tripo-out/uv-3-aaa0da32/model.glb'))
+        if 'MTG_P2_BRAID_GLB' not in os.environ and not path.is_file():
+            self.skipTest('Set MTG_P2_BRAID_GLB to the external twin-braid fixture; p2_ex08.glb is a different hairstyle')
         self.assertTrue(path.is_file(), f'Set MTG_P2_BRAID_GLB to the ex08 P2 fixture: {path}')
         bpy.ops.import_scene.gltf(filepath=str(path))
         source, = [o for o in bpy.context.scene.objects if o.type == 'MESH']
@@ -1017,8 +1022,8 @@ class BlenderTests(unittest.TestCase):
     def test_raised_ribbon_keeps_its_cross_section_and_axis(self):
         from any_hair.core import GroomConfig
 
-        path = Path(os.environ.get('MTG_BLUE_GLB',
-            'D:/Output/3D/Blue-Hair-Groom/Blue_Hair_No_Headband_P2.glb'))
+        path = resolve_fixture('MTG_BLUE_GLB', 'D:/Output/3D/Blue-Hair-Groom/Blue_Hair_No_Headband_P2.glb',
+                               'Blue_Hair_No_Headband_P2.glb')
         self.assertTrue(path.is_file(), f'Set MTG_BLUE_GLB to the Blue plume fixture: {path}')
         bpy.ops.import_scene.gltf(filepath=str(path))
         source, = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
@@ -1062,7 +1067,7 @@ class BlenderTests(unittest.TestCase):
 
     def test_h35_5m(self):
         self._fixture('MTG_H35_GLB', 'D:/Staging/mesh-to-groom/tripo-h35-eval/signature_5m/ex07/model_5m.glb',
-                      (4000000,6000000))
+                      'h35_ex07.glb', (4000000,6000000))
 
 
 if __name__ == '__main__':

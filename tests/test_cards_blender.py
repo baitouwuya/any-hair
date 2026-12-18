@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import struct
 import sys
 import tempfile
@@ -22,6 +21,8 @@ from mathutils import Vector
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "addon"))
+sys.path.insert(0, str(ROOT / "tests"))
+from test_cards_contract import EX04_GLB, EX07_5M_GLB
 
 import any_hair
 from any_hair.core.card_setup import (
@@ -31,20 +32,6 @@ from any_hair.core.card_setup import (
     run_cards_pipeline,
 )
 from any_hair.core.types import GroomConfig
-
-def _resolve_fixture(env_var: str, win_default: str, sample_name: str) -> Path:
-    configured = os.environ.get(env_var)
-    if configured:
-        return Path(configured)
-    default_path = Path(win_default)
-    if default_path.is_file():
-        return default_path
-    sample_path = ROOT / "web" / "public" / "samples" / sample_name
-    return sample_path if sample_path.is_file() else default_path
-
-
-EX04_GLB = _resolve_fixture("AH_CARDS_EX04_GLB", "D:/Staging/mesh-to-groom/TestSet-12/work/ex04/model.glb", "p2_ex04.glb")
-EX07_5M_GLB = _resolve_fixture("AH_CARDS_5M_GLB", "D:/Staging/mesh-to-groom/tripo-h35-eval/signature_5m/ex07/model_5m.glb", "h35_ex07.glb")
 
 
 def _reset_scene() -> None:

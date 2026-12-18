@@ -1,4 +1,6 @@
 """ctypes contracts for the native groom and cards solvers. Importable without Blender."""
+from __future__ import annotations
+
 import ctypes as C
 import json
 import os
@@ -12,6 +14,11 @@ if TYPE_CHECKING:
     import numpy as np
 
 MTG_ABI_VERSION = 101
+DESKTOP_EXPORTS = (
+    'mtg_abi_version', 'mtg_last_error', 'mtg_free_groom', 'mtg_solve_groom', 'mtg_solve_groom_ex',
+    'mtg_solve_groom_with_prior', 'mtg_resolve_canonical_frame', 'mtg_solve_facial_groom_v1',
+    'ah_cards_abi_version', 'ah_cards_last_error', 'ah_solve_cards_v1', 'ah_free_cards_v1',
+)
 MTG_SCALP_INPUT_V1_VERSION = 1
 MTG_SCALP_FLAG_FLIP_NORMALS = 1 << 0
 MTG_FACIAL_GROOM_V1_VERSION = 1
@@ -502,9 +509,13 @@ def library_filename():
 
 
 @lru_cache(maxsize=None)
-def load_library(path=None):
+def load_library(path=None, *, require_desktop_exports=False):
     filename = path or Path(__file__).resolve().parents[1] / 'bin' / library_filename()
     lib = C.CDLL(str(filename))
+    if require_desktop_exports:
+        missing = [name for name in DESKTOP_EXPORTS if not hasattr(lib, name)]
+        if missing:
+            raise RuntimeError(f'{filename} is missing v1.2.0 desktop exports: {", ".join(missing)}')
     for name, result, args in (
         ('mtg_abi_version', U32, []), ('mtg_last_error', C.c_char_p, []),
         ('mtg_free_groom', None, [C.POINTER(MtgOutputGroom)]),

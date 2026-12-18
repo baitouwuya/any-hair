@@ -6,15 +6,24 @@ Runs **100% standalone** (zero Blender required) against the AnyHair C++20 nativ
 
 ## Installation
 
+Download the v1.2.0 wheel for your platform from GitHub Releases and install it with Python 3.10+.
+
 ```bash
-# Recommended: install prebuilt self-contained wheel from GitHub Releases (v1.2.0)
-pip install anyhair-1.2.0-py3-none-win_amd64.whl
+# macOS 13+ on Apple Silicon
+python3 -m pip install ./anyhair-1.2.0-py3-none-macosx_13_0_arm64.whl
 
-# Or editable install from source
-uv tool install --editable .
+# Windows x64
+py -m pip install ./anyhair-1.2.0-py3-none-win_amd64.whl
+```
 
-# Or invoke directly from the repository checkout
-python -m anyhair --help
+On Macs where `/usr/bin/python3` is Python 3.9, use Python 3.10+ for the CLI. Blender 5.3 also bundles Python with NumPy at `/Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13`.
+
+For an editable install, run the following from the repository root. The first command builds the native library for your host and installs it under `addon/any_hair/bin/`.
+
+```bash
+python3 build.py
+python3 -m pip install --editable .
+anyhair doctor --json
 ```
 
 ## Agent Quick-Start Protocol
@@ -25,7 +34,7 @@ Pass `--json` (accepted before **or** after the subcommand) to guarantee:
 - **Deterministic exit codes**: `0` OK, `2` usage/schema error, `3` input/format error, `4` native library/ABI error, `5` native solver error (includes `native_status`), `6` export error, `7` required backend unavailable.
 
 ```bash
-# 1. Verify runtime, native DLL ABI, and optional Blender availability
+# 1. Verify runtime, native library exports, and optional Blender availability
 anyhair doctor --json
 
 # 2. Discover presets and full machine-readable parameter schemas
@@ -52,7 +61,7 @@ anyhair convert path/to/hair.glb -o out_dir \
 
 | Command | Purpose |
 | :--- | :--- |
-| `anyhair doctor` | Check Python/NumPy/Pillow, native shared library ABI (`101`), layout parity, Blender executable, and format matrix. |
+| `anyhair doctor` | Check Python/NumPy/Pillow, groom ABI (`101`), layout parity, required v1.2.0 desktop exports, Blender executable, and format matrix. |
 | `anyhair presets [all\|groom]` | List addon-synced Groom (`LIGHT`, `STANDARD`, `HERO`) presets (`hair_cards` is currently in development). |
 | `anyhair schema [command]` | Output machine-readable JSON Schema of CLI flags, solver parameter types/enums/ranges, formats, and exit codes. |
 | `anyhair inspect INPUT` | Report vertex/triangle/material/texture counts, bounds, UV coverage, degenerate faces, non-manifold/winding diagnostics. |

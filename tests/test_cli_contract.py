@@ -5,21 +5,22 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from anyhair import import_addon_core
+from anyhair import commands, import_addon_core
 from anyhair.export_io import (export_cards_glb, export_cards_obj, export_scalp_obj,
                                export_ue_groom_abc, export_xgen_bundle)
 from anyhair.mesh_io import inspect_mesh, load_mesh
-from anyhair.model import CardsResult, ExitCode, find_native_library, solve_groom_mesh
+from anyhair.model import CardsResult, CliError, ExitCode, find_native_library, solve_groom_mesh
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLUE_HAIR_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "blue_hair_3d_model.glb"
@@ -193,6 +194,61 @@ _GROOM_ARGS = ("--front-axis", "NEG_Y", "--strand-count", "750", "--points-per-c
 
 
 class TestAnyHairCliContract(unittest.TestCase):
+    def test_doctor_reports_stale_desktop_exports(self):
+        bridge = import_addon_core("native_bridge")
+        stale = Mock(spec=("mtg_abi_version", "mtg_last_error", "mtg_free_groom", "mtg_solve_groom",
+                           "mtg_solve_groom_ex", "ah_cards_abi_version", "ah_cards_last_error",
+                           "ah_free_cards_v1", "ah_solve_cards_v1"))
+        stale.mtg_abi_version.return_value = 101
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, bridge.library_filename())
+            path.touch()
+            with patch.object(bridge.C, "CDLL", return_value=stale), patch("sys.stderr") as stderr:
+                self.assertEqual(bridge.load_library(path).mtg_abi_version(), 101)
+                native = commands.cmd_doctor(native_lib=path, blender=Path(tmp, "missing"))["native"]
+        self.assertFalse(native["available"])
+        self.assertFalse(native["abi"]["groom"]["ok"])
+        message = native["abi"]["groom"]["error"]["message"]
+        self.assertEqual(set(message.split("desktop exports: ")[1].split(", ")), {
+            "mtg_resolve_canonical_frame", "mtg_solve_groom_with_prior", "mtg_solve_facial_groom_v1"})
+        stderr.write.assert_any_call(message)
+
+    def test_destination_existing_inode_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, alias = Path(tmp, "source.obj"), Path(tmp, "alias.obj")
+            source.touch()
+            os.link(source, alias)
+            with self.assertRaises(CliError) as caught:
+                commands._verify_destinations([], False, False, alias, [source])
+            self.assertEqual(caught.exception.code, "output_path_conflict")
+
+    def test_destination_case_aliases_follow_filesystem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, alias = root / "probe.obj", root / "PROBE.obj"
+            source.touch()
+            case_sensitive = not alias.exists()
+            future = root / "Output" / "Mesh.abc"
+            output = commands._Output("groom", "ue-abc", future, "standalone")
+            for args in (([], alias, [source]), ([output], root / "output" / "MESH.abc", [])):
+                outputs, manifest, inputs = args
+                with self.subTest(manifest=manifest):
+                    if case_sensitive:
+                        commands._verify_destinations(outputs, False, False, manifest, inputs)
+                    else:
+                        with self.assertRaises(CliError) as caught:
+                            commands._verify_destinations(outputs, False, False, manifest, inputs)
+                        self.assertEqual(caught.exception.code, "output_path_conflict")
+            self.assertFalse(future.parent.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin volume case-sensitivity query")
+    def test_unwritten_destinations_on_case_sensitive_macos_volume(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(os, "pathconf", return_value=1) as query:
+            root = Path(tmp)
+            output = commands._Output("groom", "ue-abc", root / "Mesh.abc", "standalone")
+            commands._verify_destinations([output], False, False, root / "mesh.abc", ())
+            query.assert_called_with(root.resolve(), 11)
+
     def test_doctor_presets_schema_json_positions(self):
         for argv in (
             ("doctor", "--json"),

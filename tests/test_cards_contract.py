@@ -1,7 +1,7 @@
 """Cards ABI v1 and native geometry tests.
 
 Run ``python -B tests/test_cards_contract.py``. The real GLB tests use Blender's
-headless glTF importer, including meshopt for the 5M asset. Set BLENDER_EXE,
+headless glTF importer, including Draco for the bundled 5M asset. Set BLENDER_EXE,
 AH_CARDS_EX04_GLB or AH_CARDS_5M_GLB to replace the default paths. Optionally
 set AH_ABI101_REFERENCE_DLL to a pre-cards build for byte-for-byte regression.
 """
@@ -27,10 +27,21 @@ from any_hair.core import native_bridge as abi
 
 BUDGETS = (5000, 15000, 35000)
 RAW_COVERAGE_MIN = {5000: .20, 15000: .40, 35000: .50}
+
+
+def resolve_fixture(env, external, sample):
+    if env in os.environ:
+        return Path(os.environ[env])
+    path = Path(external)
+    return path if path.is_file() else ROOT / 'web' / 'public' / 'samples' / sample
+
+
+EX04_GLB = resolve_fixture('AH_CARDS_EX04_GLB', 'D:/Staging/mesh-to-groom/TestSet-12/work/ex04/model.glb', 'p2_ex04.glb')
+EX07_5M_GLB = resolve_fixture('AH_CARDS_5M_GLB', 'D:/Staging/mesh-to-groom/tripo-h35-eval/signature_5m/ex07/model_5m.glb',
+                              'h35_ex07.glb')
 FIXTURES = {
-    'ex04': ('AH_CARDS_EX04_GLB', 'D:/Staging/mesh-to-groom/TestSet-12/work/ex04/model.glb', (40000, 70000)),
-    'ex07_5m': ('AH_CARDS_5M_GLB', 'D:/Staging/mesh-to-groom/tripo-h35-eval/signature_5m/ex07/model_5m.glb',
-                (4500000, 5500000)),
+    'ex04': (EX04_GLB, (40000, 70000)),
+    'ex07_5m': (EX07_5M_GLB, (4500000, 5500000)),
 }
 
 
@@ -343,9 +354,8 @@ def run_fixture(test, name):
     import bpy
     from mathutils.bvhtree import BVHTree
 
-    env, default, limits = FIXTURES[name]
-    path = Path(os.environ.get(env, default))
-    test.assertTrue(path.is_file(), f'Set {env} to a real GLB fixture. Missing {path}')
+    path, limits = FIXTURES[name]
+    test.assertTrue(path.is_file(), f'Missing {name} GLB fixture: {path}')
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(path))
     meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
@@ -408,11 +418,6 @@ def synthetic_clearance(test, cards, center, head_radii):
     test.assertGreater(min(np.diff(medians)), .35, 'Layers must occupy distinct depth ranges')
     return dict(analytic_head_clearance_lower_bound_mm=round(1000*float(lower_bound.min()),3),
                 head_sample_count=len(probes), median_layer_offsets_mm=[round(v,3) for v in medians])
-
-
-class FixtureWorker(unittest.TestCase):
-    def test_fixture(self):
-        run_fixture(self, sys.argv[sys.argv.index('--fixture-worker')+1])
 
 
 class CardContract(unittest.TestCase):
@@ -551,10 +556,13 @@ class RealFixtures(unittest.TestCase):
 
 if __name__ == '__main__':
     if '--fixture-worker' in sys.argv:
+        class FixtureWorker(unittest.TestCase):
+            def test_fixture(self):
+                run_fixture(self, sys.argv[sys.argv.index('--fixture-worker') + 1])
+
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(FixtureWorker)
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             raise RuntimeError('Cards GLB fixture verification failed')
     else:
-        del FixtureWorker  # only discover this test inside the Blender subprocess
         unittest.main(verbosity=2)
 
