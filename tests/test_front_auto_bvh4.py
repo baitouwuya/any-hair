@@ -1,4 +1,4 @@
-"""Regression tests for MTG_FRONT_AUTO BVH4 rotation parity across all 4 cardinal front axes.
+"""Native BVH4 regressions for cardinal frames, open-head clearance and crown sampling.
 
 Covers the BVH4 rotation defect in native/src/spatial_and_manifold.cpp where
 resolve_front() rotated vertices, face normals, and binary BVH bounds when
@@ -102,9 +102,7 @@ def _rotate_z_cardinal(pos: np.ndarray, target_front: int) -> np.ndarray:
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def _solve_raw(lib, pos: np.ndarray, tris: np.ndarray, *, front_axis: int,
-               strand_count: int = 2000, points_per_curve: int = 16,
-               thread_count: int = 1) -> dict:
+def _input_mesh(pos, tris):
     pos = np.ascontiguousarray(pos, dtype=np.float32)
     tris = np.ascontiguousarray(tris, dtype=np.int32)
     mesh = abi.MtgInputMesh(
@@ -115,9 +113,19 @@ def _solve_raw(lib, pos: np.ndarray, tris: np.ndarray, *, front_axis: int,
         positions_xyz=pos.ctypes.data_as(abi.PF),
         triangle_indices=tris.ctypes.data_as(abi.PI),
     )
+    return mesh, pos, tris  # Keep both backing arrays alive through the native solve.
+
+
+def _solve_raw(lib, pos: np.ndarray, tris: np.ndarray, *, front_axis: int,
+               strand_count: int = 2000, points_per_curve: int = 16,
+               thread_count: int = 1, head=None) -> dict:
+    mesh, pos, tris = _input_mesh(pos, tris)
+    if head is not None:
+        barrier, head_pos, head_tris = _input_mesh(*head)
     cfg = abi.MtgSolveConfig(
         struct_size=C.sizeof(abi.MtgSolveConfig),
         abi_version=abi.MTG_ABI_VERSION,
+        head_mesh=C.pointer(barrier) if head is not None else None,
         front_axis=front_axis,
         parting_mode=0,
         seed=519201,
@@ -159,10 +167,26 @@ def _solve_raw(lib, pos: np.ndarray, tris: np.ndarray, *, front_axis: int,
             "cavity_triangle_count": int(out.stats.cavity_triangle_count),
             "macro_lock_count": int(out.stats.macro_lock_count),
             "rejected_render_curves": int(stats_json.get("rejected_render_curves", 0)),
+            "stats": stats_json,
+            "offsets": np.ctypeslib.as_array(out.curves.offsets, (out.curve_count + 1,)).copy(),
+            "radii": np.ctypeslib.as_array(out.points.radius, (out.point_count,)).copy(),
             "points": points,
         }
     finally:
         lib.mtg_free_groom(C.byref(out))
+
+
+def _elevated_crown():
+    # A shallow depression seats the fitted bed inside the hair-derived
+    # ellipsoid, but well above a spherical head open below the hairline.
+    wig, tris = _make_wig_mesh(closed_two_wall=False)
+    head = wig * (.088 / np.linalg.norm(wig, axis=1, keepdims=True))
+    wig[:, 2] -= .010 * np.exp(-np.sum(wig[:, :2] ** 2, axis=1) / .032**2)
+    return wig, tris, head
+
+
+def _render_roots(result):
+    return result["points"][result["offsets"][result["guide_curve_count"]:-1]]
 
 
 class FrontAutoBvh4Tests(unittest.TestCase):
@@ -213,6 +237,69 @@ class FrontAutoBvh4Tests(unittest.TestCase):
                     auto_res["points"],
                     explicit_res["points"],
                 )
+
+    def test_elevated_crown_clears_open_head(self):
+        wig, tris, head = _elevated_crown()
+        control = _solve_raw(self.lib, wig, tris, front_axis=MTG_FRONT_POS_X, thread_count=4)
+        result = _solve_raw(self.lib, wig, tris, front_axis=MTG_FRONT_POS_X, thread_count=4, head=(head, tris))
+        stats = result["stats"]
+        self.assertFalse(stats["explicit_head_closed"])
+        self.assertEqual(stats["scalp_mode"], "auto")
+        self.assertEqual(stats["head_clearance_rejected_curves"], 0)
+        roots = _render_roots(control)
+        crown = roots[np.linalg.norm(roots[:, :2], axis=1) < .015]
+        self.assertGreater(len(crown), 100)
+        gap = np.linalg.norm(crown, axis=1) - .088
+        self.assertTrue(np.all((gap > .015) & (gap < .025)))
+        kept = np.count_nonzero(np.linalg.norm(_render_roots(result)[:, :2], axis=1) < .015)
+        self.assertGreaterEqual(kept, .99 * len(crown))
+
+        # All four control balls of each cubic span must clear a common
+        # separating plane outside the sphere containing every head triangle.
+        # Positive B-spline weights then certify the entire tube, not just pins.
+        counts = np.diff(result["offsets"])
+        self.assertGreaterEqual(counts.min(), 4)
+        curve = np.repeat(np.arange(len(counts)), counts)
+        spans = np.flatnonzero(curve[:-3] == curve[3:])[:, None] + np.arange(4)
+        controls = result["points"][spans].astype(np.float64)
+        axis = controls.mean(axis=1)
+        axis /= np.linalg.norm(axis, axis=1, keepdims=True)
+        bound = np.einsum("ijk,ik->ij", controls, axis) - result["radii"][spans]
+        self.assertGreater(bound.min(), np.linalg.norm(head.astype(np.float64), axis=1).max())
+
+    def test_open_crown_requires_outward_skin_under_the_pin(self):
+        wig, tris, head = _elevated_crown()
+        # A nearby rim, inward-wound sheet or skin above the bed must not
+        # authorize the deep central pins that the intact crown supports.
+        hole = tris[head[tris, 2].min(axis=1) < .086]
+        for case, barrier in (("hole", (head, hole)), ("inward", (head, tris[:, ::-1])),
+                              ("buried", (head + [0., 0., .022], tris))):
+            with self.subTest(case=case):
+                result = _solve_raw(self.lib, wig, tris, front_axis=MTG_FRONT_POS_X, thread_count=4, head=barrier)
+                self.assertGreater(result["stats"]["head_clearance_rejected_curves"], 0)
+                self.assertGreater(np.linalg.norm(_render_roots(result)[:, :2], axis=1).min(), .009)
+
+    def test_groove_banks_survive_reversed_face_order(self):
+        wig, tris = _make_wig_mesh(closed_two_wall=False)
+        wig[0, :2] = 0.
+        wig[:, 2] -= .008 * np.exp(-(wig[:, 1] / .005)**2)
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                result = _solve_raw(self.lib, wig, tris[::-1] if reverse else tris,
+                                    front_axis=MTG_FRONT_POS_X, strand_count=6500, points_per_curve=24, thread_count=4)
+                seam = np.asarray(result["stats"]["crown_parting_world"])
+                roots = _render_roots(result)
+                distance = roots[:, 1] - np.interp(roots[:, 0], seam[:, 0], seam[:, 1])
+                band = (abs(roots[:, 0]) < .045) & (abs(distance) < .005) & (roots[:, 2] > .081)
+                left = np.count_nonzero(band & (distance > 0))  # +Y in the canonical frame
+                right = np.count_nonzero(band & (distance < 0))
+                self.assertGreater(min(left, right), 100)
+                self.assertLess(max(left, right), 2 * min(left, right))
+                starts = result["offsets"][result["guide_curve_count"]:-1][band]
+                launch = result["points"][starts + 1] - roots[band]
+                launch /= np.linalg.norm(launch, axis=1, keepdims=True)
+                self.assertGreater(np.median(launch[:, 2]), .5)
+                self.assertGreater(np.median(launch[:, 1] * np.sign(distance[band])), .35)
 
     def test_closed_two_wall_all_cardinal_axes(self):
         """Exercises resolve_front() + filtered_tree() (exterior_bvh & cavity_barrier_bvh)."""

@@ -2096,6 +2096,8 @@ float inferred_gap(const SourceAnalysis &s, Vec3f p) {
 } // namespace
 
 namespace {
+constexpr float min_crown_up = .25f;
+
 Vec3d widen(Vec3f v) { return {v.x, v.y, v.z}; }
 Vec3d subtract(Vec3d a, Vec3d b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3d scaled(Vec3d v, double s) { return {v.x * s, v.y * s, v.z * s}; }
@@ -2225,6 +2227,47 @@ std::optional<SurfaceHit> project_open_head(const SourceAnalysis &s, Vec3f p, fl
         return {};
     const auto &head = *s.explicit_head;
     return nearest<true>(head.mesh, head.bvh, p, reach, [](FaceId) { return true; });
+}
+
+std::optional<SurfaceHit> project_open_crown(const SourceAnalysis &s, Vec3f p, float extent) {
+    const auto &head = *s.explicit_head;
+    const auto floor = s.cranial.head_center.z + .40f * s.cranial.skull_radius;
+    if (p.z - extent <= floor || aperture_zone(s, p))
+        return {};
+    // Start outside, not at p: a buried pin must see the same skin, with
+    // negative signed clearance. A miss through an aperture has no authority.
+    const auto top = head.bvh.nodes.front().bounds.max.z + s.frame.scene_mm(1.f);
+    const auto hit = ray_cast(head.mesh, head.bvh, {p.x, p.y, top}, {0.f, 0.f, -1.f}, top - floor);
+    // On the upward patch the height slope is less than 1 / min_crown_up.
+    // Keep the entire footprint above the cutoff used to prune rim edges.
+    if (!hit || hit->normal.z <= min_crown_up || hit->position.z - floor <= extent / min_crown_up)
+        return {};
+
+    // A center ray alone could certify a large Bezier hull spanning a hole.
+    // Exclude projected patch boundaries, not ordinary shared triangle edges.
+    const auto column_gap = [&](const Aabb &box) {
+        return box.max.z < floor ? inf : box_distance2(box, {p.x, p.y, box.max.z});
+    };
+    float limit = extent * extent;
+    traverse_slots(head.bvh, column_gap, [&](unsigned slot) {
+        const auto face = head.bvh.primitives[slot];
+        const auto mask = head.crown_rim_edges[face];
+        if (!mask)
+            return;
+        const auto t = head.mesh.triangles[face];
+        for (int k = 0; k < 3; ++k) {
+            if (!(mask & (1u << k)))
+                continue;
+            const auto a = head.mesh.vertices[t[(k + 1) % 3]], b = head.mesh.vertices[t[(k + 2) % 3]];
+            if (std::max(a.z, b.z) < floor)
+                continue;
+            const Vec3f d{b.x - a.x, b.y - a.y, 0.f}, q{p.x - a.x, p.y - a.y, 0.f};
+            const auto gap = q - d * saturate(dot(q, d) / dot(d, d));
+            if (dot(gap, gap) <= limit)
+                limit = -1.f;
+        }
+    }, limit);
+    return limit < 0.f ? std::nullopt : hit;
 }
 
 std::optional<SurfaceHit> local_head_contact(const SourceAnalysis &s, const ScalpPin &pin,
@@ -3500,6 +3543,18 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
             if (h.closed_oriented && volume < 0)
                 for (auto &t : h.mesh.triangles)
                     std::swap(t[1], t[2]);
+            if (!h.closed_oriented && !scalp) {
+                h.crown_rim_edges.resize(info.size());
+                for (auto f : usable) {
+                    if (info[f].normal.z <= min_crown_up)
+                        continue;
+                    for (int k = 0; k < 3; ++k) {
+                        const auto twin = twins.twin[3 * f + k];
+                        if (twin < 0 || info[twin / 3].normal.z <= min_crown_up)
+                            h.crown_rim_edges[f] |= std::uint8_t(1u << k);
+                    }
+                }
+            }
             head_timings.topology = head_elapsed(stage);
             stage = HeadClock::now();
             h.bvh = make_bvh(h.mesh, usable, o.thread_count);

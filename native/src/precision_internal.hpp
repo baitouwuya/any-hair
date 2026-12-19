@@ -35,11 +35,24 @@ inline bool open_head_normal_supported(const SourceAnalysis &a, const SurfaceHit
     return alignment > .25f * std::sqrt(outward.x * outward.x + outward.y * outward.y + outward.z * outward.z);
 }
 
+// The short nearest-face collar remains local to the skin. Farther away only
+// a measured crown under the whole footprint can displace the inferred skull.
+inline bool open_head_exterior(const SourceAnalysis &a, Vec3f p, float extent) {
+    const float collar = .08f * a.cranial.skull_radius;
+    auto hit = extent < collar ? project_open_head(a, p, collar - extent) : std::nullopt;
+    if (!hit && !a.scalp.is_explicit)
+        hit = project_open_crown(a, p, extent);
+    if (!hit || !open_head_normal_supported(a, *hit))
+        return false;
+    const float side = local_sheet_side(p, hit->position, hit->normal);
+    // During editing the point may be on the sheet; a certified tube may not.
+    return extent == 0.f ? side >= 0.f : side > extent;
+}
+
 inline bool open_head_edit_blocked(const SourceAnalysis &a, Vec3f p) {
     if (!a.explicit_head || a.explicit_head->closed_oriented || !inside_inferred_head(a, p))
         return false;
-    const auto hit = project_open_head(a, p, .08f * a.cranial.skull_radius);
-    return !hit || !open_head_normal_supported(a, *hit) || local_sheet_side(p, hit->position, hit->normal) < 0.f;
+    return !open_head_exterior(a, p, 0.f);
 }
 
 struct CellKey {

@@ -320,6 +320,8 @@ struct MeshBarrier {
     CanonicalMesh mesh;
     TriangleBvh bvh;
     bool closed_oriented{};
+    // Open heads with a fitted scalp only. Bits use topology's opposite-corner slots.
+    std::vector<std::uint8_t> crown_rim_edges;
 };
 
 struct NeckFit {
@@ -396,6 +398,11 @@ struct SourceAnalysis {
     BangRim bang_rim;
     ScalpSurface scalp;
     float source_crown_roof_z{}; // Source envelope reference, independent of the authored scalp height.
+
+    // fit_scalp seats on a closed head only. An open bust is a barrier, not a binding surface.
+    [[nodiscard]] bool source_fitted_bed() const noexcept {
+        return !scalp.is_explicit && (!explicit_head || !explicit_head->closed_oriented);
+    }
 };
 
 enum class FeatureKind : std::uint8_t {
@@ -546,6 +553,9 @@ inline constexpr float authored_roof_reach = .82f;
 // Nearest local point on an open explicit head, with that face's authored
 // winding. Use local_sheet_side only where the local head winding is reliable.
 [[nodiscard]] std::optional<SurfaceHit> project_open_head(const SourceAnalysis&, Vec3f point, float max_distance);
+// First skin seen from above an open head. The projected ball must not straddle
+// a rim of the upward-facing patch. Only for automatic scalp fitting.
+[[nodiscard]] std::optional<SurfaceHit> project_open_crown(const SourceAnalysis&, Vec3f center, float extent);
 // Require a valid explicit scalp pin. Identify the neighboring head face
 // within the capture distance and normal cone. The caller verifies launch.
 [[nodiscard]] std::optional<SurfaceHit> local_head_contact(

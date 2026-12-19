@@ -1292,7 +1292,16 @@ TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f,
     auto stratified = [&](std::uint32_t n, std::uint32_t salt) {
         std::vector<SurfaceRef> samples;
         samples.reserve(n);
-        for (std::uint32_t row = 0; row < n; ++row) {
+        // Locks and coverage refills have hard caps. Visiting a face-ordered
+        // prefix can spend both budgets on one bank of a split groom. Walk the
+        // same area strata in golden-ratio steps, coprime to n for full coverage.
+        std::uint32_t stride = 1;
+        if (legacy_render_budget && a.parting.split() && a.source_fitted_bed()) {
+            stride = std::uint32_t(std::lround(n / std::numbers::phi));
+            while (std::gcd(stride, n) != 1)
+                --stride;
+        }
+        for (std::uint32_t row = 0; samples.size() < n; row = (row + stride) % n) {
             const auto key = hash32(row ^ o.seed ^ salt);
             double q = (double(row) + random01(key)) * total / n;
             auto i = std::min<std::size_t>(area.size() - 1, std::upper_bound(area.begin(), area.end(), q) - area.begin());
