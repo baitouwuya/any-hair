@@ -23,7 +23,7 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         tomllib = None
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'any_hair'
 CLI_PKG = ROOT / 'anyhair'
@@ -43,6 +43,12 @@ SOURCES = (
     'gpu_surface_accel_d3d11',
     'structural_evidence',
     'card_geometry',
+    'card_v2_common',
+    'card_ribbon_locks',
+    'card_anime_v2',
+    'card_vroid_v3',
+    'card_realistic_v2',
+    'card_groom_v2',
     'facial_hair',
     'c_api',
 )
@@ -51,7 +57,7 @@ LIBRARY_FILENAMES = {
     'linux-x64': 'libany_hair_core.so',
     'macos-arm64': 'libany_hair_core.dylib',
 }
-# Desktop entry points in native/include's groom ABI 101 and Cards ABI v1 headers.
+# Desktop entry points in native/include's groom ABI 101 and Cards ABI v1/v2 headers.
 GROOM_ABI = ('mtg_abi_version', 101, (
     'mtg_last_error', 'mtg_free_groom', 'mtg_solve_groom', 'mtg_solve_groom_ex',
     'mtg_solve_groom_with_prior', 'mtg_resolve_canonical_frame', 'mtg_solve_facial_groom_v1',
@@ -59,12 +65,15 @@ GROOM_ABI = ('mtg_abi_version', 101, (
 CARDS_ABI = ('ah_cards_abi_version', 1, (
     'ah_cards_last_error', 'ah_solve_cards_v1', 'ah_free_cards_v1',
 ))
+CARDS_V2_ABI = ('ah_cards_abi_version_v2', 2, (
+    'ah_solve_cards_v2', 'ah_free_cards_v2',
+))
 
 
 def verify_library(binary: Path, *, cards: bool) -> None:
     # Use only stdlib here: the runtime bridge itself requires Python 3.10+.
     library = ctypes.CDLL(str(binary.resolve()))
-    contracts = (GROOM_ABI, CARDS_ABI) if cards else (GROOM_ABI,)
+    contracts = (GROOM_ABI, CARDS_ABI, CARDS_V2_ABI) if cards else (GROOM_ABI,)
     for version_export, expected, exports in contracts:
         missing = [name for name in (version_export, *exports) if not hasattr(library, name)]
         if missing:
@@ -130,7 +139,7 @@ def build(work, binary, tbb=None):
                data.decode('utf-16le').splitlines() if '=' in line and not line.startswith('='))}
         tbb_flags = ['/DMTG_USE_TBB', '/I' + str(tbb[0]), str(tbb[1])] if tbb else []
         subprocess.run([shutil.which('cl.exe', path=env['PATH']) or 'cl.exe',
-                        '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/LD', '/DMTG_BUILD_DLL',
+                        '/nologo', '/std:c++20', '/O2', '/EHsc', '/MD', '/LD', '/DMTG_BUILD_DLL', '/DMTG_BUILD_CARDS_V2',
                         '/DNDEBUG', '/I' + include, *tbb_flags, *sources, '/link', '/OUT:' + str(binary)],
                        cwd=work, env=env, check=True)
     else:
@@ -145,7 +154,7 @@ def build(work, binary, tbb=None):
                 f'-mmacosx-version-min={min_macos}',
                 f'-Wl,-install_name,@loader_path/{binary.name}',
             ]
-        subprocess.run([cxx, '-std=c++20', '-O2', '-DNDEBUG', '-DMTG_BUILD_DLL', '-fPIC', '-pthread',
+        subprocess.run([cxx, '-std=c++20', '-O2', '-DNDEBUG', '-DMTG_BUILD_DLL', '-DMTG_BUILD_CARDS_V2', '-fPIC', '-pthread',
                         '-fvisibility=hidden', *platform_flags, '-I' + include, *sources, '-o', binary],
                        cwd=work, check=True)
         if sys.platform == 'darwin':
@@ -215,7 +224,7 @@ def package_cli_zip(binary, tag, dest, tbb=None):
         if tbb:
             archive.write(tbb[2], 'addon/any_hair/bin/tbb12.dll')
             archive.write(tbb[3], 'addon/any_hair/bin/oneTBB-LICENSE.txt')
-        for extra in ('LICENSE', 'pyproject.toml', 'docs/cli.md'):
+        for extra in ('LICENSE', 'pyproject.toml', 'docs/cli.md', 'docs/mcp_setup.md'):
             extra_path = ROOT / extra
             if extra_path.is_file():
                 archive.write(extra_path, extra)
@@ -309,7 +318,7 @@ def package_cli_wheel(binary, tag, dest_dir, tbb=None):
             'Metadata-Version: 2.1\n'
             'Name: anyhair\n'
             f'Version: {VERSION}\n'
-            'Summary: Command-line tools for AnyHair mesh-to-groom conversion\n'
+            'Summary: Command-line tools and MCP server for AnyHair mesh-to-groom and hair-card conversion\n'
             'License: Apache-2.0\n'
             'Requires-Python: >=3.10\n'
             'Requires-Dist: numpy>=1.24\n'
@@ -322,7 +331,7 @@ def package_cli_wheel(binary, tag, dest_dir, tbb=None):
             'Root-Is-Purelib: false\n'
             f'Tag: py3-none-{wheel_plat}\n'
         ).encode('utf-8')
-        entry_points = b'[console_scripts]\nanyhair = anyhair.cli:main\n'
+        entry_points = b'[console_scripts]\nanyhair = anyhair.cli:main\nanyhair-mcp = anyhair.mcp_server:main\n'
         add_bytes(archive, f'{dist_info}/METADATA', metadata)
         add_bytes(archive, f'{dist_info}/WHEEL', wheel_meta)
         add_bytes(archive, f'{dist_info}/entry_points.txt', entry_points)
@@ -337,8 +346,8 @@ def package_cli_wheel(binary, tag, dest_dir, tbb=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     verify = parser.add_mutually_exclusive_group()
-    verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the v1.2.0 desktop groom exports and ABI')
-    verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify the v1.2.0 desktop groom and cards exports and ABIs')
+    verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the v1.3.0 desktop groom exports and ABI')
+    verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify the v1.3.0 desktop groom and cards exports and ABIs')
     parser.add_argument('--native-only', action='store_true', help='build and install the native library without packaging')
     parser.add_argument('--with-cli', action='store_true', help='also build compiled standalone CLI zip and wheel packages')
     args = parser.parse_args()

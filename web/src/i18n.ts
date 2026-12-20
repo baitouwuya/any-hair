@@ -112,8 +112,8 @@ const STRINGS = {
     'import.headLabel': '可选：角色头模避让',
     'import.headBtn': '导入避让头模',
     'import.headClearTitle': '清除头模',
-    'import.rotateUpTitle': '旋转模型朝向 90°（修复平躺/倒置）',
-    'meshWarn.hairCards': '检测到透明发片 / 薄片网格（非实体发块）：AnyHair 专为实体雕刻发块（如 Tripo AI、ZBrush / Blender 实体模型）设计，零厚度发片易出现破碎与空洞。\n建议导入闭合实体发块，或先在 Blender 中使用 Voxel Remesh 合并后再导入。（点击关闭）',
+    'import.rotateUpTitle': '旋转模型 90°（OBJ 默认 Z 轴朝上，Y 轴朝上时点击一次）',
+    'meshWarn.hairCards': '检测到发片或透明裁切薄片。头发模式会自动尝试 Hair-Card-to-Strands 条带寻根并生成发丝。（点击关闭）',
     'meshWarn.openSheets': '检测到大量开放薄片边界（非闭合实体）：发丝追踪在薄片断口处容易中断破碎。\n建议使用闭合实体发块模型，或先在 Blender 中实体化 / Voxel Remesh 后再导入。（点击关闭）',
     'meshWarn.lowPoly': '检测到低面数网格（< 2.5k 面）：表面流场与发束细节可能较粗糙。\n建议使用 1 万面以上的实体雕刻发块模型以获得丝滑效果。（点击关闭）',
     'meshWarn.fullBody': '检测到模型纵向比例较高，可能包含完整身体或头部。请尽量仅导出独立发块网格（可选单独上传头模用于避让），以防发丝错位。（点击关闭）',
@@ -201,6 +201,44 @@ const STRINGS = {
     'solver.threadHalf': '均衡半核',
     'solver.threadSingle': '单线程 (1T)',
     'solver.loft': '体积蓬松 Loft',
+    'cards.mode': '发片 (Beta)',
+    'cards.trigger': '发片解算',
+    'cards.finishTitle': '发片材质',
+    'cards.shaderTitle': '发片着色',
+    'cards.a2c': '柔边 A2C',
+    'cards.tubes': '实体管',
+    'cards.opaque': '不透明材质',
+    'cards.opaqueHint': '使用几何轮廓，在着色面板调整颜色与粗糙度。',
+    'cards.beta': 'Beta · 发片与贴图支持 GLB / PNG 导出',
+    'cards.style': '发片风格',
+    'cards.realistic': '写实分层发片',
+    'cards.anime': '二次元实体管',
+    'cards.atlasSize': '贴图集分辨率',
+    'cards.budget': '三角面预算',
+    'cards.alpha': '透明模式',
+    'cards.mask': 'Mask 裁切',
+    'cards.blend': 'Blend 混合',
+    'cards.cutoff': '裁切阈值 Cutoff',
+    'cards.normal': '法线强度 Normal',
+    'cards.show': '渲染发片',
+    'cards.export': '发片与贴图集',
+    'cards.glb': '导出发片 .glb',
+    'cards.png': '导出贴图 .png',
+    'cards.plane': '贴图通道',
+    'cards.albedo': '颜色与透明度',
+    'cards.normalFlow': '法线与流向',
+    'cards.attributes': '发丝属性与深度',
+    'cards.generate': '生成发片',
+    'cards.regen': '重新生成发片',
+    'cards.solving': '正在求解发片…',
+    'cards.upload': '正在上传发片预览…',
+    'cards.count': '发片',
+    'cards.triangles': '输出三角面',
+    'cards.noAtlas': '未烘焙',
+    'cards.reduced': '低于目标密度',
+    'cards.rejected': '已跳过退化发片',
+    'cards.strips': '发片条带',
+    'cards.alphaStrips': '透明裁切条带',
     'solver.confirm': '确认生成毛发',
     'solver.regen': '重新生成毛发',
     'solver.trigger': '发丝解算',
@@ -325,8 +363,8 @@ const STRINGS = {
     'import.headLabel': 'Optional: Head Collision Mesh',
     'import.headBtn': 'Import Head Mesh',
     'import.headClearTitle': 'Clear head mesh',
-    'import.rotateUpTitle': 'Rotate mesh orientation 90° (fix sideways/Z-up OBJ)',
-    'meshWarn.hairCards': 'Hair-card / alpha thin-sheet mesh detected: AnyHair is built for solid volumetric hair meshes (e.g. Tripo AI, ZBrush, or Blender Sculpt). Zero-thickness cards cause gaps & fragmented strands.\nUse a solid sculpted hair block, or run Voxel Remesh in Blender first. (Click to dismiss)',
+    'import.rotateUpTitle': 'Rotate mesh 90° (OBJ defaults to Z-up; click once for Y-up OBJ)',
+    'meshWarn.hairCards': 'Hair-card or alpha-cutout sheets detected. Head Hair automatically tries Hair-Card-to-Strands strip rooting on these meshes. (Click to dismiss)',
     'meshWarn.openSheets': 'High open-boundary thin-sheet mesh detected: strand tracing breaks across disconnected sheet edges.\nUse a solid closed hair mesh, or solidify / Voxel Remesh in Blender first. (Click to dismiss)',
     'meshWarn.lowPoly': 'Very low-poly mesh (< 2.5k tris) detected: surface flow and lock detail may look coarse.\nA 10k+ sculpted solid hair mesh is recommended for smooth results. (Click to dismiss)',
     'meshWarn.fullBody': 'Tall full-body aspect ratio detected: please upload an isolated hair mesh (and optionally load the head mesh separately for collision avoidance). (Click to dismiss)',
@@ -414,6 +452,44 @@ const STRINGS = {
     'solver.threadHalf': 'Balanced',
     'solver.threadSingle': 'Single (1T)',
     'solver.loft': 'Volume Loft',
+    'cards.mode': 'Hair Cards (Beta)',
+    'cards.trigger': 'Hair Cards',
+    'cards.finishTitle': 'Card Finish',
+    'cards.shaderTitle': 'Card Shading',
+    'cards.a2c': 'Soft edges · A2C',
+    'cards.tubes': 'Tubes',
+    'cards.opaque': 'Solid surface',
+    'cards.opaqueHint': 'Geometry defines the edges. Adjust color and roughness in Shader.',
+    'cards.beta': 'Beta · Cards and atlases · GLB / PNG',
+    'cards.style': 'Card Style',
+    'cards.realistic': 'Realistic Cards',
+    'cards.anime': 'Anime Tubes',
+    'cards.atlasSize': 'Atlas Resolution',
+    'cards.budget': 'Triangle Budget',
+    'cards.alpha': 'Alpha Mode',
+    'cards.mask': 'Mask',
+    'cards.blend': 'Blend',
+    'cards.cutoff': 'Alpha Cutoff',
+    'cards.normal': 'Normal Strength',
+    'cards.show': 'Hair Cards',
+    'cards.export': 'Hair Cards & Atlas',
+    'cards.glb': 'Export Cards .glb',
+    'cards.png': 'Export Atlas .png',
+    'cards.plane': 'Atlas Plane',
+    'cards.albedo': 'Albedo & Alpha',
+    'cards.normalFlow': 'Normal & Flow',
+    'cards.attributes': 'Fiber Attributes & Depth',
+    'cards.generate': 'Generate Cards',
+    'cards.regen': 'Re-generate Cards',
+    'cards.solving': 'Solving hair cards…',
+    'cards.upload': 'Uploading cards preview…',
+    'cards.count': 'Cards',
+    'cards.triangles': 'Output Triangles',
+    'cards.noAtlas': 'Not baked',
+    'cards.reduced': 'Reduced density',
+    'cards.rejected': 'Degenerate rails omitted',
+    'cards.strips': 'Hair-card strips',
+    'cards.alphaStrips': 'Alpha-cutout strips',
     'solver.confirm': 'Generate Groom',
     'solver.regen': 'Re-generate Groom',
     'solver.trigger': 'Solve Hair',
@@ -513,6 +589,7 @@ export function formatTriCount(count: number, decimals: 0 | 1 = 1): string {
 export type AppErrorKind = 'solve' | 'load' | 'head' | 'gpu' | 'export';
 
 export interface AppErrorOptions {
+  cards?: boolean;
   hasHeadMesh?: boolean;
   filename?: string;
   frontAxis?: number;
@@ -538,6 +615,12 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
       ? 'Reduce facial density, strand count or CVs. Limit: 500,000 render strands and 5 million points including guides.'
       : '请降低胡须密度、数量或每根控制点数。上限为 50 万根渲染毛发和 500 万个控制点（含引导线）。') + dismiss;
     return (isEn ? `Facial solve failed: ${msg}` : `面部毛发解算失败：${msg}`) + dismiss;
+  }
+
+  if (opts.cards && /out of memory|insufficient .*memory|not enough memory|allocation failed|rangeerror|exceeds.*limit|\bOOM\b/i.test(msg)) {
+    return isEn
+      ? `Not enough memory for Hair Cards. Lower the atlas resolution or triangle budget and retry.${dismiss}`
+      : `发片生成或导出时内存不足。请降低贴图集分辨率或三角面预算后重试。${dismiss}`;
   }
 
   if (kind === 'gpu') {
@@ -715,6 +798,10 @@ export function formatAppError(kind: AppErrorKind, rawError: unknown, opts: AppE
     return isEn
       ? `WASM solver worker timed out or stopped responding.\nClose extra tabs on this site, hard-refresh (Ctrl+Shift+R), or switch to a lower thread count.${dismiss}`
       : `WASM 多线程求解器初始化超时或无响应。\n请关闭多余同源标签页后按 Ctrl+Shift+R 强制刷新，或调低线程数重试。${dismiss}`;
+  }
+
+  if (msg.startsWith('WASM ABI version mismatch')) {
+    return isEn ? msg + dismiss : `WASM ABI 版本不匹配，请用 python build_wasm.py 重新构建并强制刷新。\n${msg}${dismiss}`;
   }
 
   if (/packing mismatch|ABI|version mismatch/i.test(msg)) {

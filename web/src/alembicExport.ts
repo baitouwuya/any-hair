@@ -1,6 +1,6 @@
 /**
  * Pure TypeScript Ogawa v1 Alembic (.abc) static Unreal/Blender Groom writer,
- * ported directly from addon/mesh_to_groom/core/ue_groom_export.py.
+ * ported directly from addon/any_hair/core/ue_groom_export.py.
  * Zero external SDK dependencies — exports directly in the browser.
  */
 import type { GroomBuffers } from './types';
@@ -253,6 +253,7 @@ function buildPayload(
   rootUv: Float32Array,
   lockId: Int32Array,
   isGuide: boolean,
+  firstCurveId: number,
 ): StrandPayload {
   const nCurves = offsets.length - 1;
   const nPts = positions.length / 3;
@@ -263,7 +264,7 @@ function buildPayload(
   for (let c = 0; c < nCurves; c++) {
     cv[c] = offsets[c + 1] - offsets[c];
     groups[c] = Math.max(0, lockId[c]);
-    ids[c] = c;
+    ids[c] = firstCurveId + c;
     guideFlags[c] = isGuide ? 1 : 0;
   }
 
@@ -323,17 +324,18 @@ function writeCurveObject(w: OgawaWriter, name: string, data: StrandPayload) {
   return w.object(name, `${CURVE_SCHEMA};schemaObjTitle=AbcGeom_Curve_v2:.geom`, w.compound('', [schema]));
 }
 
+/** Write the solved native groom's raw control polygons as linear curves, without spline evaluation. */
 export function exportGroomAlembic(groom: GroomBuffers, guidesOnly = false): Blob {
   const w = new OgawaWriter();
   const guides = buildPayload(
     groom.guideOffsets, groom.guidePositions, groom.guideRadius,
-    groom.guideColor, groom.guideRootUv, groom.guideLockId, true,
+    groom.guideColor, groom.guideRootUv, groom.guideLockId, true, 0,
   );
   const children = [writeCurveObject(w, 'Guides', guides)];
   if (!guidesOnly && groom.renderCount > 0) {
     const render = buildPayload(
       groom.renderOffsets, groom.renderPositions, groom.renderRadius,
-      groom.renderColor, groom.renderRootUv, groom.renderLockId, false,
+      groom.renderColor, groom.renderRootUv, groom.renderLockId, false, guides.ids.length,
     );
     children.push(writeCurveObject(w, 'RenderStrands', render));
   }

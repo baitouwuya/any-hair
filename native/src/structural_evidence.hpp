@@ -24,7 +24,7 @@ struct StructuralGuideView {
     const StructuralHem *hem; // Owned evidence for this rail if it is a representative.
 };
 
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
 struct CardFlowRail {
     StructuralLane lane;
     ScalpRoute route;

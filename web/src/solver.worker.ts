@@ -1,4 +1,7 @@
-import type { GpuPrepacked, GroomWithPreview, SolverMeshPayload, SolverHeadPayload, PreviewBudget, SolveParams } from './types';
+import type {
+  CardsAtlasPlane, CardsBuffers, CardsDoneResponse, CardsWorkerRequest, GpuPrepacked, GroomWithPreview,
+  PreviewBudget, SolveParams, SolveStats, SolverHeadPayload, SolverMeshPayload, ThreadMode,
+} from './types';
 
 type WasmPtr = number | bigint;
 
@@ -10,7 +13,33 @@ type SourceArgs = [
   baseR: number, baseG: number, baseB: number,
 ];
 
-interface MtgWasmModule {
+type HeadArgs = [vertices: number, triangles: number, positions: WasmPtr, indices: WasmPtr];
+type CardsScalar = 'vertex_count' | 'index_count' | 'card_count' | 'tile_count' | 'output_flags' |
+  'style_mode' | 'material_mode' | 'triangle_budget' | 'frame_front_axis' | 'frame_origin_x' |
+  'frame_origin_y' | 'frame_origin_z' | 'frame_scale' | 'meters_per_world_unit' | 'groom_mm_world' |
+  'stage02_ms' | 'backend_ms' | 'atlas_ms' | 'plane_count' | 'xpbd_guide_count';
+type CardsStream = 'positions' | 'normals' | 'tangents' | 'uvs' | 'colors' | 'indices' |
+  'xpbd_guides' | 'xpbd_skin_binds' | 'collider_params';
+type CardsPlaneScalar = 'semantic' | 'width' | 'height' | 'row_order' | 'byte_count';
+type CardsWasmApi = {
+  [K in `_mtg_wasm_cards_${CardsScalar}`]: (s: WasmPtr) => number;
+} & {
+  [K in `_mtg_wasm_cards_${CardsStream}`]: (s: WasmPtr) => WasmPtr;
+} & {
+  [K in `_mtg_wasm_cards_plane_${CardsPlaneScalar}`]: (s: WasmPtr, plane: number) => number;
+} & {
+  _mtg_wasm_cards_layout(): number;
+  _mtg_wasm_cards_last_error(): WasmPtr;
+  _mtg_wasm_cards_out_of_memory(): number;
+  _mtg_wasm_cards_plane_pixels_ptr(s: WasmPtr, plane: number): WasmPtr;
+  _mtg_wasm_free_cards_v2(s: WasmPtr): void;
+  _mtg_wasm_solve_cards_v2(...args: [...SourceArgs, ...HeadArgs,
+    frontAxis: number, partingMode: number, seed: number, flowPrecision: number, threadCount: number,
+    volumeLoft: number, headClearanceMm: number, styleMode: number, materialMode: number,
+    triangleBudget: number, atlasWidth: number, atlasHeight: number, tileCount: number, cardFlags: number]): WasmPtr;
+};
+
+interface MtgWasmModule extends Partial<CardsWasmApi> {
   HEAPU8: Uint8Array;
   HEAP32: Int32Array;
   HEAPU32: Uint32Array;
@@ -19,7 +48,7 @@ interface MtgWasmModule {
   _mtg_wasm_free_buf(ptr: WasmPtr): void;
   _mtg_wasm_last_error(): WasmPtr;
   _mtg_wasm_solve_out_of_memory?(): number;
-  _mtg_wasm_abi_version(): number;
+  _mtg_wasm_abi_version?(): number;
   _mtg_wasm_solve_facial?(
     ...args: [...SourceArgs,
       baseVertices: number, baseTriangles: number, basePos: WasmPtr, baseIdx: WasmPtr, baseUv: WasmPtr,
@@ -84,7 +113,13 @@ interface MtgWasmModule {
   _mtg_wasm_gpu_tip_radius_world(s: WasmPtr): number;
 }
 
-const WASM_BUILD_TAG = 'facial_v1_20261216';
+const EXPECTED_WASM_ABI = 101; // MTG_ABI_VERSION in mesh_to_groom_c_api.h
+class WasmAbiMismatchError extends Error {}
+
+const WASM_BUILD_TAG = 'cards_v2_xpbd_20261220';
+const XPBD_GUIDE_BUDGET = 1800;
+const XPBD_GUIDE_FLOATS = 16 * 8;
+const XPBD_BIND_FLOATS = 8;
 const DEFAULT_PREVIEW_BUDGET: PreviewBudget = { maxPoints: 1_800_000, maxPackedBytes: 384 * 1024 * 1024 };
 interface WasmAsset {
   readonly file: string;
@@ -132,6 +167,15 @@ async function loadWasmAsset(asset: WasmAsset, wasmBaseUrl: string, id: number):
         new URL(`${file}?v=${WASM_BUILD_TAG}`, wasmBaseUrl).href,
     }),
   ).then((mod) => {
+    if (mod._mtg_wasm_abi_version) {
+      const version = mod._mtg_wasm_abi_version();
+      if (version !== EXPECTED_WASM_ABI) {
+        throw new WasmAbiMismatchError(
+          `WASM ABI version mismatch for ${asset.file}: expected ${EXPECTED_WASM_ABI}, got ${version}. ` +
+          'Hard-refresh the page. If the mismatch persists, rebuild with python build_wasm.py.',
+        );
+      }
+    }
     if (typeof mod._mtg_wasm_last_error() !== asset.pointerKind) {
       throw new Error(`WASM pointer ABI mismatch for ${asset.file} (expected ${asset.pointerKind}).`);
     }
@@ -168,6 +212,7 @@ async function getModule(wasmBaseUrl: string, id: number): Promise<MtgWasmModule
           console.info(`[AnyHair WASM] Loaded WASM64 (16GB Memory64, tag=${WASM_BUILD_TAG})`);
           return mod64;
         } catch (err) {
+          if (err instanceof WasmAbiMismatchError) throw err;
           console.warn('[AnyHair WASM] WASM64 initialization failed, falling back to WASM32:', err);
         }
       }
@@ -185,9 +230,11 @@ async function getModule(wasmBaseUrl: string, id: number): Promise<MtgWasmModule
 
 class WasmAllocationError extends Error {
   readonly code = 'WASM_OUT_OF_MEMORY';
+  readonly bytes?: number;
 
-  constructor(message: string, readonly bytes?: number) {
+  constructor(message: string, bytes?: number) {
     super(message);
+    this.bytes = bytes;
   }
 }
 
@@ -229,10 +276,23 @@ function allocAndCopy(mod: MtgWasmModule, arr: Float32Array | Int32Array | Uint8
 
 type WordArray = Float32Array | Int32Array | Uint32Array;
 
+function copyHeapSlice<T extends Uint8Array | WordArray>(heap: T, first: number, count: number): T {
+  try {
+    return heap.slice(first, first + count) as T;
+  } catch (err) {
+    // Bounds were already checked. A typed-array allocation can fail after a
+    // successful native solve (particularly when copying several atlas planes).
+    if (err instanceof RangeError) {
+      throw new WasmAllocationError('Not enough memory to copy solver output.', count * heap.BYTES_PER_ELEMENT);
+    }
+    throw err;
+  }
+}
+
 function sliceWords<T extends WordArray>(heap: T, ptr: WasmPtr, start: number, count: number): T {
   if (count === 0) return heap.slice(0, 0) as T;
   const first = heapIndex(heap, ptr, start, count, 4);
-  return heap.slice(first, first + count) as T;
+  return copyHeapSlice(heap, first, count);
 }
 
 const decoder = new TextDecoder();
@@ -267,6 +327,7 @@ function packPreview(mod: MtgWasmModule, session: WasmPtr, params: SolveParams, 
 }
 
 export interface WorkerRequest {
+  type?: 'solve';
   id: number;
   mesh: SolverMeshPayload;
   headMesh: SolverHeadPayload | null;
@@ -276,32 +337,170 @@ export interface WorkerRequest {
   previewBudget?: PreviewBudget;
 }
 
+function resolveThreadCount(mode: ThreadMode, hw: number): number {
+  // Keep the caller + helpers within the prestarted Emscripten pool.
+  if (!self.crossOriginIsolated || mode === 'single') return 1;
+  if (mode === 'max') return Math.max(1, Math.min(hw, 32));
+  if (mode === 'half') return Math.max(1, Math.min(16, Math.floor(hw / 2)));
+  return Math.max(1, Math.min(hw, 24));
+}
+
+function allocSource(mod: MtgWasmModule, mesh: SolverMeshPayload, allocs: WasmPtr[], nil: WasmPtr): SourceArgs {
+  const copy = (arr: Float32Array | Int32Array | Uint8Array | null) => allocAndCopy(mod, arr, allocs, nil);
+  const b = mesh.baseColorTex, n = mesh.normalTex;
+  return [mesh.vertexCount, mesh.triangleCount, copy(mesh.positions), copy(mesh.indices), copy(mesh.triangleUv),
+    copy(mesh.vertexColors), mesh.vertexColors ? 1 : 0, b?.width ?? 0, b?.height ?? 0, copy(b?.rgba8 ?? null),
+    n?.width ?? 0, n?.height ?? 0, copy(n?.rgba8 ?? null), ...mesh.baseColorLinear];
+}
+
+function allocHead(mod: MtgWasmModule, mesh: SolverHeadPayload | null, allocs: WasmPtr[], nil: WasmPtr): HeadArgs {
+  return [mesh?.vertexCount ?? 0, mesh?.triangleCount ?? 0,
+    allocAndCopy(mod, mesh?.positions ?? null, allocs, nil), allocAndCopy(mod, mesh?.indices ?? null, allocs, nil)];
+}
+
+function retireInputs(mod: MtgWasmModule, allocs: WasmPtr[]): void {
+  while (allocs.length) mod._mtg_wasm_free_buf(allocs.pop()!);
+}
+
+function u32(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+function validateCardsMesh(mesh: SolverHeadPayload | SolverMeshPayload): void {
+  if (!u32(mesh.vertexCount) || !u32(mesh.triangleCount) || !mesh.vertexCount || !mesh.triangleCount ||
+      mesh.positions.length !== mesh.vertexCount * 3 || mesh.indices.length !== mesh.triangleCount * 3) {
+    throw new Error('Invalid Cards v2 mesh buffer lengths');
+  }
+  if (!('triangleUv' in mesh)) return;
+  if ((mesh.triangleUv && mesh.triangleUv.length !== mesh.triangleCount * 6) ||
+      (mesh.vertexColors && mesh.vertexColors.length !== mesh.vertexCount * 4)) {
+    throw new Error('Invalid Cards v2 source attribute lengths');
+  }
+  for (const tex of [mesh.baseColorTex, mesh.normalTex]) {
+    if (tex && (!u32(tex.width) || !u32(tex.height) || !tex.width || !tex.height ||
+        tex.rgba8.length !== tex.width * tex.height * 4)) throw new Error('Invalid Cards v2 input texture lengths');
+  }
+}
+
+function solveCards(mod: MtgWasmModule, request: CardsWorkerRequest, threadCount: number): void {
+  if (mod._mtg_wasm_cards_layout?.() !== 2 || typeof mod._mtg_wasm_solve_cards_v2 !== 'function') {
+    throw new Error('Cards v2 unavailable or ABI mismatch. Rebuild with python build_wasm.py and refresh.');
+  }
+  const api = mod as MtgWasmModule & CardsWasmApi;
+  const { id, mesh, headMesh, params: p } = request;
+  const options = [p.styleMode ?? 0, p.materialMode ?? 0, p.triangleBudget ?? 0, p.atlasWidth ?? 0,
+    p.atlasHeight ?? 0, p.tileCount ?? 0, p.cardFlags ?? 0] as const;
+  if (![p.frontAxis, p.partingMode, p.seed, p.flowPrecision, ...options].every(u32) ||
+      !Number.isFinite(p.volumeLoft) || !Number.isFinite(p.headClearanceMm)) {
+    throw new Error('Invalid Cards v2 solve options');
+  }
+  validateCardsMesh(mesh);
+  if (headMesh) validateCardsMesh(headMesh);
+  self.postMessage({ id, type: 'progress', stage: 'solving', percent: 16, threadCount,
+    triangleCount: mesh.triangleCount, message: '正在求解发片 (Cards v2)...' });
+
+  const allocs: WasmPtr[] = [];
+  const nil = typeof mod._mtg_wasm_last_error() === 'bigint' ? 0n : 0;
+  let session: WasmPtr = nil;
+  let cards: CardsBuffers;
+  try {
+    const source = allocSource(mod, mesh, allocs, nil);
+    const head = allocHead(mod, headMesh, allocs, nil);
+    session = api._mtg_wasm_solve_cards_v2(...source, ...head, p.frontAxis, p.partingMode, p.seed,
+      p.flowPrecision, threadCount, p.volumeLoft, p.headClearanceMm, ...options);
+    // The solve borrows inputs synchronously. Retire them before copying the large atlas.
+    retireInputs(mod, allocs);
+    if (!session) {
+      const detail = readWasmString(mod, api._mtg_wasm_cards_last_error());
+      if (api._mtg_wasm_cards_out_of_memory()) {
+        throw new WasmAllocationError(detail || 'WASM ran out of memory while solving Cards v2.');
+      }
+      throw new Error(detail || 'WASM Cards v2 solve failed');
+    }
+    const scalar = (name: CardsScalar) => api[`_mtg_wasm_cards_${name}`](session);
+    const planeField = (name: CardsPlaneScalar, plane: number) => api[`_mtg_wasm_cards_plane_${name}`](session, plane);
+    const floats = (name: Exclude<CardsStream, 'indices'>, count: number) =>
+      sliceWords(mod.HEAPF32, api[`_mtg_wasm_cards_${name}`](session), 0, count);
+    const vertexCount = scalar('vertex_count'), indexCount = scalar('index_count');
+    const styleMode = scalar('style_mode'), materialMode = scalar('material_mode');
+    if ((styleMode !== 1 && styleMode !== 2) || (materialMode !== 1 && materialMode !== 2)) {
+      throw new Error('Unsupported Cards v2 style or material returned by WASM');
+    }
+    const xpbdGuideCount = scalar('xpbd_guide_count');
+    if (!u32(xpbdGuideCount) || xpbdGuideCount > XPBD_GUIDE_BUDGET) {
+      throw new Error('Invalid Cards v2 XPBD guide count');
+    }
+    const c = floats('collider_params', 16);
+    if (c[15] !== 0 && (c[15] !== 1 || !c.every(Number.isFinite) ||
+        c[3] <= 0 || c[4] <= 0 || c[5] <= 0 || c[6] <= 0)) {
+      throw new Error('Invalid Cards v2 collider parameters');
+    }
+    const atlasPlanes: CardsAtlasPlane[] = [];
+    const planeCount = scalar('plane_count');
+    if (!u32(planeCount) || planeCount > 3) throw new Error('Invalid Cards v2 atlas plane count');
+    for (let i = 0; i < planeCount; i++) {
+      const semantic = planeField('semantic', i);
+      const width = planeField('width', i), height = planeField('height', i);
+      const rowOrder = planeField('row_order', i), byteCount = planeField('byte_count', i);
+      if ((semantic !== 0x201 && semantic !== 0x202 && semantic !== 0x203) || rowOrder !== 0 ||
+          !u32(width) || !u32(height) || width < 256 || width > 4096 || height < 256 || height > 4096 ||
+          byteCount !== width * height * 4) {
+        throw new Error('Invalid Cards v2 atlas plane descriptor');
+      }
+      const heap = mod.HEAPU8;
+      const begin = heapIndex(heap, api._mtg_wasm_cards_plane_pixels_ptr(session, i), 0, byteCount, 1);
+      atlasPlanes.push({ semantic, width, height, rowOrder, rgba8: copyHeapSlice(heap, begin, byteCount) });
+    }
+    cards = {
+      positions: floats('positions', vertexCount * 3), normals: floats('normals', vertexCount * 3),
+      tangents: floats('tangents', vertexCount * 4), uvs: floats('uvs', vertexCount * 2),
+      colors: floats('colors', vertexCount * 4),
+      indices: sliceWords(mod.HEAPU32, api._mtg_wasm_cards_indices(session), 0, indexCount), atlasPlanes,
+      xpbdGuideCount,
+      xpbdGuides: floats('xpbd_guides', xpbdGuideCount * XPBD_GUIDE_FLOATS),
+      xpbdSkinBinds: floats('xpbd_skin_binds', vertexCount * XPBD_BIND_FLOATS),
+      collider: c[15] === 0 ? null : {
+        headCenter: [c[0], c[1], c[2]], skullRadius: c[3], headRadii: [c[4], c[5], c[6]], neckZBottom: c[7],
+        neckCenterXY: [c[8], c[9]], neckTopRadiiXY: [c[10], c[11]], neckBottomRadiiXY: [c[12], c[13]], neckZTop: c[14],
+      },
+      frame: { origin: [scalar('frame_origin_x'), scalar('frame_origin_y'), scalar('frame_origin_z')],
+        scale: scalar('frame_scale'), frontAxis: scalar('frame_front_axis') },
+      metersPerWorldUnit: scalar('meters_per_world_unit'), groomMmWorld: scalar('groom_mm_world'),
+      stats: { vertexCount, indexCount, cardCount: scalar('card_count'), tileCount: scalar('tile_count'),
+        outputFlags: scalar('output_flags'), triangleBudget: scalar('triangle_budget'), styleMode, materialMode,
+        stage02Ms: scalar('stage02_ms'), backendMs: scalar('backend_ms'), atlasMs: scalar('atlas_ms'),
+        wasmMode: activeWasmMode },
+    };
+  } finally {
+    if (session) api._mtg_wasm_free_cards_v2(session);
+    retireInputs(mod, allocs);
+  }
+  const response: CardsDoneResponse = { id, type: 'cardsDone', cards };
+  const transfer = [cards.positions, cards.normals, cards.tangents, cards.uvs, cards.colors, cards.indices,
+    cards.xpbdGuides, cards.xpbdSkinBinds, ...cards.atlasPlanes.map(plane => plane.rgba8)].map(view => view.buffer);
+  self.postMessage(response, transfer);
+}
+
 self.postMessage({ type: 'boot', tag: WASM_BUILD_TAG });
-self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
-  const { id, mesh, headMesh, baseMesh, params, wasmBaseUrl, previewBudget = DEFAULT_PREVIEW_BUDGET } = ev.data;
+self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) => {
+  const request = ev.data;
+  const { id, wasmBaseUrl } = request;
   try {
     self.postMessage({ id, type: 'progress', stage: 'init', percent: 4, message: '加载多线程 WASM 解算引擎...' });
     const mod = await getModule(wasmBaseUrl, id);
+    const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+    const threadCount = resolveThreadCount(request.params.threadMode, hw);
+    if (request.type === 'solveCards') {
+      solveCards(mod, request, threadCount);
+      return;
+    }
+    const { mesh, headMesh, baseMesh, params, previewBudget = DEFAULT_PREVIEW_BUDGET } = request;
     const facial = params.facial;
     if (facial && typeof mod._mtg_wasm_solve_facial !== 'function') {
       throw new Error('Facial solver unavailable in this WASM bundle. Rebuild with python build_wasm.py and refresh.');
     }
     if (mod._mtg_wasm_gpu_physics_layout?.() !== 1) {
       throw new Error('WebGPU groom packing mismatch. Rebuild the WASM module with python build_wasm.py.');
-    }
-
-    // Dynamically adapt thread count to host CPU cores & chosen power mode (capped safely to PTHREAD_POOL_SIZE=32)
-    const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-    let threadCount = 1;
-    if (self.crossOriginIsolated && params.threadMode !== 'single') {
-      if (params.threadMode === 'max') {
-        threadCount = Math.max(1, Math.min(hw, 32));
-      } else if (params.threadMode === 'half') {
-        threadCount = Math.max(1, Math.min(16, Math.floor(hw / 2)));
-      } else {
-        // Empirical sweet spot: full cores up to 24T (avoids 32T SMT sync contention)
-        threadCount = Math.max(1, Math.min(hw, 24));
-      }
     }
 
     self.postMessage({
@@ -319,34 +518,8 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
     const nullPtr = typeof mod._mtg_wasm_last_error() === 'bigint' ? 0n : 0;
     let session: WasmPtr = nullPtr;
     try {
-      const pPos = allocAndCopy(mod, mesh.positions, allocs, nullPtr);
-      const pIdx = allocAndCopy(mod, mesh.indices, allocs, nullPtr);
-      const pUv = allocAndCopy(mod, mesh.triangleUv, allocs, nullPtr);
-      const pCol = allocAndCopy(mod, mesh.vertexColors, allocs, nullPtr);
-      const pBTex = allocAndCopy(mod, mesh.baseColorTex?.rgba8 ?? null, allocs, nullPtr);
-      const pNTex = allocAndCopy(mod, mesh.normalTex?.rgba8 ?? null, allocs, nullPtr);
-      const pHPos = allocAndCopy(mod, headMesh?.positions ?? null, allocs, nullPtr);
-      const pHIdx = allocAndCopy(mod, headMesh?.indices ?? null, allocs, nullPtr);
-
-      const source: SourceArgs = [
-        mesh.vertexCount,
-        mesh.triangleCount,
-        pPos,
-        pIdx,
-        pUv,
-        pCol,
-        mesh.vertexColors ? 1 : 0,
-        mesh.baseColorTex?.width ?? 0,
-        mesh.baseColorTex?.height ?? 0,
-        pBTex,
-        mesh.normalTex?.width ?? 0,
-        mesh.normalTex?.height ?? 0,
-        pNTex,
-        mesh.baseColorLinear[0],
-        mesh.baseColorLinear[1],
-        mesh.baseColorLinear[2],
-      ];
-      const collision = [headMesh?.vertexCount ?? 0, headMesh?.triangleCount ?? 0, pHPos, pHIdx] as const;
+      const source = allocSource(mod, mesh, allocs, nullPtr);
+      const collision = allocHead(mod, headMesh, allocs, nullPtr);
       if (facial) {
         const basePos = allocAndCopy(mod, baseMesh?.positions ?? null, allocs, nullPtr);
         const baseIdx = allocAndCopy(mod, baseMesh?.indices ?? null, allocs, nullPtr);
@@ -367,8 +540,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         );
       }
 
-      for (const ptr of allocs) mod._mtg_wasm_free_buf(ptr);
-      allocs.length = 0;
+      retireInputs(mod, allocs);
 
       if (!session) {
         if (mod._mtg_wasm_solve_out_of_memory?.()) throw new WasmAllocationError('WASM ran out of memory while solving the groom.');
@@ -379,7 +551,10 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       const stats = JSON.parse(readWasmString(mod,
         mod._mtg_wasm_stats_json_ptr(session),
         mod._mtg_wasm_stats_json_len(session),
-      )) as Record<string, unknown>;
+      )) as SolveStats;
+      for (const key of ['hair_card_strips', 'alpha_card_strips'] as const) {
+        if (!Number.isSafeInteger(stats[key]) || (stats[key] ?? -1) < 0) delete stats[key];
+      }
       stats.wasm_mode = activeWasmMode;
       // The legacy frame cannot encode ±Z; the facial diagnostics can. Its canonical unit is 1 mm.
       const frontAxis = facial && typeof stats.forward_axis === 'number'
@@ -423,7 +598,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       const xpbdGuideCount = mod._mtg_wasm_gpu_xpbd_guide_count(session);
 
       const packedBytes = gpuPtCount * 160 + gpuCurveCount * 16 + stripIndexCount * 4 +
-        101 * 4 + guideLineFloats * 4 + xpbdGuideCount * 16 * 32;
+        101 * 4 + guideLineFloats * 4 + xpbdGuideCount * XPBD_GUIDE_FLOATS * 4;
       if (gpuPtCount > previewBudget.maxPoints || packedBytes > previewBudget.maxPackedBytes) {
         throw new Error('WASM returned a preview that exceeds the requested budget.');
       }
@@ -440,8 +615,8 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         densityIndexCounts: sliceWords(mod.HEAPU32, mod._mtg_wasm_gpu_density_counts(session), 0, 101),
         guideLines: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_guide_lines(session), 0, guideLineFloats),
         xpbdGuideCount,
-        xpbdGuides: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_guides(session), 0, xpbdGuideCount * 16 * 8),
-        xpbdSkinBinds: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_skin_binds(session), 0, gpuPtCount * 8),
+        xpbdGuides: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_guides(session), 0, xpbdGuideCount * XPBD_GUIDE_FLOATS),
+        xpbdSkinBinds: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_skin_binds(session), 0, gpuPtCount * XPBD_BIND_FLOATS),
       };
 
       const guideOffsets = new Int32Array(guideCount + 1);
@@ -549,8 +724,8 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       self.postMessage({ id, type: 'progress', stage: 'transfer', percent: 98, message: '正在上传 WebGPU 缓冲区...' });
       self.postMessage({ id, type: 'done', groom }, transfer);
     } finally {
-      for (const ptr of allocs) mod._mtg_wasm_free_buf(ptr);
       if (session) mod._mtg_wasm_destroy(session);
+      retireInputs(mod, allocs);
     }
   } catch (err) {
     self.postMessage({

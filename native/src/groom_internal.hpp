@@ -2,7 +2,7 @@
 #define MESH_TO_GROOM_INTERNAL_HPP
 
 #include "mesh_to_groom_c_api.h"
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) || defined(MTG_BUILD_CARDS_V2)
 #include "any_hair_cards_c_api.h"
 #endif
 
@@ -153,6 +153,7 @@ struct SolveOptions {
     float scalp_inset_ratio{0.022f};
     float head_clearance_mm{1.5f};
     float depth_step_mm{2.5f};
+    bool allow_strips{}; // Automatic strand solve only; never Cards output or authored scalp.
     LinearRgb fallback_color{0.0033f, 0.0024f, 0.0027f};
 
     [[nodiscard]] std::uint32_t render_budget() const noexcept {
@@ -321,6 +322,8 @@ struct MeshBarrier {
     CanonicalMesh mesh;
     TriangleBvh bvh;
     bool closed_oriented{};
+    // Open heads with a fitted scalp only. Bits use topology's opposite-corner slots.
+    std::vector<std::uint8_t> crown_rim_edges;
 };
 
 struct NeckFit {
@@ -382,11 +385,25 @@ struct PartingProfile {
     [[nodiscard]] float distance(Vec3f p) const noexcept { return p.y - at(p.x).y; }
 };
 
+// Original (pre-weld) strip charts. Coordinates are transverse/longitudinal;
+// material UVs remain in MeshView, including the original corner order.
+struct StripFacet {
+    FaceId face;
+    std::array<Vec2f, 3> uv;
+};
+struct HairStrip {
+    std::vector<StripFacet> facets;
+    const MtgTextureView* mask{}; // Borrowed for the synchronous solve.
+    float area{}, left{}, right{}, peak_alpha{1.f};
+    Vec3f ends[2]{};
+};
+
 struct SourceAnalysis {
     CanonicalFrame frame;
     CanonicalMesh mesh;
     std::vector<FaceInfo> faces; // Exactly mesh.triangles.size().
     ManifoldTopology topology;
+    std::vector<HairStrip> strips;
     TriangleBvh exterior_bvh;
     TriangleBvh cavity_barrier_bvh; // Open, peeled input sheets; use for intersection tests.
     SurfaceCloud exterior_cloud;
@@ -397,6 +414,11 @@ struct SourceAnalysis {
     BangRim bang_rim;
     ScalpSurface scalp;
     float source_crown_roof_z{}; // Source envelope reference, independent of the authored scalp height.
+
+    // fit_scalp seats on a closed head only. An open bust is a barrier, not a binding surface.
+    [[nodiscard]] bool source_fitted_bed() const noexcept {
+        return !scalp.is_explicit && (!explicit_head || !explicit_head->closed_oriented);
+    }
 };
 
 enum class FeatureKind : std::uint8_t {
@@ -547,6 +569,9 @@ inline constexpr float authored_roof_reach = .82f;
 // Nearest local point on an open explicit head, with that face's authored
 // winding. Use local_sheet_side only where the local head winding is reliable.
 [[nodiscard]] std::optional<SurfaceHit> project_open_head(const SourceAnalysis&, Vec3f point, float max_distance);
+// First skin seen from above an open head. The projected ball must not straddle
+// a rim of the upward-facing patch. Only for automatic scalp fitting.
+[[nodiscard]] std::optional<SurfaceHit> project_open_crown(const SourceAnalysis&, Vec3f center, float extent);
 // Require a valid explicit scalp pin. Identify the neighboring head face
 // within the capture distance and normal cone. The caller verifies launch.
 [[nodiscard]] std::optional<SurfaceHit> local_head_contact(
@@ -770,6 +795,11 @@ struct GroomDraft {
     PostpassProfile postpass;
 };
 
+[[nodiscard]] std::vector<HairStrip> find_hair_strips(const MeshView&, const SourceAnalysis&);
+[[nodiscard]] float sample_opacity(const MtgTextureView&, Vec2f uv) noexcept;
+[[nodiscard]] Vec3f seat_strip_point(const SourceAnalysis&, Vec3f, float margin);
+[[nodiscard]] GroomDraft root_hair_strips(const MeshView&, SourceAnalysis&, FlowAndFeatures&, const SolveOptions&);
+
 struct ExteriorLaneLimits {
     float upper_scalp_z, order_tolerance, min_return_rise;
 };
@@ -814,7 +844,7 @@ void root_groom(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicFie
 void parallel_ranges(std::size_t count, std::uint32_t threads, std::size_t grain,
     const std::function<void(std::size_t, std::size_t)> &work);
 
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) || defined(MTG_BUILD_CARDS_V2)
 struct CardSolveOptions {
     std::uint32_t seed, triangle_budget, atlas_width, atlas_height, flags;
 };

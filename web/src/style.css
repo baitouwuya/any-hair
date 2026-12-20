@@ -299,6 +299,7 @@ html, body, #app {
   position: fixed;
   bottom: 16px;
   left: 50%;
+  width: min(460px, calc(100vw - 24px));
   transform: translateX(-50%);
   z-index: 30;
   display: flex;
@@ -535,7 +536,7 @@ html, body, #app {
    Anchored from viewport center (50%) by vh-capped radius; perspective() is ALWAYS first in transform! */
 #app[data-layout="radial"] .bento-module[data-slot="l0"] {
   right: calc(50% + min(19.5vw, 27.5vh));
-  top: 13%;
+  top: max(13%, 110px);
   transform-origin: right center;
   transform: perspective(440px) rotateZ(17deg) rotateY(38deg);
 }
@@ -572,7 +573,7 @@ html, body, #app {
 
 #app[data-layout="radial"] .bento-module[data-slot="l3"] {
   right: calc(50% + min(19.5vw, 27.5vh));
-  bottom: 13%;
+  bottom: max(13%, 110px);
   transform-origin: right center;
   transform: perspective(440px) rotateZ(-17deg) rotateY(38deg);
 }
@@ -587,7 +588,7 @@ html, body, #app {
    Anchored from viewport center (50%) along a symmetrical vh-locked arc; perspective() is ALWAYS first! */
 #app[data-layout="radial"] .bento-module[data-slot="r0"] {
   left: calc(50% + min(19.5vw, 27.5vh));
-  top: 13%;
+  top: max(13%, 110px);
   transform-origin: left center;
   transform: perspective(440px) rotateZ(-17deg) rotateY(-38deg);
 }
@@ -626,7 +627,7 @@ html, body, #app {
 
 #app[data-layout="radial"] .bento-module[data-slot="r3"] {
   left: calc(50% + min(19.5vw, 27.5vh));
-  bottom: 13%;
+  bottom: max(13%, 110px);
   transform-origin: left center;
   transform: perspective(440px) rotateZ(17deg) rotateY(-38deg);
 }
@@ -712,7 +713,7 @@ html, body, #app {
   right: auto;
   top: auto;
   bottom: auto;
-  width: 172px;
+  width: 188px;
   max-width: calc(100vw - 32px);
   pointer-events: auto;
   transform: none;
@@ -855,7 +856,7 @@ html, body, #app {
 }
 .bento-bottom-btn-inner {
   display: grid;
-  grid-template-columns: 28px 1fr 28px;
+  grid-template-columns: 28px minmax(0, 1fr) 28px;
   align-items: center;
   justify-items: center;
   width: 100%;
@@ -902,7 +903,7 @@ html, body, #app {
 #app .bento-module.bento-bottom.expanded .bento-body .bento-grid {
   padding: 12px 12px 6px;
 }
-/* Only the stationary bottom dock scrolls; radial cards retain their 3D hit testing. */
+/* The stationary dock can scroll without interfering with perspective hit testing. */
 #app #bottom-solver-module.expanded .bento-body .bento-grid {
   max-height: calc(100dvh - 136px);
   overflow-y: auto;
@@ -910,9 +911,76 @@ html, body, #app {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   scrollbar-width: thin;
 }
-#bottom-solver-module:not(.facial-mode) .facial-only,
-#bottom-solver-module.facial-mode .head-only { display: none; }
-#bottom-solver-module.facial-mode .field-2col { grid-template-columns: 1fr; }
+/* One mode boundary for both the stationary solver and the two side layouts. */
+#app:not([data-groom-mode="cards"]) .cards-only,
+#app[data-groom-mode="cards"] .strands-only,
+#app:not([data-groom-mode="facial"]) .facial-only,
+#app:not([data-groom-mode="head"]) .head-only,
+#app[data-groom-mode="facial"] .head-or-cards { display: none; }
+#app[data-groom-mode="facial"] #bottom-solver-module .field-2col { grid-template-columns: minmax(0, 1fr); }
+
+/* Don't let a long native option, filename or translated label set a grid track's minimum. */
+.bento-module, .bento-mini-cells, .mini-cell, .bento-tile, .field-2col, select, button,
+.preset-row, .cards-export, .bento-module :is(.field, .bento-body, .bento-grid, .btn, .btn-row, .toggle-grid),
+:is(.bento-grid, .field-2col, .toggle-grid, .stats-detail-grid, .color-row, .preset-row, .cards-export) > * {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+.bento-module :is(.btn, .tile-label, .chk, .field label, .stats-kv) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.bento-module .field label { gap: 4px; }
+.bento-module .field :is(output, [id^="val-"]) { flex-shrink: 0; white-space: nowrap; }
+.bento-module select { text-overflow: ellipsis; }
+.bento-module input[type="range"] { min-width: 0; max-width: 100%; }
+.bento-module.bento-bottom.collapsed .bento-bottom-btn-inner { white-space: nowrap; }
+#app .bento-module.bento-bottom.collapsed:not(.is-solving) .bento-bottom-trigger { padding: 9px 12px; }
+
+#cards-settings, #cards-look, .cards-export, #cards-atlas-export {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  align-content: start;
+}
+#app[data-groom-mode="cards"] .mode-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+}
+#app[data-groom-mode="cards"] .mode-field label,
+#app[data-groom-mode="cards"] #bottom-solver-module .field.compact,
+#cards-look .field, .cards-export .field { margin-bottom: 0; }
+#cards-settings .field-2col:has(#cards-atlas-field.hidden) { grid-template-columns: minmax(0, 1fr); }
+#cards-settings .preset-row { margin-top: 4px; }
+#cards-settings .cards-beta, #cards-opaque p {
+  margin: 0;
+  color: var(--ink-mid);
+  font-size: 11px;
+  line-height: 1.45;
+}
+#cards-settings .cards-beta { color: var(--accent); font-weight: 600; }
+#cards-settings output, #cards-look output { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 700; }
+#cards-look .field + .field:not(.hidden) { padding-top: 7px; border-top: 1px solid rgba(255, 255, 255, 0.48); }
+#app[data-groom-mode="cards"] .layer-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 10px;
+  justify-content: space-between;
+}
+#app[data-groom-mode="cards"] .layer-grid .chk { font-size: 11px; gap: 4px; }
+.cards-export .btn { width: 100%; min-height: 31px; }
+#cards-settings [data-card-budget] { flex: 1; padding: 5px 6px; font-size: 11px; }
+#cards-settings [data-card-budget][aria-pressed="true"] {
+  color: #fff;
+  background: var(--accent);
+  border-color: rgba(255, 255, 255, 0.55);
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.26);
+}
+.stats-cards-hint { grid-column: 1 / -1; margin: 0; font-size: 11px; color: var(--ink-mid); }
 #facial-settings {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1013,10 +1081,10 @@ html, body, #app {
   pointer-events: none;
 }
 #app[data-layout="radial"] .bento-module[data-side="left"]::after {
-  right: -4px;
+  right: 0;
 }
 #app[data-layout="radial"] .bento-module[data-side="right"]::after {
-  left: -4px;
+  left: 0;
 }
 #app[data-layout="radial"] .bento-module.expanded::after {
   background: var(--accent);
@@ -1032,7 +1100,7 @@ html, body, #app {
   top: 72px;
   right: 18px;
   bottom: 84px;
-  width: 356px;
+  width: min(380px, calc(100vw - 36px));
   z-index: 25;
   pointer-events: auto;
   perspective: none;
@@ -1107,9 +1175,10 @@ html, body, #app {
   overflow-y: auto;
   padding: 12px;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 9px;
   align-content: start;
+  align-items: start;
 }
 
 #app[data-layout="drawer"] .spatial-ring::-webkit-scrollbar,
@@ -1122,7 +1191,7 @@ html, body, #app {
   border-radius: 99px;
 }
 
-#app[data-layout="drawer"] .bento-module {
+#app[data-layout="drawer"] .spatial-ring .bento-module {
   position: relative;
   border-radius: 16px;
   background: rgba(255, 255, 255, 0.34);
@@ -1130,10 +1199,10 @@ html, body, #app {
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.72), 0 6px 18px rgba(20, 28, 42, 0.08);
   transition: background 0.2s ease, border-color 0.2s ease;
 }
-#app[data-layout="drawer"] .bento-module:hover {
+#app[data-layout="drawer"] .spatial-ring .bento-module:hover {
   background: rgba(255, 255, 255, 0.48);
 }
-#app[data-layout="drawer"] .bento-module.expanded {
+#app[data-layout="drawer"] .spatial-ring .bento-module.expanded {
   grid-column: 1 / -1;
   background: rgba(255, 255, 255, 0.52);
   border-color: rgba(255, 255, 255, 0.80);
@@ -1292,7 +1361,7 @@ html, body, #app {
   transition: transform 0.42s cubic-bezier(0.22, 1.32, 0.36, 1), background 0.22s ease, color 0.22s ease;
 }
 .bento-module.expanded .bento-chevron {
-  transform: rotate(135deg);
+  transform: rotate(135deg) scale(0.70);
   background: rgba(22, 28, 38, 0.12);
   color: var(--ink);
 }
@@ -1320,7 +1389,7 @@ html, body, #app {
    (NO overflow-y: auto inside 3D-transformed radial cards — avoids Chromium hit-test offset bug!) */
 .bento-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
   min-height: 0;
   overflow: hidden;
@@ -1484,7 +1553,7 @@ html, body, #app {
 
 .toggle-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px 8px;
 }
 
@@ -1528,7 +1597,7 @@ html, body, #app {
 
 .field-2col {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -1625,16 +1694,85 @@ input[type="range"]::-webkit-slider-thumb:hover {
   display: none !important;
 }
 
-/* Responsive compact screens: softly tighten radial spacing */
-@media (max-width: 1120px) {
-  #app[data-layout="radial"] .bento-module {
-    width: 196px;
+/* Keep the panels in view when the perspective wings no longer fit. */
+#app[data-layout="radial"] .bento-module[data-slot="r1"].expanded { top: min(35%, max(68px, 100% - 460px)); }
+#app[data-layout="radial"] .bento-module[data-slot="r2"].expanded { bottom: min(35%, max(16px, 100% - 340px)); }
+#app[data-layout="drawer"] .spatial-ring .bento-module.collapsed .bento-trigger-top { gap: 5px; }
+#app[data-layout="drawer"] .spatial-ring .bento-module.collapsed .bento-kicker { letter-spacing: 0.3px; }
+#app[data-layout="drawer"] .spatial-ring .bento-module.collapsed .bento-title { font-size: 12px; overflow-wrap: anywhere; }
+#app[data-layout="drawer"] .spatial-ring .mini-cell { padding-inline: 5px; font-size: 10px; }
+#app[data-stage="landing"] #btn-mode-drawer { display: none; }
+#btn-mode-drawer { justify-content: center; width: 32px; height: 32px; padding: 0; }
+#btn-mode-drawer[aria-expanded="true"] { background: #fff; }
+
+/* Leave a clear row for the studio toolbar above the two upper wings. */
+@media (min-width: 1001px) and (min-height: 701px) and (max-height: 1150px) {
+  #app[data-layout="radial"] .spatial-ring [data-slot="l0"].collapsed {
+    transform: perspective(520px) rotateZ(8deg) rotateY(32deg);
   }
-  #app[data-layout="radial"] .bento-module.expanded {
-    width: 280px;
+  #app[data-layout="radial"] .spatial-ring [data-slot="r0"].collapsed {
+    transform: perspective(520px) rotateZ(-8deg) rotateY(-32deg);
   }
 }
-
+@media (max-width: 1200px), (max-height: 700px) {
+  #app[data-layout="radial"] .spatial-ring .bento-module { width: 210px; }
+  #app[data-layout="radial"] .spatial-ring .bento-module.expanded { width: 280px; }
+  #app[data-layout="radial"] .spatial-ring .bento-module[data-side="right"].expanded { left: auto; right: 12px; }
+  #app[data-layout="radial"] .spatial-ring .bento-module[data-side="left"].expanded { right: auto; left: 12px; }
+  #app[data-layout="radial"] .spatial-ring .mini-cell { padding-inline: 5px; font-size: 10px; }
+}
+@media (max-width: 1000px), (max-height: 700px) {
+  #app[data-layout="radial"] .spatial-ring .bento-module.collapsed {
+    width: min(210px, calc(50vw - 16px));
+    transform: none;
+    z-index: 21;
+  }
+  #app[data-layout="radial"] .spatial-ring [data-side="right"].collapsed { left: auto; right: 10px; }
+  #app[data-layout="radial"] .spatial-ring [data-side="left"].collapsed { right: auto; left: 10px; }
+  #app[data-layout="radial"] .spatial-ring :is([data-slot="r0"], [data-slot="l0"]).collapsed { top: max(68px, 12%); }
+  #app[data-layout="radial"] .spatial-ring :is([data-slot="r3"], [data-slot="l3"]).collapsed { bottom: max(72px, 12%); }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-trigger { padding: 9px; }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-trigger-top { gap: 5px; }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-title { font-size: 12px; }
+}
+@media (max-width: 840px) {
+  .hud-top { left: 12px; top: 12px; transform: none; gap: 6px; }
+  #app .hud-top .bento-module.bento-top-github { width: 36px; padding: 3px; }
+  #app .hud-top .bento-bottom-btn-inner { display: flex; justify-content: center; }
+  #app .hud-top .bento-module .bento-chevron { display: none; }
+  .hud-top .bento-bottom-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (max-height: 560px), (max-width: 700px) {
+  /* Avoid a scrolling region under a perspective transform (Chromium hit testing). */
+  #app[data-layout="radial"] .spatial-ring .bento-module[data-side].expanded {
+    transform: none;
+    top: 64px;
+    bottom: auto;
+    max-width: calc(100vw - 24px);
+  }
+  #app[data-layout="radial"] .spatial-ring .bento-module.expanded .bento-grid {
+    max-height: calc(100dvh - 204px);
+    overflow: auto;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+  }
+  #app[data-layout="radial"] .spatial-ring .collapsed .mini-tag { display: none; }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-kicker { letter-spacing: 0; }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-title { font-size: clamp(10px, 3vw, 12px); }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-trigger { padding: 7px; }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-icon { width: 24px; height: 24px; border-radius: 8px; }
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-mini-cells { margin-top: 4px; }
+  #app[data-layout="radial"] .spatial-ring .collapsed .mini-cell { padding: 4px; }
+}
+@media (max-height: 440px) {
+  #app[data-layout="radial"] .spatial-ring .collapsed .bento-mini-cells { display: none; }
+  #app[data-layout="radial"] .spatial-ring :is([data-slot="r0"], [data-slot="l0"]).collapsed { top: 56px; }
+  #app[data-layout="radial"] .spatial-ring :is([data-slot="r3"], [data-slot="l3"]).collapsed { bottom: 56px; }
+}
+@media (max-width: 410px) {
+  #app[data-layout="drawer"] .spatial-ring { grid-template-columns: minmax(0, 1fr); }
+  #app[data-layout="radial"] .spatial-ring .collapsed .mini-cell { font-size: clamp(9px, 2.7vw, 10px); }
+}
 
 /* ============================================================================
    Start Screen (Liquid-Glass Landing Stage), Radial Burst Entrance & Sample Grid
@@ -2191,7 +2329,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 /* Telemetry grid inside Left "实时状态" radial card */
 .stats-detail-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 .stats-kv {

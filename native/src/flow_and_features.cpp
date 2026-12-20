@@ -104,7 +104,7 @@ float decode(float x) {
 float encode(float x) {
     return x <= .0031308f ? 12.92f * x : 1.055f * std::pow(x, 1.f / 2.4f) - .055f;
 }
-Vec3f texel(const MtgTextureView &t, std::int64_t x, std::int64_t y, bool bake) {
+const float *texel_address(const MtgTextureView &t, std::int64_t x, std::int64_t y) {
     x = address(x, t.width, t.wrap_u);
     y = address(y, t.height, t.wrap_v);
     if (x < 0 || y < 0)
@@ -112,7 +112,12 @@ Vec3f texel(const MtgTextureView &t, std::int64_t x, std::int64_t y, bool bake) 
     if (t.row_order == MTG_ROW_V1_FIRST)
         y = t.height - 1 - y;
     const auto stride = t.row_stride_bytes ? t.row_stride_bytes / sizeof(float) : 4ull * t.width;
-    const auto *p = t.pixels_rgba + static_cast<std::size_t>(y) * stride + 4 * x;
+    return t.pixels_rgba + static_cast<std::size_t>(y) * stride + 4 * x;
+}
+Vec3f texel(const MtgTextureView &t, std::int64_t x, std::int64_t y, bool bake) {
+    const auto *p = texel_address(t, x, y);
+    if (!p)
+        return {};
     Vec3f v{p[0], p[1], p[2]};
     if (bake && t.encoding == MTG_RGB_SRGB)
         return {decode(v.x), decode(v.y), decode(v.z)};
@@ -333,6 +338,16 @@ Vec3f neural_tangent(const MtgNeuralFlowPriorV1 &prior, std::size_t face, Vec3f 
     const auto d = project({xyz[0] / scale, xyz[1] / scale, xyz[2] / scale}, normal);
     const float length = norm(d);
     return length > 1e-5f ? d * (1.f / length) : Vec3f{};
+}
+
+float sample_opacity(const MtgTextureView &t, Vec2f uv) noexcept {
+    const auto p = pixel_coords(uv, t.width, t.height, t.wrap_u, t.wrap_v);
+    const auto alpha = [&](int dx, int dy) {
+        const auto *rgba = texel_address(t, p.x + dx, p.y + dy);
+        return rgba ? clamp01(rgba[3]) : 0.f; // CLIP outside, never gamma decode alpha.
+    };
+    return std::lerp(std::lerp(alpha(0, 0), alpha(1, 0), p.u),
+                     std::lerp(alpha(0, 1), alpha(1, 1), p.u), p.v);
 }
 
 LinearRgb sample_base_color(const MeshView &mesh, const SurfaceRef &ref, LinearRgb fallback) noexcept {

@@ -19,6 +19,17 @@ SOURCES = (
     "precision_curve_refiner",
     "precision_postpass",
     "facial_hair",
+    "structural_evidence",
+    "card_geometry",
+    "card_v2_common",
+    "card_ribbon_locks",
+    "card_anime_v2",
+    "card_vroid_v3",
+    "card_realistic_v2",
+    "card_groom_v2",
+    "card_wlr_field",
+    "card_wlr_fit",
+    "card_wlr_bed",
     "c_api",
     "wasm_api",
 )
@@ -54,6 +65,8 @@ def build_variant(empp_exe: str, env: dict | None, *, memory64: bool) -> None:
         "-flto",
         "-fno-rtti",
         "-DNDEBUG",
+        "-DMTG_BUILD_CARDS_V2",
+        "-DMTG_WLR_SEPARATE_TU",
         "-msimd128",
         "-msse2",
         "-pthread",
@@ -66,7 +79,9 @@ def build_variant(empp_exe: str, env: dict | None, *, memory64: bool) -> None:
         "-sEXPORT_NAME=createMtgModule",
         "-sENVIRONMENT=web,worker,node",
         f"-sPTHREAD_POOL_SIZE={pool_expr}",
+        "-sPTHREAD_POOL_SIZE_STRICT=2",
         "-sALLOW_MEMORY_GROWTH=1",
+        "-sABORTING_MALLOC=0",
         "-sINITIAL_MEMORY=268435456",
         f"-sMAXIMUM_MEMORY={'16GB' if memory64 else '4GB'}",
         "-sSTACK_SIZE=2097152",
@@ -107,7 +122,9 @@ def main() -> None:
                     if "=" in line and not line.startswith("=")
                 )
             }
-            empp_exe = shutil.which("em++", path=env.get("PATH", "")) or str(emsdk / "upstream" / "emscripten" / "em++.bat")
+            tool_dir = emsdk / "upstream" / "emscripten"
+            fallback = tool_dir / ("em++.exe" if (tool_dir / "em++.exe").is_file() else "em++.bat")
+            empp_exe = shutil.which("em++", path=env.get("PATH", "")) or str(fallback)
         else:
             env = dict(os.environ)
             env_sh = emsdk / "emsdk_env.sh"

@@ -417,3 +417,185 @@ def apply_cinch(paths, labels, index, station, hold):
         station[points] = s + .14 * (1. - s) * -np.expm1(-2.0 * distance / nozzle)
         t = np.minimum(distance / nozzle, 1.)
         hold[points] = 1. - t**3 * (10. + t * (-15. + 6. * t))
+
+
+def couple_card_guides(points, tangents, guides, radius):
+    """Match sustained, aligned downstream tracks in rest space."""
+    from mathutils.kdtree import KDTree
+
+    starts = guides['first_point'].astype(np.intp)
+    release = starts + guides['emergence_index']
+    end = starts + guides['point_count']
+    samples = np.stack([np.rint(release + (end - release - 1) * u).astype(np.intp)
+                        for u in np.linspace(.25, 1., 7)], axis=1)
+    owner = np.repeat(np.arange(len(guides)), guides['point_count'])
+    tree = KDTree(sum(end - release))
+    for start, stop in zip(release, end, strict=True):
+        for i in range(start, stop):
+            tree.insert(points[i], i)
+    tree.balance()
+    kind = guides['group_kind']
+    groups = guides['motion_group_id']
+    effective = guides.copy()
+    neighbors = []
+    for row, stations in enumerate(samples):
+        tracks = {}
+        for i in stations:
+            hits = {}
+            for _, j, distance in tree.find_range(points[i], .22 * radius):
+                other = owner[j]
+                if other == row or np.dot(tangents[i], tangents[j]) < .68:
+                    continue
+                if distance < hits.get(other, np.inf):
+                    hits[other] = distance
+            for other, distance in hits.items():
+                tracks.setdefault(other, []).append(distance / radius)
+        sustained = {other: float(np.mean(gaps)) for other, gaps in tracks.items() if len(gaps) >= 4}
+        neighbors.append(sustained)
+        if kind[row] != 0:
+            continue
+        bundles = [other for other in sustained if kind[other] > 0 and sustained[other] < (.19 if kind[other] == 2 else .14)]
+        if bundles:
+            other = min(bundles, key=lambda j: (sustained[j], j))
+            effective['group_kind'][row] = kind[other]
+            effective['motion_group_id'][row] = groups[other]
+    return effective, neighbors
+
+
+
+def card_guide_field(points, domains, query, query_domains, radius):
+    """Fixed compact RBF stencil. Only samples from the same motion domain contribute."""
+    from mathutils.kdtree import KDTree
+
+    trees = {}
+    for domain in np.unique(domains):
+        members = np.flatnonzero(domains == domain)
+        tree = KDTree(len(members))
+        for index in members:
+            tree.insert(points[index], int(index))
+        tree.balance()
+        trees[domain] = tree
+    offsets, indices, weights = [0], [], []
+    for position, domain in zip(query, query_domains, strict=True):
+        hits = trees[domain].find_range(position, radius)
+        if hits:
+            _, sites, distances = zip(*hits, strict=True)
+            u = np.asarray(distances) / radius
+            # Wendland C2: the field and its first two derivatives vanish at
+            # the support boundary. A zero rest site regularizes empty support.
+            weight = np.maximum(1. - u, 0.)**4 * (1. + 4. * u)
+            indices.extend(sites)
+            weights.extend(weight / (.035 + weight.sum()))
+        offsets.append(len(indices))
+    return np.repeat(np.arange(len(query)), np.diff(offsets)), np.asarray(indices, dtype=np.intp), np.asarray(weights)
+
+def card_section_cages(points, guides, skull_radius, head_center, front_axis):
+    """Address transverse XPBD links at shared physical sections of each group.
+
+    A constraint endpoint is an interpolated point on an original Stage-2
+    segment. Braid planes are shared by the group even when its guides start at
+    different heights, have unequal lengths, or cross different lobes.
+    """
+    starts = guides['first_point'].astype(np.intp)
+    ends = starts + guides['point_count']
+    paths = Paths(points, np.r_[starts, len(points)])
+    groups = guides['motion_group_id']
+    kind = guides['group_kind']
+    offsets = np.r_[starts, len(points)]
+    # Read the same canonical +front/+lateral/+up convention as the curves path.
+    front = {1: (0, 1), 2: (0, -1), 3: (1, 1), 4: (1, -1)}[int(front_axis)]
+    axis, sign = front
+    canonical = ((points - head_center) / skull_radius)[:, [axis, 1 - axis, 2]]
+    canonical *= np.array([sign, sign if axis == 0 else -sign, 1])
+    normalized = Paths(canonical, offsets)
+    collar_records = find_collars(normalized, np.zeros(len(guides), np.int32)) if np.any(kind == 1) else []
+    collar_records = [collar for collar in collar_records if collar.side and collar.center[2] > -.38]
+    labels, measured = label_collars(normalized, np.zeros(len(guides), np.int32), collar_records)
+    throat = guides['throat_index'].astype(np.intp).copy()
+    # The native guide provides an outgoing station. Where multiple lanes
+    # actually cross a common collar, refine the section to that measured plane.
+    for group in np.unique(groups[kind == 1]):
+        members = np.flatnonzero(groups == group)
+        departure = starts[members] + guides['emergence_index'][members]
+        candidate = starts[members] + np.maximum(throat[members], 0)
+        throat[members[(throat[members] < 0) | (canonical[candidate, 2] < -.38) |
+                       (canonical[departure, 2] < -.38)]] = -1
+        votes = np.bincount(labels[members])
+        if len(votes) > 1 and votes[1:].max() >= 3:
+            label = 1 + votes[1:].argmax()
+            found = members[labels[members] == label]
+            throat[found] = np.maximum(guides['emergence_index'][found], measured[found])
+            collar = collar_records[label - 1]
+            unmatched = members[labels[members] != label]
+            departures = canonical[starts[unmatched] + guides['emergence_index'][unmatched]]
+            downstream = (departures - collar.center) @ collar.normal
+            # A guide whose shell entry is already downstream of the measured
+            # tie follows the bundle. Its first render station is not a tie.
+            throat[unmatched[downstream > .16]] = -1
+
+    sections = {1: [], 2: []}
+    for group in np.unique(groups[kind > 0]):
+        members = np.flatnonzero(groups == group)
+        group_kind = int(kind[members[0]])
+        if len(members) < 2:
+            continue
+        if group_kind == 1:
+            members = members[throat[members] >= 0]
+            roots = starts[members] + throat[members]
+            # The tie itself is kinematic. Bracing the first two free rings
+            # constrains flare just below it without pinning dangling lengths.
+            for ring in (0, 1, 2):
+                ids = roots + ring
+                ids = ids[ids < ends[members]]
+                sections[1].append((ids, np.zeros(len(ids))))
+            continue
+        # Use a plane family in the principal direction of the hanging plait.
+        entry = starts[members] + np.maximum(guides['emergence_index'][members], throat[members])
+        direction = np.median(points[ends[members] - 1] - points[entry], axis=0)
+        norm = np.linalg.norm(direction)
+        if norm < 1e-8:
+            continue
+        direction /= norm
+        first = np.quantile(points[entry] @ direction, .2)
+        last = np.quantile(points[ends[members] - 1] @ direction, .8)
+        if last - first < .12 * skull_radius:
+            continue
+        edges = paths.eligible_edges(groups == group)
+        edges = edges[edges >= (starts + guides['emergence_index'])[paths.curve_rows(edges)]]
+        projections = paths.projections(edges, direction)
+        section_count = int(np.clip(np.ceil((last - first) / (.13 * skull_radius)), 5, 20))
+        for level in np.linspace(first, last, section_count, endpoint=False):
+            ids, pos, _ = paths.crossings(edges, direction, level, projections=projections)
+            if len(ids) < 2:
+                continue
+            members_at_plane = paths.curve_rows(ids)
+            # Prefer crossings nearest the plait axis when a lobe doubles back.
+            distance = np.linalg.norm(pos - np.median(pos, axis=0), axis=1)
+            order = np.lexsort((distance, members_at_plane))
+            _, unique = np.unique(members_at_plane[order], return_index=True)
+            ids, pos = ids[order[unique]], pos[order[unique]]
+            delta = points[ids + 1] - points[ids]
+            fraction = np.einsum('ij,ij->i', pos - points[ids], delta) / np.einsum('ij,ij->i', delta, delta)
+            sections[2].append((ids, np.clip(fraction, 0., 1.)))
+
+    links = {}
+    for group_kind, group_sections in sections.items():
+        pairs = []
+        for ids, fraction in group_sections:
+            if len(ids) < 2:
+                continue
+            sample = points[ids] + fraction[:, None] * (points[ids + 1] - points[ids])
+            dist = np.linalg.norm(sample[:, None] - sample[None, :], axis=2)
+            np.fill_diagonal(dist, np.inf)
+            # Local ring bracing plus one nonlocal diagonal per station.
+            # Symmetric unique edges keep the stiffness independent of ordering.
+            near = np.argsort(dist, axis=1, kind='stable')[:, :min(3, len(ids) - 1)]
+            far = np.argmax(np.where(np.isfinite(dist), dist, -1.), axis=1)
+            neighbors = np.column_stack((near, far))
+            a = np.broadcast_to(np.arange(len(ids))[:, None], neighbors.shape).ravel()
+            edge = np.unique(np.sort(np.column_stack((a, neighbors.ravel())), axis=1), axis=0)
+            pairs.append((ids[edge], fraction[edge]))
+        links[group_kind] = ((np.concatenate([pair[0] for pair in pairs]),
+                              np.concatenate([pair[1] for pair in pairs])) if pairs else
+                             (np.empty((0, 2), np.intp), np.empty((0, 2))))
+    return throat, links

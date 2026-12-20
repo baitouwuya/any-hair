@@ -334,6 +334,7 @@ class _Gltf:
         self._texture_cache: dict[tuple, int | None] = {}
         self._material_cache: dict[int | None, tuple] = {}
         self._accessor_cache: dict[int, np.ndarray] = {}
+        self.part_names: set[str] = set()
         if doc["asset"]["version"] != "2.0":
             raise ValueError("Expected glTF 2.0")
         required = doc.get("extensionsRequired", [])
@@ -515,6 +516,7 @@ class _Gltf:
 
     def parts(self, axis: str, part=None):
         for node, mesh, world in _select_parts(self.instances(axis), part):
+            self.part_names.update(item["name"] for item in (node, mesh) if item.get("name"))
             if "skin" in node or "EXT_mesh_gpu_instancing" in node.get("extensions", {}):
                 raise _needs_blender("evaluated_gltf_required", "Skinning or GPU instancing requires evaluated mesh data.")
             if any(node.get("weights", mesh.get("weights", []))):
@@ -592,8 +594,10 @@ def _node_matrix(node):
 
 def _load_gltf(path, axis, units, part=None):
     gltf = _Gltf(path)
-    return _combine(list(gltf.parts(axis, part)), materials=gltf.materials, textures=gltf.textures, warnings=gltf.warnings,
-                    kind=path.suffix.lower()[1:], axis=axis, units=units, path=path)
+    result = _combine(list(gltf.parts(axis, part)), materials=gltf.materials, textures=gltf.textures, warnings=gltf.warnings,
+                      kind=path.suffix.lower()[1:], axis=axis, units=units, path=path)
+    result.part_names = sorted(gltf.part_names)
+    return result
 
 
 def _polygon_fan(face, positions):
@@ -704,6 +708,7 @@ def _obj_index(value: str, count: int) -> int:
 
 
 def _load_obj(path, axis, units):
+    names_seen = set()
     positions, texcoords, colors = [], [], []
     triangles, uv_triangles, material_faces, libraries = [], [], [], []
     current = None
@@ -714,7 +719,9 @@ def _load_obj(path, axis, units):
                 continue
             tag, args = fields[0], fields[1:]
             try:
-                if tag == "v":
+                if tag in {"o", "g"} and args:
+                    names_seen.add(" ".join(args))
+                elif tag == "v":
                     if len(args) not in (3, 4, 6, 7):
                         raise ValueError("OBJ v needs XYZ, optional W, or XYZ with RGB/RGBA")
                     xyz = [float(x) for x in args[:3]]
@@ -784,7 +791,7 @@ def _load_obj(path, axis, units):
     if unknown:
         warnings.append(f"obj_unknown_material: {', '.join(unknown)}")
     return MeshData(xyz, indices, uv, vertex_rgb, slots, list(names.values()), textures, "obj", axis, units,
-                    warnings=warnings, source_path=str(path),
+                    part_names=sorted(names_seen), warnings=warnings, source_path=str(path),
                     corner_uv_valid=uv_valid if uv is not None and not uv_valid.all() else None,
                     corner_color_valid=valid_color if valid_color is not None and not valid_color.all() else None)
 
@@ -994,7 +1001,7 @@ def _prepare_blender_gltf_materials(materials, bridge):
     return factors, strengths
 
 
-def _write_blender_payload(path: Path, kind: str, axis: str, output: Path, part=None):
+def _write_blender_payload(path: Path, kind: str, axis: str, output: Path, part=None, scalp_vertex_group=None):
     """Run inside Blender's Python. Reuse the evaluated mesh and material snapshot."""
     import bpy
     import ctypes as C
@@ -1031,12 +1038,17 @@ def _write_blender_payload(path: Path, kind: str, axis: str, output: Path, part=
     except CliError as exc:
         (output / "selection_error.json").write_text(json.dumps(exc.to_dict()), encoding="utf-8")
         return
+    if scalp_vertex_group is not None:
+        selected = [obj for obj in selected if obj.evaluated_get(depsgraph).vertex_groups.get(scalp_vertex_group)]
+        if len(selected) != 1:
+            raise ValueError(f"Expected one scalp mesh with group {scalp_vertex_group!r}, found {len(selected)}")
     for obj in selected:
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.data
         if not len(mesh.polygons):
             continue
-        snapshot = bridge.MeshSnapshot(depsgraph, obj)
+        snapshot = bridge.MeshSnapshot(depsgraph, obj, explicit_scalp=scalp_vertex_group is not None,
+                                       scalp_vertex_group=scalp_vertex_group, require_scalp_uv=False)
         data = snapshot.data
         # MeshSnapshot supplies the parity-corrected corner streams. Bake its
         # evaluated local vertices separately to avoid rounding world XYZ to float32.
@@ -1101,6 +1113,8 @@ def _write_blender_payload(path: Path, kind: str, axis: str, output: Path, part=
     result = _combine(parts, materials=materials, textures=textures, warnings=[], kind="blender", axis=axis,
                       units=bpy.context.scene.unit_settings.scale_length, path=path)
     arrays = {name: item for name, item in vars(result).items() if isinstance(item, np.ndarray)}
+    if scalp_vertex_group is not None:
+        arrays["scalp_mask"] = snapshot.face_mask
     textures_meta = []
     for index, texture in enumerate(textures):
         item = vars(texture).copy()
@@ -1108,6 +1122,7 @@ def _write_blender_payload(path: Path, kind: str, axis: str, output: Path, part=
         textures_meta.append(item)
     np.savez(output / "mesh.npz", **arrays)
     meta = dict(materials=[vars(material) for material in materials], textures=textures_meta,
+                parts=sorted({name for obj in selected for name in (obj.name, obj.data.name)}),
                 meters_per_unit=result.meters_per_unit)
     (output / "mesh.json").write_text(json.dumps(meta, allow_nan=False), encoding="utf-8")
 
@@ -1122,6 +1137,18 @@ def _checked_path(path) -> Path:
 
 def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit=None, timeout=120, part=None) -> MeshData:
     """Extract a canonical world-space mesh in an isolated Blender background process."""
+    mesh, _ = _blender_input(path, blender, up_axis, meters_per_unit, timeout, part, None)
+    return mesh
+
+
+def load_scalp_group(path, group, *, blender=None, up_axis="auto", meters_per_unit=None, timeout=120, part=None):
+    """Return evaluated mesh and its aligned triangle mask using the addon's weight rule."""
+    if not isinstance(group, str) or not group.strip():
+        raise CliError("invalid_parameter", ExitCode.USAGE, "Expected a non-empty scalp vertex group name.")
+    return _blender_input(path, blender, up_axis, meters_per_unit, timeout, part, group)
+
+
+def _blender_input(path, blender, up_axis, meters_per_unit, timeout, part, scalp_vertex_group):
     path = _checked_path(path)
     kind = path.suffix.lower()[1:]
     if kind not in _STANDALONE | _BLENDER_ONLY:
@@ -1143,16 +1170,16 @@ def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit
     except CliError as exc:
         raise CliError("blender_addon_not_found", ExitCode.BACKEND_UNAVAILABLE, exc.message, hint=exc.hint,
                        details=exc.details) from exc
-    expression = ("import sys, json; from pathlib import Path; p, kind, axis, out, package, part = "
+    expression = ("import sys, json; from pathlib import Path; p, kind, axis, out, package, selection = "
                   "sys.argv[sys.argv.index('--') + 1:]; sys.path.insert(0, package); "
                   "from anyhair.mesh_io import _write_blender_payload; "
-                  "_write_blender_payload(Path(p), kind, axis, Path(out), json.loads(part))")
+                  "_write_blender_payload(Path(p), kind, axis, Path(out), *json.loads(selection))")
     try:
         with tempfile.TemporaryDirectory(prefix="anyhair-import-") as temp:
             scratch = Path(temp)
             command = [str(executable), "--background", "--factory-startup", "--disable-autoexec",
                        "--python-exit-code", "1", "--python-expr", expression, "--", str(path), kind, axis,
-                       str(scratch), str(Path(__file__).resolve().parents[1]), json.dumps(part)]
+                       str(scratch), str(Path(__file__).resolve().parents[1]), json.dumps([part, scalp_vertex_group])]
             try:
                 process = subprocess.run(command, capture_output=True, timeout=timeout, check=False,
                                          env={**os.environ, "ANYHAIR_ADDON_DIR": str(addon), "PYTHONDONTWRITEBYTECODE": "1"})
@@ -1177,9 +1204,12 @@ def load_mesh_via_blender(path, *, blender=None, up_axis="auto", meters_per_unit
                          "normal_corner_uvs", "corner_uv_valid", "normal_corner_uv_valid", "corner_color_valid")
                 arrays = {name: archive[name] for name in names if name in archive}
                 textures = [TextureData(**item, rgba=archive[f"texture_{i}"]) for i, item in enumerate(meta["textures"])]
-            return MeshData(**arrays, materials=[MaterialData(**item) for item in meta["materials"]],
+                mask = archive["scalp_mask"] if scalp_vertex_group is not None else None
+            mesh = MeshData(**arrays, materials=[MaterialData(**item) for item in meta["materials"]],
+                            part_names=meta["parts"],
                             textures=textures, source_path=str(path), source_format=kind, source_up_axis=axis,
                             meters_per_unit=_scale(meters_per_unit, meta["meters_per_unit"]))
+            return mesh, mask
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise _input_error("blender_interchange_failed", f"Could not read Blender's mesh interchange: {exc}",
                            hint="Check the Blender import and the temporary directory.") from exc
@@ -1309,6 +1339,7 @@ def inspect_mesh(mesh: MeshData) -> dict:
     if valid_xyz.any() and bounds is None:
         warnings.append("bounds_unit_overflow: bounds exceed the representable range in meters.")
     return dict(source_path=mesh.source_path, source_format=mesh.source_format, source_up_axis=mesh.source_up_axis,
+                parts=mesh.part_names, has_uvs=bool(uv_count),
                 meters_per_unit=mesh.meters_per_unit, uv_v_origin=mesh.uv_v_origin,
                 vertex_count=len(mesh.positions), triangle_count=len(mesh.indices), material_count=len(mesh.materials),
                 texture_count=len(mesh.textures), non_finite_vertex_count=int(np.count_nonzero(~valid_xyz)),

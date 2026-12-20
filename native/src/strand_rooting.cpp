@@ -1,6 +1,7 @@
 #include <cmath> // INFINITY in groom_internal.hpp
 
 #include "geodesic_internal.hpp"
+#include "precision_internal.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <numbers>
 #include <numeric>
 #include <ostream>
+#include <tuple>
 #include <unordered_map>
 
 namespace mtg {
@@ -959,6 +961,9 @@ double root_elapsed(RootClock::time_point start) {
 } // namespace
 
 void append_root_stats(std::ostream &json, const SourceAnalysis &a) {
+    if (!a.strips.empty())
+        json << ",\"hair_card_strips\":" << a.strips.size() << ",\"alpha_card_strips\":"
+             << std::count_if(a.strips.begin(), a.strips.end(), [](const auto &strip) { return strip.mask; });
     json << ",\"footprint_ray_miss_rejections\":" << root_diagnostics.footprint_ray_misses
          << ",\"thin_tier_regrowth_rejections\":" << root_diagnostics.thin_tier_regrowth_failures
          << ",\"root_streams_ms\":" << root_diagnostics.streams_ms
@@ -1938,6 +1943,593 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
     d.postpass.candidates_synthesized = render_candidates;
     d.postpass.candidates_surviving_rooting = viable;
     root_diagnostics.refill_ms = root_elapsed(refill_start);
+}
+
+namespace {
+// Measure the input charts, not the welded manifold. Two sides of a VRM
+// ribbon often have identical XYZ at their UV seams and weld into a solid.
+float cutout_peak(const MtgTextureView &t) {
+    const auto stride = t.row_stride_bytes ? t.row_stride_bytes / sizeof(float) : 4ull * t.width;
+    const auto threshold = (std::uint64_t(t.width) * t.height + 99) / 100;
+    std::uint64_t transparent = 0;
+    float peak = 0.f;
+    for (unsigned y = 0; y < t.height; ++y) {
+        const auto *row = t.pixels_rgba + y * stride;
+        for (unsigned x = 0; x < t.width; ++x) {
+            const float alpha = row[4ull * x + 3];
+            peak = std::max(peak, alpha);
+            transparent += alpha < .95f;
+        }
+        if (transparent >= threshold && peak >= 1.f)
+            return 1.f;
+    }
+    return transparent >= threshold ? peak : -1.f;
+}
+
+// A common untextured card is one quad wide. Walk both rims together so
+// a curved fringe does not collapse to the chord of its planar projection.
+bool ribbon_chart(const SourceAnalysis &a, HairStrip &strip) {
+    std::unordered_map<VertexId, VertexId> next;
+    for (const auto &f : strip.facets) {
+        const auto t = a.mesh.triangles[f.face];
+        for (int k = 0; k < 3; ++k) {
+            const int h = a.topology.twin[3 * f.face + k];
+            const auto v = t[(k + 1) % 3], w = t[(k + 2) % 3];
+            if (h < 0 || a.mesh.triangles[h / 3][(h + 2) % 3] != v || a.mesh.triangles[h / 3][(h + 1) % 3] != w)
+                next[v] = w;
+        }
+    }
+    const auto n = next.size();
+    if (n % 2 || n != strip.facets.size() + 2)
+        return false;
+    std::vector<VertexId> rim;
+    auto v = a.mesh.triangles[strip.facets.front().face][0];
+    while (next.contains(v)) {
+        rim.push_back(v);
+        v = next.extract(v).mapped();
+    }
+    if (rim.size() != n || v != rim.front())
+        return false;
+    const auto at = [&](auto i) { return a.mesh.vertices[rim[i % n]]; };
+    const auto bend = [&](auto i) { return 1.f - dot(unit(at(i) - at(i + n - 1)), unit(at(i + 1) - at(i))); };
+    std::size_t start = 0;
+    float best = -1.f;
+    for (std::size_t i = 0; i < n / 2; ++i) {
+        const auto j = i + n / 2;
+        const float score = bend(i) + bend(i + 1) + bend(j) + bend(j + 1);
+        if (score > best) {
+            best = score;
+            start = i;
+        }
+    }
+    std::unordered_map<VertexId, Vec2f> coords;
+    for (std::size_t i = 0; i < n / 2; ++i) {
+        coords[rim[(start + n - i) % n]] = {0.f, float(i)};
+        coords[rim[(start + 1 + i) % n]] = {1.f, float(i)};
+    }
+    for (auto &f : strip.facets) {
+        for (int k = 0; k < 3; ++k)
+            f.uv[k] = coords.at(a.mesh.triangles[f.face][k]);
+        const auto [lo, hi] = std::minmax({f.uv[0].y, f.uv[1].y, f.uv[2].y});
+        if (hi - lo != 1.f)
+            return false;
+    }
+    return true;
+}
+
+// Without UVs a narrow planar strip still has a well-defined principal
+// axis. Project only for the chart coordinates, never for the traced XYZ.
+void planar_chart(const SourceAnalysis &a, HairStrip &strip) {
+    Vec3f center{}, normal{};
+    for (const auto &facet : strip.facets) {
+        const auto &info = a.faces[facet.face];
+        normal = normal + info.normal * info.twice_area;
+        for (auto v : a.mesh.triangles[facet.face])
+            center = center + a.mesh.vertices[v];
+    }
+    center = center * (1.f / (3 * strip.facets.size()));
+    Vec3f axis = a.mesh.vertices[a.mesh.triangles[strip.facets.front().face][0]] - center;
+    for (int pass = 0; pass < 8; ++pass) {
+        Vec3f next{};
+        for (const auto &facet : strip.facets)
+            for (auto v : a.mesh.triangles[facet.face]) {
+                const auto d = a.mesh.vertices[v] - center;
+                next = next + d * dot(d, axis);
+            }
+        axis = unit(next);
+    }
+    const auto side = unit(cross(normal, axis));
+    for (auto &facet : strip.facets)
+        for (int k = 0; k < 3; ++k) {
+            const auto d = a.mesh.vertices[a.mesh.triangles[facet.face][k]] - center;
+            facet.uv[k] = {dot(d, side), dot(d, axis)};
+        }
+}
+
+bool measure_strip(const SourceAnalysis &a, HairStrip &strip, bool mapped) {
+    if (!mapped && !ribbon_chart(a, strip))
+        planar_chart(a, strip);
+    float lo[2]{INFINITY, INFINITY}, hi[2]{-INFINITY, -INFINITY};
+    for (const auto &f : strip.facets)
+        for (const auto uv : f.uv) {
+            lo[0] = std::min(lo[0], uv.x);
+            lo[1] = std::min(lo[1], uv.y);
+            hi[0] = std::max(hi[0], uv.x);
+            hi[1] = std::max(hi[1], uv.y);
+        }
+    if (!(hi[0] > lo[0] && hi[1] > lo[1]))
+        return mapped && !strip.mask && hi[0] == lo[0] && hi[1] == lo[1] && measure_strip(a, strip, false);
+    Vec3f ends[2][2]{};
+    unsigned count[2][2]{};
+    for (const auto &f : strip.facets)
+        for (int k = 0; k < 3; ++k) {
+            const auto p = a.mesh.vertices[a.mesh.triangles[f.face][k]];
+            for (int d = 0; d < 2; ++d) {
+                const float v = d ? f.uv[k].y : f.uv[k].x;
+                const float t = (v - lo[d]) / (hi[d] - lo[d]);
+                if (t < .05f || t > .95f) {
+                    const int end = t > .5f;
+                    ends[d][end] = ends[d][end] + p;
+                    ++count[d][end];
+                }
+            }
+        }
+    for (int d = 0; d < 2; ++d)
+        for (int k = 0; k < 2; ++k)
+            ends[d][k] = ends[d][k] * (1.f / std::max(1u, count[d][k]));
+    const int along = length(ends[1][1] - ends[1][0]) >= length(ends[0][1] - ends[0][0]);
+    strip.ends[0] = ends[along][0];
+    strip.ends[1] = ends[along][1];
+    strip.left = lo[1 - along];
+    strip.right = hi[1 - along];
+    if (!along)
+        for (auto &f : strip.facets)
+            for (auto &uv : f.uv)
+                std::swap(uv.x, uv.y);
+    return length(strip.ends[1] - strip.ends[0]) > a.frame.scene_mm(2.f);
+}
+} // namespace
+
+std::vector<HairStrip> find_hair_strips(const MeshView &m, const SourceAnalysis &a) {
+    const auto slot = [&](FaceId f) {
+        return m.triangle_material_slot.empty() ? (m.materials.empty() ? -1 : 0) : m.triangle_material_slot[f];
+    };
+    const auto seam = [&](FaceId f, int k, HalfEdgeId h) {
+        if (m.triangle_uv.empty())
+            return false;
+        const auto *uv = m.triangle_uv.data();
+        for (int j : {1, 2}) {
+            const auto l = uv + 6ull * f + 2 * ((k + j) % 3);
+            const auto r = uv + 6ull * (h / 3) + 2 * ((h + 3 - j) % 3);
+            if (l[0] != r[0] || l[1] != r[1])
+                return true;
+        }
+        return false;
+    };
+    // A material split or smooth glTF UV-seam vertex split alone must not turn
+    // a closed sculpt into cards. Treat a position-welded index split as an
+    // open strip boundary only across a genuine sharp crease/fold edge.
+    const auto boundary = [&](FaceId face, int k, HalfEdgeId h) {
+        if (h < 0)
+            return true;
+        const auto &t = a.mesh.triangles[face];
+        const auto &o = a.mesh.triangles[h / 3];
+        const bool split = t[(k + 1) % 3] != o[(h + 2) % 3] ||
+                           t[(k + 2) % 3] != o[(h + 1) % 3];
+        return split && dot(a.faces[face].normal, a.faces[h / 3].normal) < .65f;
+    };
+    std::vector<HairStrip> strips;
+    std::vector<std::uint8_t> seen(a.faces.size());
+    std::unordered_map<const MtgTextureView *, float> masks;
+    double total = 0., ribbons = 0.;
+    std::vector<FaceId> queue;
+    for (FaceId first = 0; first < int(a.faces.size()); ++first) {
+        if (seen[first] || a.faces[first].classification != FaceClass::exterior)
+            continue;
+        const auto material = slot(first);
+        HairStrip strip;
+        float perimeter = 0.f, open_length = 0.f;
+        queue.assign(1, first);
+        seen[first] = 1;
+        for (std::size_t i = 0; i < queue.size(); ++i) {
+            const auto face = queue[i];
+            strip.area += .5f * a.faces[face].twice_area;
+            auto &facet = strip.facets.emplace_back();
+            facet.face = face;
+            const auto t = a.mesh.triangles[face];
+            for (int k = 0; k < 3; ++k) {
+                if (!m.triangle_uv.empty()) {
+                    const auto *uv = m.triangle_uv.data() + 6ull * face + 2 * k;
+                    facet.uv[k] = {uv[0], uv[1]};
+                }
+                const auto h = a.topology.twin[3 * face + k];
+                const auto v = t[(k + 1) % 3], w = t[(k + 2) % 3];
+                const bool open = boundary(face, k, h);
+                if (open || slot(h / 3) != material || seam(face, k, h)) {
+                    const float edge = length(a.mesh.vertices[v] - a.mesh.vertices[w]);
+                    perimeter += edge;
+                    if (open)
+                        open_length += edge;
+                } else if (!seen[h / 3]) {
+                    seen[h / 3] = 1;
+                    queue.push_back(h / 3);
+                }
+            }
+        }
+        total += strip.area;
+        if (!open_length || strip.facets.size() < 2)
+            continue;
+        if (material >= 0 && !m.triangle_uv.empty()) {
+            if (const auto *tex = m.materials[material].base_color) {
+                const auto [it, fresh] = masks.try_emplace(tex);
+                if (fresh)
+                    it->second = cutout_peak(*tex);
+                if (it->second >= 0.f) {
+                    strip.mask = tex;
+                    strip.peak_alpha = it->second;
+                }
+            }
+        }
+        // P^2/A = 16 for a square, 21.33 for a 3:1 strip. Require both
+        // elongation and overwhelming area support, not just many UV islands.
+        if (!strip.mask && m.triangle_indices.size() > 6 &&
+            (open_length < .5f * perimeter || perimeter * perimeter < 18.f * strip.area))
+            continue;
+        // Zero-span end caps of thick ribbons are not separate locks. A
+        // genuinely missing UV domain can still use the geometric chart.
+        if (!measure_strip(a, strip, !m.triangle_uv.empty()))
+            continue;
+        ribbons += strip.area;
+        strips.push_back(std::move(strip));
+    }
+    if (strips.empty() || ribbons < .90 * total ||
+        (strips.size() == 1 && !strips.front().mask && m.triangle_indices.size() > 6))
+        return {};
+    return strips;
+}
+
+namespace {
+struct LaneSegment {
+    FaceId face;
+    Vec3f start, end; // Barycentric on the same face, including at seams.
+    float station, length;
+};
+
+// Intersect a constant transverse coordinate with the original triangles.
+// This follows curved and twisted cards, without hopping across nearby layers.
+void slice_strip(const SourceAnalysis &a, const HairStrip &strip, float u, bool reverse,
+                 std::vector<LaneSegment> &segments) {
+    constexpr Vec3f basis[]{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    segments.clear();
+    for (const auto &f : strip.facets) {
+        float v[2];
+        Vec3f w[2];
+        int hits = 0;
+        for (int k = 0; k < 3; ++k) {
+            const int j = (k + 1) % 3;
+            const auto l = f.uv[k], r = f.uv[j];
+            if ((l.x <= u) == (r.x <= u))
+                continue;
+            const auto t = (u - l.x) / (r.x - l.x);
+            w[hits] = mix(basis[k], basis[j], t);
+            v[hits++] = std::lerp(l.y, r.y, t);
+        }
+        if (hits != 2 || v[0] == v[1])
+            continue;
+        const auto d = length(position(a, {f.face, w[0]}) - position(a, {f.face, w[1]}));
+        if (d <= 1.e-9f)
+            continue;
+        const int start = (v[0] > v[1]) != reverse;
+        segments.push_back({f.face, w[start], w[1 - start], reverse ? -v[start] : v[start], d});
+    }
+    std::sort(segments.begin(), segments.end(), [](auto &x, auto &y) {
+        return std::tie(x.station, x.face) < std::tie(y.station, y.face);
+    });
+}
+
+// Clip to a connected painted interval, not just the opacity at a triangle
+// centroid or at sparse output controls. Traverse at half-texel spacing.
+float paint_lane(const MeshView &m, const SourceAnalysis &a, const HairStrip &strip,
+                 std::vector<LaneSegment> &segments, float threshold) {
+    float arc = 0.f;
+    unsigned used = 0;
+    for (auto seg : segments) {
+        if (used) {
+            const auto &last = segments[used - 1];
+            if (length(position(a, {last.face, last.end}) - position(a, {seg.face, seg.start})) >
+                a.frame.canonical_mm(.05f))
+                break;
+        }
+        bool clipped = false;
+        if (strip.mask) {
+            const auto *p = m.triangle_uv.data() + 6ull * seg.face;
+            const auto uv = [&](Vec3f b) {
+                return Vec2f{p[0] * b.x + p[2] * b.y + p[4] * b.z, p[1] * b.x + p[3] * b.y + p[5] * b.z};
+            };
+            const auto l = uv(seg.start), r = uv(seg.end);
+            const float span = std::max(std::abs(l.x - r.x) * strip.mask->width, std::abs(l.y - r.y) * strip.mask->height);
+            const int steps = int(std::clamp(std::ceil(2.f * span), 1.f, 8192.f));
+            int first = -1, last = -1;
+            for (int i = 0; i <= steps; ++i) {
+                const float t = float(i) / steps;
+                if (sample_opacity(*strip.mask, {std::lerp(l.x, r.x, t), std::lerp(l.y, r.y, t)}) >= threshold) {
+                    if (first < 0)
+                        first = i;
+                    last = i;
+                } else if (used || first >= 0) {
+                    clipped = true;
+                    break;
+                }
+            }
+            if (first >= last) {
+                if (used)
+                    break;
+                continue;
+            }
+            const auto from = seg.start;
+            seg.start = mix(from, seg.end, float(first) / steps);
+            seg.end = mix(from, seg.end, float(last) / steps);
+            seg.length *= float(last - first) / steps;
+        }
+        seg.station = arc;
+        arc += seg.length;
+        segments[used++] = seg;
+        if (clipped)
+            break;
+    }
+    segments.resize(used);
+    return arc;
+}
+
+struct StripFiber {
+    DraftCurve curve;
+    RootedFiber fiber;
+};
+
+bool sample_strip(const MeshView &m, const SourceAnalysis &a, const SolveOptions &o, const HairStrip &strip,
+                  float u, bool reverse, unsigned seed, std::vector<LaneSegment> &segments, StripFiber &out) {
+    slice_strip(a, strip, u, reverse, segments);
+    const float mm = a.frame.canonical_mm(1);
+    const float threshold = strip.mask ? std::max(1.e-5f, strip.peak_alpha * (.5f + .12f * random01(seed + 1))) : 0.f;
+    const float end = paint_lane(m, a, strip, segments, threshold);
+    if (segments.empty())
+        return false;
+    // A deeply buried guide stub is not a follicle. Discard its hidden
+    // prefix up to a measured, shallow emergence instead of dragging an
+    // arbitrary internal point through the head or losing the visible tail.
+    float start = 0.f;
+    if (a.explicit_head) {
+        const auto &h = *a.explicit_head;
+        const float reach = .65f * a.cranial.skull_radius;
+        for (const auto &seg : segments) {
+            const auto p = position(a, {seg.face, seg.start});
+            const auto dir = unit(p - a.cranial.head_center);
+            const auto skin = ray_cast(h.mesh, h.bvh, p + dir * reach, dir * -1.f, reach);
+            if (!skin || dot(dir, skin->normal) <= .25f ||
+                dot(skin->position - p, skin->normal) <= a.frame.scene_mm(18.f))
+                break;
+            start = seg.station + seg.length;
+        }
+    }
+    const float arc = end - start;
+    if (!(arc > 2.f * mm))
+        return false;
+    auto &c = out.curve;
+    c.density_key = random01(seed + 2);
+    c.flyaway_key = random01(seed + 3);
+    c.source_component = c.attachment_component = a.faces[segments.front().face].component;
+    c.feather_tip = 1;
+    c.scalp_gather_end = out.fiber.gather = 2;
+    auto &points = out.fiber.points;
+    const auto limit = std::clamp(o.points_per_curve, 4u, precision_detail::max_curve_controls);
+    const unsigned n = unsigned(std::clamp(std::ceil(arc / (5.f * mm)), 4.f, float(limit)));
+    // Stagger stations on neighboring fibers. Identical tessellation across
+    // a wide card otherwise creates parallel bands of coincident controls.
+    const float phase = .94f * (random01(seed + 5) - .5f);
+    const float bias = std::clamp(1.f - (n - 1) * 6.f * mm / arc, 0.f, .55f);
+    points.resize(n);
+    const float radius = o.root_radius_mm * (.84f + .30f * random01(seed + 4));
+    std::size_t k = 0;
+    for (unsigned j = 0; j < n; ++j) {
+        const float x = (float(j) + (j && j + 1 < n ? phase : 0.f)) / (n - 1);
+        const float t = x * (1.f - bias * (1.f - x)), s = start + t * arc;
+        while (k + 1 < segments.size() && s >= segments[k + 1].station)
+            ++k;
+        const auto &seg = segments[k];
+        const float f = std::clamp((s - seg.station) / seg.length, 0.f, 1.f);
+        const SurfaceRef ref{seg.face, mix(seg.start, seg.end, f)};
+        auto p = position(a, ref);
+        if (j)
+            p = seat_strip_point(a, p, (std::max(.55f, o.head_clearance_mm) + radius) * mm);
+        points[j] = {{p, a.faces[seg.face].normal, ref}, mm * std::lerp(radius, o.tip_radius_mm, t * t), 1.f, t};
+    }
+    return true;
+}
+
+// Preserve the source patch, but subdivide long edges before seating. A
+// chord joining two exterior corners of a wide quad can still bury its
+// middle. Only materialize children actually supporting a follicle.
+void pin_strip_fibers(SourceAnalysis &a, const SolveOptions &o, std::vector<StripFiber> &fibers) {
+    auto &scalp = a.scalp;
+    const float margin = a.frame.canonical_mm(std::max(.7f, o.root_radius_mm + .35f));
+    const float edge_limit = std::sqrt(4.f * margin * a.cranial.skull_radius);
+    std::unordered_map<std::uint64_t, FaceId> patches;
+    for (auto &lane : fibers) {
+        auto &root = lane.fiber.points.front().sample;
+        auto &pin = lane.curve.pin;
+        const auto t = a.mesh.triangles[root.support.face];
+        const auto &v = a.mesh.vertices;
+        std::array<Vec3f, 3> corners{v[t[0]], v[t[1]], v[t[2]]};
+        auto w = root.support.barycentric;
+        auto key = std::uint64_t(root.support.face);
+        float edge = std::max({length(corners[0] - corners[1]), length(corners[1] - corners[2]),
+                               length(corners[2] - corners[0])});
+        // Two bits per level. The original face determines the depth.
+        for (int depth = 0; depth < 8 && edge > edge_limit; ++depth, edge *= .5f) {
+            const int k = w.x >= .5f ? 0 : w.y >= .5f ? 1 : w.z >= .5f ? 2 : 3;
+            key |= std::uint64_t(k) << (32 + 2 * depth);
+            if (k == 3) {
+                const auto c = corners;
+                for (int j = 0; j < 3; ++j)
+                    corners[j] = (c[(j + 1) % 3] + c[(j + 2) % 3]) * .5f;
+                w = Vec3f{1, 1, 1} - w * 2.f;
+            } else {
+                const auto origin = corners[k];
+                for (auto &p : corners)
+                    p = (p + origin) * .5f;
+                w = w * 2.f - Vec3f{float(k == 0), float(k == 1), float(k == 2)};
+            }
+        }
+        const auto [it, fresh] = patches.try_emplace(key, FaceId(patches.size()));
+        if (fresh) {
+            const auto first = VertexId(scalp.mesh.vertices.size());
+            scalp.mesh.triangles.push_back({first, first + 1, first + 2});
+            for (auto p : corners)
+                scalp.mesh.vertices.push_back(seat_strip_point(a, p, margin));
+        }
+        pin.triangle = it->second;
+        pin.barycentric = w * (1.f / (w.x + w.y + w.z));
+        root.position = scalp_pin_position(scalp, pin);
+        // A radial card can collapse onto a single contact during seating.
+        // Never feed a zero-length gather or shaft to arc-length binding.
+        auto &points = lane.fiber.points;
+        std::size_t kept = 1;
+        for (std::size_t i = 1; i < points.size(); ++i)
+            if (length(points[i].sample.position - points[kept - 1].sample.position) >= a.frame.canonical_mm(.001f))
+                points[kept++] = points[i];
+        points.resize(kept);
+        if (points.size() >= 4)
+            bind_fiber(a, o, lane.curve, lane.fiber, gather_fraction(lane.fiber));
+    }
+    // Material UVs can overlap; motion binding requires a separate atlas.
+    const auto columns = unsigned(std::ceil(std::sqrt(double(patches.size()))));
+    for (unsigned id = 0; id < patches.size(); ++id) {
+        for (int k = 0; k < 3; ++k)
+            scalp.vertex_uv.push_back({(id % columns + (k == 1 ? .95f : .05f)) / columns,
+                                       (id / columns + (k == 2 ? .95f : .05f)) / columns});
+    }
+    for (auto &lane : fibers) {
+        auto &pin = lane.curve.pin;
+        pin.uv = scalp_pin_uv(scalp, pin.triangle, pin.barycentric);
+    }
+}
+} // namespace
+
+GroomDraft root_hair_strips(const MeshView &m, SourceAnalysis &a, FlowAndFeatures &f, const SolveOptions &o) {
+    root_diagnostics = {};
+    const auto n = a.strips.size();
+    const auto start_time = RootClock::now();
+    f.features.resize(n);
+    std::vector<double> prefix(n);
+    std::vector<std::uint8_t> reverse(n);
+    double total = 0.;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto &strip = a.strips[i];
+        f.features[i].representative = strip.facets.front().face;
+        f.features[i].component = a.faces[f.features[i].representative].component;
+        const auto proximity = [&](Vec3f p) {
+            const float r = a.cranial.skull_radius;
+            const auto hit = project_open_head(a, p, r);
+            const float distance = hit ? hit->distance : std::abs(length(p - a.cranial.head_center) - r);
+            return distance - .65f * p.z;
+        };
+        reverse[i] = proximity(strip.ends[1]) < proximity(strip.ends[0]);
+        // Weight the density budget by painted area, not transparent atlas
+        // padding. Integrate in original material UVs, before axis swapping.
+        double area = strip.area;
+        if (strip.mask) {
+            area = 0.;
+            for (const auto &facet : strip.facets) {
+                const auto *uv = m.triangle_uv.data() + 6ull * facet.face;
+                float mass = 0.f;
+                for (unsigned k = 0; k < 32; ++k) {
+                    const float v = std::sqrt((k + .5f) / 32.f), u = std::fmod(.5f + k * .618034f, 1.f);
+                    mass += sample_opacity(*strip.mask, {std::lerp(uv[0], std::lerp(uv[2], uv[4], u), v),
+                                                         std::lerp(uv[1], std::lerp(uv[3], uv[5], u), v)});
+                }
+                area += .5 * a.faces[facet.face].twice_area * mass / 32.;
+            }
+            // A sub-texel wisp can miss every quadrature point. Let the
+            // full lane test decide rather than discarding the whole chart.
+            area = std::max(area, .001 * strip.area);
+        }
+        total += std::sqrt(area);
+        prefix[i] = total;
+    }
+    const auto budget = o.render_budget();
+    std::vector<StripFiber> fibers(budget);
+    parallel_ranges(budget, o.thread_count, 64, [&](auto first, auto last) {
+        std::vector<LaneSegment> segments;
+        for (auto j = first; j < last; ++j) {
+            const auto seed = hash32(o.seed + unsigned(j));
+            const double draw = (j + .5) * total / budget;
+            const auto i = std::size_t(std::lower_bound(prefix.begin(), prefix.end(), draw) - prefix.begin());
+            const auto &strip = a.strips[i];
+            if (!(strip.peak_alpha > 0.f))
+                continue;
+            const auto start = i ? prefix[i - 1] : 0.;
+            const float phase = float((draw - start) / (prefix[i] - start));
+            auto &lane = fibers[j];
+            for (unsigned attempt = 0; attempt < (strip.mask ? 24u : 6u); ++attempt) {
+                const auto u = std::lerp(strip.left, strip.right, attempt ? random01(seed + 8 + attempt) : phase);
+                if (sample_strip(m, a, o, strip, u, reverse[i], seed, segments, lane)) {
+                    lane.curve.feature = FeatureId(i);
+                    break;
+                }
+            }
+        }
+    });
+    std::erase_if(fibers, [](const StripFiber &s) { return s.fiber.points.empty(); });
+    if (fibers.empty())
+        throw SolveError(MTG_NO_GROOM, "No connected painted hair-card lanes");
+    pin_strip_fibers(a, o, fibers);
+    std::erase_if(fibers, [](const StripFiber &s) { return s.fiber.points.size() < 4; });
+    if (fibers.empty())
+        throw SolveError(MTG_NO_GROOM, "No distinct hair-card controls after head seating");
+    GroomDraft d;
+    d.postpass.candidates_synthesized = budget;
+    d.postpass.candidates_surviving_rooting = fibers.size();
+    d.rejected_candidate_curves = budget - std::uint32_t(fibers.size());
+    const auto emit = [&](const StripFiber &lane, DraftCurve c) {
+        const auto &points = lane.fiber.points;
+        if (d.points.size() + points.size() > INT32_MAX)
+            throw SolveError(MTG_LIMIT_EXCEEDED, "Strip controls exceed signed output domain");
+        c.points = {std::uint32_t(d.points.size()), std::uint32_t(points.size())};
+        d.points.insert(d.points.end(), points.begin(), points.end());
+        d.curves.push_back(c);
+    };
+    d.curves.reserve(fibers.size() + fibers.size() / 24 + n);
+    const auto point_count = std::accumulate(fibers.begin(), fibers.end(), std::uint64_t(0),
+        [](auto size, const auto &lane) { return size + lane.fiber.points.size(); });
+    if (point_count > INT32_MAX)
+        throw SolveError(MTG_LIMIT_EXCEEDED, "Strip controls exceed signed output domain");
+    d.points.reserve(std::size_t(point_count + point_count / 20));
+    unsigned locks = 0, active = 1;
+    for (std::size_t i = 1; i < fibers.size(); ++i)
+        active += fibers[i - 1].curve.feature != fibers[i].curve.feature;
+    const unsigned lock_count = std::min(active, o.max_macro_locks);
+    for (std::size_t i = 0; i < fibers.size();) {
+        auto end = i + 1;
+        while (end < fibers.size() && end - i < 24 && fibers[end].curve.feature == fibers[i].curve.feature)
+            ++end;
+        const auto &master = fibers[(i + end) / 2];
+        auto guide = master.curve;
+        guide.kind = CurveKind::macro_guide;
+        guide.guide_curve_index = CurveId(d.guide_curve_count++);
+        if (!i || fibers[i - 1].curve.feature != guide.feature)
+            ++locks;
+        guide.lock_id = LockId(std::uint64_t(locks - 1) * lock_count / active);
+        emit(master, guide);
+        for (; i < end; ++i) {
+            fibers[i].curve.guide_curve_index = guide.guide_curve_index;
+            fibers[i].curve.lock_id = guide.lock_id;
+        }
+    }
+    for (const auto &lane : fibers)
+        emit(lane, lane.curve);
+    root_diagnostics.streams_ms = root_elapsed(start_time);
+    d.postpass.root_groom_ms = root_diagnostics.streams_ms;
+    return d;
 }
 
 } // namespace mtg

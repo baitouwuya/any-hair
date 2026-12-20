@@ -2,7 +2,7 @@
 
 #include "geodesic_internal.hpp"
 #include <numbers>
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
 #include "structural_evidence.hpp"
 #endif
 
@@ -327,7 +327,7 @@ Exit triangle_exit(const SourceAnalysis &a, SurfaceRef ref, Vec3f heading, int e
 // edge midpoint. Keep the transported heading through low-confidence turns.
 std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                                   std::span<const Vec3f> field, SurfaceRef ref, float sign, float limit,
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
                                   bool axial, bool card_flow = false) {
 #else
                                   bool axial) {
@@ -351,7 +351,7 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
         if (dot(line, heading) < 0)
             line = line * -1;
         auto dir = step ? unit(mix(heading, line, .34f + .28f * f.flow[ref.face].coherence)) : heading;
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
         const bool plait = card_flow && !f.braids.section_by_face.empty() && f.braids.section_by_face[ref.face] >= 0;
         if (plait && step) {
             // Where the plait has an observed axis, preserve the signed
@@ -381,7 +381,7 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
         auto p = sample(a, hit);
         if (!f.has_updo_bun && raised_region(a, f, ref.face) < 0 &&
             kind(f, f.feature_by_face[ref.face]) != FeatureKind::ahoge &&
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
             crosses_part(a, path.back().position, p.position)) {
             if (card_flow && sign < 0.f) {
                 const auto start = sample(a, ref);
@@ -500,7 +500,7 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
             }
         }
         if (h < 0) {
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
             const bool can_resume = card_flow && p.position.z < a.cranial.head_center.z - .25f * radius;
             if (last || handoffs >= (card_flow ? 8u : 3u) || path.size() < 4 ||
                 (!can_resume && (sign < 0.f || p.position.z > a.cranial.head_center.z - .65f * radius ||
@@ -534,7 +534,7 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
                 continuation = q;
                 break;
             }
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
             if (!continuation && can_resume) {
                 // At a fold, the transported heading may only see the wall
                 // it just left. Probe a forward cone and require support
@@ -1292,7 +1292,16 @@ TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f,
     auto stratified = [&](std::uint32_t n, std::uint32_t salt) {
         std::vector<SurfaceRef> samples;
         samples.reserve(n);
-        for (std::uint32_t row = 0; row < n; ++row) {
+        // Locks and coverage refills have hard caps. Visiting a face-ordered
+        // prefix can spend both budgets on one bank of a split groom. Walk the
+        // same area strata in golden-ratio steps, coprime to n for full coverage.
+        std::uint32_t stride = 1;
+        if (legacy_render_budget && a.parting.split() && a.source_fitted_bed()) {
+            stride = std::uint32_t(std::lround(n / std::numbers::phi));
+            while (std::gcd(stride, n) != 1)
+                --stride;
+        }
+        for (std::uint32_t row = 0; samples.size() < n; row = (row + stride) % n) {
             const auto key = hash32(row ^ o.seed ^ salt);
             double q = (double(row) + random01(key)) * total / n;
             auto i = std::min<std::size_t>(area.size() - 1, std::upper_bound(area.begin(), area.end(), q) - area.begin());
@@ -3103,7 +3112,7 @@ void extend_rails(const SourceAnalysis &a, const FlowAndFeatures &f, const Geode
 }
 } // namespace
 
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
 void extend_card_flow_potential(StructuralAnalysis &analysis) {
     const auto &source = analysis.source;
     auto &field = analysis.field;

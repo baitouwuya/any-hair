@@ -1,0 +1,660 @@
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { inflateSync } from 'node:zlib';
+import { encodeCardsAtlasPng, exportCardsAtlasPng, exportCardsGlb } from '../src/cardsGltfExport.ts';
+import { Texture, Vector3 } from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { formatAppError } from '../src/i18n.ts';
+import { loadMeshFromArrayBuffer, prepareColliders, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from '../src/meshLoader.ts';
+import { exportGroomAlembic, OgawaWriter } from '../src/alembicExport.ts';
+
+const encode = (text) => new TextEncoder().encode(text).buffer;
+const obj = encode(`v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0.25
+vt 1 0.5
+vt 0 0.75
+f 1/1 2/2 3/3`);
+
+test('OBJ defaults to Z-up and retains bottom-origin UVs', async () => {
+  const mesh = await loadMeshFromArrayBuffer(obj, 'hair.obj');
+  assert.deepEqual([...mesh.vertexUv], [0, 0.25, 1, 0.5, 0, 0.75]);
+  assert.deepEqual(mesh.triangleUv, mesh.vertexUv);
+  assert.equal(mesh.positions[7], 1);
+});
+
+test('Y-up OBJ rotates to Z-up without flipping V, including the UI rotation', async () => {
+  const mesh = await loadMeshFromArrayBuffer(obj, 'hair.obj', true, 'y');
+  const rotated = rotateMeshUpAxis(await loadMeshFromArrayBuffer(obj, 'hair.obj'));
+  for (const m of [mesh, rotated]) {
+    assert.equal(m.positions[8], 1);
+    assert.equal(m.normals[7], -1);
+    assert.equal(m.vertexUv[1], 0.25);
+    assert.equal(m.triangleUv[5], 0.75);
+  }
+});
+
+// An oblique triangle makes inverse-transpose and ordinary vector transforms differ.
+function gltf(scale) {
+  const n = 1 / Math.sqrt(3);
+  const bytes = Buffer.from(new Float32Array([
+    0, 0, 0, 1, 0, 1, 0, 1, 1,
+    -n, -n, n, -n, -n, n, -n, -n, n,
+    0, 0.25, 1, 0.5, 0, 0.75,
+  ]).buffer);
+  return encode(JSON.stringify({
+    asset: { version: '2.0' }, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, scale }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 } }] }],
+    buffers: [{ byteLength: bytes.length, uri: `data:application/octet-stream;base64,${bytes.toString('base64')}` }],
+    bufferViews: [{ buffer: 0, byteLength: bytes.length }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 1] },
+      { bufferView: 0, byteOffset: 36, componentType: 5126, count: 3, type: 'VEC3' },
+      { bufferView: 0, byteOffset: 72, componentType: 5126, count: 3, type: 'VEC2' },
+    ],
+  }));
+}
+
+// Three's data URI loader emits progress events; don't keep Node alive for Draco's idle timer.
+globalThis.ProgressEvent ??= Event;
+globalThis.window = { clearTimeout, setTimeout: (...args) => setTimeout(...args).unref() };
+for (const x of [2, -2]) {
+  test(`glTF scale [${x}, 3, 4] preserves outward normals and flips V in winding order`, async () => {
+    const mesh = await loadMeshFromArrayBuffer(gltf([x, 3, 4]), 'hair.gltf', false);
+    assert.deepEqual([...mesh.indices], x < 0 ? [0, 2, 1] : [0, 1, 2]);
+    assert.deepEqual([...mesh.positions.slice(6)], [0, -4, 3]);
+    const [a, b, c] = Array.from(mesh.indices, (i) => new Vector3().fromArray(mesh.positions, i * 3));
+    const normal = b.sub(a).cross(c.sub(a)).normalize();
+    assert.deepEqual([...mesh.vertexUv], [0, 0.75, 1, 0.5, 0, 0.25]);
+    for (const [corner, i] of mesh.indices.entries()) {
+      assert.ok(normal.dot(new Vector3().fromArray(mesh.normals, i * 3)) > 0.99999);
+      assert.equal(mesh.triangleUv[2 * corner + 1], mesh.vertexUv[2 * i + 1]);
+    }
+  });
+}
+
+test('source compaction keeps split card corners and authored open-sheet winding', async () => {
+  const sheet = encode(`v 0 0 0
+v 1 0 0
+v 0 2 0
+v 0 -2 0
+v 0 0 0
+v 1 0 0
+vt 0 0
+vt 1 0
+vt 0 1
+vt 1 1
+f 1/1 2/2 3/3
+f 5/1 6/2 4/4`);
+  const mesh = await loadMeshFromArrayBuffer(sheet, 'sheet.obj');
+  assert.equal(mesh.diagnostics.repairedWindingTris, 0);
+  assert.deepEqual([...mesh.indices], [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(prepareMeshForSolver(mesh).indices, mesh.indices);
+  const payload = prepareMeshForSolver({ ...mesh, sourceVertexIds: undefined, vertexCount: 7,
+    positions: new Float32Array([...mesh.positions, 9, 9, 9]) });
+  assert.equal(payload.vertexCount, 6);
+  assert.equal(payload.originalVertexCount, 7);
+  assert.deepEqual(payload.indices, mesh.indices);
+  assert.deepEqual(payload.triangleUv, mesh.triangleUv);
+  assert.throws(() => prepareMeshForSolver({ ...mesh, indices: new Int32Array([0, 1, 2, 3, 4, -1]) }), /index out of range/);
+});
+
+test('OBJ polygon fan and negative references retain their authored index topology for the solver', async () => {
+  const quad = encode(`v 0 0 0
+v 1 0 0
+v 1 2 0
+v 0 2 1
+f -4 -3 -2 -1`);
+  const mesh = await loadMeshFromArrayBuffer(quad, 'ribbon.obj');
+  assert.equal(mesh.vertexCount, 6); // the display stream is still expanded
+  const source = prepareMeshForSolver(mesh);
+  assert.equal(source.vertexCount, 4);
+  assert.deepEqual([...source.indices], [0, 1, 2, 0, 2, 3]);
+});
+
+test('glTF effective alpha keeps canvas row order, respects material mode, and bleeds RGB only', async (t) => {
+  const pixels = new Uint8ClampedArray([0, 0, 0, 0, 180, 90, 60, 255, 70, 40, 20, 100, 180, 90, 60, 255]);
+  const bitmap = { width: 2, height: 2, pixels };
+  globalThis.self = { URL };
+  globalThis.createImageBitmap = async () => bitmap;
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      let image;
+      return { getContext: () => ({ drawImage: source => { image = source; },
+        getImageData: () => ({ data: image.pixels }) }) };
+    },
+  };
+  t.after(() => { delete globalThis.self; delete globalThis.document; delete globalThis.createImageBitmap; });
+  const asset = (alphaMode, alphaCutoff, opacity) => {
+    const json = JSON.parse(new TextDecoder().decode(gltf([1, 1, 1])));
+    json.meshes[0].primitives[0].material = 0;
+    json.materials = [{ alphaMode, alphaCutoff, pbrMetallicRoughness: {
+      baseColorFactor: [1, 1, 1, opacity], baseColorTexture: { index: 0 },
+    } }];
+    json.images = [{ uri: 'data:image/png;base64,AA==' }];
+    json.textures = [{ source: 0 }];
+    return encode(JSON.stringify(json));
+  };
+  const load = async (mode, cutoff, opacity) =>
+    (await loadMeshFromArrayBuffer(asset(mode, cutoff, opacity), 'mask.gltf')).baseColorTex.rgba8;
+  const alpha = bytes => [...bytes].filter((_, i) => i % 4 === 3);
+  assert.deepEqual(alpha(await load('OPAQUE', undefined, 0.2)), [255, 255, 255, 255]);
+  assert.deepEqual(alpha(await load('MASK', 0, 1)), [255, 255, 255, 255]);
+  const cutout = await load('MASK', 0.5, 1);
+  assert.deepEqual(alpha(cutout), [0, 255, 100, 255]);
+  assert.notDeepEqual([...cutout.slice(0, 3)], [0, 0, 0]);
+  assert.deepEqual(alpha(await load('BLEND', undefined, 0.5)), [0, 128, 50, 128]);
+
+  // glTF has no separate alphaMap. Add a Three alphaMap after parsing to exercise that branch.
+  const parse = GLTFLoader.prototype.parseAsync;
+  t.mock.method(GLTFLoader.prototype, 'parseAsync', async function (...args) {
+    const result = await parse.apply(this, args);
+    result.scene.traverse(obj => {
+      if (!obj.material) return;
+      const green = new Texture({ width: 2, height: 2,
+        pixels: new Uint8ClampedArray([255, 255, 0, 255, 255, 64, 0, 255, 255, 128, 0, 255, 0, 255, 0, 255]) });
+      green.flipY = false;
+      obj.material.alphaMap = green;
+    });
+    return result;
+  });
+  assert.deepEqual(alpha(await load('BLEND', undefined, 0.5)), [0, 32, 25, 128]);
+});
+
+test('UE Alembic writes one guide-first ID range and linear control polygons', (t) => {
+  const groom = {};
+  for (const [kind, count] of [['guide', 2], ['render', 3]]) {
+    groom[`${kind}Count`] = count;
+    groom[`${kind}Offsets`] = Int32Array.from({ length: count + 1 }, (_, i) => i * 4);
+    groom[`${kind}Positions`] = new Float32Array(count * 12);
+    groom[`${kind}Radius`] = new Float32Array(count * 4);
+    groom[`${kind}Color`] = new Float32Array(count * 16);
+    groom[`${kind}RootUv`] = new Float32Array(count * 2);
+    groom[`${kind}LockId`] = new Int32Array(count);
+  }
+  const leaf = t.mock.method(OgawaWriter.prototype, 'leaf');
+  const samples = (name, Type) => leaf.mock.calls
+    .filter((call) => call.arguments[0] === name)
+    .map((call) => [...new Type(call.arguments[3].slice().buffer)]);
+  exportGroomAlembic(groom);
+  assert.deepEqual(samples('groom_id', Int32Array), [[0, 1], [2, 3, 4]]);
+  assert.deepEqual(samples('nVertices', Int32Array), [[4, 4], [4, 4, 4]]);
+  assert.deepEqual(samples('curveBasisAndType', Uint8Array), [[1, 0, 0, 0], [1, 0, 0, 0]]);
+  leaf.mock.resetCalls();
+  exportGroomAlembic(groom, true);
+  assert.deepEqual(samples('groom_id', Int32Array), [[0, 1]]);
+});
+
+test('worker rejects ABI mismatch before pointer access, accepts 101 and legacy exports', async (t) => {
+  const messages = [];
+  globalThis.self = { crossOriginIsolated: true, postMessage: (m) => messages.push(m) };
+  // Substitute only the Emscripten factory. Exercise the real worker initialization and error path.
+  const base = 'https://wasm.invalid/';
+  const hooks = registerHooks({
+    resolve(url, context, next) {
+      if (!url.startsWith(base)) return next(url, context);
+      return { shortCircuit: true, url: 'data:text/javascript,export default opts => self.factory(opts)' };
+    },
+  });
+  t.after(() => { hooks.deregister(); delete globalThis.self; });
+  const run = () => self.onmessage({ data: { id: 1, wasmBaseUrl: base, params: {} } });
+  await import('../src/solver.worker.ts');
+  const wrongVersion = t.mock.fn(() => 100);
+  self.factory = () => ({ _mtg_wasm_abi_version: wrongVersion });
+  await run();
+  const error = messages.at(-1).error;
+  assert.match(error, /ABI version mismatch.*101.*100.*build_wasm\.py/i);
+  assert.match(formatAppError('solve', error), /101.*100/);
+  assert.equal(wrongVersion.mock.callCount(), 1);
+
+  // A compatible module must advance through the pointer check to the independent GPU layout guard.
+  for (const version of [101, undefined]) {
+    if (version === undefined) await import('../src/solver.worker.ts?legacy'); // fresh module cache
+    self.factory = ({ mainScriptUrlOrBlob }) => ({
+      _mtg_wasm_abi_version: version === undefined ? undefined : () => version,
+      _mtg_wasm_last_error: () => mainScriptUrlOrBlob.includes('_64.js') ? 0n : 0,
+      _mtg_wasm_gpu_physics_layout: () => 0,
+    });
+    await run();
+    assert.match(messages.at(-1).error, /WebGPU groom packing mismatch/);
+  }
+});
+
+for (const is64 of [false, true]) {
+  test(`Cards worker copies/transfers geometry and XPBD ${is64 ? 'wasm64 bigint' : 'wasm32 number'} streams and retires owners`, async (t) => {
+    const base = 'https://cards-wasm.invalid/';
+    // Exercise both ABI branches even when this Node build lacks real Memory64.
+    t.mock.method(WebAssembly, 'Memory', function () {
+      if (!is64) throw new TypeError('test wasm32 browser');
+    });
+    const hooks = registerHooks({
+      resolve(url, context, next) {
+        if (!url.startsWith(base)) return next(url, context);
+        assert.match(url, /v=cards_v2_xpbd_20261220$/);
+        return { shortCircuit: true, url: 'data:text/javascript,export default opts => self.factory(opts)' };
+      },
+    });
+    const memory = new SharedArrayBuffer(512 * 1024);
+    const bytes = new Uint8Array(memory), floats = new Float32Array(memory), indices = new Uint32Array(memory);
+    const ptr = x => is64 ? BigInt(x) : x;
+    const scalars = { vertex_count: 3, index_count: 3, card_count: 1, tile_count: 1, output_flags: 2,
+      triangle_budget: 5000, plane_count: 1, frame_front_axis: 3,
+      frame_origin_x: 0, frame_origin_y: 1, frame_origin_z: 2, frame_scale: 1, meters_per_world_unit: 1,
+      groom_mm_world: 0.001, stage02_ms: 21, backend_ms: 12, atlas_ms: 3 };
+    const streams = { positions: 4096, normals: 4200, tangents: 4300, uvs: 4400, colors: 4500, indices: 4600,
+      xpbd_guides: 5120, xpbd_skin_binds: 6400, collider_params: 6656 };
+    const guides = Float32Array.from({ length: 2 * 16 * 8 }, (_, i) => i / 16);
+    const binds = new Float32Array([0, 0, 1, 0, 1, 2, 3, 0, 1, 7.25, 0.5, 1, -1, 0, 2, 0, 1, 15, 0, 1, 4, 5, 6, 0]);
+    const collider = [1, 2, 3, 4, 5, 6, 7, -8, 9, 10, 11, 12, 13, 14, 15, 1];
+    const plane = { semantic: 0x201, width: 256, height: 256, row_order: 0, byte_count: 256 * 256 * 4 };
+    let events = [], allocations = [], messages = [], behavior = 'success', style = 2;
+    globalThis.self = {
+      crossOriginIsolated: true,
+      location: { origin: 'https://studio.invalid' },
+      postMessage(msg, transfer) {
+        if (msg.type === 'cardsDone') {
+          assert.equal(transfer.length, 9);
+          assert.ok(transfer.includes(msg.cards.xpbdGuides.buffer));
+          assert.ok(transfer.includes(msg.cards.xpbdSkinBinds.buffer));
+          assert.ok(transfer.every(x => x instanceof ArrayBuffer));
+          assert.equal(events.at(-1), 'freeSession');
+          messages.push(structuredClone(msg, { transfer }));
+        } else messages.push(msg);
+      },
+      factory({ mainScriptUrlOrBlob }) {
+        assert.equal(mainScriptUrlOrBlob.includes('_64.js'), is64);
+        const mod = { HEAPU8: bytes, HEAPF32: floats, HEAPU32: indices, HEAP32: new Int32Array(memory),
+          _mtg_wasm_abi_version: () => 101, _mtg_wasm_last_error: () => ptr(0),
+          _mtg_wasm_cards_layout: () => behavior === 'stale' ? 1 : 2,
+          _mtg_wasm_cards_style_mode: () => style,
+          _mtg_wasm_cards_material_mode: () => style,
+          _mtg_wasm_cards_xpbd_guide_count(p) {
+            assert.equal(p, ptr(8192));
+            return behavior === 'rigid' ? 0 : behavior === 'overBudget' ? 1801 : 2;
+          },
+          _mtg_wasm_alloc(n) {
+            assert.equal(typeof n, 'number');
+            if (behavior === 'allocOOM' && allocations.length) return ptr(0);
+            const p = ptr(64 + allocations.length * 128);
+            allocations.push(p);
+            return p;
+          },
+          _mtg_wasm_free_buf(p) { events.push(['freeInput', p]); },
+          _mtg_wasm_solve_cards_v2(...args) {
+            assert.equal(args.length, 34);
+            for (const [i, arg] of args.entries()) {
+              assert.equal(typeof arg, is64 && [2, 3, 4, 5, 9, 12, 18, 19].includes(i) ? 'bigint' : 'number');
+            }
+            assert.deepEqual(args.slice(20), [3, 0, 0, 2, 1, 1, 1.5, style, 0, 5000, 256, 256, 1, 0]);
+            return ptr(behavior === 'nativeOOM' ? 0 : 8192);
+          },
+          _mtg_wasm_free_cards_v2(p) {
+            assert.equal(p, ptr(8192));
+            bytes.fill(0, streams.xpbd_guides, streams.collider_params + 64); // invalidate all borrowed XPBD views
+            events.push('freeSession');
+          },
+          _mtg_wasm_cards_out_of_memory: () => Number(behavior === 'nativeOOM'),
+          _mtg_wasm_cards_last_error: () => ptr(0),
+          _mtg_wasm_cards_plane_pixels_ptr: () => ptr(16384),
+        };
+        for (const [name, value] of Object.entries(scalars)) mod[`_mtg_wasm_cards_${name}`] = () => value;
+        for (const [name, value] of Object.entries(streams)) mod[`_mtg_wasm_cards_${name}`] = p => {
+          assert.equal(p, ptr(8192));
+          if (behavior === 'rigid' && name === 'xpbd_guides') return ptr(0);
+          if (behavior === 'shortBinds' && name === 'xpbd_skin_binds') return ptr(memory.byteLength - binds.byteLength + 4);
+          return ptr(value);
+        };
+        for (const [name, value] of Object.entries(plane)) mod[`_mtg_wasm_cards_plane_${name}`] =
+          () => behavior === 'badPlane' && name === 'row_order' ? 1 : value;
+        return mod;
+      },
+    };
+    t.after(() => { hooks.deregister(); delete globalThis.self; });
+    await import(`../src/solver.worker.ts?cards-${is64}`);
+    assert.equal(messages[0].tag, 'cards_v2_xpbd_20261220');
+    floats.set([1, 2, 3], streams.positions / 4);
+    floats.set([0.2, 0.8], streams.uvs / 4);
+    indices.set([0, 1, 2], streams.indices / 4);
+    bytes.set([1, 2, 3, 4], 16384);
+    bytes.set([4, 3, 2, 1], 16384 + 255 * 256 * 4);
+    const mesh = { vertexCount: 3, triangleCount: 1, originalVertexCount: 3, positions: new Float32Array(9),
+      indices: new Int32Array([0, 1, 2]), triangleUv: new Float32Array(6), vertexColors: null,
+      baseColorTex: null, normalTex: null, baseColorLinear: [0.1, 0.2, 0.3] };
+    const run = async (mode, styleMode = 2) => {
+      events = []; allocations = []; messages = []; behavior = mode; style = styleMode;
+      floats.set(guides, streams.xpbd_guides / 4);
+      floats.set(binds, streams.xpbd_skin_binds / 4);
+      floats.set(collider, streams.collider_params / 4);
+      if (mode === 'rigid') {
+        floats[streams.collider_params / 4 + 15] = 0;
+        for (let i = 0; i < 3; ++i) floats.set([-1, 0, 1, 0, i, 0, 0, 0], streams.xpbd_skin_binds / 4 + i * 8);
+      }
+      await self.onmessage({ data: { type: 'solveCards', id: 7, mesh, headMesh: null, wasmBaseUrl: base,
+        params: { frontAxis: 3, partingMode: 0, seed: 0, flowPrecision: 2, threadMode: 'single', volumeLoft: 1,
+          headClearanceMm: 1.5, styleMode, triangleBudget: 5000, atlasWidth: 256, atlasHeight: 256, tileCount: 1 },
+      } });
+      assert.deepEqual(events.filter(Array.isArray), allocations.map(p => ['freeInput', p]).reverse());
+      return messages.at(-1);
+    };
+    const done = await run('success');
+    assert.equal(done.type, 'cardsDone');
+    assert.equal(done.id, 7);
+    assert.deepEqual([...done.cards.positions.slice(0, 3)], [1, 2, 3]);
+    assert.deepEqual([...done.cards.indices], [0, 1, 2]);
+    assert.deepEqual([...done.cards.uvs.slice(0, 2)], [...new Float32Array([0.2, 0.8])]);
+    assert.deepEqual([...done.cards.atlasPlanes[0].rgba8.slice(0, 4)], [1, 2, 3, 4]);
+    assert.deepEqual([...done.cards.atlasPlanes[0].rgba8.slice(255 * 256 * 4, 255 * 256 * 4 + 4)], [4, 3, 2, 1]);
+    assert.equal(done.cards.atlasPlanes[0].rowOrder, 0);
+    assert.equal(done.cards.stats.wasmMode, is64 ? 'wasm64' : 'wasm32');
+    const anime = await run('success', 1);
+    assert.equal(anime.type, 'cardsDone');
+    assert.equal(anime.cards.stats.styleMode, 1);
+    assert.equal(done.cards.stats.styleMode, 2);
+    for (const cards of [done.cards, anime.cards]) {
+      assert.equal(cards.xpbdGuideCount, 2);
+      assert.deepEqual(cards.xpbdGuides, guides);
+      assert.deepEqual(cards.xpbdSkinBinds, binds);
+      assert.equal(cards.xpbdSkinBinds.length, cards.stats.vertexCount * 8);
+      assert.deepEqual(cards.collider, {
+        headCenter: [1, 2, 3], skullRadius: 4, headRadii: [5, 6, 7], neckZBottom: -8,
+        neckCenterXY: [9, 10], neckTopRadiiXY: [11, 12], neckBottomRadiiXY: [13, 14], neckZTop: 15,
+      });
+    }
+    const rigid = (await run('rigid', 1)).cards;
+    assert.equal(rigid.collider, null);
+    assert.equal(rigid.xpbdGuideCount, 0);
+    assert.equal(rigid.xpbdGuides.length, 0);
+    assert.deepEqual([...rigid.xpbdSkinBinds.slice(-8)], [-1, 0, 1, 0, 2, 0, 0, 0]);
+    assert.match((await run('stale')).error, /Cards v2 unavailable or ABI mismatch/);
+    assert.equal(allocations.length, 0);
+    assert.match((await run('overBudget')).error, /XPBD guide count/);
+    assert.equal(events.at(-1), 'freeSession');
+    assert.match((await run('shortBinds')).error, /memory range out of bounds/);
+    assert.equal(events.at(-1), 'freeSession');
+    assert.equal((await run('allocOOM')).code, 'WASM_OUT_OF_MEMORY');
+    assert.equal((await run('nativeOOM')).code, 'WASM_OUT_OF_MEMORY');
+    assert.match((await run('badPlane')).error, /atlas plane descriptor/);
+    assert.equal(events.at(-1), 'freeSession');
+  });
+}
+
+const atlasSignature = [137, 80, 78, 71, 13, 10, 26, 10];
+const cardsLook = { alphaMode: 'mask', alphaCutoff: 0.35, normalStrength: 1.45, roughness: 0.38 };
+const makeCardsFixture = () => ({
+  positions: new Float32Array([0, 2, 1, 1, 2, 1, 0, 2, 4]),
+  normals: new Float32Array([0, -1, 0, 0, -1, 0, 0, -1, 0]),
+  tangents: new Float32Array([0, 0, 1, -1, 0, 0, 1, -1, 0, 0, 1, -1]),
+  uvs: new Float32Array([0.125, 0.75, 0.875, 0.75, 0.125, 0.25]),
+  colors: new Float32Array(12).fill(0.5),
+  indices: new Uint32Array([0, 1, 2]),
+  stats: { vertexCount: 3, indexCount: 3, materialMode: 2 },
+  atlasPlanes: [
+    { semantic: 0x201, width: 1, height: 2, rowOrder: 0, rgba8: new Uint8Array([1, 2, 3, 4, 65, 66, 67, 68]) },
+    { semantic: 0x202, width: 1, height: 2, rowOrder: 0, rgba8: new Uint8Array([123, 45, 251, 64, 140, 249, 250, 129]) },
+    { semantic: 0x203, width: 1, height: 2, rowOrder: 0, rgba8: new Uint8Array(8).fill(4) },
+  ],
+});
+
+async function parseCardsGlb(blob) {
+  assert.equal(blob.type, 'model/gltf-binary');
+  const raw = Buffer.from(await blob.arrayBuffer());
+  assert.equal(raw.readUInt32LE(0), 0x46546c67);
+  assert.equal(raw.readUInt32LE(4), 2);
+  assert.equal(raw.readUInt32LE(8), raw.length);
+  const jsonLength = raw.readUInt32LE(12);
+  assert.equal(jsonLength % 4, 0);
+  assert.equal(raw.toString('ascii', 16, 20), 'JSON');
+  const binHeader = 20 + jsonLength;
+  const json = JSON.parse(raw.toString('utf8', 20, binHeader));
+  const binLength = raw.readUInt32LE(binHeader);
+  assert.equal(binLength % 4, 0);
+  assert.equal(raw.toString('ascii', binHeader + 4, binHeader + 8), 'BIN\0');
+  const bin = raw.subarray(binHeader + 8);
+  assert.equal(binLength, bin.length);
+  assert.equal(binLength, json.buffers[0].byteLength);
+  const view = i => {
+    const { byteOffset, byteLength } = json.bufferViews[i];
+    assert.equal(byteOffset % 4, 0);
+    assert.ok(byteOffset + byteLength <= bin.length);
+    return bin.subarray(byteOffset, byteOffset + byteLength);
+  };
+  return { raw, json, view };
+}
+
+function pngPixels(png) {
+  assert.deepEqual([...png.subarray(0, 8)], atlasSignature);
+  const ihdrWidth = png.readUInt32BE(16), height = png.readUInt32BE(20);
+  const chunks = [];
+  for (let at = 8; at < png.length;) {
+    const length = png.readUInt32BE(at);
+    if (png.toString('ascii', at + 4, at + 8) === 'IDAT') chunks.push(png.subarray(at + 8, at + 8 + length));
+    at += length + 12;
+  }
+  const decompressed = inflateSync(Buffer.concat(chunks));
+  const stride = ihdrWidth * 4 + 1;
+  assert.equal(decompressed.length, stride * height);
+  return Buffer.concat(Array.from({ length: height }, (_, i) => {
+    const start = i * stride;
+    assert.equal(decompressed[start], 0);
+    return decompressed.subarray(start + 1, start + stride);
+  }));
+}
+
+test('Cards GLB is aligned and deterministic, rotates XYZ properly and preserves W, UVs and winding', async () => {
+  const cards = makeCardsFixture();
+  const { raw, json, view } = await parseCardsGlb(exportCardsGlb(cards, cardsLook));
+  assert.deepEqual(raw, Buffer.from(await exportCardsGlb(cards, cardsLook).arrayBuffer()));
+  const primitive = json.meshes[0].primitives[0];
+  const attrs = primitive.attributes;
+  const stream = i => {
+    const { bufferView, componentType } = json.accessors[i];
+    const bytes = view(bufferView);
+    return Array.from({ length: bytes.length / 4 }, (_, k) => componentType === 5126
+      ? bytes.readFloatLE(k * 4) : bytes.readUInt32LE(k * 4));
+  };
+  assert.deepEqual(stream(attrs.POSITION), [0, 1, -2, 1, 1, -2, 0, 4, -2]);
+  assert.deepEqual(json.accessors[attrs.POSITION].min, [0, 1, -2]);
+  assert.deepEqual(json.accessors[attrs.POSITION].max, [1, 4, -2]);
+  assert.deepEqual(stream(attrs.NORMAL), [0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  assert.deepEqual(stream(attrs.TANGENT).map(x => x || 0), [0, 1, 0, -1, 0, 1, 0, -1, 0, 1, 0, -1]);
+  assert.deepEqual(stream(attrs.TEXCOORD_0), [...cards.uvs]);
+  assert.deepEqual(stream(attrs.COLOR_0), [...cards.colors]);
+  assert.deepEqual(stream(primitive.indices), [0, 1, 2]);
+  assert.equal(json.accessors[primitive.indices].componentType, 5125);
+  assert.equal(json.accessors[primitive.indices].type, 'SCALAR');
+  const material = json.materials[0];
+  assert.equal(material.alphaMode, 'MASK');
+  assert.equal(material.alphaCutoff, cardsLook.alphaCutoff);
+  assert.equal(material.doubleSided, true);
+  assert.equal(material.pbrMetallicRoughness.roughnessFactor, cardsLook.roughness);
+  assert.equal(material.pbrMetallicRoughness.metallicFactor, 0);
+  assert.equal(material.normalTexture.scale, cardsLook.normalStrength);
+  assert.equal(json.images.length, 2);
+  for (const [i, image] of json.images.entries()) {
+    assert.equal(image.mimeType, 'image/png');
+    // Compare every byte, including straight alpha, row order and normal-map green.
+    assert.deepEqual(pngPixels(view(image.bufferView)), Buffer.from(cards.atlasPlanes[i].rgba8));
+  }
+});
+
+test('Cards GLB exports opaque Anime and skip-atlas, and blend without a threshold', async () => {
+  const cards = makeCardsFixture();
+  const blend = { ...cardsLook, alphaMode: 'blend' };
+  const anime = await parseCardsGlb(exportCardsGlb({ ...cards, stats: { ...cards.stats, materialMode: 1 } }, blend));
+  const skipped = await parseCardsGlb(exportCardsGlb({ ...cards, atlasPlanes: [] }, cardsLook));
+  const realistic = await parseCardsGlb(exportCardsGlb(cards, blend));
+  const a2c = await parseCardsGlb(exportCardsGlb(cards, { ...cardsLook, alphaMode: 'a2c', alphaCutoff: 0.42 }));
+  assert.equal(a2c.json.materials[0].alphaMode, 'MASK');
+  assert.equal(a2c.json.materials[0].alphaCutoff, 0.42);
+  assert.equal(anime.json.materials[0].alphaMode, 'OPAQUE');
+  assert.equal(skipped.json.materials[0].alphaMode, 'OPAQUE');
+  assert.equal(skipped.json.images, undefined);
+  assert.equal(skipped.json.materials[0].normalTexture, undefined);
+  assert.equal(realistic.json.materials[0].alphaMode, 'BLEND');
+  assert.equal(realistic.json.materials[0].alphaCutoff, undefined);
+});
+
+test('standalone atlas PNG keeps V=0 first across zlib stored-block boundaries', async () => {
+  const width = 257, height = 130;
+  const plane = { semantic: 0x203, width, height, rowOrder: 0,
+    rgba8: Uint8Array.from({ length: width * height * 4 }, (_, i) => (i ^ i >>> 8) & 255) };
+  const png = exportCardsAtlasPng(plane);
+  assert.equal(png.type, 'image/png');
+  assert.deepEqual(pngPixels(Buffer.from(await png.arrayBuffer())), Buffer.from(plane.rgba8));
+  assert.throws(() => encodeCardsAtlasPng({ ...plane, rowOrder: 1 }), /V0-first/);
+});
+
+// Node knows neither Vite's ?raw loader nor extensionless TS imports. Keep
+// the real shaders and production code, substituting just module resolution.
+async function rendererModule() {
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === './i18n') return next('./i18n.ts', context);
+      if (specifier.endsWith('.wgsl?raw')) {
+        const src = readFileSync(new URL(specifier.split('?')[0], context.parentURL), 'utf8');
+        const code = `export default ${JSON.stringify(src)}`;
+        return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(code)}` };
+      }
+      return next(specifier, context);
+    },
+  });
+  try { return await import('../src/webgpuRenderer.ts'); } finally { hooks.deregister(); }
+}
+
+test('Cards mip chain preserves reference coverage, linear tint, flow wrap and original PNG bytes', async () => {
+  const { cardsMipLevels } = await rendererModule();
+  // Sixteen texels, four covered. A naive box filter loses all four.
+  const pixels = new Uint8Array(64);
+  for (let i = 0; i < 16; i++) pixels.set([0, 255, 0, 0], 4 * i);
+  pixels.set([255, 0, 0, 120], 0);
+  pixels.set([0, 0, 255, 120], 4);
+  pixels.set([255, 0, 0, 120], 8);
+  pixels.set([0, 0, 255, 120], 32);
+  const before = pixels.slice();
+  const chain = [...cardsMipLevels(0x201, pixels, 4, 4)];
+  assert.deepEqual(chain.map(l => [l.width, l.height]), [[4, 4], [2, 2], [1, 1]]);
+  assert.deepEqual(pixels, before);
+  const mip = chain[1].pixels;
+  assert.equal(mip.filter((a, i) => i % 4 === 3 && a >= 0.35 * 255).length, 1);
+  assert.deepEqual([...mip.slice(0, 3)], [188, 0, 188]); // no transparent green or gamma-space darkening
+  assert.equal(chain[2].pixels[3], 30); // previous level's boost is not re-filtered
+  const nf = new Uint8Array([255, 128, 128, 253, 128, 255, 128, 2]);
+  const level = [...cardsMipLevels(0x202, nf, 1, 2)][1].pixels;
+  assert.ok(Math.abs(Math.hypot(...Array.from(level.slice(0, 3), c => c / 127.5 - 1)) - 1) < 0.01);
+  assert.ok(level[3] <= 1 || level[3] >= 254, 'mean angle must cross the 0/2π seam');
+  assert.equal([...cardsMipLevels(0x202, level, 1, 1)].length, 1);
+});
+
+test('synthesized scalp is a closed, outward-facing 95% ellipsoid with analytic normals', async () => {
+  const { fittedScalp } = await rendererModule();
+  const headCenter = [9, -2, 5], headRadii = [2, 4, 3];
+  const { positions, normals, indices } = fittedScalp({ headCenter, headRadii });
+  for (let i = 0; i < positions.length; i += 3) {
+    const radius = headCenter.map((c, k) => (positions[i + k] - c) / headRadii[k]);
+    assert.ok(Math.abs(Math.hypot(...radius) - 0.95) < 1e-6);
+    assert.ok(Math.abs(Math.hypot(...normals.subarray(i, i + 3)) - 1) < 1e-6);
+  }
+  const edges = new Map();
+  const point = i => new Vector3().fromArray(positions, 3 * i);
+  for (let i = 0; i < indices.length; i += 3) {
+    const [a, b, c] = indices.subarray(i, i + 3);
+    const cross = point(b).sub(point(a)).cross(point(c).sub(point(a)));
+    assert.ok(cross.dot(new Vector3().fromArray(normals, 3 * a)) > 0);
+    for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+      const key = `${Math.min(u, v)}:${Math.max(u, v)}`;
+      edges.set(key, (edges.get(key) ?? 0) + 1);
+    }
+  }
+  assert.ok([...edges.values()].every(n => n === 2));
+});
+
+test('Cards XPBD shares the solver ABI, resets pose before draw and clears fitted data for strands', async t => {
+  const { WebGPUGroomRenderer } = await rendererModule();
+  const renderer = Object.create(WebGPUGroomRenderer.prototype);
+  const commands = [];
+  const pass = { setPipeline: p => commands.push(p.name), setBindGroup: (i, g) => assert.equal(g, renderer.cardsGpu.xpbdBindGroup),
+    dispatchWorkgroups: n => commands.push(n), end() {} };
+  const encoder = { beginComputePass: () => pass, finish: () => 'submit' };
+  const device = { createBindGroup: desc => desc, createCommandEncoder: () => encoder,
+    queue: { submit: ([x]) => commands.push(x), writeBuffer() {} } };
+  const identity = { toArray: (array, i) => array.set([0, 0, 0, 1], i) };
+  Object.assign(renderer, { device, xpbdStepPipeline: { name: 'step', getBindGroupLayout: () => 'xpbd' },
+    guidePosePipeline: { name: 'pose' }, xpbdUniformBuf: {}, xpbdUboRaw: new ArrayBuffer(192),
+    xpbdParams: { damping: 0.12, stiffness: 0.5, wind: 1 }, headPivot: new Vector3(10, 20, 30),
+    headForward: new Vector3(0, -1, 0), headRotation: identity, prevHeadRotation: identity,
+    headMove: new Vector3(), prevHeadMove: new Vector3(), orbitAccel: new Vector3() });
+  const original = globalThis.GPUBufferUsage;
+  globalThis.GPUBufferUsage = { STORAGE: 128, COPY_DST: 8 };
+  t.after(() => { if (original) globalThis.GPUBufferUsage = original; else delete globalThis.GPUBufferUsage; });
+  const alloc = ({ size }) => ({ size, getMappedRange: () => new ArrayBuffer(size), unmap() {} });
+  const data = { xpbdGuideCount: 33, xpbdGuides: new Float32Array(33 * 16 * 8), xpbdSkinBinds: new Float32Array(8 * 123) };
+  const gpu = renderer.cardsGpu = { ...renderer.stageMotion(data, alloc), xpbdGuideCount: 33, headRadius: 3,
+    worldUnitsPerMeter: 100, collider: { headCenter: [10, 20, 30], headRadii: [2, 3, 4], neckCenterXY: [9, 21],
+      neckZBottom: 23, neckZTop: 28, neckBottomRadiiXY: [1, 2], neckTopRadiiXY: [2, 3] } };
+  assert.deepEqual(gpu.xpbdBindGroup.entries.map(e => [e.binding, e.resource.buffer]),
+    [[0, renderer.xpbdUniformBuf], [1, gpu.guideRestBuf], [2, gpu.guideStateBuf], [3, gpu.guidePoseBuf]]);
+  assert.equal(gpu.guidePoseBuf.size, 33 * 17 * 32);
+  assert.equal(gpu.skinBindBuf.size, 123 * 32);
+  renderer.dispatchXpbdResetAndFinish(false);
+  assert.deepEqual(commands, ['step', 2, 'pose', 2, 'submit']);
+  const u = new Float32Array(renderer.xpbdUboRaw);
+  assert.deepEqual([...u.slice(36)], [2, 3, 4, 1, -1, 1, -7, -2, 1, 2, 2, 3]);
+  renderer.writeXpbdUbo({ ...gpu, collider: undefined }, 12, false);
+  assert.ok(u.slice(36).every(x => x === 0));
+  const rigid = renderer.stageMotion({ ...data, xpbdGuideCount: 0, xpbdGuides: new Float32Array() }, alloc);
+  assert.equal(rigid.guideRestBuf.size, 32);
+  assert.equal(rigid.guidePoseBuf.size, 32);
+});
+
+test('multi-node GLB retains independently selectable hair and collision spans after rotation', async () => {
+  const fixture = { ...makeCardsFixture(), atlasPlanes: [] };
+  const { json, raw } = await parseCardsGlb(exportCardsGlb(fixture, cardsLook));
+  json.nodes.push({ name: 'Head', mesh: 0, translation: [3, 0, 0] });
+  json.scenes[0].nodes.push(1);
+  const body = Buffer.from(JSON.stringify(json));
+  const header = Buffer.from(raw.subarray(0, 20));
+  const bin = raw.subarray(20 + raw.readUInt32LE(12));
+  const pad = Buffer.alloc((4 - body.length % 4) % 4, 32);
+  const size = 20 + body.length + pad.length + bin.length;
+  header.writeUInt32LE(size, 8);
+  header.writeUInt32LE(body.length + pad.length, 12);
+  const bytes = Uint8Array.from(Buffer.concat([header, body, pad, bin]));
+  const asset = await loadMeshFromArrayBuffer(bytes.buffer, 'assembly.glb', false);
+  for (const model of [asset, rotateMeshUpAxis(asset)]) {
+    assert.equal(model.parts.length, 2);
+    const hair = selectMeshPart(model, 0), head = selectMeshPart(model, 1);
+    assert.equal(head.positions[0] - hair.positions[0], 3);
+    assert.deepEqual([...hair.indices], [0, 1, 2]);
+    assert.deepEqual(prepareColliders(model, [1], null).positions, head.positions);
+    assert.deepEqual(prepareColliders(model, [1], null).indices, head.indices);
+    assert.deepEqual(prepareMeshForSolver(hair).triangleUv, hair.triangleUv);
+  }
+});
+
+test('Cards Bento keeps one set of shared shader and motion controls, with finish and export separated', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const sections = new Map(Array.from(html.matchAll(/<section [^>]*data-module="([^"]+)"[^>]*>([\s\S]*?)<\/section>/g),
+    ([, name, contents]) => [name, contents]));
+  for (const [name, ids] of Object.entries({
+    solver: ['sel-groom-mode', 'sel-cards-style', 'sel-cards-atlas', 'inp-cards-budget', 'btn-solve'],
+    finish: ['cards-look', 'sel-cards-alpha', 'inp-cards-cutoff', 'inp-cards-normal'],
+    shader: ['sel-shader', 'chk-show-hair', 'chk-show-scalp', 'inp-light', 'inp-roughness', 'inp-shadow'],
+    xpbd: ['chk-xpbd', 'btn-head-shake', 'btn-xpbd-reset', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind'],
+    export: ['btn-export-cards-glb', 'sel-export-cards-plane', 'btn-export-cards-atlas', 'btn-export-abc', 'btn-export-xgen-guides'],
+  })) {
+    for (const id of ids) {
+      assert.ok(sections.get(name).includes(`id="${id}"`), `${id} belongs in ${name}`);
+      assert.equal(html.split(`id="${id}"`).length, 2, `${id} must be unique`);
+    }
+  }
+  assert.doesNotMatch(html, /id="(?:chk-show-cards|inp-cards-roughness)"/);
+  assert.match(sections.get('finish'), /<option value="a2c"[^>]*selected/);
+  for (const name of ['finish', 'shader', 'export']) {
+    assert.match(sections.get(name), /\bcards-only\b/);
+    assert.match(sections.get(name), /\bstrands-only\b/);
+  }
+});

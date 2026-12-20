@@ -1,0 +1,49 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsc --noEmit
+      - run: node --experimental-strip-types --test tests/*.test.mjs
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Check tracked Python files
+        run: git ls-files -z -- '*.py' | xargs -0 python -m py_compile
+      - run: python -m pip install 'numpy>=1.24'
+      - name: Check MCP stdio, software previews and loopback bridge without Blender or native binaries
+        env:
+          ANYHAIR_NATIVE_LIB: ${{ runner.temp }}/no-native-library
+          ANYHAIR_BLENDER: ${{ runner.temp }}/no-blender
+        run: python -B -m unittest tests.test_mcp_server
+      - name: Check groom contracts and native ABI layout without Blender
+        run: python tests/test_groom_contracts.py GroomArchitectureContractTests GroomProcessingTests

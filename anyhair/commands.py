@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import ast
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import cache
 import importlib.metadata
 import inspect
+import json
 import math
 import os
 from pathlib import Path
@@ -18,17 +17,19 @@ import unicodedata
 
 import numpy as np
 
-from . import __version__, _addon_directory, import_addon_core
+from . import __version__, import_addon_core
 from . import export_io as export
-from .mesh_io import inspect_mesh, load_mesh
-from .model import (FACIAL_ENUMS, FACIAL_FIELDS, CliError, ExitCode, ScalpMeshData, _facial_config,
-                    find_blender_executable, find_native_library, solve_cards_mesh, solve_groom_mesh)
+from .mesh_io import inspect_mesh, load_mesh, load_scalp_group
+from .model import (FACIAL_ENUMS, FACIAL_FIELDS, CardsResult, CliError, ExitCode, GroomResult, MeshData, ScalpMeshData,
+                    _facial_config, find_blender_executable, find_native_library, solve_cards_mesh, solve_groom_mesh)
+
+Diagnostics = Callable[[MeshData, MeshData | None, dict[str, GroomResult | CardsResult]], tuple[dict, bytes | None]]
 
 GROOM_FORMATS = {"ue-abc": ".abc", "xgen": ".abc", "scalp-obj": ".obj", "blend": ".blend"}
 CARD_FORMATS = {"glb": ".glb", "gltf": ".gltf", "obj": ".obj", "blend": ".blend"}
-COMMANDS = ("doctor", "presets", "schema", "inspect", "groom", "convert")
+COMMANDS = ("doctor", "presets", "schema", "inspect", "groom", "cards", "convert")
 BACKENDS = ("auto", "standalone", "blender")
-TARGETS = ("groom",)
+TARGETS = ("groom", "cards", "both")
 CARD_STYLES = {1: ("ARCH", "VFOLD", "FLAT"), 2: ("ANIME", "REALISTIC")}
 _PNG_PLANES = ("albedo", "normal", "data")
 _BLENDER_INPUT_CODES = {"blender_backend_required", "compressed_gltf", "evaluated_gltf_required"}
@@ -42,11 +43,12 @@ _SAMPLING_KEYS = {"strand_count", "points_per_strand", "auto_budget", "max_macro
 GROOM_MODES = ("head", "facial", "beard")
 HAIR_STYLE_ALIASES = {"default": "DEFAULT", "realistic-fine": "REALISTIC_FINE", "realistic_fine": "REALISTIC_FINE",
                       "realistic": "REALISTIC_FINE", "fine": "REALISTIC_FINE", "tousled": "TOUSLED", "weathered": "TOUSLED"}
-HAIR_STYLE_VALUES = ("default", "realistic-fine", "tousled", "realistic", "fine", "weathered")
 FACIAL_RANGES = {
     "facial_scale_mult": (.001, 1000), "facial_length_scale": (.05, 16),
     "facial_density_scale": (.01, 16), "facial_width_scale": (.05, 16),
     "facial_launch_angle": (0, 85), "facial_clump": (0, 1), "facial_frizz": (0, 1),
+    "facial_tip_taper": (0, 1), "facial_stray_amount": (0, 1), "facial_crevice_shadow": (0, 1),
+    "facial_color_contrast": (0, 1), "facial_lock_variation": (0, 1),
     "facial_curl": (0, 1), "facial_edge_feather": (0, 1), "facial_mouth_setback": (0, 25),
 }
 _GROOM_INPUT_KEYS = ("part", "base_part", "collider_part", "facial_base", "facial_collider")
@@ -69,10 +71,10 @@ def _param_error(name, reason):
 def formats_by_backend():
     standalone = dict(input=["glb", "gltf", "obj", "ply"],
                       groom_output=[name for name in GROOM_FORMATS if name != "blend"],
-                      cards_status="in_development")
+                      cards_output=[name for name in CARD_FORMATS if name != "blend"])
     blender = dict(input=standalone["input"] + ["fbx", "blend"], groom_output=list(GROOM_FORMATS),
-                   cards_status="in_development",
-                   blender_writers={"groom": ["blend"]},
+                   cards_output=list(CARD_FORMATS),
+                   blender_writers={"groom": ["blend"], "cards": ["glb", "gltf", "blend"]},
                    compressed_gltf="Draco; other compression support depends on the installed importer")
     return {"standalone": standalone, "blender": blender,
             "auto": dict(blender, selection="Standalone by default; known Blender-only inputs and BLEND output select Blender.")}
@@ -84,74 +86,16 @@ def _name(value, choices, label):
     return value
 
 
-@cache
-def _preset_source(directory):
-    """Read these two simple operator methods as data, with no bpy import or code execution."""
-    module = ast.parse((directory / "operators.py").read_text(encoding="utf-8-sig"))
-    groom = import_addon_core("types").GroomConfig
-    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
-
-    def value(node):
-        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-                and node.value.id == "GroomConfig" and not node.attr.startswith("_")):
-            return getattr(groom, node.attr)
-        return ast.literal_eval(node)
-
-    def assignments(body):
-        data = {}
-        for node in body:
-            if isinstance(node, ast.Assign):
-                target, = node.targets
-                if not isinstance(target, ast.Attribute) or ast.unparse(target.value) != "s":
-                    raise ValueError("Unexpected assignment in a preset branch")
-                data[target.attr] = value(node.value)
-            elif not isinstance(node, ast.Return):
-                raise ValueError("Unexpected statement in a preset branch")
-        return data
-
-    def read(class_name):
-        cls = classes[class_name]
-        parameter = next(item.annotation for item in cls.body if isinstance(item, ast.AnnAssign)
-                         and isinstance(item.target, ast.Name) and item.target.id == "preset")
-        declared = ast.literal_eval(next(arg.value for arg in parameter.keywords if arg.arg == "items"))
-        method = next(item for item in cls.body if isinstance(item, ast.FunctionDef) and item.name == "execute")
-        index = next(i for i, item in enumerate(method.body) if isinstance(item, ast.If))
-        base = assignments(method.body[1:index])  # The first assignment binds the settings object.
-        branch = method.body[index]
-        overrides = {}
-        while isinstance(branch, ast.If):
-            condition = branch.test
-            if (not isinstance(condition, ast.Compare) or ast.unparse(condition.left) != "self.preset"
-                    or len(condition.ops) != 1 or not isinstance(condition.ops[0], ast.Eq)):
-                raise ValueError("Unexpected addon preset condition")
-            key = ast.literal_eval(condition.comparators[0])
-            overrides[key] = assignments(branch.body)
-            tail = branch.orelse
-            branch = tail[0] if len(tail) == 1 and isinstance(tail[0], ast.If) else tail
-        default = assignments(branch)
-        listed = [row[0] for row in declared]
-        return {key: {**base, **overrides.get(key, default)} for key in dict.fromkeys([*listed, *overrides])}, listed
-
-    return read("MESH_TO_GROOM_OT_apply_preset"), read("ANY_HAIR_OT_apply_card_preset")
-
-
 def _registries():
-    try:
-        ((groom, _), (cards, listed)) = _preset_source(_addon_directory())
-        groom_presets = {}
-        for name, options in groom.items():
-            keep = {key: options[key] for key in ("auto_budget", "strand_count", "points_per_strand", "root_radius_mm", "tip_radius_mm")}
-            groom_presets[name] = {"params": keep, "addon_geometry_nodes_children": options["gn_children"]}
-        card_presets = {}
-        for name, values in cards.items():
-            budget = values["card_triangle_budget"]
-            card_presets[name] = dict(params={"triangle_budget": budget}, profile=values["card_profile"],
-                                      abi_versions=[1, 2] if _V1_TRIANGLES[0] <= budget <= _V1_TRIANGLES[1] else [2],
-                                      listed_in_addon=name in listed)
-        return groom_presets, card_presets
-    except (OSError, SyntaxError, ValueError, TypeError, KeyError, AttributeError, StopIteration) as exc:
-        raise CliError("addon_preset_contract", ExitCode.NATIVE_ABI, f"Cannot read the addon preset definitions: {exc}",
-                       hint="Use an AnyHair addon checkout paired with this CLI.") from exc
+    registry = import_addon_core("presets")
+    groom = {name: dict(params=dict(values), addon_geometry_nodes_children=values["gn_children"])
+             for name, values in registry.GROOM_PRESETS.items()}
+    cards = {name: dict(params={"triangle_budget": budget}, listed_in_addon=True,
+                        abi_versions=[1, 2] if name in registry.CARD_V1_PROFILES else [2])
+             for name, budget in registry.CARD_PRESETS.items()}
+    for name, profile in registry.CARD_V1_PROFILES.items():
+        cards[name]["v1_profile"] = profile
+    return groom, cards
 
 
 def __getattr__(name):
@@ -161,15 +105,27 @@ def __getattr__(name):
 
 
 def cmd_presets(target="all"):
-    target = _name(target, ("all", "groom"), "target")
-    groom, _cards = _registries()
-    return {"target": target, "presets": {"groom": groom}, "hair_cards": {"status": "in_development"}}
+    target = _name(target, ("all", "groom", "cards", "head", "facial"), "target")
+    groom, cards = _registries()
+    registry = import_addon_core("presets")
+    aliases = {field: cli for cli, field in FACIAL_FIELDS.items()}
+    presets = {
+        "groom": groom, "cards": cards,
+        "head": {name: dict(params={"hair_style_preset": name, **values})
+                 for name, values in registry.HEAD_PRESETS.items()},
+        "facial": {name: dict(params={"groom_mode": "facial", "facial_preset": spec["cli"],
+                                      **{aliases.get(k, k): v for k, v in spec["defaults"].items()}},
+                             native_preset=spec["native"], scale_multipliers=spec["scales"])
+                   for name, spec in registry.FACIAL_PRESETS.items()},
+    }
+    return {"target": target, "presets": presets if target == "all" else {target: presets[target]},
+            "lookdev_scope": registry.LOOKDEV_SCOPE}
 
 
 def _groom_properties(*, sampling=True):
-    types = import_addon_core("types")
+    types = import_addon_core("presets")
     bridge = import_addon_core("native_bridge")
-    defaults = types.GroomConfig()
+    defaults = types.DEFAULT_PARAMETERS
     props = {
         "front_axis": dict(type="string", enum=list(bridge.FRONTS)),
         "parting_mode": dict(type="string", enum=list(types.PARTING_MODE_VALUES)),
@@ -179,7 +135,7 @@ def _groom_properties(*, sampling=True):
         "volume_loft": dict(type="number", minimum=.3, maximum=2.),
         "scalp_inset_ratio": dict(type="number", minimum=0., exclusiveMaximum=1.),
         "root_color": dict(type="array", minItems=3, maxItems=3, items=dict(type="number", minimum=0., maximum=1.)),
-        "hair_style_preset": dict(type="string", enum=["DEFAULT", "REALISTIC_FINE", "TOUSLED"]),
+        "hair_style_preset": dict(type="string", enum=list(types.HEAD_PRESETS)),
         "hair_tip_taper": dict(type="number", minimum=0., maximum=1.),
         "hair_frizz_wave": dict(type="number", minimum=0., maximum=1.),
         "hair_root_shadow": dict(type="number", minimum=0., maximum=1.),
@@ -203,16 +159,20 @@ def _groom_properties(*, sampling=True):
                                             not_values=[1, 2], description="Zero uses the native default, otherwise at least 3."),
                      max_macro_locks=dict(type="integer", minimum=0, maximum=_MAX_MACRO_LOCKS))
     for key, rule in props.items():
-        rule["default"] = getattr(defaults, key)
+        rule["default"] = defaults[key]
         if key == "root_color":
             rule["default"] = list(rule["default"])
     return props
 
 
 def _mode_properties(*, facial_preset=None):
-    types = import_addon_core("types")
-    # Resolve preset-dependent defaults before filling omissions, never over explicit JSON/flags.
-    defaults = types.GroomConfig(facial_preset="SCRUFFY") if facial_preset == "scruffy" else types.GroomConfig()
+    registry = import_addon_core("presets")
+    # Resolve only defaults here. Explicit JSON/flag values win, even at the baseline.
+    preset = registry.GroomConfig.facial_preset
+    if facial_preset is not None:
+        options = FACIAL_ENUMS["facial_preset"]
+        preset = options[_name(facial_preset, options, "facial_preset")]
+    defaults = registry.GroomConfig(facial_preset=preset)
     props = {"groom_mode": dict(type="string", enum=list(GROOM_MODES), default="head"),
              "facial_auto_scale": dict(type="boolean", default=defaults.facial_auto_scale)}
     for name, choices in FACIAL_ENUMS.items():
@@ -374,8 +334,7 @@ def _groom_target_config(params, preset):
             raise _param_error("hair_style_preset", f"unknown head-hair style {style!r}")
         values["hair_style_preset"] = style_key
         if style_key != "DEFAULT":
-            types = import_addon_core("types")
-            values = {**types.HAIR_STYLE_PRESET_DEFAULTS[style_key], **values}
+            values = {**import_addon_core("presets").HEAD_PRESETS[style_key], **values}
         inputs = {key: values.pop(key) for key in _GROOM_INPUT_KEYS if key in values}
         if inputs:
             inputs = _validated(inputs, _mode_properties(), apply_defaults=False)
@@ -403,7 +362,7 @@ def _cards_config(params, style, preset, abi):
     if style is not None:
         style = _name(style.upper() if isinstance(style, str) else style, CARD_STYLES[abi], "style")
     if abi == 1:
-        profile = style or (selected["profile"] if selected is not None else None)
+        profile = style or (selected["v1_profile"] if selected is not None else None)
         if profile is not None:
             mask = bridge.AH_CARD_ARCH | bridge.AH_CARD_VFOLD | bridge.AH_CARD_FLAT
             flags = _check_value("flags", values.get("flags", properties["flags"]["default"]), properties["flags"])
@@ -422,8 +381,12 @@ def _cards_config(params, style, preset, abi):
 
 def _config_schema(properties):
     result = {}
+    scopes = import_addon_core("presets").LOOKDEV_SCOPE
     for key, spec in properties.items():
         rule = dict(spec)
+        field = FACIAL_FIELDS.get(key, _GROOM_ALIASES.get(key, key))
+        if field in scopes:
+            rule["lookdev_scope"] = list(scopes[field])
         excluded = rule.pop("not_values", None)
         if excluded:
             rule["not"] = {"enum": excluded}
@@ -465,13 +428,24 @@ def get_schema(command="all"):
                                  "Facial forward and up must use different axes."]
         if "groom" in selected:
             selected["groom"]["params_schema"] = groom
+    if {"cards", "convert"} & selected.keys():
+        card_schemas = {}
+        for abi in CARD_STYLES:
+            rules = {**_groom_properties(sampling=abi == 1), **_card_properties(abi)}
+            if abi == 1:
+                rules["points_per_curve"] = {**rules["points_per_strand"], "description": "Alias of points_per_strand."}
+            card_schemas[str(abi)] = _config_schema(rules)
+            if abi == 1:
+                card_schemas[str(abi)]["allOf"] = [{"not": {"required": ["points_per_curve", "points_per_strand"]}}]
+        if "cards" in selected:
+            selected["cards"].update(params_schema_by_abi=card_schemas, styles_by_abi=CARD_STYLES)
     if "convert" in selected:
-        selected["convert"].update(
-            params_schema={"type": "object", "additionalProperties": False, "properties": {"groom": groom}},
-            params_note="Accepts flat groom keys or a groom namespace. Hair cards are currently in development.",
-        )
+        selected["convert"].update(params_schema_by_abi={abi: {
+            "type": "object", "additionalProperties": False, "properties": {"groom": groom, "cards": schema}}
+            for abi, schema in card_schemas.items()}, styles_by_abi=CARD_STYLES,
+            params_note="Use groom/cards namespaces with --target both. A single target also accepts flat keys.")
     return dict(schema_version="anyhair.cli.v1", version=__version__, scope=command, commands=selected,
-                hair_cards={"status": "in_development"},
+                lookdev_scope=import_addon_core("presets").LOOKDEV_SCOPE,
                 formats=formats_by_backend(), exit_codes={code.name: int(code) for code in ExitCode})
 
 
@@ -500,20 +474,27 @@ def cmd_doctor(native_lib=None, blender=None):
     except (CliError, OSError, ImportError, RuntimeError) as exc:
         native["layout_error"] = _probe_error(exc)
     if bridge is not None:
-        try:
-            native["layout"]["groom"] = {"ok": True, "version": bridge.verify_layout()}
-        except (OSError, ValueError, RuntimeError) as exc:
-            native["layout"]["groom"] = {"ok": False, "error": _probe_error(exc)}
-        abi = {"ok": False}
-        if path is not None and native["layout"]["groom"]["ok"]:
+        checks = (
+            ("groom", bridge.verify_layout, lambda p: bridge.load_library(p, require_desktop_exports=True), "mtg_abi_version"),
+            ("cards_v1", bridge.verify_card_layout, bridge.load_cards_library, "ah_cards_abi_version"),
+            ("cards_v2", bridge.verify_card_v2_layout, bridge.load_cards_v2_library, "ah_cards_abi_version_v2"),
+        )
+        for name, verify, load, abi_function in checks:
             try:
-                lib = bridge.load_library(path, require_desktop_exports=True)
-                abi = {"ok": True, "version": lib.mtg_abi_version()}
-                native["available"] = True
-            except (OSError, ValueError, RuntimeError, AttributeError) as exc:
-                abi["error"] = _probe_error(exc)
-                print(exc, file=sys.stderr)
-        native["abi"]["groom"] = abi
+                native["layout"][name] = {"ok": True, "version": verify()}
+            except (OSError, ValueError, RuntimeError) as exc:
+                native["layout"][name] = {"ok": False, "error": _probe_error(exc)}
+            abi = {"ok": False}
+            if path is not None and native["layout"][name]["ok"]:
+                try:
+                    lib = load(path)
+                    abi = {"ok": True, "version": getattr(lib, abi_function)()}
+                    if name == "groom":
+                        native["available"] = True
+                except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+                    abi["error"] = _probe_error(exc)
+                    print(exc, file=sys.stderr)
+            native["abi"][name] = abi
     blender_status = dict(path=None, available=False, version=None)
     try:
         executable = find_blender_executable(blender)
@@ -535,8 +516,7 @@ def cmd_doctor(native_lib=None, blender=None):
     except importlib.metadata.PackageNotFoundError:
         pillow = None
     return dict(anyhair=__version__, python=sys.version.split()[0], numpy=np.__version__, pillow=pillow,
-                native=native, blender=blender_status, hair_cards={"status": "in_development"},
-                formats=formats_by_backend())
+                native=native, blender=blender_status, formats=formats_by_backend())
 
 
 def _load_one(path, up_axis, scale, backend, blender, part=None):
@@ -694,9 +674,23 @@ def _verify_destinations(outputs, atlas_pngs, motion_rig, manifest, inputs):
                            hint="Choose a writable folder and file name.")
 
 
+def _unapplied_fields(config, requested, preset):
+    registry = import_addon_core("presets")
+    fields = set(requested or ())
+    if preset:
+        fields.update(registry.GROOM_PRESETS[preset.upper()])
+    if "hair_style_preset" in config:
+        fields.update(registry.HEAD_PRESETS[config["hair_style_preset"]])
+    return sorted(key for key in fields if key in config and key in registry.LOOKDEV_SCOPE
+                  and "cli_export" not in registry.LOOKDEV_SCOPE[key])
+
+
 def _asset_metrics(result, target):
     detail = dict(stats=result.stats, frame=result.frame, warnings=list(result.warnings), timings=result.timings)
     if target == "groom":
+        if result.stats.get("solver_mode") == "facial":
+            detail.update(detected_front_axis=result.frame["forward_axis_name"],
+                          detected_up_axis=result.frame["up_axis_name"])
         return dict(detail, curve_count=result.curve_count, point_count=result.point_count,
                     scalp_vertex_count=len(result.scalp["positions_xyz"]),
                     scalp_triangle_count=len(result.scalp["triangle_indices"]))
@@ -738,11 +732,27 @@ def _artifacts(output, files):
 
 
 def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend, up_axis, scale, native_lib, blender,
-              dry_run, manifest_path, card_options, scalp_path=None, part=None):
+              dry_run, manifest_path, card_options, requested, groom_preset=None, scalp_path=None,
+              scalp_mask=None, scalp_vertex_group=None, scalp_flip_normals=False, part=None,
+              diagnostics: Diagnostics | None = None):
     groom = parameters.get("groom", {})
     facial = groom.get("groom_mode") == "facial"
     part = groom.get("part", part)
     base_part, collider_part = groom.get("base_part"), groom.get("collider_part")
+    if type(scalp_flip_normals) is not bool:
+        raise _param_error("scalp_flip_normals", "expected a boolean")
+    if scalp_vertex_group is not None:
+        if backend == "standalone" or scalp_mask is not None:
+            raise _param_error("scalp_vertex_group", "requires Blender and cannot be combined with --scalp-mask")
+        if scalp_path is None:
+            if head_path is None:
+                raise _param_error("scalp_vertex_group", "supply --scalp or --head")
+            scalp_path = head_path
+    cards_scalp = "cards" in parameters and scalp_path is not None
+    if cards_scalp and cards_abi != 2:
+        raise _param_error("scalp", "explicit scalp binding requires Cards ABI v2")
+    if (scalp_mask is not None or scalp_flip_normals) and scalp_path is None:
+        raise _param_error("scalp", "--scalp-mask and --scalp-flip-normals require --scalp")
     if scalp_path is not None and "facial_base" in groom:
         raise _param_error("facial_base", "choose either --scalp or --facial-base")
     if head_path is not None and "facial_collider" in groom:
@@ -752,8 +762,10 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
     solve_options = {k: v for k, v in groom.items() if k not in _GROOM_INPUT_KEYS}
     manifest = Path(manifest_path).expanduser().absolute() if manifest_path is not None else None
     atlas_pngs, motion_rig = card_options["export_atlas_pngs"], card_options["export_motion_rig"]
-    _verify_destinations(outputs, atlas_pngs, motion_rig, manifest, (input_path, head_path, scalp_path))
-    if any(output.backend == "blender" for output in outputs):
+    if scalp_mask is not None:
+        scalp_mask = Path(scalp_mask).expanduser().absolute()
+    _verify_destinations(outputs, atlas_pngs, motion_rig, manifest, (input_path, head_path, scalp_path, scalp_mask))
+    if scalp_vertex_group is not None or any(output.backend == "blender" for output in outputs):
         blender = export.require_blender(blender)
     collision_role = "facial_collider" if facial else "head"
     mesh, head, report = _load_inputs(input_path, head_path, up_axis, scale, backend, blender,
@@ -773,12 +785,32 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
     scalp = None
     inputs = {"hair": report["input_backend"], collision_role: report.get(collision_role + "_backend")}
     if scalp_path is not None:
-        scalp_mesh, scalp_backend = _load_one(scalp_path, up_axis, scale, backend, blender, base_part)
+        if scalp_vertex_group is None:
+            scalp_mesh, scalp_backend = _load_one(scalp_path, up_axis, scale, backend, blender, base_part)
+            mask = None
+        else:
+            scalp_mesh, mask = load_scalp_group(scalp_path, scalp_vertex_group, blender=blender,
+                                               up_axis=up_axis, meters_per_unit=scale, part=base_part)
+            scalp_backend = "blender"
         if scalp_mesh.meters_per_unit != mesh.meters_per_unit:
             raise CliError("auxiliary_unit_mismatch", ExitCode.INPUT, "Hair and scalp meshes use different meters per unit.",
                            hint="Normalize both meshes to the same units or set --scale explicitly.")
-        scalp = scalp_mesh if facial else ScalpMeshData(scalp_mesh)
+        if scalp_mask is not None:
+            try:
+                mask = json.loads(scalp_mask.read_text(encoding="utf-8-sig"))
+                if not isinstance(mask, list) or any(type(x) not in (int, bool) for x in mask):
+                    raise ValueError("expected an array of 0/1 triangle flags")
+            except (OSError, ValueError, RecursionError) as exc:
+                raise CliError("invalid_scalp_mask", ExitCode.INPUT, f"Cannot read scalp mask: {exc}") from exc
+        scalp = ScalpMeshData(scalp_mesh, mask, scalp_flip_normals, require_uv=not facial or cards_scalp)
         scalp_report = inspect_mesh(scalp_mesh)
+        scalp_report["flip_normals"] = scalp_flip_normals
+        if mask is not None:
+            scalp_report["selected_triangles"] = int(scalp.tri_mask.sum())
+            if scalp_vertex_group is not None:
+                scalp_report["vertex_group"] = scalp_vertex_group
+            else:
+                scalp_report["mask_path"] = str(scalp_mask)
         if base_part is not None:
             scalp_report["part"] = base_part
         if scalp_report["non_finite_vertex_count"] or scalp_report["degenerate_triangle_count"]:
@@ -800,17 +832,36 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
         plan["native_library_error"] = exc.to_dict()
     if "cards" in parameters:
         plan.update(cards_abi=cards_abi, card_export=card_options)
+    for output in plan["outputs"]:
+        target = output["target"]
+        config = groom if target == "groom" else parameters["cards_solver"]
+        output["unapplied_lookdev_fields"] = _unapplied_fields(
+            config, requested.get(target), groom_preset if target == "groom" else None)
+        if target == "groom" and output["format"] != "scalp-obj":
+            output["export_geometry_mode"] = ("evaluated_nurbs" if output["format"] == "blend"
+                                              else "raw_control_polygon")
     summary = dict(report, dry_run=bool(dry_run), plan=plan, artifacts=[])
     if dry_run:
         return summary
     results = {}
     if "groom" in parameters:
+        blend = any(o.target == "groom" and o.format == "blend" for o in outputs)
         results["groom"] = solve_groom_mesh(mesh, solve_options, scalp=scalp, native_lib=native_lib,
-                                            head=head, full_fields=False)
+                                            head=head, full_fields=blend)
     if "cards" in parameters:
         results["cards"] = solve_cards_mesh(mesh, parameters["cards"], native_lib=native_lib, abi_version=cards_abi,
-                                             solve_config=parameters["cards_solver"], head=head)
+                                             solve_config=parameters["cards_solver"], head=head,
+                                             scalp=scalp if cards_scalp else None)
     summary["results"] = {target: _asset_metrics(value, target) for target, value in results.items()}
+    for target, detail in summary["results"].items():
+        planned = [o for o in plan["outputs"] if o["target"] == target]
+        detail["unapplied_lookdev_fields"] = planned[0]["unapplied_lookdev_fields"]
+        modes = {o["format"]: o["export_geometry_mode"] for o in planned if "export_geometry_mode" in o}
+        if modes:
+            if len(set(modes.values())) > 1:
+                detail["export_geometry_mode_by_format"] = modes
+            detail["export_geometry_mode"] = ("raw_control_polygon" if "raw_control_polygon" in modes.values()
+                                              else "evaluated_nurbs")
     # Finish every exporter before replacing any deliverables. All artifact
     # paths in a plan share a parent folder, so they can publish as one set.
     with export._exporting(outputs[0].path), tempfile.TemporaryDirectory(prefix="anyhair-convert-") as temporary:
@@ -822,6 +873,19 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
             destinations = [(file, output.path.with_name(file.name)) for file in files]
             publication.extend(export._copy_output(file, destination) for file, destination in destinations)
             summary["artifacts"].extend(_artifacts(output, destinations))
+        if diagnostics is not None:
+            # Inspect the exact in-memory solve, not a resampled or lossy export.
+            metrics, preview = diagnostics(mesh, head, results)
+            summary["qa"] = metrics
+            if preview is not None:
+                path = outputs[0].path.parent / f"{Path(input_path).stem}.{outputs[0].target}.preview.png"
+                _verify_destinations(outputs, atlas_pngs, motion_rig, path,
+                                     (input_path, head_path, scalp_path, scalp_mask, manifest))
+                staged_png = staging / path.name
+                staged_png.write_bytes(preview)
+                publication.append(export._copy_output(staged_png, path))
+                summary["preview_path"] = str(path)
+                summary["artifacts"].append(dict(export.build_artifact_entry(staged_png, "preview", "png"), path=str(path)))
         manifest_data = None
         if manifest is not None:
             summary["manifest_path"] = str(manifest)
@@ -848,28 +912,38 @@ def _card_export_options(mode="MASK", cutoff=0.5, atlas=False, motion=False, abi
 
 def cmd_groom(input_path, output_path, *, formats=None, preset=None, params=None, head_path=None, up_axis="auto",
               scale=1.0, backend="auto", native_lib=None, blender=None, dry_run=False, manifest_path=None,
-              scalp_path=None):
+              scalp_path=None, scalp_mask=None, scalp_vertex_group=None, scalp_flip_normals=False):
     parameters = {"groom": _groom_target_config(params, preset)}
     outputs = _output_plan("groom", input_path, output_path, formats, backend)
     return _pipeline(input_path, head_path, outputs=outputs, parameters=parameters, cards_abi=None, backend=backend,
                      up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender, dry_run=dry_run,
-                     manifest_path=manifest_path, card_options=_card_export_options(), scalp_path=scalp_path)
+                     manifest_path=manifest_path, card_options=_card_export_options(), scalp_path=scalp_path,
+                     requested={"groom": params}, groom_preset=preset, scalp_mask=scalp_mask,
+                     scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals)
 
 
-def cmd_cards(*_args, **_kwargs):
-    raise CliError("cards_in_development", ExitCode.USAGE,
-                   "Hair cards generation is currently in development and not exposed in v1.2.0.",
-                   hint="Use `anyhair groom` or `anyhair convert --target groom`.")
+def cmd_cards(input_path, output_path, *, formats=None, style=None, preset=None, params=None, cards_abi=2,
+              head_path=None, up_axis="auto", scale=1.0, backend="auto", native_lib=None, blender=None,
+              alpha_mode="MASK", alpha_cutoff=0.5, export_atlas_pngs=False, export_motion_rig=False,
+              dry_run=False, manifest_path=None, part=None, scalp_path=None, scalp_mask=None, scalp_vertex_group=None,
+              scalp_flip_normals=False):
+    cards, solve = _cards_config(params, style, preset, cards_abi)
+    outputs = _output_plan("cards", input_path, output_path, formats, backend)
+    options = _card_export_options(alpha_mode, alpha_cutoff, export_atlas_pngs, export_motion_rig, cards_abi)
+    return _pipeline(input_path, head_path, outputs=outputs, parameters={"cards": cards, "cards_solver": solve},
+                     cards_abi=cards_abi, backend=backend, up_axis=up_axis, scale=scale, native_lib=native_lib,
+                     blender=blender, dry_run=dry_run, manifest_path=manifest_path, card_options=options, part=part,
+                     requested={"cards": params}, scalp_path=scalp_path, scalp_mask=scalp_mask,
+                     scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals)
 
 
 def cmd_convert(input_path, output_dir, *, target="groom", groom_formats=None, card_formats=None, preset=None,
                 groom_preset=None, card_preset=None, style=None, params=None, cards_abi=2, head_path=None,
                 up_axis="auto", scale=1.0, backend="auto", native_lib=None, blender=None,
                 alpha_mode="MASK", alpha_cutoff=0.5, export_atlas_pngs=False, export_motion_rig=False,
-                dry_run=False, manifest_path=None, scalp_path=None, part=None):
+                dry_run=False, manifest_path=None, scalp_path=None, part=None, scalp_mask=None, scalp_vertex_group=None,
+                scalp_flip_normals=False, diagnostics: Diagnostics | None = None):
     target = _name(target, TARGETS, "target")
-    if scalp_path is not None and target == "cards":
-        raise _param_error("scalp", "--scalp requires --target groom or both")
     values = _as_parameters(params)
     active = ("groom", "cards") if target == "both" else (target,)
     if preset is not None:
@@ -902,4 +976,6 @@ def cmd_convert(input_path, output_dir, *, target="groom", groom_formats=None, c
     return _pipeline(input_path, head_path, outputs=outputs, parameters=parameters, cards_abi=cards_abi,
                      backend=backend, up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender,
                      dry_run=dry_run, manifest_path=output_dir / "manifest.json" if manifest_path is None else manifest_path,
-                     card_options=options, scalp_path=scalp_path, part=part)
+                     card_options=options, scalp_path=scalp_path, part=part, requested=by_target, diagnostics=diagnostics,
+                     groom_preset=groom_preset, scalp_mask=scalp_mask,
+                     scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals)

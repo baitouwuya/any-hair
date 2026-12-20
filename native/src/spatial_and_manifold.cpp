@@ -1682,8 +1682,15 @@ void resolve_front(SourceAnalysis &s, TriangleBvh &tree, std::vector<FaceId> &fa
     std::array<int, 4> ids{0, 1, 2, 3};
     std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return scores[a] > scores[b]; });
     auto margin = scores[ids[0]] - scores[ids[1]];
-    if (margin < .065f)
+    if (margin < .065f) {
+        if (!s.strips.empty()) {
+            // Chart directions do not need a facial aperture. Leave an
+            // ambiguous card-only frame unrotated with zero confidence.
+            s.frame.front_confidence = 0.f;
+            return;
+        }
         throw SolveError(MTG_AMBIGUOUS_FRONT, "Facial aperture is ambiguous; select the world front axis");
+    }
     s.frame.front_axis = modes[ids[0]];
     s.frame.front_confidence = saturate(margin);
     if (ids[0] == 0)
@@ -2147,6 +2154,8 @@ float inferred_gap(const SourceAnalysis &s, Vec3f p) {
 } // namespace
 
 namespace {
+constexpr float min_crown_up = .25f;
+
 Vec3d widen(Vec3f v) { return {v.x, v.y, v.z}; }
 Vec3d subtract(Vec3d a, Vec3d b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3d scaled(Vec3d v, double s) { return {v.x * s, v.y * s, v.z * s}; }
@@ -2276,6 +2285,47 @@ std::optional<SurfaceHit> project_open_head(const SourceAnalysis &s, Vec3f p, fl
         return {};
     const auto &head = *s.explicit_head;
     return nearest<true>(head.mesh, head.bvh, p, reach, [](FaceId) { return true; });
+}
+
+std::optional<SurfaceHit> project_open_crown(const SourceAnalysis &s, Vec3f p, float extent) {
+    const auto &head = *s.explicit_head;
+    const auto floor = s.cranial.head_center.z + .40f * s.cranial.skull_radius;
+    if (p.z - extent <= floor || aperture_zone(s, p))
+        return {};
+    // Start outside, not at p: a buried pin must see the same skin, with
+    // negative signed clearance. A miss through an aperture has no authority.
+    const auto top = head.bvh.nodes.front().bounds.max.z + s.frame.scene_mm(1.f);
+    const auto hit = ray_cast(head.mesh, head.bvh, {p.x, p.y, top}, {0.f, 0.f, -1.f}, top - floor);
+    // On the upward patch the height slope is less than 1 / min_crown_up.
+    // Keep the entire footprint above the cutoff used to prune rim edges.
+    if (!hit || hit->normal.z <= min_crown_up || hit->position.z - floor <= extent / min_crown_up)
+        return {};
+
+    // A center ray alone could certify a large Bezier hull spanning a hole.
+    // Exclude projected patch boundaries, not ordinary shared triangle edges.
+    const auto column_gap = [&](const Aabb &box) {
+        return box.max.z < floor ? inf : box_distance2(box, {p.x, p.y, box.max.z});
+    };
+    float limit = extent * extent;
+    traverse_slots(head.bvh, column_gap, [&](unsigned slot) {
+        const auto face = head.bvh.primitives[slot];
+        const auto mask = head.crown_rim_edges[face];
+        if (!mask)
+            return;
+        const auto t = head.mesh.triangles[face];
+        for (int k = 0; k < 3; ++k) {
+            if (!(mask & (1u << k)))
+                continue;
+            const auto a = head.mesh.vertices[t[(k + 1) % 3]], b = head.mesh.vertices[t[(k + 2) % 3]];
+            if (std::max(a.z, b.z) < floor)
+                continue;
+            const Vec3f d{b.x - a.x, b.y - a.y, 0.f}, q{p.x - a.x, p.y - a.y, 0.f};
+            const auto gap = q - d * saturate(dot(q, d) / dot(d, d));
+            if (dot(gap, gap) <= limit)
+                limit = -1.f;
+        }
+    }, limit);
+    return limit < 0.f ? std::nullopt : hit;
 }
 
 std::optional<SurfaceHit> local_head_contact(const SourceAnalysis &s, const ScalpPin &pin,
@@ -2494,6 +2544,36 @@ Vec3f head_clearance_offset(const SourceAnalysis &s, Vec3f p, float margin) {
     const auto d = exit ? hit->position - p : p - hit->position;
     const auto outward = hit->distance > 1e-6f ? unit(d) : hit->normal;
     return outward * std::max(0.f, margin + (exit ? hit->distance : -hit->distance));
+}
+
+// Seat the source before pinning, never relax the final swept tube test.
+// Open sheets have no parity sign: require a local, outward facing witness
+// from outside the head. A ray through a hole or onto a backface cannot
+// promote an interior eye/mouth surface to an exterior launch patch.
+Vec3f seat_strip_point(const SourceAnalysis &s, Vec3f p, float margin) {
+    if (!s.explicit_head)
+        return p;
+    const auto &h = *s.explicit_head;
+    const float reach = std::min(.28f * s.cranial.skull_radius, s.frame.scene_mm(24.f));
+    const auto radial = unit(p - s.cranial.head_center);
+    const auto first = ray_cast(h.mesh, h.bvh, p + radial * reach, radial * -1.f, reach + 3.f * margin);
+    if (first && dot(first->normal, radial) > .25f) {
+        const float side = dot(p - first->position, first->normal);
+        if (side < margin)
+            p = p + first->normal * (margin - side);
+    }
+    // At a cheek, seam or grazing contact the radial projection alone may
+    // miss or land close to a second triangle. Resolve only supported skin.
+    for (int k = 0; k < 3; ++k) {
+        const auto hit = nearest<true>(h.mesh, h.bvh, p, k ? margin : reach, [](FaceId) { return true; });
+        if (!hit || dot(hit->normal, unit(hit->position - s.cranial.head_center)) <= .25f)
+            break;
+        const auto gap = dot(p - hit->position, hit->normal);
+        if (gap >= margin || (gap > 0 && hit->distance >= margin))
+            break;
+        p = p + hit->normal * (margin - gap);
+    }
+    return p;
 }
 
 bool inside_inferred_head(const SourceAnalysis &s, Vec3f p) {
@@ -3494,17 +3574,25 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
     if (ids.empty())
         throw SolveError(MTG_NO_GROOM, "No nondegenerate source triangles");
     auto raw = make_bvh(s.mesh, ids, o.thread_count);
-    if (o.front_axis == MTG_FRONT_AUTO)
+    s.topology = topology(s.mesh, s.faces, o.thread_count);
+    if (o.allow_strips)
+        s.strips = find_hair_strips(source, s);
+    if (o.front_axis == MTG_FRONT_AUTO) {
         resolve_front(s, raw, ids, o.thread_count);
+        for (auto &strip : s.strips)
+            for (auto &end : strip.ends)
+                end = s.frame.canonical_direction(end);
+    }
     fit_head(s, raw);
     auto &frame = s.frame;
     frame.groom_meters_per_canonical_unit = frame.meters_per_world_unit * frame.world_units_per_canonical_unit;
     if (o.meters_per_world_unit == 1.0 && s.cranial.skull_radius * frame.groom_meters_per_canonical_unit > .110)
         frame.groom_meters_per_canonical_unit = .095 / s.cranial.skull_radius;
-    s.topology = topology(s.mesh, s.faces, o.thread_count);
     auto groups = components(s);
-    classify(source, s, o, raw, groups);
-    classify_aperture(source, s, raw, o);
+    if (s.strips.empty()) {
+        classify(source, s, o, raw, groups);
+        classify_aperture(source, s, raw, o);
+    }
     std::array<unsigned, 6> counts{};
     for (const auto &f : s.faces)
         ++counts[static_cast<unsigned>(f.classification)];
@@ -3550,6 +3638,18 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
             if (h.closed_oriented && volume < 0)
                 for (auto &t : h.mesh.triangles)
                     std::swap(t[1], t[2]);
+            if (!h.closed_oriented && !scalp) {
+                h.crown_rim_edges.resize(info.size());
+                for (auto f : usable) {
+                    if (info[f].normal.z <= min_crown_up)
+                        continue;
+                    for (int k = 0; k < 3; ++k) {
+                        const auto twin = twins.twin[3 * f + k];
+                        if (twin < 0 || info[twin / 3].normal.z <= min_crown_up)
+                            h.crown_rim_edges[f] |= std::uint8_t(1u << k);
+                    }
+                }
+            }
             head_timings.topology = head_elapsed(stage);
             stage = HeadClock::now();
             h.bvh = make_bvh(h.mesh, usable, o.thread_count);
@@ -3558,6 +3658,11 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
         } else if (scalp) {
             throw SolveError(MTG_INVALID_ARGUMENT, "Explicit head has no usable collision triangles");
         }
+    }
+    if (!s.strips.empty()) {
+        // A card already has a measured emitting surface and longitudinal
+        // chart. Do not infer a volume lining, part or recessed skull cap.
+        return s;
     }
     measure_profiles(s, o);
     const CranialRoof roof(s);

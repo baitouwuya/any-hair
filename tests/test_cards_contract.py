@@ -314,6 +314,27 @@ def groom_fingerprint(source, config, library_path=None):
         lib.mtg_free_groom(C.byref(out))
 
 
+def crown_ray_coverage(vertices, triangles, center, radii, front_axis):
+    """Count occluded probes on the upper scalp from the three review cameras."""
+    from mathutils.bvhtree import BVHTree
+
+    bvh = BVHTree.FromPolygons(vertices.tolist(), triangles.tolist(), all_triangles=True)
+    front = np.asarray({1: (1., 0., 0.), 2: (-1., 0., 0.), 3: (0., 1., 0.), 4: (0., -1., 0.)}[int(front_axis)])
+    up = np.array([0., 0., 1.])
+    grid = np.linspace(-.71, .71, 25)
+    probes = np.array([(x, y, np.sqrt(1. - x*x - y*y))
+                       for x in grid for y in grid if x*x + y*y <= .71**2])
+    height = max(radii) * 3.
+    coverage = []
+    for direction in (up, up + .88*front, up - .88*front):
+        direction = direction / np.linalg.norm(direction)
+        visible = probes[(probes / radii) @ direction > 0.]
+        targets = center + visible * radii
+        hits = sum(bvh.ray_cast(p + height*direction, -direction, height)[0] is not None for p in targets)
+        coverage.append(hits / len(targets))
+    return coverage
+
+
 def fixture_geometry_metrics(test, result, scalp, scalp_bvh, surface_samples, budget):
     from mathutils.bvhtree import BVHTree
 
@@ -397,7 +418,23 @@ def run_fixture(test, name):
                 repeat = abi.solve_cards(source, four, card_config)
                 test.assertEqual(digest_cards(result), digest_cards(repeat), '4 vs 8 threads including atlas bytes')
                 stats['deterministic_4_vs_8'] = True
+                if reference:
+                    previous = abi.solve_cards(source, config, card_config, library_path=Path(reference).resolve())
+                    test.assertEqual(digest_cards(result), digest_cards(previous), 'Cards v1 before/after buffers and atlas')
+                    stats['reference_match'] = True
             print('CARDS', name, budget, json.dumps(stats, sort_keys=True), flush=True)
+    if name == 'ex04':
+        realistic = abi.solve_cards_v2(source, config, abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_REALISTIC_MH_STRIP,
+            material_mode=abi.AH_CARD_MATERIAL_ALPHA_ATLAS,
+            triangle_budget=32000, atlas_width=512, atlas_height=512, tile_count=16,
+        ))
+        motion = realistic['motion_rig']
+        coverage = crown_ray_coverage(realistic['vertices'], realistic['indices'],
+                                      motion['head_center'], motion['head_radii'], motion['front_axis'])
+        test.assertEqual(coverage, [1., 1., 1.], 'Cards v2 crown must cover all three projected views')
+        test.assertLessEqual(len(realistic['indices']), 32000)
+        print('CARDS_V2_CROWN', name, coverage, flush=True)
 
 
 def synthetic_clearance(test, cards, center, head_radii):
@@ -420,14 +457,92 @@ def synthetic_clearance(test, cards, center, head_radii):
                 head_sample_count=len(probes), median_layer_offsets_mm=[round(v,3) for v in medians])
 
 
+def assert_structured_anime(test, result):
+    ranges, quads, triangles, uv = (result[k] for k in ('card_ranges', 'quads', 'indices', 'quad_index_uv'))
+    motion = result['motion_rig']
+    test.assertIsNotNone(motion)
+    guides, points, rows = (motion[k] for k in ('guides', 'points', 'rows'))
+    test.assertTrue(np.all(ranges['structural_lock_id'] < result['metadata']['structural_lock_count']))
+    test.assertLess(len(guides), len(ranges), 'Layered blades should reuse authoritative lanes')
+    test.assertEqual(result['metadata']['solver'], 'native_stage02_anime_vroid_blades_v2')
+    np.testing.assert_array_equal(rows['motion_group_id'], guides[rows['guide_id']]['motion_group_id'])
+    np.testing.assert_array_equal(rows['first_vertex'], np.r_[0, np.cumsum(rows['vertex_count'])[:-1]])
+    test.assertEqual(int(rows['vertex_count'].sum()), len(result['vertices']))
+    for card_id, rec in enumerate(ranges):
+        test.assertTrue(rec['flags'] & abi.AH_CARD_V2_RANGE_LOFT_CAPS)
+        test.assertEqual(rec['is_closed_tube'], 1)
+        rs = rows[rows['card_id'] == card_id]
+        sides = int(rs['vertex_count'][0])
+        test.assertEqual(sides, 4)
+        rings = len(rs) - 1
+        test.assertGreaterEqual(rings, 2)
+        np.testing.assert_array_equal(rs['vertex_count'], [sides] * rings + [1])
+        test.assertTrue(np.all(np.diff(rs['scalp_arc_u']) > 0))
+        guide_id = int(rs['guide_id'][0])
+        np.testing.assert_array_equal(rs['guide_id'], guide_id)
+        guide = guides[guide_id]
+        test.assertEqual(guide['structural_lock_id'], rec['structural_lock_id'])
+        start = int(guide['first_point'])
+        g = points[start:start + int(guide['point_count'])]
+        test.assertTrue(np.all(np.diff(g['scalp_arc_u']) > 0))
+        np.testing.assert_allclose(np.cross(g['tangent'], g['normal']), g['binormal'], atol=2e-5)
+        test.assertEqual(float(g['scalp_arc_u'][0]), 0.)
+        test.assertEqual(float(g['scalp_arc_u'][-1]), 1.)
+        first = int(rec['first_vertex'])
+        ring = result['vertices'][first:first+sides*rings].reshape(-1, 4, 3).astype(np.float64)
+        width = np.linalg.norm(ring[:, 0] - ring[:, 2], axis=1)
+        thickness = np.linalg.norm(ring[:, 1] - ring[:, 3], axis=1)
+        test.assertTrue(np.all((width / thickness >= 4.5) & (width / thickness <= 7.)))
+        np.testing.assert_allclose(rs['rest_width'][:-1], width, rtol=1e-4)
+        np.testing.assert_allclose(rs['rest_thickness'][:-1], thickness, rtol=1e-4)
+        test.assertLess(width[-1], .55 * width.max())
+        starts = first + sides * np.arange(rings - 1)[:, None]
+        k = np.arange(sides)
+        next_k = (k + 1) % sides
+        expected = np.stack([starts + k, starts + next_k, starts + sides + next_k,
+                             starts + sides + k], axis=-1).reshape(-1, 4)
+        q = int(rec['first_quad_index']) // 4
+        count = int(rec['quad_index_count']) // 4
+        np.testing.assert_array_equal(quads[q:q + count], expected)
+        v = uv[4*q:4*(q + count), 1].reshape(rings - 1, sides, 4)
+        test.assertTrue(np.all(v[..., 0] == v[..., 1]) and np.all(v[..., 2] == v[..., 3]))
+        test.assertTrue(np.all(v[..., 0] < v[..., 2]))
+        np.testing.assert_array_equal(v[1:, :, 0], v[:-1, :, 2])
+        i = int(rec['first_index']) // 3
+        n = int(rec['index_count']) // 3
+        body = np.stack([expected[:, [0, 1, 2]], expected[:, [0, 2, 3]]], axis=1).reshape(-1, 3)
+        root = [[first, first + j + 1, first + j] for j in range(1, sides - 1)]
+        apex = first + rings * sides
+        terminal = np.column_stack([apex - sides + k, apex - sides + next_k, np.full(sides, apex)])
+        ts = triangles[i:i+n]
+        np.testing.assert_array_equal(ts, np.concatenate([body, root, terminal]))
+        pos = result['vertices'][ts].astype(np.float64)
+        areas = np.linalg.norm(np.cross(pos[:, 1] - pos[:, 0], pos[:, 2] - pos[:, 0]), axis=1)
+        test.assertTrue(np.all(areas > 0))
+        edges = np.concatenate([ts[:, [0, 1]], ts[:, [1, 2]], ts[:, [2, 0]]])
+        _, inverse, counts = np.unique(np.sort(edges, axis=1), axis=0, return_inverse=True, return_counts=True)
+        test.assertTrue(np.all(counts == 2))
+        test.assertTrue(np.all(np.bincount(inverse, np.where(edges[:, 0] < edges[:, 1], 1, -1)) == 0))
+
+
+def _resolve_c_expr(expr: str) -> int:
+    expr = expr.strip()
+    m = re.fullmatch(r'\(\s*sizeof\(void\*\)\s*==\s*8\s*\?\s*(\d+)\s*:\s*(\d+)\s*\)', expr)
+    if m:
+        return int(m.group(1) if C.sizeof(C.c_void_p) == 8 else m.group(2))
+    if expr == 'sizeof(void*)':
+        return C.sizeof(C.c_void_p)
+    return int(expr)
+
+
 class CardContract(unittest.TestCase):
     def test_layout_and_exports(self):
         header = (ROOT/'native/include/any_hair_cards_c_api.h').read_text(encoding='utf-8')
         self.assertRegex(header, r'#define AH_CARDS_ABI_VERSION 1u\b')
-        layout = {getattr(abi, name): (int(size), int(alignment), {}) for name, size, alignment in
-                  re.findall(r'^AH_CARD_LAYOUT\((\w+), (\d+), (\d+)\);', header, re.M)}
-        for name, field, offset in re.findall(r'^AH_CARD_OFFSET\((\w+), (\w+), (\d+)\);', header, re.M):
-            layout[getattr(abi,name)][2][field] = int(offset)
+        layout = {getattr(abi, name): (_resolve_c_expr(size), _resolve_c_expr(alignment), {}) for name, size, alignment in
+                  re.findall(r'^AH_CARD_LAYOUT\((\w+),\s*(.+?),\s*([^,]+)\);', header, re.M)}
+        for name, field, offset in re.findall(r'^AH_CARD_OFFSET\((\w+),\s*(\w+),\s*(.+?)\);', header, re.M):
+            layout[getattr(abi, name)][2][field] = _resolve_c_expr(offset)
         self.assertEqual(layout, abi.CARD_ABI_LAYOUT)
         self.assertEqual(sum(len(record[2]) for record in layout.values()), 45)
         self.assertEqual(abi.verify_card_layout(), 1)
@@ -531,6 +646,120 @@ class CardContract(unittest.TestCase):
                 for key in ('vertices','normals','tangents','uvs','colors','indices','card_ranges'):
                     np.testing.assert_array_equal(cards[key], first[key])
 
+    def test_cards_v2_abi_layout_and_stage02_backends(self):
+        header = (ROOT/'native/include/any_hair_cards_c_api.h').read_text(encoding='utf-8')
+        self.assertRegex(header, r'#define AH_CARDS_ABI_VERSION_2 2u\b')
+        layout = {getattr(abi, name): (_resolve_c_expr(size), _resolve_c_expr(alignment), {}) for name, size, alignment in
+                  re.findall(r'^AH_CARDS_V2_LAYOUT\((\w+),\s*(.+?),\s*([^,]+)\);', header, re.M)}
+        for name, field, offset in re.findall(r'^AH_CARDS_V2_OFFSET\((\w+),\s*(\w+),\s*(.+?)\);', header, re.M):
+            layout[getattr(abi, name)][2][field] = _resolve_c_expr(offset)
+        self.assertEqual(layout, abi.CARD_V2_ABI_LAYOUT)
+        self.assertEqual(abi.verify_card_v2_layout(), 2)
+        lib = abi.load_cards_v2_library()
+        self.assertEqual(lib.ah_cards_abi_version_v2(), 2)
+
+        source, head, _, _ = synthetic()
+        # Deliberately pass a Groom-invalid strand_count to prove Cards v2 bypasses child-strand synthesis.
+        options = solve_options(head, front=1)
+        options.strand_count = 99999999
+
+        # 1. VRoid Anime ordered ring lofts with welded tips and opaque gradient.
+        anime_cfg = abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_ANIME_VROID_TUBE,
+            material_mode=abi.AH_CARD_MATERIAL_OPAQUE_GRADIENT,
+            triangle_budget=16000, atlas_width=512, atlas_height=1024, tile_count=1,
+        )
+        anime = abi.solve_cards_v2(source, options, anime_cfg)
+        self.assertGreater(len(anime['card_ranges']), 40)
+        self.assertLessEqual(len(anime['indices']), 16000)
+        assert_structured_anime(self, anime)
+        self.assertIn(abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB, anime['atlas_planes'])
+        anime_rgba = anime['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
+        self.assertEqual(anime_rgba.shape, (1024, 512, 4))
+        self.assertEqual(int(anime_rgba[..., 3].min()), 255, 'VRoid opaque gradient must be 100% opaque')
+
+        anime_skip = abi.solve_cards_v2(source, options, abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_ANIME_VROID_TUBE,
+            material_mode=abi.AH_CARD_MATERIAL_OPAQUE_GRADIENT,
+            triangle_budget=16000, atlas_width=512, atlas_height=1024, tile_count=1,
+            flags=abi.AH_CARD_V2_SKIP_ATLAS,
+        ))
+        self.assertEqual(anime_skip['atlas_planes'], {})
+        np.testing.assert_array_equal(anime_skip['vertices'], anime['vertices'])
+        np.testing.assert_array_equal(anime_skip['quad_index_uv'], anime['quad_index_uv'])
+
+        # 2. MetaHuman Realistic layered 2-3-col open strips + 16-tile density-gradient atlas.
+        mh_cfg = abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_REALISTIC_MH_STRIP,
+            material_mode=abi.AH_CARD_MATERIAL_ALPHA_ATLAS,
+            triangle_budget=32000, atlas_width=1024, atlas_height=1024, tile_count=16,
+        )
+        mh = abi.solve_cards_v2(source, options, mh_cfg)
+        self.assertGreaterEqual(len(mh['card_ranges']), 200)
+        self.assertLessEqual(len(mh['indices']), 32000)
+        self.assertEqual(len(mh['indices']), 2 * len(mh['quads']))
+        self.assertTrue(np.all(mh['card_ranges']['is_closed_tube'] == 0))
+        self.assertEqual(len(mh['tiles']), 16)
+        motion = mh['motion_rig']
+        self.assertIsNotNone(motion)
+        guides, points, rows = (motion[name] for name in ('guides', 'points', 'rows'))
+        starts = guides['first_point']
+        ends = starts + guides['point_count']
+        np.testing.assert_array_equal(starts, np.r_[0, ends[:-1]])
+        self.assertEqual(ends[-1], len(points))
+        self.assertTrue(np.all(guides['scalp_triangle'] >= 0))
+        np.testing.assert_allclose(guides['scalp_barycentric'].sum(axis=1), 1, atol=2e-5)
+        arc = points['scalp_arc_u']
+        np.testing.assert_array_equal(arc[starts], 0.)
+        np.testing.assert_array_equal(arc[ends - 1], 1.)
+        for first, end in zip(starts, ends, strict=True):
+            self.assertTrue(np.all(np.diff(arc[first:end]) > 0.))
+        t, n, b = (points[name] for name in ('tangent', 'normal', 'binormal'))
+        frames = np.stack((t, n, b), axis=1)
+        np.testing.assert_allclose(frames @ frames.transpose(0, 2, 1),
+                                   np.broadcast_to(np.eye(3), frames.shape), atol=2e-5)
+        np.testing.assert_allclose(np.cross(t, n), b, atol=2e-5)
+        row_end = rows['first_vertex'] + rows['vertex_count']
+        np.testing.assert_array_equal(rows['first_vertex'], np.r_[0, row_end[:-1]])
+        self.assertEqual(row_end[-1], len(mh['vertices']))
+        bindings = guides[rows['guide_id']]
+        ranges = mh['card_ranges'][rows['card_id']]
+        for field in ('component_id', 'structural_lock_id', 'feature_role'):
+            np.testing.assert_array_equal(bindings[field], ranges[field])
+        np.testing.assert_array_equal(rows['motion_group_id'], bindings['motion_group_id'])
+        np.testing.assert_array_equal(rows['layer_id'], ranges['layer_role'])
+        segment = bindings['first_point'] + rows['segment']
+        self.assertTrue(np.all(rows['segment'] >= bindings['emergence_index']))
+        self.assertTrue(np.all(rows['segment'] + 1 < bindings['point_count']))
+        fraction = rows['fraction']
+        self.assertTrue(np.all((fraction >= 0.) & (fraction <= 1.)))
+        np.testing.assert_allclose(arc[segment] * (1 - fraction) + arc[segment + 1] * fraction,
+                                   rows['scalp_arc_u'], atol=2e-7)
+        self.assertTrue(np.all(rows['rest_width'] > 0))
+        self.assertTrue(np.all(rows['rest_thickness'] >= 0))
+        new_card = np.r_[True, np.diff(rows['card_id']) > 0]
+        self.assertTrue(np.all(np.diff(rows['scalp_arc_u'])[~new_card[1:]] > 0.))
+        emergence_u = arc[bindings['first_point'] + bindings['emergence_index']]
+        np.testing.assert_allclose(rows['scalp_arc_u'][new_card], emergence_u[new_card], atol=2e-7)
+        final_card = np.r_[new_card[1:], True]
+        np.testing.assert_array_equal(rows['scalp_arc_u'][final_card], 1.)
+        mh_rgba = mh['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
+        mh_alpha = mh_rgba[..., 3].astype(np.float32) / 255.0
+        ah, aw = mh_alpha.shape
+        tile_means = []
+        for rect in mh['tiles']:
+            x0, x1 = int(round(float(rect['u0']) * aw)), int(round(float(rect['u1']) * aw))
+            y0, y1 = int(round(float(rect['v0']) * ah)), int(round(float(rect['v1']) * ah))
+            ym0 = y0 + int(round((y1 - y0) * 0.17))
+            ym1 = y0 + int(round((y1 - y0) * 0.67))
+            tile_means.append(float(mh_alpha[ym0:ym1, x0:x1].mean()))
+        self.assertGreater(min(tile_means[:4]), 0.65, 'Dense base tiles must stay near-opaque')
+        self.assertGreater(min(tile_means[:4]), max(tile_means[4:9]), 'Dense tiles > medium body tiles')
+        self.assertGreater(min(tile_means[4:9]), max(tile_means[12:16]), 'Body tiles > sparse flyaway tiles')
+        self.assertGreater(min(tile_means[12:16]), 0.01, 'Flyaway tiles must contain visible 2-5 strands')
+        self.assertLess(max(tile_means[12:16]), 0.22, 'Flyaway tiles must remain truly sparse')
+        self.assertGreater(int(mh_rgba[..., :3][mh_rgba[..., 3] == 0].max()), 0, 'Transparent pixels must have dilated RGB')
+
 
 class RealFixtures(unittest.TestCase):
     def run_fixture(self, name):
@@ -556,6 +785,7 @@ class RealFixtures(unittest.TestCase):
 
 if __name__ == '__main__':
     if '--fixture-worker' in sys.argv:
+        # A subprocess entry point, not a standalone unittest discovery target.
         class FixtureWorker(unittest.TestCase):
             def test_fixture(self):
                 run_fixture(self, sys.argv[sys.argv.index('--fixture-worker') + 1])

@@ -51,8 +51,8 @@ class ContractTests(unittest.TestCase):
 
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / 'addon/any_hair/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (1, 2, 0))
-        self.assertEqual(manifest['version'], '1.2.0')
+        self.assertEqual(addon.bl_info['version'], (1, 3, 0))
+        self.assertEqual(manifest['version'], '1.3.0')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 
@@ -490,13 +490,13 @@ class BlenderTests(unittest.TestCase):
         self.assertEqual(context.scene.objects.get(groom.name), groom)
         self.assertEqual(scalp.modifiers[0], mod)
 
-    def _explicit_native_fixture(self):
+    def _explicit_native_fixture(self, *, hanging=False):
         from any_hair.core import GroomConfig
 
         # A grooved hair shell with a lining. The open cap and collision head
         # use the same vertices and quads in the growth region.
         sectors, rings = 40, 22
-        def patch(radii, center_z, stop, rows, groove=0.):
+        def patch(radii, center_z, stop, rows, groove=0., hem=None):
             angles = 2 * np.pi * np.arange(sectors) / sectors
             verts, faces = [(0., 0., center_z + radii[2] - groove)], []
             for ring in range(1, rows + 1):
@@ -508,22 +508,53 @@ class BlenderTests(unittest.TestCase):
                     a = 1 + (ring - 1) * sectors + k
                     b = 1 + (ring - 1) * sectors + (k + 1) % sectors
                     faces.append((0, a, b) if ring == 1 else (a - sectors, a, b, b - sectors))
+            if hanging and hem is not None:
+                # Continue both sides of the lined shell into a rear curtain.
+                # Keep the front hem short and the rear hem above Z = 0.
+                rear = np.clip((np.sin(angles) - .30) / .40, 0., 1.)
+                for u in np.linspace(0., 1., 25)[1:]:
+                    start = len(verts)
+                    row_z = z - u * (.008 * (1. - rear) + (z - hem) * rear)
+                    verts.extend(zip(x, y * (1. - .10 * u * rear), row_z))
+                    for k in range(sectors):
+                        a, b = start + k, start + (k + 1) % sectors
+                        faces.append((a - sectors, a, b, b - sectors))
             return verts, faces
 
         def rim_indices(vertex_count):
             rim = list(range(vertex_count - sectors, vertex_count))
             return zip(rim, rim[1:] + rim[:1])
 
-        outer, outer_faces = patch((.116, .101, .132), .15, 1.70, rings, .006)
-        inner, inner_faces = patch((.109, .096, .132), .105, 1.70, rings, .006)
+        outer, outer_faces = patch((.116, .101, .132), .15, 1.70, rings, .006, hem=.020)
+        inner, inner_faces = patch((.109, .096, .132), .105, 1.70, rings, .006, hem=.019)
         n = len(outer)
         bridge = [(b, a, a + n, b + n) for a, b in rim_indices(n)]
         lining = [tuple(v + n for v in reversed(face)) for face in inner_faces]
-        source = self._binding_mesh('Hair shell', outer + inner, outer_faces + lining + bridge)
+        hair, faces = outer + inner, outer_faces + lining + bridge
+        if hanging:
+            # Disconnected, outward-facing lock overlapping the donor curtain
+            # by 32 mm, floating ~40 mm behind the neck. Only it reaches Z < 0.
+            xs = np.linspace(-.036, .036, 19)
+            for i, z in enumerate(np.linspace(.052, -.065, 31)):
+                start = len(hair)
+                y = .095 * np.sqrt(1. - (xs / .115)**2) + .05 * (z - .052)
+                hair.extend(zip(xs, y, np.full_like(xs, z)))
+                if i:
+                    for a in range(start, start + len(xs) - 1):
+                        faces.append((a - len(xs), a + 1 - len(xs), a + 1, a))
+        source = self._binding_mesh('Hair shell', hair, faces)
         nhead, cap_rings = 21, 8
         head_points, head_faces = patch((.097, .086, .106), .15, np.pi * nhead / (nhead + 1), nhead)
+        if hanging:
+            # Replace the bottom of the head with a continuous neck cylinder.
+            head_points = head_points[:1 + 18 * sectors]
+            head_faces = head_faces[:18 * sectors]
+            for z in np.linspace(.055, -.095, 21):
+                start = len(head_points)
+                head_points.extend((x, y, z) for x, y, _ in head_points[-sectors:])
+                head_faces.extend((a, a + sectors, b + sectors, b) for a, b in rim_indices(start))
         bottom = len(head_points)
-        head = self._binding_mesh('Closed Head', head_points + [(0., 0., .044)],
+        head = self._binding_mesh('Closed Head', head_points + [(0., 0., -.095 if hanging else .044)],
                                   head_faces + [(b, a, bottom) for a, b in rim_indices(bottom)], with_uv=True)
         open_head = self._binding_mesh('Open-neck Head', head_points, head_faces, with_uv=True)
         top_count = 1 + cap_rings * sectors
@@ -597,6 +628,40 @@ class BlenderTests(unittest.TestCase):
                             generate_volumetric_groom(context, source, head, config, scalp_vertex_group=invalid)
                         self.assertEqual(context.scene.objects.get(groom.name), groom)
         self.assertEqual(states, [object_state(o) for o in authored])
+
+    def test_explicit_bust_keeps_hanging_hair_off_the_neck(self):
+        from dataclasses import replace
+        from mathutils.bvhtree import BVHTree
+
+        source, head, *_, config = self._explicit_native_fixture(hanging=True)
+        config = replace(config, strand_count=3500, points_per_strand=24)
+        neck_top = .15 + .106 * np.cos(18 * np.pi / 22)
+        deps = bpy.context.evaluated_depsgraph_get()
+        skin, hair = (BVHTree.FromObject(obj, deps) for obj in (head, source))
+        # The full chart is also the collision sheet; no head proxy or mask.
+        with abi.solve(bpy.context, source, None, config, scalp_obj=head) as out:
+            xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+            offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+            joins = abi._view(out.curves.scalp_gather_end, out.curve_count).ravel()
+            roots, tips = xyz[offsets[:-1]], xyz[offsets[1:] - 1]
+            self.assertTrue(np.all((joins > 0) & (joins < np.diff(offsets))))
+            # Test every guide and follower, not just the visible rendering layer.
+            self.assertFalse(np.any(roots[:, 2] < neck_top - 1.e-6), roots[:, 2].min())
+            delta = xyz[offsets[:-1] + joins] - roots
+            horizontal = np.linalg.norm(delta[:, :2], axis=1)
+            suspect = (roots[:, 2] < .125) & (horizontal > .012) & (np.abs(delta[:, 2]) < horizontal)
+            for row in np.flatnonzero(suspect):
+                start = offsets[row]
+                prefix = xyz[start:start + joins[row] + 1]
+                for a, b in zip(prefix, prefix[1:]):
+                    # Long tangential runs along real skin or hair are valid.
+                    for p in np.linspace(a, b, 2 + int(np.linalg.norm(b - a) / .001)):
+                        gap = min(tree.find_nearest(tuple(p))[3] for tree in (skin, hair))
+                        self.assertLessEqual(gap, .006, (row, roots[row], p, gap))
+
+            render = slice(out.stats.guide_curve_count, None)
+            hanging = (tips[render, 2] < -.015) & (tips[render, 1] > .075) & (np.abs(tips[render, 0]) < .040)
+            self.assertTrue(hanging.any(), 'Lost the detached lower lock instead of rooting it upstream')
 
     def _check_contact_clearance(self, groom, head, mm):
         from mathutils import Vector
@@ -967,6 +1032,22 @@ class BlenderTests(unittest.TestCase):
             self.assertGreaterEqual(np.count_nonzero(floor), 2, "A follicle exclusion strip creates a bald trench")
             self.assertGreater(np.ptp(roots[floor, 0]), .010, "Valley roots should span the part, not one patch")
 
+    def _assert_follower_radius_envelope(self, out, config, stats):
+        # Check every native shaft control, not GN-scaled radii or just the
+        # attenuated roots. The upper draw in synthesize_clumps is .84 + .31.
+        first = out.stats.guide_curve_count
+        self.assertLess(first, out.curve_count)
+        offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()[first:]
+        layers = abi._view(out.curves.volume_layer, out.curve_count).ravel()[first:]
+        radii = abi._view(out.points.radius, out.point_count).ravel()[offsets[0]:offsets[-1]]
+        self.assertTrue(np.all(np.isfinite(radii) & (radii > 0)))
+        peaks = np.maximum.reduceat(radii, offsets[:-1] - offsets[0]) / stats['groom_mm_world']
+        halo_factor = np.where(layers == 3, .86, 1.)  # MTG_LAYER_HALO
+        limits = config.root_radius_mm * (.84 + .31) * halo_factor
+        worst = int(np.argmax(peaks / limits))
+        self.assertLessEqual(peaks[worst], limits[worst] * (1. + 1e-5),
+                             f'Follower {first + worst}, layer {layers[worst]} exceeds its unbound gauge (mm)')
+
     def test_p2_50k(self):
         from any_hair.core import GroomConfig
 
@@ -979,6 +1060,7 @@ class BlenderTests(unittest.TestCase):
             bpy.context.view_layer.update()
             with abi.solve(bpy.context, source, None, config) as out:
                 info = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+                self._assert_follower_radius_envelope(out, config, info)
                 offsets = abi._view(out.curves.offsets, out.curve_count + 1)
                 starts = offsets[out.stats.guide_curve_count:-1]
                 radii = abi._view(out.points.radius, out.point_count)[starts]
@@ -994,9 +1076,7 @@ class BlenderTests(unittest.TestCase):
         self.assertAlmostEqual(normalized['groom_mm_world'], normalized['skull_radius_world'] / 95, places=7)
         self.assertAlmostEqual(normalized_radius / metric_radius, 4.5, delta=.22)
 
-    def test_p2_both_braids_survive_rooting(self):
-        from any_hair.core import GroomConfig
-
+    def _p2_braid_source(self):
         path = Path(os.environ.get('MTG_P2_BRAID_GLB',
             'D:/Staging/mesh-to-groom/tripo-smart-uv-eval/ex08/tripo-out/uv-3-aaa0da32/model.glb'))
         if 'MTG_P2_BRAID_GLB' not in os.environ and not path.is_file():
@@ -1004,6 +1084,24 @@ class BlenderTests(unittest.TestCase):
         self.assertTrue(path.is_file(), f'Set MTG_P2_BRAID_GLB to the ex08 P2 fixture: {path}')
         bpy.ops.import_scene.gltf(filepath=str(path))
         source, = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+        return source
+
+    def test_rooted_and_grafted_follower_radius_envelope(self):
+        from any_hair.core import GroomConfig
+
+        # Obstructed plait mounts exercise the distal donor fallback. A
+        # non-default gauge also catches a hard-coded nominal-radius clamp.
+        source = self._p2_braid_source()
+        config = GroomConfig(front_axis='POS_X', auto_budget=False, strand_count=17000,
+                             points_per_strand=24, root_radius_mm=.071, tip_radius_mm=.018)
+        with abi.solve(bpy.context, source, None, config) as out:
+            stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            self._assert_follower_radius_envelope(out, config, stats)
+
+    def test_p2_both_braids_survive_rooting(self):
+        from any_hair.core import GroomConfig
+
+        source = self._p2_braid_source()
         config = GroomConfig(front_axis='POS_X', auto_budget=False, strand_count=17000, points_per_strand=24)
         with abi.solve(bpy.context, source, None, config) as out:
             rows = slice(out.stats.guide_curve_count, out.curve_count)

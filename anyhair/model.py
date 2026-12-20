@@ -161,6 +161,7 @@ class MeshData:
     corner_uv_valid: np.ndarray | None = None
     normal_corner_uv_valid: np.ndarray | None = None
     corner_color_valid: np.ndarray | None = None
+    part_names: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.positions = _dense(self.positions, np.float64)
@@ -219,6 +220,7 @@ class ScalpMeshData:
     mesh: MeshData
     tri_mask: np.ndarray | None = None
     flip_normals: bool = False
+    require_uv: bool = True
 
     def __post_init__(self):
         selected = slice(None)
@@ -230,6 +232,8 @@ class ScalpMeshData:
                                   "invalid_scalp_mask")
             self.tri_mask = _dense(mask, np.uint8)
             selected = self.tri_mask.astype(bool)
+        if not self.require_uv:
+            return  # Facial binding can generate its own chart.
         uv = self.mesh.corner_uvs
         valid = self.mesh.corner_uv_valid
         if uv is None or valid is not None and not valid.reshape(-1, 3)[selected].all():
@@ -557,7 +561,7 @@ def _solve_config(mesh, config, head, bridge, *, cards_v2=False, origin=None):
             dataclass_keys = {item.name for item in fields(types.GroomConfig)}
             if overrides.keys() - dataclass_keys:
                 raise _parameter_error(f"Unknown standalone groom options: {sorted(overrides.keys() - dataclass_keys)}.")
-            if "hair_style_preset" in overrides and overrides["hair_style_preset"] not in {"DEFAULT", "REALISTIC_FINE", "TOUSLED"}:
+            if "hair_style_preset" in overrides and overrides["hair_style_preset"] not in import_addon_core("presets").HEAD_PRESETS:
                 raise _parameter_error("Invalid hair_style_preset.")
             if "strand_count" in overrides:
                 overrides.setdefault("auto_budget", False)
@@ -600,6 +604,8 @@ def _scalp_input(mesh, scalp, bridge, *, origin=None, facial=False):
     if isinstance(scalp, MeshData) and not facial:
         scalp = ScalpMeshData(scalp)
     if isinstance(scalp, ScalpMeshData):
+        if not facial and not scalp.require_uv:
+            raise _parameter_error("Only facial binding supports a UV-optional scalp.")
         surface, mask, flip = scalp.mesh, scalp.tri_mask, scalp.flip_normals
     elif facial and isinstance(scalp, MeshData):
         # Facial binding generates a chart when authored UVs are absent.
@@ -669,20 +675,23 @@ def _frame_dict(frame):
     return fields
 
 
-# ABI 101 still carries these streams, but none of the CLI exporters uses them.
+# Skip unused streams for bare geometry exports. A Blender scene also needs parent_point_u.
 _LEAN_OMIT_POINT_FIELDS = frozenset({"ribbon_spread_xyz", "ribbon_normal_xyz", "ribbon_finish",
                                     "flyaway_gain", "parent_point_u"})
 
 
-def solve_groom_mesh(mesh: MeshData, config=None, scalp: ScalpMeshData | MeshData | None = None,
-                     native_lib=None, *, head: MeshData | None = None, full_fields: bool = True) -> GroomResult:
-    """Solve to owned world-space arrays. Pass full_fields=False for CLI export streams."""
-    bridge, lib, _ = _load_native(native_lib)
+def _solve_origin(mesh):
+    """Use one float64 anchor for hair, collision and binding geometry."""
     if not np.isfinite(mesh.positions).all():
         raise _mesh_error("The source mesh has non-finite vertex coordinates.")
-    # The groom's bounds define the working origin. Use the same translation
-    # for the head and scalp so their alignment and authored UVs are preserved.
-    origin = mesh.positions.min(axis=0) * .5 + mesh.positions.max(axis=0) * .5
+    return mesh.positions.min(axis=0) * .5 + mesh.positions.max(axis=0) * .5
+
+
+def solve_groom_mesh(mesh: MeshData, config=None, scalp: ScalpMeshData | MeshData | None = None,
+                     native_lib=None, *, head: MeshData | None = None, full_fields: bool = True) -> GroomResult:
+    """Solve to owned world-space arrays. Pass full_fields=False for bare (non-Blender) exports."""
+    bridge, lib, _ = _load_native(native_lib)
+    origin = _solve_origin(mesh)
     mode = config.get("groom_mode", "head") if isinstance(config, Mapping) else getattr(config, "groom_mode", "HEAD_HAIR")
     facial = mode in ("facial", "beard", "FACIAL_HAIR")
     scalp_arg = _scalp_input(mesh, scalp, bridge, origin=origin, facial=facial)
@@ -761,6 +770,14 @@ def solve_groom_mesh(mesh: MeshData, config=None, scalp: ScalpMeshData | MeshDat
                 if key in stats and len(stats[key]):
                     stats[key] = world_positions(stats[key]).tolist()
             frame = _frame_dict(out.frame)
+            if facial:
+                # ABI 101's legacy frame substitutes +X for either Z direction.
+                forward, up = stats.get("forward_axis"), stats.get("up_axis")
+                if (any(type(axis) is not int or not 1 <= axis < len(bridge.FACIAL_AXES) for axis in (forward, up))
+                        or (forward - 1) // 2 == (up - 1) // 2):
+                    raise ValueError("Invalid facial orientation diagnostics")
+                frame.update(front_axis=forward, forward_axis=forward, up_axis=up,
+                             forward_axis_name=bridge.FACIAL_AXES[forward], up_axis_name=bridge.FACIAL_AXES[up])
             frame["origin_world"] = tuple(world_positions(frame["origin_world"]).tolist())
         except (ValueError, TypeError) as exc:
             raise CliError("invalid_native_result", ExitCode.NATIVE_ABI,
@@ -798,15 +815,18 @@ def solve_cards_mesh(mesh: MeshData, config=None, scalp: ScalpMeshData | MeshDat
         card_config = make_config(**{key: _u32(value, key) for key, value in options.items()})
     else:
         raise _parameter_error("Expected a native card config or a mapping of card options.")
-    scalp_arg = _scalp_input(mesh, scalp, bridge)
+    origin = _solve_origin(mesh) if v2 else None
+    scalp_arg = _scalp_input(mesh, scalp, bridge, origin=origin)
     if scalp_arg is not None:
         card_config.scalp = C.pointer(scalp_arg)
-    cfg = _solve_config(mesh, solve_config, head, bridge, cards_v2=v2)
-    source = _marshal_mesh(mesh, bridge, fallback_color=cfg.fallback_color_linear_rgb)
+    cfg = _solve_config(mesh, solve_config, head, bridge, cards_v2=v2, origin=origin)
+    source = _marshal_mesh(mesh, bridge, fallback_color=cfg.fallback_color_linear_rgb, origin=origin)
     solve = bridge.solve_cards_v2 if v2 else bridge.solve_cards
     try:
         # The shared bridge copies vertices, faces, atlas and motion before its own finally/free.
         result = solve(source, cfg, card_config, library_path=path)
+        if v2:
+            bridge.restore_cards_world(result, origin)
     except (RuntimeError, ValueError) as exc:
         # Current ctypes card adapters expose nonzero C status through this documented message shape.
         failure = re.fullmatch(rf"ah_solve_cards_v{abi_version} returned (\d+): (.*)", str(exc), re.DOTALL)

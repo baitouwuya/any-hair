@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
 .venv/
 venv/
 
@@ -17,6 +18,8 @@ addon/any_hair/bin/
 
 # Local Tripo/API/session state & logs
 .tripo/
+.codex
+tmp/
 *.log
 *.npz
 *.blend

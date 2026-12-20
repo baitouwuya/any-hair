@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import bpy
 
+from . import mcp_bridge
 from .operators import (
     facial_binding_kwargs, groom_scalp_kwargs, resolve_active_cards, resolve_active_groom, resolve_source_mesh,
 )
 from .core.groom_setup import find_finish_modifier, find_groom_guides
 from .core.types import GROOM_MODE_KEY
+from .core.presets import CARD_PRESETS, GROOM_PRESET_ITEMS
 from .core.ue_groom_export import UE_GUIDES_ONLY
 from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
 
@@ -33,13 +35,20 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
         s = context.scene.any_hair
         src = resolve_source_mesh(context)
 
+        row = layout.row(align=True)
+        port = mcp_bridge.port()
+        if not port:
+            row.prop(s, "mcp_bridge_port")
+        row.operator("any_hair.toggle_mcp_bridge", text=f"Stop MCP Bridge (:{port})" if port else "Start MCP Bridge")
+
         box = layout.box()
         row = box.row(align=True)
         row.label(text="输入模型与朝向", icon="OUTLINER_OB_MESH")
         row.operator("any_hair.import_mesh", text="导入模型", icon="IMPORT")
 
-        facial = s.groom_mode == "FACIAL_HAIR"
-        box.prop(s, "groom_mode")
+        facial = s.output_mode == "CURVES" and s.groom_mode == "FACIAL_HAIR"
+        if s.output_mode == "CURVES":
+            box.prop(s, "groom_mode")
         box.prop(s, "source_mesh", text="Beard Sculpt" if facial else "源发块")
         if s.source_mesh is None and src is not None:
             sub = box.row()
@@ -73,7 +82,8 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
                 row.alert = True
                 row.label(text=str(exc), icon="ERROR")
         else:
-            box.prop(s, "hair_style_preset")
+            if s.output_mode == "CURVES":
+                box.prop(s, "hair_style_preset")
             box.prop(s, "head_mesh")
             box.prop(s, "scalp_mode")
             row = box.row(align=True)
@@ -91,21 +101,25 @@ class VIEW3D_PT_any_hair_main(bpy.types.Panel):
                 sub = box.row()
                 sub.alert = True
                 sub.label(text=str(exc), icon="ERROR")
+        box.prop(s, "hide_source_mesh")
         if not facial:
             box.prop(s, "front_axis")
             box.prop(s, "parting_mode")
             box.prop(s, "flow_precision")
 
+        mode_box = layout.box()
+        mode_box.label(text="输出模式", icon="MOD_BUILD")
+        row = mode_box.row(align=True)
+        row.prop(s, "output_mode", expand=True)
+
         col = layout.column(align=True)
         col.scale_y = 1.45
-        if facial:
+        if s.output_mode == "CARDS":
+            col.operator("any_hair.generate_cards", icon="MESH_GRID")
+        elif facial:
             col.operator("any_hair.generate", text="Generate Beard Groom", icon="CURVES")
         else:
             col.operator("any_hair.generate", icon="CURVES")
-
-        status = layout.row()
-        status.enabled = False
-        status.label(text="发片头发 (Hair Cards)：待开发中", icon="TIME")
 
         if s.last_summary:
             info = layout.box()
@@ -130,15 +144,13 @@ class VIEW3D_PT_any_hair_cards(bpy.types.Panel):
 
         row = layout.row(align=True)
         row.label(text="面数预设:")
-        for code, title in (("LOW", "5k"), ("MEDIUM", "15k"), ("HIGH", "35k"), ("ULTRA", "75k")):
-            op = row.operator("any_hair.apply_card_preset", text=title)
+        for code, budget in CARD_PRESETS.items():
+            op = row.operator("any_hair.apply_card_preset", text=f"{budget // 1000}k")
             op.preset = code
 
         col = layout.column(align=True)
         col.prop(s, "card_style")
         col.prop(s, "card_triangle_budget")
-        col.prop(s, "card_profile")
-        col.prop(s, "card_include_undercoat_cap")
         col.prop(s, "seed")
 
         layout.separator()
@@ -200,11 +212,17 @@ class VIEW3D_PT_any_hair_volume(bpy.types.Panel):
             col.prop(s, "seed", text="Seed")
             return
 
+        if s.output_mode == "CARDS":
+            col = layout.column(align=True)
+            for key in ("volume_loft", "thread_count", "depth_step_mm", "scalp_inset_ratio", "head_clearance_mm"):
+                col.prop(s, key)
+            return
+
         layout.prop(s, "auto_budget", toggle=True)
         row = layout.row(align=True)
         row.enabled = not s.auto_budget
         row.label(text="密度预设:")
-        for code, title in (("LIGHT", "轻量 20k"), ("STANDARD", "标准 42k"), ("HERO", "影视 62k")):
+        for code, title, _ in GROOM_PRESET_ITEMS:
             op = row.operator("any_hair.apply_preset", text=title)
             op.preset = code
 
@@ -408,6 +426,7 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
 
 CLASSES = (
     VIEW3D_PT_any_hair_main,
+    VIEW3D_PT_any_hair_cards,
     VIEW3D_PT_any_hair_volume,
     VIEW3D_PT_any_hair_shader,
     VIEW3D_PT_any_hair_live,

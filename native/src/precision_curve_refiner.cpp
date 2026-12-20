@@ -1627,10 +1627,11 @@ unsigned CurveRefiner::roll_part_launch(const DraftCurve &curve, unsigned gather
         if (span < 6.f * mm || (!resume && across < .30f * span) || dot(delta, forward) < .34f * span ||
             side * bank_distance < -4.5f * scene_mm || (resume && side != root_side))
             continue;
-        // The first handle lifts off the skin. The second matches the
-        // measured shaft without putting a handle back across the valley.
+        // On a source-fitted bed, lean toward the shoulder in proportion to
+        // its transverse run. Keep the steeper lift for skin pins and returns.
         const float follow = std::clamp(dot(delta, seam_axis) / span, -.55f, .55f);
-        const auto raise = unit(Vec3f{0.f, 0.f, 1.f} + away * .13f + seam_axis * (.32f * follow));
+        const float lean = source.source_fitted_bed() && !resume ? .65f * across / span : .13f;
+        const auto raise = unit(Vec3f{0.f, 0.f, 1.f} + away * lean + seam_axis * (.32f * follow));
         const float lift = std::clamp(.48f * across + .32f * std::max(0.f, delta.z), 3.f * mm, 12.f * mm);
         const auto first = p + raise * lift;
         const auto last = q - forward * (.38f * span);

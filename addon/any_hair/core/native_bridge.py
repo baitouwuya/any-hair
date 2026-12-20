@@ -720,6 +720,451 @@ def solve_cards(source, solve_config=None, card_config=None, *, library_path=Non
         lib.ah_free_cards_v1(C.byref(out))
 
 
+AH_CARDS_ABI_VERSION_2 = 2
+AH_CARD_STYLE_ANIME_VROID_TUBE = 1
+AH_CARD_STYLE_REALISTIC_MH_STRIP = 2
+AH_CARD_MATERIAL_OPAQUE_GRADIENT = 1
+AH_CARD_MATERIAL_ALPHA_ATLAS = 2
+AH_CARD_V2_SKIP_ATLAS = AH_CARD_SKIP_BUILTIN_ATLAS
+AH_CARD_V2_BAKE_ALBEDO_ALPHA = 1 << 0
+AH_CARD_V2_BAKE_NORMAL_FLOW = 1 << 1
+AH_CARD_V2_BAKE_ATTR_ID_DEPTH = 1 << 2
+AH_CARD_V2_BAKE_ALL = (1 << 3) - 1
+AH_CARD_V2_ALBEDO_ALPHA_SRGB = 0x201
+AH_CARD_V2_NORMAL_FLOW_LINEAR = 0x202
+AH_CARD_V2_ATTR_ID_DEPTH_LINEAR = 0x203
+AH_CARDS_V2_MIN_TRIANGLES = 5000
+AH_CARDS_V2_MAX_TRIANGLES = 80000
+AH_CARDS_V2_ANIME_TRIANGLES = 16000
+AH_CARDS_V2_REALISTIC_TRIANGLES = 32000
+AH_CARDS_V2_MAX_TILES = 32
+AH_CARD_V2_RANGE_LOFT_CAPS = 1 << 3
+AH_CARD_V2_RANGE_SCULPTED_APEX = 1 << 4
+
+
+class AhCardsV2Config(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('abi_version', U32), ('style_mode', U32), ('material_mode', U32),
+        ('seed', U32), ('triangle_budget', U32), ('atlas_width', U32), ('atlas_height', U32),
+        ('tile_count', U32), ('atlas_plane_mask', U32), ('flags', U32), ('reserved', U32),
+        ('scalp', C.POINTER(MtgScalpInputV1)),
+    ]
+
+
+class AhCardsV2TileRect(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('u0', F32), ('v0', F32), ('u1', F32), ('v1', F32),
+        ('density_class', U32), ('role_flags', U32),
+    ]
+
+
+class AhCardsV2Vertex(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('position', F32 * 3), ('normal', F32 * 3), ('linear_rgba', F32 * 4),
+    ]
+
+
+class AhCardsV2CardRange(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('first_vertex', U32), ('vertex_count', U32), ('first_index', U32), ('index_count', U32),
+        ('first_quad_index', U32), ('quad_index_count', U32), ('structural_lock_id', U32),
+        ('component_id', I32), ('feature_role', U32), ('layer_role', U32),
+        ('tip_archetype', U32), ('tile_index', U32), ('is_closed_tube', U32), ('flags', U32),
+    ]
+
+
+class AhCardsV2AtlasPlane(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('semantic', U32), ('format', U32), ('width', U32), ('height', U32),
+        ('byte_stride', U32), ('row_order', U32), ('byte_count', U64), ('pixels', C.POINTER(C.c_uint8)),
+    ]
+
+
+class AhCardsV2Output(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('abi_version', U32), ('vertex_count', U32), ('index_count', U32),
+        ('quad_index_count', U32), ('card_count', U32), ('tile_count', U32), ('atlas_plane_count', U32),
+        ('structural_lock_count', U32), ('triangle_budget', U32), ('style_mode', U32), ('material_mode', U32),
+        ('flags', U32), ('reserved', U32), ('owner', C.c_void_p),
+        ('vertices', C.POINTER(AhCardsV2Vertex)), ('indices', C.POINTER(U32)),
+        ('quad_indices', C.POINTER(U32)), ('index_uv', PF), ('quad_index_uv', PF),
+        ('cards', C.POINTER(AhCardsV2CardRange)), ('tiles', C.POINTER(AhCardsV2TileRect)),
+        ('atlas_planes', C.POINTER(AhCardsV2AtlasPlane)), ('frame', MtgCanonicalFrame),
+        ('meters_per_world_unit', F64), ('groom_mm_world', F64),
+        ('stage02_ms', F64), ('backend_ms', F64), ('atlas_ms', F64),
+    ]
+
+
+AH_CARDS_MOTION_VERSION = 1
+AH_CARD_MOTION_LOOSE, AH_CARD_MOTION_TAIL, AH_CARD_MOTION_BRAID = range(3)
+
+
+class AhCardsMotionGuide(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('first_point', U32), ('point_count', U32), ('structural_lock_id', U32), ('motion_group_id', U32),
+        ('component_id', I32), ('attachment_component_id', I32), ('scalp_triangle', I32),
+        ('throat_index', I32),
+        ('feature_role', U32), ('group_kind', U32), ('emergence_index', U32),
+        ('scalp_barycentric', F32 * 3),
+    ]
+
+
+class AhCardsMotionPoint(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('position', F32 * 3), ('tangent', F32 * 3), ('normal', F32 * 3), ('binormal', F32 * 3),
+        ('scalp_arc_u', F32),
+        ('braid_section', I32),
+    ]
+
+
+class AhCardsMotionRow(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('first_vertex', U32), ('vertex_count', U32), ('card_id', U32), ('guide_id', U32),
+        ('motion_group_id', U32), ('layer_id', U32), ('segment', U32),
+        ('fraction', F32), ('scalp_arc_u', F32), ('rest_width', F32), ('rest_thickness', F32),
+    ]
+
+
+class AhCardsMotionRig(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ('struct_size', U32), ('version', U32), ('guide_count', U32), ('point_count', U32),
+        ('row_count', U32), ('group_count', U32),
+        ('guides', C.POINTER(AhCardsMotionGuide)),
+        ('points', C.POINTER(AhCardsMotionPoint)),
+        ('rows', C.POINTER(AhCardsMotionRow)),
+        ('head_center', F32 * 3), ('head_radii', F32 * 3),
+        ('neck_center_xy', F32 * 2), ('neck_top_radii_xy', F32 * 2), ('neck_bottom_radii_xy', F32 * 2),
+        ('neck_z_bottom', F32), ('neck_z_top', F32), ('skull_radius', F32),
+        ('reserved', U32),
+    ]
+
+
+CARD_V2_ABI_LAYOUT = {
+    AhCardsMotionRig: (112, 8, dict(struct_size=0, version=4, guide_count=8, point_count=12, row_count=16,
+                                    group_count=20, guides=24, points=32, rows=40, head_center=48,
+                                    head_radii=60, neck_center_xy=72, neck_top_radii_xy=80,
+                                    neck_bottom_radii_xy=88, neck_z_bottom=96, neck_z_top=100,
+                                    skull_radius=104, reserved=108)),
+    AhCardsMotionRow: (44, 4, dict(first_vertex=0, vertex_count=4, card_id=8, guide_id=12,
+                                    motion_group_id=16, layer_id=20, segment=24, fraction=28,
+                                    scalp_arc_u=32, rest_width=36, rest_thickness=40)),
+    AhCardsMotionPoint: (56, 4, dict(position=0, tangent=12, normal=24, binormal=36, scalp_arc_u=48,
+                                      braid_section=52)),
+    AhCardsMotionGuide: (56, 4, dict(first_point=0, point_count=4, structural_lock_id=8, motion_group_id=12,
+                                      component_id=16, attachment_component_id=20, scalp_triangle=24,
+                                      throat_index=28, feature_role=32, group_kind=36, emergence_index=40,
+                                      scalp_barycentric=44)),
+    AhCardsV2Config: (56, 8, dict(struct_size=0, abi_version=4, style_mode=8, material_mode=12,
+                                  seed=16, triangle_budget=20, atlas_width=24, atlas_height=28,
+                                  tile_count=32, atlas_plane_mask=36, flags=40, reserved=44, scalp=48)),
+    AhCardsV2TileRect: (24, 4, dict(u0=0, v0=4, u1=8, v1=12, density_class=16, role_flags=20)),
+    AhCardsV2Vertex: (40, 4, dict(position=0, normal=12, linear_rgba=24)),
+    AhCardsV2CardRange: (56, 4, dict(first_vertex=0, vertex_count=4, first_index=8, index_count=12,
+                                     first_quad_index=16, quad_index_count=20, structural_lock_id=24,
+                                     component_id=28, feature_role=32, layer_role=36, tip_archetype=40,
+                                     tile_index=44, is_closed_tube=48, flags=52)),
+    AhCardsV2AtlasPlane: (40, 8, dict(semantic=0, format=4, width=8, height=12, byte_stride=16,
+                                      row_order=20, byte_count=24, pixels=32)),
+    AhCardsV2Output: (208, 8, dict(struct_size=0, abi_version=4, vertex_count=8, index_count=12,
+                                   quad_index_count=16, card_count=20, tile_count=24, atlas_plane_count=28,
+                                   structural_lock_count=32, triangle_budget=36, style_mode=40,
+                                   material_mode=44, flags=48, reserved=52, owner=56, vertices=64,
+                                   indices=72, quad_indices=80, index_uv=88, quad_index_uv=96,
+                                   cards=104, tiles=112, atlas_planes=120, frame=128,
+                                   meters_per_world_unit=168, groom_mm_world=176,
+                                   stage02_ms=184, backend_ms=192, atlas_ms=200)),
+}
+
+
+def verify_card_v2_layout():
+    for cls, (size, alignment, offsets) in CARD_V2_ABI_LAYOUT.items():
+        actual = {key: getattr(cls, key).offset for key, _ in cls._fields_}
+        if (C.sizeof(cls), C.alignment(cls), actual) != (size, alignment, offsets):
+            raise RuntimeError(f'Cards ABI v2 layout mismatch: {cls.__name__}')
+    return AH_CARDS_ABI_VERSION_2
+
+
+verify_card_v2_layout()
+
+
+@lru_cache(maxsize=None)
+def load_cards_v2_library(path=None):
+    lib = load_cards_library(path)
+    for name, result, args in (
+        ('ah_cards_abi_version_v2', U32, []),
+        ('ah_free_cards_v2', None, [C.POINTER(AhCardsV2Output)]),
+        ('ah_solve_cards_v2', I32, [C.POINTER(MtgInputMesh), C.POINTER(MtgSolveConfig),
+                                    C.POINTER(AhCardsV2Config), C.POINTER(AhCardsV2Output)]),
+    ):
+        try:
+            func = getattr(lib, name)
+        except AttributeError as exc:
+            raise RuntimeError(f'{lib._name} is missing the cards ABI v2 export {name}') from exc
+        func.argtypes, func.restype = args, result
+    version = lib.ah_cards_abi_version_v2()
+    if version != AH_CARDS_ABI_VERSION_2:
+        raise RuntimeError(f'{lib._name} exports cards ABI v2={version}, expected {AH_CARDS_ABI_VERSION_2}')
+    motion_query = getattr(lib, 'ah_cards_motion_rig_v2', None)
+    if motion_query is not None:
+        motion_query.restype = I32
+        motion_query.argtypes = [C.POINTER(AhCardsV2Output), C.POINTER(AhCardsMotionRig)]
+    return lib
+
+
+def make_card_v2_config(*, style_mode=AH_CARD_STYLE_ANIME_VROID_TUBE, material_mode=0, seed=519201,
+                        triangle_budget=0, atlas_width=0, atlas_height=0, tile_count=0,
+                        atlas_plane_mask=0, flags=0, scalp=None):
+    values = (style_mode, material_mode, seed, triangle_budget, atlas_width, atlas_height,
+              tile_count, atlas_plane_mask, flags)
+    if any(not 0 <= int(value) <= 0xffffffff for value in values):
+        raise ValueError('Cards v2 config values must fit uint32')
+    return AhCardsV2Config(C.sizeof(AhCardsV2Config), AH_CARDS_ABI_VERSION_2,
+                           *(int(v) for v in values), 0, scalp)
+
+
+def _copy_card_motion(lib, out):
+    """Copy the optional desktop sidecar before the owning result is freed."""
+    import numpy as np
+
+    query = getattr(lib, 'ah_cards_motion_rig_v2', None)
+    if query is None:
+        return None  # Original v2 DLLs still support static cards.
+    rig = AhCardsMotionRig(C.sizeof(AhCardsMotionRig), AH_CARDS_MOTION_VERSION)
+    if query(C.byref(out), C.byref(rig)) != 0:
+        raise RuntimeError('Cards v2 motion sidecar query failed')
+    if out.style_mode == AH_CARD_STYLE_ANIME_VROID_TUBE and not rig.guide_count:
+        return None
+    if not (rig.guide_count and rig.point_count and rig.row_count and rig.group_count and
+            rig.guides and rig.points and rig.rows):
+        raise RuntimeError('Cards v2 returned an incomplete motion rig')
+
+    def copy(ptr, count, record):
+        dtype = np.dtype(record)
+        return np.frombuffer(C.string_at(ptr, count * C.sizeof(record)), dtype=dtype).copy()
+
+    return dict(
+        guides=copy(rig.guides, rig.guide_count, AhCardsMotionGuide),
+        points=copy(rig.points, rig.point_count, AhCardsMotionPoint),
+        rows=copy(rig.rows, rig.row_count, AhCardsMotionRow),
+        head_center=np.array(rig.head_center), head_radii=np.array(rig.head_radii),
+        neck_center_xy=np.array(rig.neck_center_xy), neck_top_radii_xy=np.array(rig.neck_top_radii_xy),
+        neck_bottom_radii_xy=np.array(rig.neck_bottom_radii_xy),
+        neck_z=np.array([rig.neck_z_bottom, rig.neck_z_top]), skull_radius=np.array(rig.skull_radius),
+        group_count=np.array(rig.group_count), front_axis=np.array(out.frame.front_axis),
+        meters_per_world_unit=np.array(out.meters_per_world_unit),
+    )
+
+
+def solve_cards_v2(source, solve_config=None, card_config=None, *, library_path=None):
+    """Solve cards with Stage 0–1 sculpted sections or Stage 0–2 Realistic rails."""
+    import numpy as np
+
+    lib = load_cards_v2_library(library_path)
+    mesh = source.data if isinstance(source, MeshSnapshot) else source
+    out = AhCardsV2Output(C.sizeof(AhCardsV2Output), AH_CARDS_ABI_VERSION_2)
+    try:
+        status = lib.ah_solve_cards_v2(
+            C.byref(mesh),
+            C.byref(solve_config) if solve_config is not None else None,
+            C.byref(card_config) if card_config is not None else None,
+            C.byref(out),
+        )
+        if status:
+            error = (lib.ah_cards_last_error() or b'').decode('utf-8', 'replace')
+            raise RuntimeError(f'ah_solve_cards_v2 returned {status}: {error}')
+        if not (out.owner and out.vertices and out.indices and out.cards and out.tiles and
+                out.card_count and out.vertex_count and out.index_count and out.index_count % 3 == 0 and
+                out.tile_count and out.index_uv):
+            raise RuntimeError('Cards ABI v2 success returned incomplete buffers')
+        packed = _view(C.cast(out.vertices, PF), out.vertex_count, 10)
+        range_dtype = np.dtype([
+            ('first_vertex', np.uint32), ('vertex_count', np.uint32),
+            ('first_index', np.uint32), ('index_count', np.uint32),
+            ('first_quad_index', np.uint32), ('quad_index_count', np.uint32),
+            ('structural_lock_id', np.uint32), ('component_id', np.int32),
+            ('feature_role', np.uint32), ('layer_role', np.uint32),
+            ('tip_archetype', np.uint32), ('tile_index', np.uint32),
+            ('is_closed_tube', np.uint32), ('flags', np.uint32),
+        ])
+        ranges = np.frombuffer(
+            C.string_at(out.cards, out.card_count * C.sizeof(AhCardsV2CardRange)),
+            dtype=range_dtype,
+        ).copy()
+        tile_dtype = np.dtype([
+            ('u0', np.float32), ('v0', np.float32), ('u1', np.float32), ('v1', np.float32),
+            ('density_class', np.uint32), ('role_flags', np.uint32),
+        ])
+        tiles = np.frombuffer(
+            C.string_at(out.tiles, out.tile_count * C.sizeof(AhCardsV2TileRect)),
+            dtype=tile_dtype,
+        ).copy()
+        planes = {}
+        for i in range(out.atlas_plane_count):
+            plane = out.atlas_planes[i]
+            if (plane.semantic not in (AH_CARD_V2_ALBEDO_ALPHA_SRGB, AH_CARD_V2_NORMAL_FLOW_LINEAR,
+                                       AH_CARD_V2_ATTR_ID_DEPTH_LINEAR) or
+                    plane.semantic in planes or plane.format != 1 or plane.row_order != 0 or
+                    not plane.pixels or not plane.width or not plane.height or
+                    plane.byte_stride < plane.width * 4 or plane.byte_count != plane.byte_stride * plane.height):
+                raise RuntimeError('Cards ABI v2 returned an invalid RGBA8 plane')
+            rows = _view(plane.pixels, plane.height, plane.byte_stride)
+            planes[plane.semantic] = dict(
+                width=plane.width, height=plane.height, byte_stride=plane.byte_stride,
+                row_order=plane.row_order, format=plane.format,
+                pixels=rows[:, :plane.width * 4].reshape(plane.height, plane.width, 4).copy(),
+            )
+        quads = (_view(out.quad_indices, out.quad_index_count // 4, 4).copy()
+                 if out.quad_index_count and out.quad_indices else np.zeros((0, 4), dtype=np.uint32))
+        quad_uv = (_view(out.quad_index_uv, out.quad_index_count, 2).copy()
+                   if out.quad_index_count and out.quad_index_uv else np.zeros((0, 2), dtype=np.float32))
+        tri_uv = _view(out.index_uv, out.index_count, 2).copy()
+        solver_name = 'native_stage02_realistic_mh_strip_v2'
+        if out.style_mode == AH_CARD_STYLE_ANIME_VROID_TUBE:
+            solver_name = ('native_stage02_anime_vroid_blades_v2'
+                           if np.all(ranges['flags'] & AH_CARD_V2_RANGE_LOFT_CAPS)
+                           else 'native_stage02_anime_vroid_tube_v2')
+        meta = dict(
+            abi_version=out.abi_version,
+            solver=solver_name,
+            style_mode=out.style_mode,
+            material_mode=out.material_mode,
+            flags=out.flags,
+            tile_count=out.tile_count,
+            structural_lock_count=out.structural_lock_count,
+            triangle_budget=out.triangle_budget,
+            source_triangle_count=0,
+            native_curve_count=0,
+            stage02_ms=float(out.stage02_ms),
+            backend_ms=float(out.backend_ms),
+            atlas_ms=float(out.atlas_ms),
+            frame=dict(
+                origin_world=tuple(out.frame.origin_world),
+                front_axis=out.frame.front_axis,
+                front_confidence=out.frame.front_confidence,
+                world_units_per_canonical_unit=out.frame.world_units_per_canonical_unit,
+            ),
+            meters_per_world_unit=out.meters_per_world_unit,
+            groom_mm_world=out.groom_mm_world,
+        )
+        return dict(
+            vertices=packed[:, :3].copy(),
+            normals=packed[:, 3:6].copy(),
+            colors=packed[:, 6:10].copy(),
+            indices=_view(out.indices, out.index_count // 3, 3).copy(),
+            quads=quads,
+            index_uv=tri_uv,
+            quad_index_uv=quad_uv,
+            motion_rig=_copy_card_motion(lib, out),
+            card_ranges=ranges,
+            tiles=tiles,
+            atlas_planes=planes,
+            metadata=meta,
+        )
+    finally:
+        lib.ah_free_cards_v2(C.byref(out))
+
+
+def restore_cards_world(result, origin):
+    """Translate owned v2 positions, not directions, dimensions or barycentrics."""
+    import numpy as np
+
+    origin = np.asarray(origin, dtype=np.float64)
+    result['vertices'] = result['vertices'] + origin
+    frame = result['metadata']['frame']
+    frame['origin_world'] = tuple((frame['origin_world'] + origin).tolist())
+    motion = result['motion_rig']
+    if motion is not None:
+        # Promote the position field before adding a far-world translation.
+        # The original packed ctypes layout remains unchanged on the ABI side.
+        points = motion['points']
+        dtype = np.dtype([(key, (np.float64, 3) if key == 'position' else points.dtype[key])
+                          for key in points.dtype.names])
+        points = motion['points'] = points.astype(dtype)
+        points['position'] += origin
+        motion['head_center'] = motion['head_center'] + origin
+        motion['neck_center_xy'] = motion['neck_center_xy'] + origin[:2]
+        motion['neck_z'] = motion['neck_z'] + origin[2]
+    return result
+
+
+def solve_cards_v2_blender(context, source_object, head_object, options, *,
+                           style_mode=AH_CARD_STYLE_ANIME_VROID_TUBE, material_mode=0,
+                           seed=519201, triangle_budget=0, atlas_width=0, atlas_height=0,
+                           tile_count=0, atlas_plane_mask=0, flags=0,
+                           scalp_obj=None, scalp_vertex_group=None, scalp_flip_normals=False,
+                           local_space=False, library_path=None):
+    """Return world-space v2 streams, or local streams plus origin for Blender objects."""
+    if source_object == head_object:
+        raise ValueError('Choose a separate head mesh for Cards v2')
+    depsgraph = context.evaluated_depsgraph_get()
+    source = MeshSnapshot(depsgraph, source_object, center_origin=True)
+    scalp = None
+    scalp_input = None
+    if scalp_vertex_group is not None:
+        if scalp_obj is not None or head_object is None or not scalp_vertex_group:
+            raise ValueError('Select a scalp object or a non-empty scalp vertex group on the head mesh')
+        scalp_obj = head_object
+    if scalp_obj is None and scalp_flip_normals:
+        raise ValueError('Flipping scalp normals requires an explicit scalp')
+    if scalp_obj is not None:
+        if scalp_obj == source_object or scalp_obj.type != 'MESH':
+            raise ValueError('Choose a scalp mesh separate from the source hair mesh')
+        scalp = MeshSnapshot(depsgraph, scalp_obj, explicit_scalp=True,
+                             scalp_vertex_group=scalp_vertex_group, origin=source.origin)
+        mask = scalp.face_mask
+        scalp_input = MtgScalpInputV1(
+            struct_size=C.sizeof(MtgScalpInputV1), version=MTG_SCALP_INPUT_V1_VERSION,
+            mesh=C.pointer(scalp.data), face_mask_count=mask.size if mask is not None else 0,
+            flags=MTG_SCALP_FLAG_FLIP_NORMALS if scalp_flip_normals else 0,
+            face_mask=scalp.pointer(mask, C.POINTER(C.c_uint8)) if mask is not None else None)
+    head = None
+    head_mesh = None
+    if head_object is not None:
+        if scalp is not None and scalp_obj == head_object:
+            head_mesh = MtgInputMesh.from_buffer_copy(scalp.data)
+            head_mesh.triangle_uv = None
+        else:
+            head = MeshSnapshot(depsgraph, head_object, geometry_only=True, origin=source.origin)
+            head_mesh = head.data
+    solve_cfg = MtgSolveConfig(
+        struct_size=C.sizeof(MtgSolveConfig), abi_version=MTG_ABI_VERSION,
+        front_axis=FRONTS.index(options.front_axis),
+        parting_mode=('AUTO', 'CENTER', 'LEFT_SIDE', 'RIGHT_SIDE', 'WHORL').index(options.parting_mode),
+        seed=options.seed, strand_count=0, points_per_curve=0, max_macro_locks=0,
+        thread_count=options.thread_count,
+        flow_precision=('AUTO', 'COARSE', 'STANDARD', 'ULTRA_FINE').index(options.flow_precision),
+        meters_per_world_unit=context.scene.unit_settings.scale_length,
+        root_radius_mm=options.root_radius_mm, tip_radius_mm=options.tip_radius_mm,
+        volume_loft=options.volume_loft, scalp_inset_ratio=options.scalp_inset_ratio,
+        head_clearance_mm=options.head_clearance_mm, depth_step_mm=options.depth_step_mm,
+        fallback_color_linear_rgb=(F32 * 3)(*options.root_color),
+        head_mesh=C.pointer(head_mesh) if head_mesh is not None else None,
+    )
+    card_cfg = make_card_v2_config(
+        style_mode=style_mode, material_mode=material_mode, seed=seed,
+        triangle_budget=triangle_budget, atlas_width=atlas_width, atlas_height=atlas_height,
+        tile_count=tile_count, atlas_plane_mask=atlas_plane_mask, flags=flags,
+        scalp=C.pointer(scalp_input) if scalp_input is not None else None,
+    )
+    result = solve_cards_v2(source, solve_cfg, card_cfg, library_path=library_path)
+    if local_space:
+        # Blender mesh positions are float32. Keep both mesh and motion local
+        # and apply the translation once on the owning object instead.
+        result['origin'] = source.origin
+        return result
+    return restore_cards_world(result, source.origin)
+
+
 def _read(collection, field, width, dtype):
     import numpy as np
     result = np.empty((len(collection), width), dtype=dtype)
@@ -765,6 +1210,185 @@ def _texture_uv(node, default_name):
     if source.type == 'TEX_COORD' and output.name == 'UV':
         return default_name, mapping
     raise ValueError(f'{node.name}: the native image sampler requires UV coordinates')
+
+
+class _MaterialSampler:
+    """Evaluate the camera-visible, UV-image subset of a Blender surface graph.
+
+    ABI 101 has one base UV domain. Never substitute an unrelated image's
+    alpha, or apply a mask in the wrong UV space. RGB math is scene-linear.
+    """
+    def __init__(self, snapshot, material, default_uv):
+        self.snapshot = snapshot
+        self.material = material
+        self.default_uv = default_uv
+        self.domain = None
+        self.encoding = 0
+        self.normal = None
+        self.shape = None
+
+    def unsupported(self, node):
+        raise ValueError(f'{self.material.name}: bake {node.name} to a common UV image for native sampling')
+
+    def image(self, node):
+        import numpy as np
+        if node.image is None or node.projection != 'FLAT':
+            self.unsupported(node)
+        uv, mapping = _texture_uv(node, self.default_uv)
+        domain = (uv, mapping, node.extension)
+        if self.domain is not None and domain != self.domain:
+            self.unsupported(node)
+        self.domain = domain
+        pixels = self.snapshot.image_pixels(node.image)
+        h, w = pixels.shape[:2]
+        if self.shape is None:
+            self.shape = h, w
+        if self.shape != (h, w):
+            # The mask can have a different resolution from the diffuse map.
+            y, x = self.shape
+            pixels = pixels[((np.arange(y) + .5) * h / y).astype(int)[:, None],
+                            ((np.arange(x) + .5) * w / x).astype(int)]
+        return pixels
+
+    def srgb(self, node):
+        image = node.image
+        if image.is_float or image.colorspace_settings.is_data:
+            return False
+        space = image.colorspace_settings.name.casefold()
+        if space != 'srgb' and 'linear' not in space:
+            self.unsupported(node)
+        return space == 'srgb'
+
+    def albedo(self, socket):
+        # Preserve direct byte-image encoding: the native sampler already
+        # decodes sRGB per texel. Only graph math needs a linear RGB buffer.
+        out = _linked_output(socket)
+        if out and out.node.type == 'TEX_IMAGE' and out.name == 'Color':
+            rgb = self.image(out.node)[..., :3]
+            self.encoding = int(self.srgb(out.node))
+            return rgb
+        return self.value(socket, color=True)
+
+    def value(self, socket, *, color=False):
+        import numpy as np
+        out = _linked_output(socket)
+        if not out:
+            value = socket.default_value
+            return np.asarray(value[:3], np.float32) if color else float(value)
+        node = out.node
+        inputs = node.inputs
+        if node.type == 'VALUE':
+            return out.default_value
+        if node.type == 'LIGHT_PATH':
+            return float(out.name == 'Is Camera Ray')
+        if node.type == 'TEX_IMAGE':
+            pixels = self.image(node)
+            if out.name == 'Alpha':
+                return pixels[..., 3:4]
+            rgb = pixels[..., :3]
+            if self.srgb(node):
+                rgb = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
+        elif node.type == 'RGB':
+            rgb = np.asarray(out.default_value[:3], np.float32)
+        elif node.type == 'INVERT':
+            fac = self.value(inputs[0])
+            rgb = self.value(inputs[1], color=True) * (1 - 2 * fac) + fac
+        elif node.type == 'MATH':
+            op = node.operation
+            operations = {'ADD': np.add, 'SUBTRACT': np.subtract, 'MULTIPLY': np.multiply,
+                          'LESS_THAN': np.less, 'GREATER_THAN': np.greater, 'MINIMUM': np.minimum,
+                          'MAXIMUM': np.maximum, 'POWER': np.power}
+            a = self.value(inputs[0])
+            if op == 'ABSOLUTE':
+                result = np.abs(a)
+            elif op in operations:
+                result = operations[op](a, self.value(inputs[1]))
+            elif op == 'DIVIDE':
+                b = self.value(inputs[1])
+                result = np.divide(a, b, out=np.zeros(np.broadcast_shapes(np.shape(a), np.shape(b)), np.float32),
+                                   where=np.not_equal(b, 0))
+            elif op == 'MULTIPLY_ADD':
+                result = a * self.value(inputs[1]) + self.value(inputs[2])
+            else:
+                self.unsupported(node)
+            return np.clip(result, 0, 1) if node.use_clamp else result
+        elif node.type in {'MIX_RGB', 'MIX'} and node.blend_type in {'MIX', 'MULTIPLY'}:
+            fac, left, right = (s for s in inputs if s.enabled)
+            f = self.value(fac)
+            if getattr(node, 'clamp_factor', True):
+                f = np.clip(f, 0., 1.)
+            a, b = self.value(left, color=True), self.value(right, color=True)
+            rgb = a * (1 - f) + (a * b if node.blend_type == 'MULTIPLY' else b) * f
+            if getattr(node, 'clamp_result', False) or getattr(node, 'use_clamp', False):
+                rgb = np.clip(rgb, 0, 1)
+        elif node.type == 'SEPARATE_COLOR' and node.mode == 'RGB':
+            i = list(node.outputs).index(out)
+            return self.value(inputs[0], color=True)[..., i:i+1]
+        else:
+            self.unsupported(node)
+        return rgb if color else np.sum(rgb * np.array([.2126, .7152, .0722], np.float32), axis=-1, keepdims=True)
+
+    def surface(self, node):
+        import numpy as np
+        fallback = self.material.diffuse_color[:3]
+        if not node:
+            return fallback, 1.
+        if node.type == 'MIX_SHADER':
+            left, right = (_link(node.inputs[i]) for i in (1, 2))
+            first = left and left.type == 'BSDF_TRANSPARENT'
+            if first or (right and right.type == 'BSDF_TRANSPARENT'):
+                rgb, opacity = self.surface(right if first else left)
+                fac = np.clip(self.value(node.inputs[0]), 0., 1.)
+                return rgb, opacity * (fac if first else 1. - fac)
+        if node.type == 'BSDF_TRANSPARENT':
+            return fallback, 0.
+        if node.type == 'EMISSION':
+            return self.albedo(node.inputs['Color']), 1.
+        if node.type == 'BSDF_PRINCIPLED':
+            normal = _link(node.inputs['Normal'])
+            if normal and normal.type == 'NORMAL_MAP' and normal.space == 'TANGENT':
+                self.normal = _link(normal.inputs['Color'])
+            base = node.inputs['Base Color']
+            src = _link(base)
+            rgb = (base.default_value[:3] if src and src.type in {'VERTEX_COLOR', 'ATTRIBUTE'}
+                   else self.albedo(base))
+            # Unlinked Alpha is a scalar, not a request to read PNG alpha.
+            alpha = node.inputs['Alpha']
+            used = alpha.is_linked or getattr(self.material, 'blend_method', None) != 'OPAQUE'
+            return rgb, self.value(alpha) if used else 1.
+        if node.type == 'GROUP' and node.node_tree and 'mtoon' in node.node_tree.name.casefold():
+            base = node.inputs.get('Base Color Texture')
+            tint = node.inputs.get('Base Color Factor')
+            alpha = node.inputs.get('Base Color Texture Alpha') or node.inputs.get('Alpha')
+            rgb = self.value(tint, color=True) if tint else np.asarray(fallback)
+            if base and base.is_linked:
+                rgb = rgb * self.value(base, color=True)
+            return rgb, self.value(alpha) if alpha else 1.
+        return fallback, 1.
+
+    def capture(self, material, specs, index):
+        import numpy as np
+        tree = self.material.node_tree
+        output = tree.get_output_node('CYCLES') if tree else None
+        rgb, opacity = self.surface(_link(output.inputs['Surface']) if output else None)
+        if self.domain is None and np.min(opacity) < .95 and self.default_uv:
+            self.domain, self.shape = (self.default_uv, None, 'EXTEND'), (1, 1)
+        if self.domain and self.domain[0]:
+            uv, mapping, extension = self.domain
+            pixels = np.empty((*self.shape, 4), np.float32)
+            pixels[..., :3] = rgb
+            pixels[..., 3:4] = np.clip(opacity, 0., 1.)
+            material.base_color = self.snapshot.texture(pixels, extension, self.encoding)
+            specs[0][index] = (uv, mapping)
+        material.base_color_linear_rgb[:] = rgb if np.ndim(rgb) == 1 else self.material.diffuse_color[:3]
+        if self.normal:
+            if self.normal.type != 'TEX_IMAGE' or not self.normal.image or self.normal.projection != 'FLAT':
+                self.unsupported(self.normal)
+            uv, mapping = _texture_uv(self.normal, self.default_uv)
+            if uv:
+                pixels = self.snapshot.image_pixels(self.normal.image)
+                material.normal_gl = self.snapshot.texture(pixels, self.normal.extension, 2)
+                specs[1][index] = (uv, mapping)
 
 
 class ScalpBindingSnapshot(NamedTuple):
@@ -848,34 +1472,26 @@ class MeshSnapshot:
             if mat is None:
                 slots[slots == i] = -1
                 continue
-            rgb = mat.diffuse_color[:3]
-            tree = mat.node_tree
-            output = tree.get_output_node('CYCLES') if tree else None
-            bsdf = _link(output.inputs['Surface']) if output else None
-            if bsdf and bsdf.type == 'BSDF_PRINCIPLED':
-                rgb = bsdf.inputs['Base Color'].default_value[:3]
-                base = _link(bsdf.inputs['Base Color'])
-                normal_map = _link(bsdf.inputs['Normal'])
-                normal = (_link(normal_map.inputs['Color']) if normal_map and
-                          normal_map.type == 'NORMAL_MAP' and normal_map.space == 'TANGENT' else None)
-                for channel, node in enumerate((base, normal)):
-                    if node is None or node.type in {'VERTEX_COLOR', 'ATTRIBUTE'}:
-                        continue
-                    if node.type != 'TEX_IMAGE' or node.image is None or node.projection != 'FLAT':
-                        raise ValueError(f'{mat.name}: bake {node.name} to a UV image for native sampling')
-                    uv, mapping = _texture_uv(node, uv_default)
-                    if uv is None:  # Texture has no source UV domain.
-                        continue
-                    tex = self.texture(node, channel)
-                    setattr(materials[i], ('base_color', 'normal_gl')[channel], C.pointer(tex))
-                    uv_specs[channel][i] = (uv, mapping)
-            materials[i].base_color_linear_rgb[:] = rgb
+            key = mat.as_pointer()
+            if key not in self._views:
+                _MaterialSampler(self, mat, uv_default).capture(materials[i], uv_specs, i)
+                self._views[key] = i
+            else:
+                previous = self._views[key]
+                materials[i] = materials[previous]
+                for specs in uv_specs:
+                    if previous in specs:
+                        specs[i] = specs[previous]
         if len(materials):
             self.data.material_count = len(materials)
             self.data.materials = materials
             self.data.triangle_material_slot = self.pointer(slots, PI)
+        # A strip's longitudinal chart exists even on an untextured material.
+        if uv_default:
+            for i in range(max(1, len(materials))):
+                uv_specs[0].setdefault(i, (uv_default, None))
         # The same triangle-loop gather is used for UVs and corner colors.
-        uv_cache = {}
+        uv_cache, layer_cache = {}, {}
         for field, specs in zip(('triangle_uv', 'normal_triangle_uv'), uv_specs):
             if not specs:
                 continue
@@ -886,8 +1502,10 @@ class MeshSnapshot:
                     layer = mesh.uv_layers.get(name)
                     if layer is None:
                         raise ValueError(f'{obj.name}: missing UV layer {name!r}')
-                    rows = slice(None) if len(materials) == 1 else slots == i
-                    coords = _read(layer.uv, 'vector', 2, np.float32)[loops[rows]]
+                    rows = slice(None) if len(materials) <= 1 else slots == i
+                    if name not in layer_cache:
+                        layer_cache[name] = _read(layer.uv, 'vector', 2, np.float32)
+                    coords = layer_cache[name][loops[rows]]
                     if mapping is not None:
                         m = np.asarray(mapping)
                         coords = coords @ m[:2, :2].T + m[:2, 3]
@@ -949,45 +1567,29 @@ class MeshSnapshot:
         self._owners.append(array)
         return array.ctypes.data_as(kind)
 
-    def texture(self, node, channel):
+    def image_pixels(self, image):
         import numpy as np
-        image = node.image
-        image_key = image.as_pointer()
-        key = image_key, node.extension, channel
-        if key in self._views:
-            return self._views[key]
-        if image_key not in self._images:
+        key = image.as_pointer()
+        if key not in self._images:
             w, h = image.size
             if not w or not h or len(image.pixels) != w * h * 4:
                 raise ValueError(f'{image.name}: expected a loaded RGBA image')
             pixels = np.empty(w * h * 4, np.float32)
             image.pixels.foreach_get(pixels)
-            self._images[image_key] = pixels
-        pixels = self._images[image_key]
-        # RNA returns normalized stored bytes for byte images and float buffer values
-        # for float images. Only byte sRGB base color needs decoding in the DLL.
-        encoding = 2 if channel else 0
-        if not channel and not image.is_float and not image.colorspace_settings.is_data:
-            space = image.colorspace_settings.name.casefold()
-            if space == 'srgb':
-                encoding = 1
-            elif 'linear' not in space:
-                raise ValueError(f'{image.name}: convert {space} to sRGB or scene-linear first')
-        wrap = {'REPEAT': 0, 'EXTEND': 1, 'MIRROR': 2, 'CLIP': 3}[node.extension]
-        w, h = image.size
+            self._images[key] = pixels.reshape(h, w, 4)
+        return self._images[key]
+
+    def texture(self, pixels, extension, encoding):
+        wrap = {'REPEAT': 0, 'EXTEND': 1, 'MIRROR': 2, 'CLIP': 3}[extension]
+        h, w = pixels.shape[:2]
         view = MtgTextureView(C.sizeof(MtgTextureView), w, h, 0, w * 16, pixels.nbytes,
-                              pixels.ctypes.data_as(PF), encoding, wrap, wrap, 0)
-        self._views[key] = view
-        return view
+                              self.pointer(pixels, PF), encoding, wrap, wrap, 0)
+        self._owners.append(view)
+        return C.pointer(view)
 
 
 FRONTS = ('AUTO', 'POS_X', 'NEG_X', 'POS_Y', 'NEG_Y')
 FACIAL_AXES = FRONTS + ('POS_Z', 'NEG_Z')
-_FACIAL_PRESETS = {
-    'STUBBLE': MTG_FACIAL_PRESET_STUBBLE, 'SCRUFFY': MTG_FACIAL_PRESET_SHORT_BEARD,
-    'SHORT_BEARD': MTG_FACIAL_PRESET_SHORT_BEARD,
-    'FULL_BEARD': MTG_FACIAL_PRESET_FULL_BEARD, 'LONG_BEARD': MTG_FACIAL_PRESET_LONG_BEARD,
-}
 _FACIAL_TOPOLOGY_FLAGS = {'AUTO': 0, 'OPEN_SHELL': MTG_FACIAL_FLAG_FORCE_OPEN_SHELL,
                           'CLOSED_VOLUME': MTG_FACIAL_FLAG_FORCE_CLOSED_VOLUME}
 
@@ -1110,6 +1712,9 @@ def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp
 def make_facial_config(options, meters_per_unit, *, base=None, collider=None):
     if not 0 < meters_per_unit < float('inf'):
         raise ValueError('Scene scale must be finite and positive')
+    from .presets import FACIAL_PRESETS
+
+    preset = FACIAL_PRESETS[options.facial_preset]
     forward = FACIAL_AXES.index(options.facial_forward_axis)
     up = FACIAL_AXES.index(options.facial_up_axis)
     if forward and up and (forward - 1) // 2 == (up - 1) // 2:
@@ -1119,16 +1724,15 @@ def make_facial_config(options, meters_per_unit, *, base=None, collider=None):
     if not 0 < scale <= 1000:
         raise ValueError('Facial scale multiplier is outside the native range (0, 1000]')
     # Artist scales stay relative in the UI and CLI plan. Apply the baseline once, here.
-    length, density, width = options.facial_length_scale, options.facial_density_scale, options.facial_width_scale
-    if options.facial_preset == 'SCRUFFY':
-        length *= .78
-        density *= .88
-        width *= 1.14
-        if width > 16.:
-            raise ValueError('Scruffy width exceeds the facial v1 limit of 16 after the 1.14x multiplier')
+    length, density, width = preset['scales']
+    length *= options.facial_length_scale
+    density *= options.facial_density_scale
+    width *= options.facial_width_scale
+    if width > 16.:
+        raise ValueError('Facial width exceeds the facial v1 limit of 16 after preset scaling')
     return MtgFacialGroomConfig(
         struct_size=C.sizeof(MtgFacialGroomConfig), version=MTG_FACIAL_GROOM_V1_VERSION,
-        preset=_FACIAL_PRESETS[options.facial_preset], flags=_FACIAL_TOPOLOGY_FLAGS[options.facial_topology_mode],
+        preset=preset['native'], flags=_FACIAL_TOPOLOGY_FLAGS[options.facial_topology_mode],
         guide_count=options.max_macro_locks, render_count=0 if options.auto_budget else options.strand_count,
         points_per_curve=0 if options.auto_budget else options.points_per_strand,
         seed=options.seed, forward_axis=forward, up_axis=up,

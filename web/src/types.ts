@@ -28,6 +28,8 @@ export interface LoadedMesh {
   triangleCount: number;
   /** Blender +Z up world coordinates, length = vertexCount * 3 */
   positions: Float32Array;
+  /** Original OBJ position IDs for expanded rendering vertices. Never position-weld unrelated IDs. */
+  sourceVertexIds?: Int32Array;
   /** Optional authored smooth vertex normals (Blender +Z up), length = vertexCount * 3 */
   normals?: Float32Array | null;
   /** length = triangleCount * 3 */
@@ -56,7 +58,7 @@ export interface SolverMeshPayload {
   baseColorTex: { width: number; height: number; rgba8: Uint8Array } | null;
   normalTex: { width: number; height: number; rgba8: Uint8Array } | null;
   baseColorLinear: [number, number, number];
-  /** Original vertex count before solver-only position deduplication */
+  /** Original vertex count before removing unreferenced source vertices */
   originalVertexCount: number;
 }
 
@@ -112,6 +114,88 @@ export interface SolveParams {
   tipRadiusMm: number;
   volumeLoft: number;
   headClearanceMm: number;
+}
+
+/** Optional settings default to the native Cards v2 backend policy (zero on the wire). */
+export interface CardsSolveParams extends Pick<SolveParams,
+  'frontAxis' | 'partingMode' | 'seed' | 'flowPrecision' | 'threadMode' | 'volumeLoft' | 'headClearanceMm'> {
+  styleMode?: 0 | 1 | 2;       // 0=default, 1=anime VRoid tube, 2=realistic strip
+  materialMode?: 0 | 1 | 2;    // 0=style default, 1=opaque gradient, 2=alpha atlas
+  triangleBudget?: number;   // [5000, 80000], hard cap
+  atlasWidth?: number;        // power of two in [256, 4096]
+  atlasHeight?: number;       // independently a power of two in [256, 4096]
+  tileCount?: number;         // [1, 32]
+  cardFlags?: number;         // 8=skip atlas; geometry UVs are still present
+}
+
+export interface CardsAtlasPlane {
+  semantic: 0x201 | 0x202 | 0x203; // albedo/straight alpha (sRGB RGB), tangent normal/flow, attr ID/depth
+  width: number;
+  height: number;
+  /** MTG_ROW_V0_FIRST. Upload/encode row zero first and use the UVs unchanged. */
+  rowOrder: 0;
+  rgba8: Uint8Array;           // tightly packed width * height * 4 bytes
+}
+
+export interface CardsStats {
+  cardCount: number;
+  vertexCount: number;        // packed count after splitting corner UVs/tangent handedness
+  indexCount: number;
+  tileCount: number;
+  triangleBudget: number;     // effective backend budget
+  outputFlags: number;        // 1=reduced density, 2=rejected rails
+  styleMode: 1 | 2;
+  materialMode: 1 | 2;
+  stage02Ms: number;
+  backendMs: number;
+  atlasMs: number;
+  wasmMode: 'wasm32' | 'wasm64';
+}
+
+/** Fitted in world XYZ. Neck is absent when neckZTop <= neckZBottom. */
+export interface CardsCollider {
+  headCenter: [number, number, number];
+  headRadii: [number, number, number];
+  neckCenterXY: [number, number];
+  neckTopRadiiXY: [number, number];
+  neckBottomRadiiXY: [number, number];
+  neckZBottom: number;
+  neckZTop: number;
+  skullRadius: number;
+}
+
+export interface CardsBuffers {
+  /** World space in the source frame (+Z up in Studio). */
+  positions: Float32Array;    // XYZ
+  normals: Float32Array;      // XYZ
+  tangents: Float32Array;     // XYZW; bitangent = cross(normal, tangent.xyz) * tangent.w
+  uvs: Float32Array;          // UV pairs, atlas V=0 addresses the first byte row
+  colors: Float32Array;       // scene-linear RGBA tint, A=1
+  indices: Uint32Array;       // CCW triangle-list triples, no restart index
+  atlasPlanes: CardsAtlasPlane[];
+  xpbdGuideCount: number;     // zero for an entirely rigid mesh
+  xpbdGuides: Float32Array;   // 16 GuideRestParticle stations * 8 floats per guide
+  xpbdSkinBinds: Float32Array; // 8 floats per packed vertex, including UV/handedness splits
+  collider: CardsCollider | null;
+  frame: { origin: [number, number, number]; scale: number; frontAxis: number };
+  metersPerWorldUnit: number;
+  groomMmWorld: number;
+  stats: CardsStats;
+}
+
+export interface CardsWorkerRequest {
+  type: 'solveCards';
+  id: number;
+  mesh: SolverMeshPayload;
+  headMesh: SolverHeadPayload | null;
+  params: CardsSolveParams;
+  wasmBaseUrl: string;
+}
+
+export interface CardsDoneResponse {
+  type: 'cardsDone';
+  id: number;
+  cards: CardsBuffers;
 }
 
 export type HeadHairStyleId = 'default' | 'realistic-fine' | 'tousled';
@@ -205,6 +289,13 @@ export interface GpuPrepacked {
   xpbdSkinBinds: Float32Array;
 }
 
+export interface SolveStats extends Record<string, unknown> {
+  /** Omitted by solvers that don't report head-hair strip diagnostics. */
+  hair_card_strips?: number;
+  alpha_card_strips?: number;
+  wasm_mode?: 'wasm32' | 'wasm64';
+}
+
 export interface GroomBuffers {
   facial: boolean;
   /** Total curves = guideCount + renderCount */
@@ -244,7 +335,7 @@ export interface GroomBuffers {
   tipRadiusWorld: number;
   elapsedMs: number;
   threadsUsed: number;
-  stats: Record<string, unknown>;
+  stats: SolveStats;
 }
 
 /** The worker payload owns packed arrays only through the viewport upload. */

@@ -4,7 +4,7 @@
 #include "precision_internal.hpp"
 #include "facial_hair.hpp"
 
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
 #include "card_v2_internal.hpp"
 #include "card_wlr.hpp"
 // The standalone build.py driver has a fixed translation-unit list.
@@ -29,6 +29,7 @@
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <system_error>
 #include <thread>
 
 #ifdef __EMSCRIPTEN__
@@ -43,7 +44,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <system_error>
 #endif
 
 namespace mtg {
@@ -145,7 +145,21 @@ public:
         workers_.reserve(workers);
         while (workers_.size() < workers) {
             const auto id = workers_.size();
+#if defined(__EMSCRIPTEN_PTHREADS__)
+            try {
+                workers_.emplace_back([this, id] { worker(id); });
+            } catch (const std::system_error &e) {
+                // The browser cannot synchronously start an extra Worker after
+                // pool exhaustion. Use the team that is already available.
+                if (e.code() != std::errc::resource_unavailable_try_again &&
+                    e.code() != std::errc::not_enough_memory)
+                    throw;
+                workers = workers_.size();
+                break;
+            }
+#else
             workers_.emplace_back([this, id] { worker(id); });
+#endif
         }
         {
             std::lock_guard lock(mutex_);
@@ -576,6 +590,13 @@ std::pair<float, float> cavity_masks(const SourceAnalysis &a, Vec3f p, Vec3f nor
 std::optional<SurfaceHit> refresh(const SourceAnalysis &a, const FlowAndFeatures &f, const DraftCurve &c,
                                   const PathSample &p) {
     auto id = p.support.face;
+    if (!a.strips.empty() && id >= 0) {
+        // Retain UV provenance after skin projection, including on overlapping cards.
+        const auto t = a.mesh.triangles[id];
+        const auto w = p.support.barycentric;
+        const auto q = a.mesh.vertices[t[0]] * w.x + a.mesh.vertices[t[1]] * w.y + a.mesh.vertices[t[2]] * w.z;
+        return SurfaceHit{p.support, q, a.faces[id].normal, length(q - p.position)};
+    }
     SurfaceFilter filter{p.outward, .40f, id >= 0 ? a.faces[id].component : c.source_component,
                          id >= 0 ? f.feature_by_face[id] : c.feature, f.feature_by_face};
     float reach = std::max(a.frame.canonical_mm(10), .12f * a.cranial.skull_radius);
@@ -747,6 +768,7 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 return unit(path[std::min(j + 1, path.size() - 1)].sample.position -
                             path[j ? j - 1 : j].sample.position);
             };
+            const bool cutout = !a.strips.empty() && a.strips[c.feature].mask;
             const bool plume = length(c.plume_width_axis) > .5f;
             const auto end = path.back().sample.position - a.cranial.head_center;
             const bool undercoat = c.kind == CurveKind::conformal_undercoat;
@@ -912,7 +934,8 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                     plume ? ramp(cumulative / (6.f * mm)) : launch;
                 const float fade = release * tip_room * margin;
                 float spread_finish = 0.f, normal_finish = 0.f;
-                if (j && fade > 0.f && c.kind != CurveKind::macro_guide) {
+                // A lateral finish offset has no opacity witness beyond the painted lane.
+                if (!cutout && j && fade > 0.f && c.kind != CurveKind::macro_guide) {
                     const float width = plume ? std::lerp(.28f, 1.08f, exposure) :
                         c.kind == CurveKind::lateral_fill ? 1.55f : std::lerp(1.28f, 1.58f, exposure);
                     const float scatter = width * mm * (aperture ? .35f : 1.f) * fade;
@@ -1230,11 +1253,11 @@ StructuralSolve analyze_structure(const MtgInputMesh &source, const MeshView &me
 }
 
 Clock::time_point prepare_structure_field(StructuralSolve &result, const MeshView &mesh, const SolveOptions &o,
-                                          bool groom_sampling, const MtgNeuralFlowPriorV1 *prior) {
+                                          bool retain_braid_graph, const MtgNeuralFlowPriorV1 *prior) {
     auto &stats = result.stats;
     auto &[a, f, field, traces] = result.analysis;
     auto stage = Clock::now();
-    f = build_flow_and_features(mesh, a, o, stats, !groom_sampling, prior);
+    f = build_flow_and_features(mesh, a, o, stats, retain_braid_graph, prior);
     stats.feature_count = std::uint32_t(f.features.size());
     stats.flow_ms = elapsed(stage);
     stage = Clock::now();
@@ -1244,57 +1267,26 @@ Clock::time_point prepare_structure_field(StructuralSolve &result, const MeshVie
     return stage;
 }
 
-void complete_structure(StructuralSolve &result, const MeshView &mesh, const SolveOptions &o,
-                        bool groom_sampling, const MtgNeuralFlowPriorV1 *prior = nullptr) {
-    const auto stage = prepare_structure_field(result, mesh, o, groom_sampling, prior);
+void prepare_groom(StructuralSolve &result, const MeshView &mesh, const SolveOptions &o,
+                   bool retain_braid_graph, const MtgNeuralFlowPriorV1 *prior = nullptr) {
+    const auto stage = prepare_structure_field(result, mesh, o, retain_braid_graph, prior);
     auto &[a, f, field, traces] = result.analysis;
-    auto &stats = result.stats;
-    const auto legacy_budget = groom_sampling ? std::optional{o.render_budget()} : std::nullopt;
     const auto trace_start = Clock::now();
-    traces = trace_geodesic_paths(a, f, field, o, legacy_budget);
+    traces = trace_geodesic_paths(a, f, field, o, o.render_budget());
     result.tracing_ms = elapsed(trace_start);
-    const auto lock_limit = legacy_budget ? std::min(*legacy_budget, o.max_macro_locks) : MTG_MAX_MACRO_LOCKS;
-    result.locks = build_structural_locks(result.analysis, o, lock_limit, !groom_sampling);
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
-    if (!groom_sampling)
-        extend_card_flow_potential(result.analysis);
-#endif
-    stats.trace_emit_ms = elapsed(stage);
+    result.locks = build_structural_locks(result.analysis, o, std::min(o.render_budget(), o.max_macro_locks), false);
+    result.stats.trace_emit_ms = elapsed(stage);
 }
 
-StructuralSolve build_structure(const MtgInputMesh &source, const MeshView &mesh,
-                                const MtgSolveConfig *config, const SolveOptions &o,
-                                const ExplicitScalpInput *scalp, bool groom_sampling,
-                                const MtgNeuralFlowPriorV1 *prior) {
-    auto result = analyze_structure(source, mesh, config, o, scalp);
-    complete_structure(result, mesh, o, groom_sampling, prior);
-    return result;
-}
-
-template <bool Cards, class Finish>
-void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish,
-                  const ExplicitScalpInput *scalp = nullptr, const MtgNeuralFlowPriorV1 *prior = nullptr) {
-    const auto o = validate_options(config);
-    const auto mesh = validate_mesh(source);
-    const auto validated_prior = validate_flow_prior(prior, source->triangle_count);
-    const std::uint64_t renders = o.render_budget();
-    if ((renders + 1) * o.points_per_curve > INT32_MAX)
-        limit("Effective render budget exceeds signed point domain");
-#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
-    // Lazily start the range team after spatial/flow analysis has used its
-    // own pthreads. Return them to the browser pool before the next solve.
-    SolveRangePool range_pool;
-#endif
-    auto structure = build_structure(*source, mesh, config, o, scalp, true,
-                                     validated_prior ? &*validated_prior : nullptr);
+// A null witness sink is the full Head Hair pipeline. Only legacy Cards v1
+// needs the measured sidecar and its different shaft-radius policy.
+GroomDraft refine_draft(StructuralSolve &structure, const SolveOptions &o, CardWitnesses *witnesses,
+                        double &crown_flow_ms, bool keep_field = false) {
     auto &[a, f, field, traces] = structure.analysis;
-    const auto path_count = traces.paths.size();
-    const auto refill_count = traces.refill_paths;
     traces = {};
     auto &stats = structure.stats;
-    CardWitnesses card_witnesses;
     auto stage = Clock::now();
-    auto draft = synthesize_clumps(structure.analysis, o, structure.locks, stats, Cards ? &card_witnesses : nullptr);
+    auto draft = synthesize_clumps(structure.analysis, o, structure.locks, stats, witnesses);
     structure.locks = {};
     stats.trace_emit_ms += elapsed(stage);
     auto &profile = draft.postpass;
@@ -1314,7 +1306,7 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     root_groom(a, f, field, o, draft);
     // Bound every rooted fallback before refinement and its spline tube
     // certification, not just the final world-space display buffers.
-    if constexpr (!Cards) {
+    if (!witnesses) {
         for (const auto &curve : draft.curves) {
             const float ceiling = shaft_ceiling(a, o, curve);
             for (auto &point : std::span(draft.points).subspan(curve.points.first, curve.points.count))
@@ -1322,14 +1314,54 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
         }
     }
     profile.root_groom_ms = lap();
-    const auto crown_flow_ms = refine_rooted_curves(a, f, field, o, draft);
+    crown_flow_ms = refine_rooted_curves(a, f, field, o, draft);
     profile.rooted_refinement_ms = lap();
-    field = {};
+    if (!keep_field)
+        field = {};
     profile.cleanup_ms = lap();
     stats.postpass_ms = std::chrono::duration<double, std::milli>(stage - postpass_start).count();
-    finish(mesh, a, f, o, draft, card_witnesses, stats, structure.dijkstra_ms, structure.tracing_ms,
-           crown_flow_ms, path_count, refill_count);
+    return draft;
 }
+
+template <bool Cards, class Finish>
+void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish,
+                  const ExplicitScalpInput *scalp = nullptr, const MtgNeuralFlowPriorV1 *prior = nullptr) {
+    auto o = validate_options(config);
+    o.allow_strips = !Cards && !scalp && !prior;
+    const auto mesh = validate_mesh(source);
+    const auto validated_prior = validate_flow_prior(prior, source->triangle_count);
+    const std::uint64_t renders = o.render_budget();
+    if ((renders + 1) * o.points_per_curve > INT32_MAX)
+        limit("Effective render budget exceeds signed point domain");
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+    // Lazily start the range team after spatial/flow analysis has used its
+    // own pthreads. Return them to the browser pool before the next solve.
+    SolveRangePool range_pool;
+#endif
+    auto structure = analyze_structure(*source, mesh, config, o, scalp);
+    if (!structure.analysis.source.strips.empty()) {
+        auto &[a, f, field, traces] = structure.analysis;
+        const auto start = Clock::now();
+        auto draft = root_hair_strips(mesh, a, f, o);
+        structure.stats.feature_count = std::uint32_t(f.features.size());
+        const auto clearance = Clock::now();
+        const auto comb_ms = refine_rooted_curves(a, f, field, o, draft);
+        draft.postpass.rooted_refinement_ms = elapsed(clearance);
+        structure.stats.postpass_ms = elapsed(start);
+        finish(mesh, a, f, o, draft, CardWitnesses{}, structure.stats, 0., 0., comb_ms, a.strips.size(), 0);
+        return;
+    }
+    prepare_groom(structure, mesh, o, false, validated_prior ? &*validated_prior : nullptr);
+    const auto &traces = structure.analysis.traces;
+    const auto path_count = traces.paths.size();
+    const auto refill_count = traces.refill_paths;
+    double crown_flow_ms{};
+    CardWitnesses card_witnesses;
+    auto draft = refine_draft(structure, o, Cards ? &card_witnesses : nullptr, crown_flow_ms);
+    finish(mesh, structure.analysis.source, structure.analysis.flow, o, draft, card_witnesses,
+           structure.stats, structure.dijkstra_ms, structure.tracing_ms, crown_flow_ms, path_count, refill_count);
+}
+
 MtgFacialGroomConfig facial_options(const MtgFacialGroomConfig *config) {
     MtgFacialGroomConfig result{};
     if (!config) {
@@ -1493,7 +1525,7 @@ void solve_cards(const MtgInputMesh *source, const MtgSolveConfig *config,
 }
 #endif
 
-#if defined(MTG_BUILD_CARDS_V2) && !defined(__EMSCRIPTEN__)
+#if defined(MTG_BUILD_CARDS_V2)
 CardV2Options validate_card_v2_options(const AhCardsV2Config *config) {
     if (config) {
         if (!aligned(config))
@@ -1549,18 +1581,22 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     const auto cards = validate_card_v2_options(card_config);
     const auto stage02_start = Clock::now();
     const auto scalp = validate_scalp_input(card_config ? card_config->scalp : nullptr);
-    const auto o = validate_options(config, false);
+    auto o = validate_options(config, false);
     const auto mesh = validate_mesh(source);
     const bool anime = cards.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
+    // V2 ignores the caller's strand/CV/lock limits. Keep the full guide
+    // cap, all four volume layers and the regular Head Hair precision passes.
+    if (!anime)
+        o.strand_count = 20000;
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+    SolveRangePool range_pool;
+#endif
     auto structure = analyze_structure(*source, mesh, config, o, scalp ? &*scalp : nullptr);
-    RibbonLockParseResult ribbons;
     if (anime) {
-        prepare_structure_field(structure, mesh, o, false, nullptr);
+        prepare_structure_field(structure, mesh, o, true, nullptr);
         extend_card_flow_potential(structure.analysis);
     } else {
-        ribbons = parse_ribbon_locks(structure.analysis.source, false);
-        if (!ribbons.accepted)
-            complete_structure(structure, mesh, o, false);
+        prepare_groom(structure, mesh, o, true);
     }
     const auto stage02_ms = elapsed(stage02_start);
 
@@ -1586,13 +1622,11 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
             std::fprintf(stderr, "WLR diagnostics: %s\n", e.what());
         }
     } else {
-        if (ribbons.accepted)
-            build_parsed_ribbon_cards_v2(ctx, ribbons.locks, geometry);
-        else
-            build_realistic_cards_v2(ctx, geometry);
+        double crown_flow_ms{};
+        const auto draft = refine_draft(structure, o, nullptr, crown_flow_ms, true);
+        const auto points = bake_and_pack(mesh, ctx.analysis.source, ctx.analysis.flow, o, draft, structure.stats).points;
+        build_realistic_cards_v2(ctx, draft, points, geometry);
         validate_card_v2_geometry(ctx, geometry);
-        if (ribbons.accepted)
-            validate_parsed_ribbon_geometry(ctx, ribbons.locks, geometry);
     }
     const auto backend_ms = elapsed(backend_start);
     if ((geometry.indices.size() / 3) * 5 < std::size_t(cards.triangle_budget) * 4)
@@ -1656,7 +1690,7 @@ MtgStatus record_error(std::array<char, 512> &error, MtgStatus status, const cha
 MtgStatus fail(MtgStatus status, const char *message) noexcept {
     return record_error(last_error, status, message);
 }
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) || defined(MTG_BUILD_CARDS_V2)
 thread_local std::array<char, 512> cards_error{};
 #endif
 template <class Action> MtgStatus groom_api(Action action) noexcept {
@@ -1736,9 +1770,13 @@ extern "C" MTG_API const char *MTG_CALL mtg_last_error(void) noexcept {
 extern "C" MTG_API std::uint32_t MTG_CALL ah_cards_abi_version(void) noexcept {
     return AH_CARDS_ABI_VERSION;
 }
+#endif
+#if !defined(__EMSCRIPTEN__) || defined(MTG_BUILD_CARDS_V2)
 extern "C" MTG_API const char *MTG_CALL ah_cards_last_error(void) noexcept {
     return mtg::cards_error.data();
 }
+#endif
+#ifndef __EMSCRIPTEN__
 extern "C" MTG_API std::int32_t MTG_CALL ah_solve_cards_v1(const MtgInputMesh *source,
         const MtgSolveConfig *config, const AhCardConfigV1 *cards, AhOutputCardsV1 *out) noexcept {
     auto &error = mtg::cards_error;
@@ -1766,6 +1804,8 @@ extern "C" MTG_API void MTG_CALL ah_free_cards_v1(AhOutputCardsV1 *out) noexcept
     out->struct_size = sizeof(*out);
     out->abi_version = AH_CARDS_ABI_VERSION;
 }
+
+#endif // desktop Cards v1
 
 #ifdef MTG_BUILD_CARDS_V2
 extern "C" MTG_API std::uint32_t MTG_CALL ah_cards_abi_version_v2() noexcept {
@@ -1820,5 +1860,4 @@ extern "C" MTG_API void MTG_CALL ah_free_cards_v2(AhCardsV2Output *out) noexcept
     out->struct_size = sizeof(*out);
     out->abi_version = AH_CARDS_ABI_VERSION_2;
 }
-#endif
 #endif

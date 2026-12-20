@@ -22,7 +22,8 @@ from .core.card_setup import is_hair_cards
 from .core.groom_setup import (
     find_finish_modifier, find_groom_guides, is_guide_groom, is_render_groom, set_finish_modifier_input,
 )
-from .core.types import GROOM_MODE_KEY, GroomConfig
+from .core.presets import CARD_PRESETS, GROOM_PRESET_ITEMS, GROOM_PRESETS
+from .core.types import GROOM_MODE_KEY
 from .core.ue_groom_export import UE_GROOM_FULL, UE_GUIDES_ONLY, export_ue_groom_alembic
 from .core.xgen_export import (
     DEFAULT_GUIDE_CAP,
@@ -51,9 +52,7 @@ def resolve_source_mesh(context: bpy.types.Context) -> bpy.types.Object | None:
 
 def resolve_active_cards(context: bpy.types.Context) -> bpy.types.Object | None:
     active = context.view_layer.objects.active
-    if is_hair_cards(active):
-        return active
-    return next((obj for obj in context.view_layer.objects if is_hair_cards(obj)), None)
+    return active if is_hair_cards(active) else None
 
 
 def resolve_active_groom(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -61,10 +60,13 @@ def resolve_active_groom(context: bpy.types.Context) -> bpy.types.Object | None:
     if is_render_groom(active):
         return active
     if is_guide_groom(active):
-        return next((obj for obj in context.view_layer.objects if find_groom_guides(obj) == active), None)
-    if active is not None and active.get("is_groom_scalp"):
-        return next((obj for obj in context.view_layer.objects if is_render_groom(obj) and obj.parent == active), None)
-    return next((obj for obj in context.view_layer.objects if is_render_groom(obj)), None)
+        matches = [obj for obj in context.view_layer.objects if find_groom_guides(obj) == active]
+    elif active is not None and active.get("is_groom_scalp"):
+        matches = [obj for obj in context.view_layer.objects if is_render_groom(obj) and obj.parent == active]
+    else:
+        return None
+    # A shared surface/guide is not an unambiguous edit target.
+    return matches[0] if len(matches) == 1 else None
 
 
 def update_facial_look(settings, context, *, socket=None, value=None):
@@ -159,31 +161,14 @@ class MESH_TO_GROOM_OT_apply_preset(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     preset: EnumProperty(
-        items=[
-            ("LIGHT", "轻量 20k", "适合快速预览与交互调参"),
-            ("STANDARD", "标准 42k", "兼顾丰盈层次与流畅雕刻"),
-            ("HERO", "影视 64k", "完整四层丰盈体积与细腻空气碎发"),
-        ],
+        items=GROOM_PRESET_ITEMS,
         default="HERO",
     )
 
     def execute(self, context: bpy.types.Context):
         s = context.scene.any_hair
-        s.auto_budget = False
-        s.root_radius_mm = GroomConfig.root_radius_mm
-        s.tip_radius_mm = GroomConfig.tip_radius_mm
-        if self.preset == "LIGHT":
-            s.strand_count = 20000
-            s.points_per_strand = 24
-            s.gn_children = 2
-        elif self.preset == "STANDARD":
-            s.strand_count = 42000
-            s.points_per_strand = 28
-            s.gn_children = GroomConfig.gn_children
-        else:
-            s.strand_count = GroomConfig.strand_count
-            s.points_per_strand = 32
-            s.gn_children = GroomConfig.gn_children
+        for field, value in GROOM_PRESETS[self.preset].items():
+            setattr(s, field, value)
         return {"FINISHED"}
 
 
@@ -621,39 +606,23 @@ class MESH_TO_GROOM_OT_attach_xpbd(bpy.types.Operator):
 class ANY_HAIR_OT_apply_card_preset(bpy.types.Operator):
     bl_idname = "any_hair.apply_card_preset"
     bl_label = "应用发片面数预设"
-    bl_description = "快速切换 5k 轻量 / 15k 标准 / 35k 高精发片三角面预算与推荐截面"
+    bl_description = "快速切换发片三角面预算"
     bl_options = {"REGISTER", "UNDO"}
 
     preset: EnumProperty(
-        items=[
-            ("LOW", "轻量 5k", "5,000 三角面移动端轻量发片"),
-            ("MEDIUM", "标准 15k", "15,000 三角面标准拱形立体发片（推荐）"),
-            ("HIGH", "高精 35k", "35,000 三角面高精度多层发片"),
-        ],
+        items=[(key, f"{budget // 1000}k", f"{budget:,} 三角面") for key, budget in CARD_PRESETS.items()],
         default="MEDIUM",
     )
 
     def execute(self, context: bpy.types.Context):
-        s = context.scene.any_hair
-        if self.preset == "LOW":
-            s.card_triangle_budget = 5000
-            s.card_profile = "VFOLD"
-        elif self.preset == "HIGH":
-            s.card_triangle_budget = 35000
-            s.card_profile = "ARCH"
-        elif self.preset == "ULTRA":
-            s.card_triangle_budget = 75000
-            s.card_profile = "ARCH"
-        else:
-            s.card_triangle_budget = 15000
-            s.card_profile = "ARCH"
+        context.scene.any_hair.card_triangle_budget = CARD_PRESETS[self.preset]
         return {"FINISHED"}
 
 
 class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
     bl_idname = "any_hair.generate_cards"
     bl_label = "一键生成发片头发 (Beta)"
-    bl_description = "将源发块网格转换为多层立体拱形/V折发片网格、UV 与内置/外部发片贴图集"
+    bl_description = "将源发块网格转换为动漫发束或写实发片网格、UV 与内置/外部发片贴图集"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -667,7 +636,12 @@ class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
             return {"CANCELLED"}
 
         settings = context.scene.any_hair
-        head = settings.head_mesh if (settings.head_mesh and settings.head_mesh != src) else None
+        try:
+            scalp_kwargs = groom_scalp_kwargs(settings, src)
+        except ValueError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        head = settings.head_mesh
         groom_cfg = settings.to_config()
         card_cfg = settings.to_card_config()
 
@@ -687,6 +661,7 @@ class ANY_HAIR_OT_generate_cards(bpy.types.Operator):
                 head_obj=head,
                 groom_config=groom_cfg,
                 card_config=card_cfg,
+                **scalp_kwargs,
                 progress_cb=lambda p: wm.progress_update(int(max(0, min(100, p)))),
             )
         except Exception as exc:
@@ -752,7 +727,26 @@ class ANY_HAIR_OT_export_cards_gltf(bpy.types.Operator, ExportHelper):
         return {"FINISHED"}
 
 
+class ANYHAIR_OT_toggle_mcp_bridge(bpy.types.Operator):
+    bl_idname = "any_hair.toggle_mcp_bridge"
+    bl_label = "Toggle MCP Bridge"
+    bl_description = "Allow trusted local programs to control AnyHair on 127.0.0.1, or stop the bridge"
+
+    def execute(self, context):
+        from . import mcp_bridge
+        try:
+            if mcp_bridge.port():
+                mcp_bridge.stop()
+            else:
+                mcp_bridge.start(context.scene.any_hair.mcp_bridge_port)
+        except (OSError, ValueError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 CLASSES = (
+    ANYHAIR_OT_toggle_mcp_bridge,
     MESH_TO_GROOM_OT_import_mesh,
     MESH_TO_GROOM_OT_apply_preset,
     ANY_HAIR_OT_fit_prefab_scalp,

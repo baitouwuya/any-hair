@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.2.0';
+export const CORE_VERSION = '1.3.0';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.18-1630';
+export const WEB_VERSION = '2026.12.21-0200';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -114,27 +114,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次重大升级新增原生面部毛发/胡须求解器、头发风格预设、实时 Look-dev 调参与多部件 GLB 选择：',
+    subtitle: '本次重大升级正式上线 Beta 版发片流程（Hair Cards Beta），同步升级原生 C++20/WASM 求解器与发片物理预览：',
     items: [
       {
-        badge: '胡须',
-        title: '新增面部毛发 / 胡须模式（Facial Hair）与 SCRUFFY 重胡茬预设',
-        desc: '原生 C++20/WASM 新增胡须与胡茬求解器，支持宏观发簇粗犷度、浮雕沟壑雕刻、脸颊斑驳羽化过渡与实时面部毛发 Look-dev 调节。',
+        badge: '发片',
+        title: '新增发片头发模式（Hair Cards · Beta）与 glTF (.glb) 一键导出',
+        desc: '浏览器端集成原生 C++20/WASM 发片管线（支持写实 Groom-to-Cards 与二次元 Anime 风格）、程序化多通道图集烘焙、实时发片着色与 .glb / 独立图集 PNG 导出。',
       },
       {
-        badge: '预设',
-        title: '新增头发风格预设与实时 Look-dev 精修控件',
-        desc: '支持 Default / Realistic Fine / Tousled 头发风格预设，并可 60 FPS 实时微调发梢锥度、毛躁波动、根部阴影、对比度与发簇色彩变化。',
+        badge: '物理',
+        title: '发片 XPBD 实时甩头动效与共享着色控件',
+        desc: '发片与发丝共享统一 XPBD 物理驱动与 Bento 实时调参面板，支持在 WebGPU 视口直接预览发片动态响应与透明混合效果。',
       },
       {
-        badge: '网格',
-        title: '新增多部件 GLB 选择器与显式头皮生根增强',
-        desc: '支持在包含头模、头发与胡须的单个 .glb 中直接选择目标部件及绑定基底，并进一步优化显式头皮贴合与悬垂区生根质量。',
+        badge: '求解',
+        title: '开放头顶防秃优化与发片网格转立体毛发增强',
+        desc: '修复开放式头顶区域过度剔除与发缝偏置问题，改进发片源网格逆向生成立体发丝的生根与聚簇质量。',
       },
       {
-        badge: '内核',
-        title: '同步 v1.2.0 C++20/WASM64 内核与显存预算化打包',
-        desc: '集成最新 WASM64/WASM32 求解内核、预算化 GPU 预览打包与可编辑 Maya XGen / UE 5 µm 精确三次 Bézier .abc 导出。',
+        badge: '生态',
+        title: '同步 Blender / CLI 共享预设与原生 MCP Server',
+        desc: '桌面端同步推出统一预设体系、独立 CLI 发片支持及 MCP 服务（anyhair-mcp），打通 AI 代理自动化毛发与发片管线。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -147,27 +147,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'This release adds the native facial hair / beard solver, head-hair style presets, real-time look-dev controls, and multi-part GLB selection:',
+    subtitle: 'This release introduces the Beta Hair Cards pipeline across WebGPU/WASM, Blender, and CLI alongside major solver & MCP upgrades:',
     items: [
       {
-        badge: 'BEARD',
-        title: 'Facial Hair / Beard Mode & SCRUFFY Heavy-Stubble Preset',
-        desc: 'New native C++20/WASM facial solver with macro-lock ruggedness, relief valley carving, patchy cheek feathering, and real-time facial look-dev controls.',
+        badge: 'CARDS',
+        title: 'Hair Cards Mode (Beta) with Real-Time WebGPU Shading & glTF Export',
+        desc: 'Native C++20/WASM hair-card solver supporting Realistic (Groom-to-Cards) and Anime styles, multi-plane atlas baking, and one-click .glb + standalone PNG atlas export.',
       },
       {
-        badge: 'STYLE',
-        title: 'Head-Hair Style Presets & Live Look-Dev Sliders',
-        desc: 'Switch Default / Realistic Fine / Tousled presets and tune tip taper, frizz wave, root shadow, contrast, saturation, and lock variation at 60 FPS.',
+        badge: 'XPBD',
+        title: 'Real-Time Hair Cards XPBD Physics & Shared Look-Dev Controls',
+        desc: 'Unified XPBD head-shake dynamics and shared Bento look-dev controls let you inspect card motion, alpha blending, and flow maps live in WebGPU.',
       },
       {
-        badge: 'GLB',
-        title: 'Multi-Part GLB Selector & Explicit-Scalp Rooting Fixes',
-        desc: 'Pick individual hair, beard, and head meshes from multi-part .glb files directly in browser, backed by upgraded explicit-scalp rooting accuracy.',
+        badge: 'SOLVER',
+        title: 'Open-Head Crown Coverage & Hair-Card-to-Strand Rooting Fixes',
+        desc: 'Eliminates open-head crown bald-spot rejection and parting bias, and improves strand rooting & geodesic clumping when converting hair-card source meshes.',
       },
       {
-        badge: 'CORE',
-        title: 'v1.2.0 C++20/WASM64 Core & Budgeted WebGPU Preview',
-        desc: 'Updated WASM64/WASM32 solver bundles with budgeted GPU preview packing and exact UE .abc / editable Maya XGen export.',
+        badge: 'MCP',
+        title: 'Shared Addon/CLI Presets & Native MCP Server (anyhair-mcp)',
+        desc: 'Desktop releases now bundle shared presets across Blender & CLI plus a built-in MCP server for agent-driven hair and hair-card automation.',
       },
     ],
     noticeLabel: 'Note',
@@ -182,12 +182,12 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已升级至 v1.2.0：新增面部毛发/胡须模式、头发预设实时微调与多部件 GLB 选择',
+    summary: 'Web 端已升级至 v1.3.0：正式上线 Beta 版发片流程（WASM/WebGPU 求解、XPBD 物理与 .glb 导出）',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated to v1.2.0: facial hair mode, head-hair style presets & multi-part GLB selector',
+    summary: 'Web updated to v1.3.0: Beta Hair Cards pipeline with WASM/WebGPU shading, XPBD physics & .glb export',
     closeAria: 'Dismiss web update notice',
   },
 };

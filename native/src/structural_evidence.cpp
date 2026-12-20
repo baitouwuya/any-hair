@@ -1,4 +1,4 @@
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) || defined(MTG_BUILD_CARDS_V2)
 #include "structural_evidence.hpp"
 
 #include <algorithm>

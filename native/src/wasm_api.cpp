@@ -1,4 +1,10 @@
 #include "mesh_to_groom_c_api.h"
+#ifdef MTG_BUILD_CARDS_V2
+#include "any_hair_cards_c_api.h"
+#include <bit>
+#include <stdexcept>
+#include <unordered_map>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -104,11 +110,14 @@ struct PhysicsGuide {
     uint32_t pin_end{};
     bool rigid{};
 
-    float knot(float u) const {
+    // Budgeted followers keep their own emergence arc on the selected spine.
+    float knot(float u, float source_gather) const {
         const float last = float(XPBD_GUIDE_PTS - 1u);
-        if (u <= gather_u) return float(pin_end) * u / gather_u;
-        return float(pin_end) + (last - float(pin_end)) * (u - gather_u) / (1.f - gather_u);
+        if (u == source_gather) return float(pin_end);
+        if (u < source_gather) return float(pin_end) * u / source_gather;
+        return float(pin_end) + (last - float(pin_end)) * (u - source_gather) / (1.f - source_gather);
     }
+    float knot(float u) const { return knot(u, gather_u); }
 };
 
 static bool rigid_mount(const MtgCurveBuffers& curves, uint32_t ci) {
@@ -145,6 +154,27 @@ static void fair_free_spine(PhysicsGuide& guide) {
     for (uint32_t i = 1; i < span; ++i) guide.points[guide.pin_end + i] = chord[i] + residual[i];
 }
 
+static void resample_physics_guide(PhysicsGuide& guide, uint32_t start, uint32_t last,
+                                   auto arc_at, auto position_at) {
+    constexpr uint32_t knots = XPBD_GUIDE_PTS - 1u;
+    uint32_t lo = start;
+    for (uint32_t k = 0; k <= knots; ++k) {
+        const float u = k < guide.pin_end
+            ? guide.gather_u * float(k) / float(guide.pin_end)
+            : std::lerp(guide.gather_u, 1.f, float(k - guide.pin_end) / float(knots - guide.pin_end));
+        while (lo + 1u < last && arc_at(lo + 1u) < u) ++lo;
+        const float u0 = arc_at(lo), u1 = arc_at(lo + 1u);
+        const float t = std::clamp((u - u0) / std::max(u1 - u0, 1e-8f), 0.f, 1.f);
+        const V3 a = position_at(lo), b = position_at(lo + 1u);
+        // Preserve an authored emergence knot even when its arc interval is tiny.
+        guide.points[k] = k == knots ? position_at(last) : (u == u1 ? b : a + (b - a) * t);
+    }
+    fair_free_spine(guide);
+    for (uint32_t k = 1; k < XPBD_GUIDE_PTS; ++k) {
+        guide.arc[k] = guide.arc[k - 1u] + vlen(guide.points[k] - guide.points[k - 1u]);
+    }
+}
+
 static PhysicsGuide build_physics_guide(const MtgOutputGroom& groom, uint32_t ci) {
     const auto& curves = groom.curves;
     const auto& points = groom.points;
@@ -158,21 +188,8 @@ static PhysicsGuide build_physics_guide(const MtgOutputGroom& groom, uint32_t ci
     guide.gather_u = std::clamp(points.xpbd_bind_u[gather], 1.f / float(knots), 0.999f);
     guide.pin_end = std::clamp(uint32_t(std::lround(guide.gather_u * float(knots))), 1u, knots - 1u);
     guide.rigid = rigid_mount(curves, ci) || guide.pin_end >= knots - 2u;
-    uint32_t lo = start;
-    for (uint32_t k = 0; k <= knots; ++k) {
-        const float u = k <= guide.pin_end
-            ? guide.gather_u * float(k) / float(guide.pin_end)
-            : std::lerp(guide.gather_u, 1.f, float(k - guide.pin_end) / float(knots - guide.pin_end));
-        while (lo + 1u < last && points.xpbd_bind_u[lo + 1u] < u) ++lo;
-        const float u0 = points.xpbd_bind_u[lo], u1 = points.xpbd_bind_u[lo + 1u];
-        const float t = std::clamp((u - u0) / std::max(u1 - u0, 1e-8f), 0.f, 1.f);
-        const V3 a = point(points.positions_xyz, lo), b = point(points.positions_xyz, lo + 1u);
-        guide.points[k] = k == knots ? point(points.positions_xyz, last) : a + (b - a) * t;
-    }
-    fair_free_spine(guide);
-    for (uint32_t k = 1; k < XPBD_GUIDE_PTS; ++k) {
-        guide.arc[k] = guide.arc[k - 1u] + vlen(guide.points[k] - guide.points[k - 1u]);
-    }
+    resample_physics_guide(guide, start, last, [&](uint32_t i) { return points.xpbd_bind_u[i]; },
+                           [&](uint32_t i) { return point(points.positions_xyz, i); });
     return guide;
 }
 
@@ -280,6 +297,39 @@ static void pair_guide_stations(std::vector<PhysicsGuide>& guides,
     }
 }
 
+// Both Cards and strand grooms feed the same GuideRestParticle array in xpbd.wgsl.
+static void pack_physics_guides(std::vector<float>& packed, const std::vector<PhysicsGuide>& sim_guides,
+                                float world_units_per_meter) {
+    packed.reserve(sim_guides.size() * XPBD_GUIDE_PTS * 8u);
+    for (const auto& guide : sim_guides) {
+        const float free_m = (guide.arc.back() - guide.arc[guide.pin_end]) / world_units_per_meter;
+        const float bang_keep = std::clamp(.18f / std::max(free_m, .09f), 1.f, 1.85f);
+        for (uint32_t k = 0; k < XPBD_GUIDE_PTS; ++k) {
+            const bool pinned = k <= guide.pin_end;
+            const float left = k > 0 ? guide.arc[k] - guide.arc[k - 1u] : 0.f;
+            const float right = k + 1u < XPBD_GUIDE_PTS ? guide.arc[k + 1u] - guide.arc[k] : 0.f;
+            // The native strand topology uses a 2.5 mm effective width and
+            // 0.18 kg/m². Lump half of each incident segment onto the knot.
+            const float line_length_m = .5f * (left + right) / world_units_per_meter;
+            const float inv_mass = pinned ? 0.f : 1.f / (.0025f * .18f * std::max(line_length_m, .0001f));
+            float pin = 1.f;
+            if (!pinned) {
+                const uint32_t j = k - guide.pin_end;
+                if (j == 1u) pin = .030f;
+                else if (j == 2u) pin = .0088f;
+                else {
+                    const uint32_t n = XPBD_GUIDE_PTS - 1u - guide.pin_end;
+                    pin = std::lerp(.0017f, .00060f, float(j - 3u) / float(std::max(1u, n - 3u)));
+                }
+                pin *= bang_keep;
+            }
+            const V3 p = guide.points[k];
+            packed.insert(packed.end(), {p.x, p.y, p.z, inv_mass, right,
+                std::max(0.f, guide.arc[k] - guide.arc[guide.pin_end]), pin, float(guide.mate[k])});
+        }
+    }
+}
+
 MTG_WASM_EXPORT void* mtg_wasm_alloc(uint32_t bytes) {
     return std::malloc(bytes ? bytes : 1u);
 }
@@ -303,7 +353,8 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_solve_out_of_memory() {
 }
 
 // Texture storage and all borrowed views live through either synchronous native solve.
-static MtgWasmSession* solve_session(
+template<class Solve>
+static auto with_source_mesh(
     uint32_t vertex_count,
     uint32_t triangle_count,
     const float* positions_xyz,
@@ -320,9 +371,8 @@ static MtgWasmSession* solve_session(
     float base_r,
     float base_g,
     float base_b,
-    const MtgSolveConfig* head_config, const MtgFacialGroomConfig* facial_config
-) try {
-    solve_out_of_memory = false;
+    Solve&& solve
+) {
     std::vector<float> base_tex_f32;
     std::vector<float> norm_tex_f32;
 
@@ -389,6 +439,11 @@ static MtgWasmSession* solve_session(
     src.material_count = has_material ? 1u : 0u;
     src.color_domain = color_domain;
 
+    return solve(src);
+}
+
+static MtgWasmSession* solve_groom_session(const MtgInputMesh& src,
+    const MtgSolveConfig* head_config, const MtgFacialGroomConfig* facial_config) {
     auto session = std::make_unique<MtgWasmSession>();
     session->groom.struct_size = sizeof(MtgOutputGroom);
     session->groom.abi_version = MTG_ABI_VERSION;
@@ -402,9 +457,54 @@ static MtgWasmSession* solve_session(
         return nullptr;
     }
     return session.release();
-} catch (const std::bad_alloc&) {
-    solve_out_of_memory = true;
-    return nullptr;
+}
+
+static MtgInputMesh make_head_mesh(uint32_t vertices, uint32_t triangles, const float* positions,
+                                   const int32_t* indices) {
+    MtgInputMesh head{};
+    if (vertices && triangles && positions && indices) {
+        head.struct_size = sizeof(head);
+        head.abi_version = MTG_ABI_VERSION;
+        head.vertex_count = vertices;
+        head.triangle_count = triangles;
+        head.positions_xyz = positions;
+        head.triangle_indices = indices;
+    }
+    return head;
+}
+
+static MtgSolveConfig make_head_config(const MtgInputMesh& head, uint32_t front_axis,
+    uint32_t parting_mode, uint32_t seed, uint32_t strand_count, uint32_t points_per_curve,
+    uint32_t flow_precision, uint32_t thread_count, float root_radius_mm, float tip_radius_mm,
+    float volume_loft, float head_clearance_mm) {
+    MtgSolveConfig cfg{};
+    cfg.struct_size = sizeof(MtgSolveConfig);
+    cfg.abi_version = MTG_ABI_VERSION;
+    cfg.front_axis = front_axis;
+    cfg.parting_mode = parting_mode;
+    cfg.seed = seed ? seed : 519201u;
+    cfg.strand_count = strand_count;
+    cfg.points_per_curve = points_per_curve ? points_per_curve : 24u;
+    cfg.max_macro_locks = 0u;
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    cfg.thread_count = thread_count ? thread_count : 8u;
+#else
+    (void)thread_count;
+    cfg.thread_count = 1u;
+#endif
+    cfg.flow_precision = flow_precision;
+    cfg.meters_per_world_unit = 1.0;
+    cfg.root_radius_mm = root_radius_mm > 0.0f ? root_radius_mm : 0.108f;
+    cfg.tip_radius_mm = tip_radius_mm > 0.0f ? tip_radius_mm : 0.028f;
+    cfg.volume_loft = volume_loft > 0.0f ? volume_loft : 1.0f;
+    cfg.scalp_inset_ratio = 0.022f;
+    cfg.head_clearance_mm = head_clearance_mm >= 0.0f ? head_clearance_mm : 1.5f;
+    cfg.depth_step_mm = 2.5f;
+    cfg.fallback_color_linear_rgb[0] = 0.0033f;
+    cfg.fallback_color_linear_rgb[1] = 0.0024f;
+    cfg.fallback_color_linear_rgb[2] = 0.0027f;
+    cfg.head_mesh = head.vertex_count ? &head : nullptr;
+    return cfg;
 }
 
 MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve(
@@ -439,50 +539,19 @@ MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve(
     float tip_radius_mm,
     float volume_loft,
     float head_clearance_mm
-) {
-    MtgInputMesh head{};
-    const MtgInputMesh* head_ptr = nullptr;
-    if (head_vertex_count > 0 && head_triangle_count > 0 && head_positions_xyz && head_triangle_indices) {
-        head.struct_size = sizeof(MtgInputMesh);
-        head.abi_version = MTG_ABI_VERSION;
-        head.vertex_count = head_vertex_count;
-        head.triangle_count = head_triangle_count;
-        head.positions_xyz = head_positions_xyz;
-        head.triangle_indices = head_triangle_indices;
-        head_ptr = &head;
-    }
-
-    MtgSolveConfig cfg{};
-    cfg.struct_size = sizeof(MtgSolveConfig);
-    cfg.abi_version = MTG_ABI_VERSION;
-    cfg.front_axis = front_axis;
-    cfg.parting_mode = parting_mode;
-    cfg.seed = seed ? seed : 519201u;
-    cfg.strand_count = strand_count;
-    cfg.points_per_curve = points_per_curve ? points_per_curve : 24u;
-    cfg.max_macro_locks = 0u;
-#if defined(__EMSCRIPTEN_PTHREADS__)
-    cfg.thread_count = thread_count ? thread_count : 8u;
-#else
-    (void)thread_count;
-    cfg.thread_count = 1u;
-#endif
-    cfg.flow_precision = flow_precision;
-    cfg.meters_per_world_unit = 1.0;
-    cfg.root_radius_mm = root_radius_mm > 0.0f ? root_radius_mm : 0.108f;
-    cfg.tip_radius_mm = tip_radius_mm > 0.0f ? tip_radius_mm : 0.028f;
-    cfg.volume_loft = volume_loft > 0.0f ? volume_loft : 1.0f;
-    cfg.scalp_inset_ratio = 0.022f;
-    cfg.head_clearance_mm = head_clearance_mm >= 0.0f ? head_clearance_mm : 1.5f;
-    cfg.depth_step_mm = 2.5f;
-    cfg.fallback_color_linear_rgb[0] = 0.0033f;
-    cfg.fallback_color_linear_rgb[1] = 0.0024f;
-    cfg.fallback_color_linear_rgb[2] = 0.0027f;
-    cfg.head_mesh = head_ptr;
-
-    return solve_session(vertex_count, triangle_count, positions_xyz, triangle_indices, triangle_uv,
+) try {
+    solve_out_of_memory = false;
+    const auto head = make_head_mesh(head_vertex_count, head_triangle_count, head_positions_xyz, head_triangle_indices);
+    const auto cfg = make_head_config(head, front_axis, parting_mode, seed, strand_count, points_per_curve,
+                                      flow_precision, thread_count, root_radius_mm, tip_radius_mm,
+                                      volume_loft, head_clearance_mm);
+    return with_source_mesh(vertex_count, triangle_count, positions_xyz, triangle_indices, triangle_uv,
                          colors_rgba, color_domain, base_tex_w, base_tex_h, base_tex_rgba8,
-                         norm_tex_w, norm_tex_h, norm_tex_rgba8, base_r, base_g, base_b, &cfg, nullptr);
+                         norm_tex_w, norm_tex_h, norm_tex_rgba8, base_r, base_g, base_b,
+                         [&](const MtgInputMesh& src) { return solve_groom_session(src, &cfg, nullptr); });
+} catch (const std::bad_alloc&) {
+    solve_out_of_memory = true;
+    return nullptr;
 }
 
 static_assert(sizeof(MtgFacialGroomConfig) == (sizeof(void*) == 8 ? 112u : 104u));
@@ -516,7 +585,7 @@ MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve_facial(
     float length_scale, float density_scale, float width_scale, float launch_angle_deg,
     float clump_strength, float frizz_strength, float curl_strength, float edge_feather,
     float mouth_setback, float manual_scale_mult
-) {
+) try {
     MtgFacialGroomConfig cfg{};
     cfg.struct_size = sizeof(cfg);
     cfg.version = MTG_FACIAL_GROOM_V1_VERSION;
@@ -570,10 +639,351 @@ MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve_facial(
         collider.triangle_indices = collider_indices;
         cfg.collider_mesh = &collider;
     }
-    return solve_session(vertex_count, triangle_count, positions_xyz, triangle_indices, triangle_uv,
+    solve_out_of_memory = false;
+    return with_source_mesh(vertex_count, triangle_count, positions_xyz, triangle_indices, triangle_uv,
                          colors_rgba, color_domain, base_tex_w, base_tex_h, base_tex_rgba8,
-                         norm_tex_w, norm_tex_h, norm_tex_rgba8, base_r, base_g, base_b, nullptr, &cfg);
+                         norm_tex_w, norm_tex_h, norm_tex_rgba8, base_r, base_g, base_b,
+                         [&](const MtgInputMesh& src) { return solve_groom_session(src, nullptr, &cfg); });
+} catch (const std::bad_alloc&) {
+    solve_out_of_memory = true;
+    return nullptr;
 }
+
+#ifdef MTG_BUILD_CARDS_V2
+// Keep the native atlas owner, but expose only flat, independently typed streams.
+struct MtgWasmCardsSession {
+    AhCardsV2Output cards;
+    std::vector<float> positions, normals, tangents, uvs, colors;
+    std::vector<uint32_t> indices;
+    std::vector<float> xpbd_guides, xpbd_skin_binds;
+    std::array<float, 16> collider_params{};
+
+    MtgWasmCardsSession() {
+        // The native empty-output validation also checks the wasm32 padding bytes.
+        std::memset(&cards, 0, sizeof(cards));
+        cards.struct_size = sizeof(cards);
+        cards.abi_version = AH_CARDS_ABI_VERSION_2;
+    }
+    MtgWasmCardsSession(const MtgWasmCardsSession&) = delete;
+    MtgWasmCardsSession& operator=(const MtgWasmCardsSession&) = delete;
+    ~MtgWasmCardsSession() { ah_free_cards_v2(&cards); }
+};
+
+static thread_local bool cards_out_of_memory;
+static thread_local const char* cards_wrapper_error;
+
+static V3 vcross(V3 a, V3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+struct CardCorner {
+    uint32_t vertex, u_bits, v_bits;
+    bool mirrored;
+    bool operator==(const CardCorner&) const = default;
+};
+struct CardCornerHash {
+    std::size_t operator()(const CardCorner& k) const noexcept {
+        uint32_t h = k.vertex;
+        for (auto word : {k.u_bits, k.v_bits, uint32_t(k.mirrored)})
+            h ^= word + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+static std::vector<uint32_t> pack_cards(MtgWasmCardsSession& s) {
+    const auto& c = s.cards;
+    std::vector<uint32_t> source_vertex_index;
+    source_vertex_index.reserve(c.vertex_count);
+    std::unordered_map<CardCorner, uint32_t, CardCornerHash> remap;
+    remap.reserve(c.vertex_count);
+    s.indices.reserve(c.index_count);
+    std::vector<V3> tangent_sum;
+    std::vector<float> tangent_sign;
+    const auto bits = [](float x) { return x == 0.f ? 0u : std::bit_cast<uint32_t>(x); };
+    const auto vec = [](const float* xyz) { return V3{xyz[0], xyz[1], xyz[2]}; };
+    for (uint32_t i = 0; i < c.index_count; i += 3) {
+        const auto* tri = c.indices + i;
+        const auto* uv = c.index_uv + 2u * i;
+        const auto p = vec(c.vertices[tri[0]].position);
+        const auto e1 = vec(c.vertices[tri[1]].position) - p;
+        const auto e2 = vec(c.vertices[tri[2]].position) - p;
+        const float u1 = uv[2] - uv[0], v1 = uv[3] - uv[1];
+        const float u2 = uv[4] - uv[0], v2 = uv[5] - uv[1];
+        const float det = u1 * v2 - u2 * v1;
+        // Only the derivative directions matter (avoid division by tiny UV areas).
+        // Native triangles are CCW. Use the UV Jacobian sign once per triangle:
+        // even at a smooth tube cap, all three glTF TANGENT.w values must agree.
+        const bool mirrored = det < 0.f;
+        const float sign = mirrored ? -1.f : 1.f;
+        const V3 du = det == 0.f ? V3{} : (e1 * v2 - e2 * v1) * sign;
+        for (uint32_t k = 0; k < 3; ++k) {
+            const auto& v = c.vertices[tri[k]];
+            const float u = uv[2u * k], v_coord = uv[2u * k + 1u];
+            // Corner UVs are authoritative: tube wraps and independent caps cannot
+            // share a GPU vertex if UV or tangent handedness differs.
+            const auto [entry, inserted] = remap.try_emplace(
+                CardCorner{tri[k], bits(u), bits(v_coord), mirrored}, uint32_t(tangent_sum.size()));
+            const uint32_t index = entry->second;
+            if (inserted) {
+                // Motion rows address welded vertices, not corners or packed GPU indices.
+                source_vertex_index.push_back(tri[k]);
+                s.positions.insert(s.positions.end(), v.position, v.position + 3);
+                s.normals.insert(s.normals.end(), v.normal, v.normal + 3);
+                s.uvs.insert(s.uvs.end(), {u, v_coord});
+                s.colors.insert(s.colors.end(), v.linear_rgba, v.linear_rgba + 4);
+                tangent_sum.push_back({});
+                tangent_sign.push_back(sign);
+            }
+            tangent_sum[index] = tangent_sum[index] + du;
+            s.indices.push_back(index);
+        }
+    }
+    s.tangents.reserve(tangent_sum.size() * 4u);
+    for (std::size_t i = 0; i < tangent_sum.size(); ++i) {
+        const auto n = vnorm(vec(s.normals.data() + 3u * i), {0, 0, 1});
+        const auto t = tangent_sum[i];
+        const auto axis = std::abs(n.z) < .9f ? V3{0, 0, 1} : V3{0, 1, 0};
+        const auto ortho = t - n * vdot(n, t);
+        const float length = std::hypot(ortho.x, ortho.y, ortho.z);
+        const auto dir = length > 0.f && std::isfinite(length)
+            ? V3{ortho.x / length, ortho.y / length, ortho.z / length} : vnorm(vcross(axis, n), {1, 0, 0});
+        s.tangents.insert(s.tangents.end(), {dir.x, dir.y, dir.z, tangent_sign[i]});
+    }
+    return source_vertex_index;
+}
+
+static void pack_cards_motion(MtgWasmCardsSession& s, const AhCardsMotionRig& rig,
+                              const std::vector<uint32_t>& source_vertex_index) {
+    const bool has_collider = rig.skull_radius > 0.f && rig.head_radii[0] > 0.f &&
+                              rig.head_radii[1] > 0.f && rig.head_radii[2] > 0.f;
+    s.collider_params = {
+        rig.head_center[0], rig.head_center[1], rig.head_center[2], rig.skull_radius,
+        rig.head_radii[0], rig.head_radii[1], rig.head_radii[2], rig.neck_z_bottom,
+        rig.neck_center_xy[0], rig.neck_center_xy[1], rig.neck_top_radii_xy[0], rig.neck_top_radii_xy[1],
+        rig.neck_bottom_radii_xy[0], rig.neck_bottom_radii_xy[1], rig.neck_z_top, has_collider ? 1.f : 0.f};
+
+    constexpr uint32_t last = XPBD_GUIDE_PTS - 1u;
+    // Rows are contiguous ranges in the *source* mesh. Only simulate guides with
+    // a moving row: WLR's scalp shell has a two-point guide but just a root row.
+    std::vector<uint32_t> vertex_row(s.cards.vertex_count, rig.row_count);
+    std::vector<float> gather(rig.guide_count, -1.f);
+    std::vector<uint32_t> donors;
+    for (uint32_t i = 0; i < rig.row_count; ++i) {
+        const auto& row = rig.rows[i];
+        if (row.layer_id == AH_CARD_LAYER_LINING || row.guide_id >= rig.guide_count ||
+            row.first_vertex > s.cards.vertex_count || row.vertex_count > s.cards.vertex_count - row.first_vertex) continue;
+        const auto& g = rig.guides[row.guide_id];
+        if (g.point_count < 2u || g.first_point > rig.point_count || g.point_count > rig.point_count - g.first_point ||
+            g.emergence_index >= g.point_count - 1u || row.segment >= g.point_count - 1u) continue;
+        const auto* points = rig.points + g.first_point;
+        // Realistic rows can fall inside a segment; Anime rings/apices typically
+        // land on its endpoints. Both carry full pin-to-tip arc, never atlas V.
+        const float u = std::lerp(points[row.segment].scalp_arc_u, points[row.segment + 1u].scalp_arc_u, row.fraction);
+        if (!(std::abs(u - row.scalp_arc_u) <= 1e-5f)) continue;
+        std::fill_n(vertex_row.begin() + row.first_vertex, row.vertex_count, i);
+        const float emergence = points[g.emergence_index].scalp_arc_u;
+        if (gather[row.guide_id] < 0.f && emergence >= 0.f && row.scalp_arc_u > emergence && emergence < 1.f) {
+            gather[row.guide_id] = emergence;
+            donors.push_back(row.guide_id);
+        }
+    }
+
+    // The shared limiter/pairer uses kind 0 for plaits. Sort before compaction
+    // and only form reciprocal mates inside the final 32-guide workgroups.
+    const auto group = [&](uint32_t id) -> std::pair<int32_t, int32_t> {
+        const auto& g = rig.guides[id];
+        const int32_t kind = g.group_kind == AH_CARD_MOTION_BRAID ? 0 : g.group_kind == AH_CARD_MOTION_TAIL ? 1 : 2;
+        return {kind, int32_t(g.motion_group_id)};
+    };
+    std::stable_sort(donors.begin(), donors.end(), [&](uint32_t a, uint32_t b) { return group(a) < group(b); });
+    std::vector<int32_t> donor_to_sim(rig.guide_count, -1);
+    std::vector<PhysicsGuide> guides;
+    std::vector<std::pair<int32_t, int32_t>> groups;
+    guides.reserve(donors.size());
+    groups.reserve(donors.size());
+    for (uint32_t id : donors) {
+        const auto& g = rig.guides[id];
+        const auto* points = rig.points + g.first_point;
+        PhysicsGuide guide;
+        guide.gather_u = gather[id];
+        guide.pin_end = guide.gather_u == 0.f ? 0u :
+            std::clamp(uint32_t(std::lround(guide.gather_u * float(last))), 1u, last - 1u);
+        resample_physics_guide(guide, 0, g.point_count - 1u,
+            [&](uint32_t i) { return points[i].scalp_arc_u; },
+            [&](uint32_t i) {
+                const auto& p = points[i].position;
+                return V3{p[0], p[1], p[2]};
+            });
+        if (!(guide.arc.back() > guide.arc[guide.pin_end])) continue;
+        donor_to_sim[id] = int32_t(guides.size());
+        guides.push_back(guide);
+        groups.push_back(group(id));
+    }
+    limit_physics_guides(guides, groups, donor_to_sim, rig.skull_radius);
+    pair_guide_stations(guides, groups);
+    const float unit = float(1000. * s.cards.groom_mm_world);
+    pack_physics_guides(s.xpbd_guides, guides, unit);
+
+    s.xpbd_skin_binds.reserve(source_vertex_index.size() * 8u);
+    for (uint32_t i = 0; i < source_vertex_index.size(); ++i) {
+        const uint32_t ri = vertex_row[source_vertex_index[i]];
+        const int32_t sim = ri < rig.row_count ? donor_to_sim[rig.rows[ri].guide_id] : -1;
+        // finish.wgsl: hold=1 means rigid in the head frame. Use an actual
+        // pinned station when available, otherwise its -1 unbound sentinel.
+        float index = guides.empty() ? -1.f : 0.f, knot = 0.f, hold = 1.f;
+        V3 center = guides.empty() ? V3{} : guides.front().points.front();
+        if (sim >= 0) {
+            const auto& row = rig.rows[ri];
+            const auto& guide = guides[uint32_t(sim)];
+            index = float(sim);
+            knot = std::clamp(guide.knot(row.scalp_arc_u, gather[row.guide_id]), 0.f, float(last));
+            const uint32_t lo = std::min(last - 1u, uint32_t(knot));
+            const float t = knot - float(lo);
+            center = guide.points[lo] + (guide.points[lo + 1u] - guide.points[lo]) * t;
+            const float pin_arc = guide.arc[guide.pin_end];
+            const float arc = std::lerp(guide.arc[lo], guide.arc[lo + 1u], t) - pin_arc;
+            const float release = std::min(.00475f * unit, .4f * (guide.arc.back() - pin_arc));
+            hold = 1.f - smoother01(arc / std::max(release, 1e-8f));
+        }
+        // Both strips and tubes are sculpted cross-sections. Use finish's local
+        // swing path, not its sequential strand edge-length reintegration.
+        const V3 offset = point(s.positions.data(), i) - center;
+        s.xpbd_skin_binds.insert(s.xpbd_skin_binds.end(), {index, knot, hold, sim >= 0 ? 1.f : 0.f,
+                                                          offset.x, offset.y, offset.z, 0.f});
+    }
+}
+
+MTG_WASM_EXPORT MtgWasmCardsSession* mtg_wasm_solve_cards_v2(
+    uint32_t vertex_count, uint32_t triangle_count, const float* positions_xyz,
+    const int32_t* triangle_indices, const float* triangle_uv, const float* colors_rgba,
+    uint32_t color_domain, uint32_t base_tex_w, uint32_t base_tex_h, const uint8_t* base_tex_rgba8,
+    uint32_t norm_tex_w, uint32_t norm_tex_h, const uint8_t* norm_tex_rgba8,
+    float base_r, float base_g, float base_b,
+    uint32_t head_vertex_count, uint32_t head_triangle_count, const float* head_positions_xyz,
+    const int32_t* head_triangle_indices, uint32_t front_axis, uint32_t parting_mode, uint32_t seed,
+    uint32_t flow_precision, uint32_t thread_count, float volume_loft, float head_clearance_mm,
+    uint32_t style_mode, uint32_t material_mode, uint32_t triangle_budget,
+    uint32_t atlas_width, uint32_t atlas_height, uint32_t tile_count, uint32_t card_flags
+) try {
+    cards_out_of_memory = false;
+    cards_wrapper_error = nullptr;
+    const auto head = make_head_mesh(head_vertex_count, head_triangle_count, head_positions_xyz, head_triangle_indices);
+    auto solve = make_head_config(head, front_axis, parting_mode, seed, 0u, 0u, flow_precision,
+                                  thread_count, .108f, .028f, volume_loft, head_clearance_mm);
+    // Unlike the legacy groom wrapper, v2 preserves zero as an explicit seed.
+    solve.seed = seed;
+    solve.volume_loft = volume_loft;
+    solve.head_clearance_mm = head_clearance_mm;
+    AhCardsV2Config cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = AH_CARDS_ABI_VERSION_2;
+    cfg.seed = seed;
+    cfg.style_mode = style_mode;
+    cfg.material_mode = material_mode;
+    cfg.triangle_budget = triangle_budget;
+    cfg.atlas_width = atlas_width;
+    cfg.atlas_height = atlas_height;
+    cfg.tile_count = tile_count;
+    cfg.flags = card_flags;
+    auto session = std::make_unique<MtgWasmCardsSession>();
+    const auto status = with_source_mesh(vertex_count, triangle_count, positions_xyz, triangle_indices, triangle_uv,
+        colors_rgba, color_domain, base_tex_w, base_tex_h, base_tex_rgba8,
+        norm_tex_w, norm_tex_h, norm_tex_rgba8, base_r, base_g, base_b,
+        [&](const MtgInputMesh& src) { return ah_solve_cards_v2(&src, &solve, &cfg, &session->cards); });
+    if (status != MTG_OK) {
+        cards_out_of_memory = status == MTG_OUT_OF_MEMORY;
+        return nullptr;
+    }
+    AhCardsMotionRig rig{};
+    rig.struct_size = sizeof(rig);
+    rig.version = AH_CARDS_MOTION_VERSION;
+    if (ah_cards_motion_rig_v2(&session->cards, &rig) != MTG_OK) {
+        cards_wrapper_error = "Cards v2 motion rig ABI mismatch";
+        return nullptr;
+    }
+    const auto source_vertex_index = pack_cards(*session);
+    pack_cards_motion(*session, rig, source_vertex_index);
+    return session.release();
+} catch (const std::bad_alloc&) {
+    cards_out_of_memory = true;
+    cards_wrapper_error = "Insufficient WASM memory for Cards v2";
+    return nullptr;
+} catch (const std::length_error&) {
+    cards_wrapper_error = "Cards v2 buffer exceeds WASM limits";
+    return nullptr;
+} catch (...) {
+    cards_wrapper_error = "WASM Cards v2 packing failed";
+    return nullptr;
+}
+
+MTG_WASM_EXPORT const char* mtg_wasm_cards_last_error() {
+    return cards_wrapper_error ? cards_wrapper_error : ah_cards_last_error();
+}
+MTG_WASM_EXPORT uint32_t mtg_wasm_cards_out_of_memory() { return cards_out_of_memory ? 1u : 0u; }
+MTG_WASM_EXPORT uint32_t mtg_wasm_cards_layout() { return 2u; }
+MTG_WASM_EXPORT void mtg_wasm_free_cards_v2(MtgWasmCardsSession* s) { delete s; }
+
+#define CARDS_VALUE(type, name, value) \
+    MTG_WASM_EXPORT type mtg_wasm_cards_##name(const MtgWasmCardsSession* s) { return s ? type(value) : type{}; }
+CARDS_VALUE(uint32_t, vertex_count, s->positions.size() / 3u)
+CARDS_VALUE(uint32_t, index_count, s->indices.size())
+CARDS_VALUE(uint32_t, card_count, s->cards.card_count)
+CARDS_VALUE(uint32_t, tile_count, s->cards.tile_count)
+CARDS_VALUE(uint32_t, output_flags, s->cards.flags)
+CARDS_VALUE(uint32_t, style_mode, s->cards.style_mode)
+CARDS_VALUE(uint32_t, material_mode, s->cards.material_mode)
+CARDS_VALUE(uint32_t, triangle_budget, s->cards.triangle_budget)
+CARDS_VALUE(uint32_t, frame_front_axis, s->cards.frame.front_axis)
+CARDS_VALUE(float, frame_origin_x, s->cards.frame.origin_world[0])
+CARDS_VALUE(float, frame_origin_y, s->cards.frame.origin_world[1])
+CARDS_VALUE(float, frame_origin_z, s->cards.frame.origin_world[2])
+CARDS_VALUE(float, frame_scale, s->cards.frame.world_units_per_canonical_unit)
+CARDS_VALUE(float, meters_per_world_unit, s->cards.meters_per_world_unit)
+CARDS_VALUE(float, groom_mm_world, s->cards.groom_mm_world)
+CARDS_VALUE(float, stage02_ms, s->cards.stage02_ms)
+CARDS_VALUE(float, backend_ms, s->cards.backend_ms)
+CARDS_VALUE(float, atlas_ms, s->cards.atlas_ms)
+CARDS_VALUE(uint32_t, plane_count, s->cards.atlas_plane_count)
+CARDS_VALUE(uint32_t, xpbd_guide_count, s->xpbd_guides.size() / (XPBD_GUIDE_PTS * 8u))
+#undef CARDS_VALUE
+
+#define CARDS_STREAM(type, name) \
+    MTG_WASM_EXPORT const type* mtg_wasm_cards_##name(const MtgWasmCardsSession* s) { \
+        return s && !s->name.empty() ? s->name.data() : nullptr; \
+    }
+CARDS_STREAM(float, positions)
+CARDS_STREAM(float, normals)
+CARDS_STREAM(float, tangents)
+CARDS_STREAM(float, uvs)
+CARDS_STREAM(float, colors)
+CARDS_STREAM(uint32_t, indices)
+CARDS_STREAM(float, xpbd_guides)
+CARDS_STREAM(float, xpbd_skin_binds)
+CARDS_STREAM(float, collider_params)
+#undef CARDS_STREAM
+
+// Native pixels are tightly packed RGBA8, MTG_ROW_V0_FIRST. Pair them with the
+// unchanged UVs: GPU upload row 0 / encoded glTF top image row both index V=0.
+// Do not flip either side when carrying that pair into WebGPU or glTF.
+static const AhCardsV2AtlasPlane* cards_plane(const MtgWasmCardsSession* s, uint32_t i) {
+    return s && i < s->cards.atlas_plane_count ? s->cards.atlas_planes + i : nullptr;
+}
+#define CARDS_PLANE_VALUE(name, field) \
+    MTG_WASM_EXPORT uint32_t mtg_wasm_cards_plane_##name(const MtgWasmCardsSession* s, uint32_t i) { \
+        const auto* p = cards_plane(s, i); \
+        return p ? static_cast<uint32_t>(p->field) : 0u; \
+    }
+CARDS_PLANE_VALUE(semantic, semantic)
+CARDS_PLANE_VALUE(width, width)
+CARDS_PLANE_VALUE(height, height)
+CARDS_PLANE_VALUE(row_order, row_order)
+CARDS_PLANE_VALUE(byte_count, byte_count) // bounded by 4096 * 4096 * 4
+#undef CARDS_PLANE_VALUE
+MTG_WASM_EXPORT const uint8_t* mtg_wasm_cards_plane_pixels_ptr(const MtgWasmCardsSession* s, uint32_t i) {
+    const auto* p = cards_plane(s, i);
+    return p ? p->pixels : nullptr;
+}
+#endif // MTG_BUILD_CARDS_V2
 
 // Upper bound per retained point for a strand with at least two points:
 // 160 B point records, <=24 B strip indices (including restarts), <=8 B curve metadata.
@@ -907,34 +1317,7 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip
         sim_guides.clear();
     }
     out.xpbd_guide_count = uint32_t(sim_guides.size());
-    out.xpbd_guides.reserve(sim_guides.size() * XPBD_GUIDE_PTS * 8u);
-    for (const auto& guide : sim_guides) {
-        const float free_m = (guide.arc.back() - guide.arc[guide.pin_end]) / world_units_per_meter;
-        const float bang_keep = std::clamp(.18f / std::max(free_m, .09f), 1.f, 1.85f);
-        for (uint32_t k = 0; k < XPBD_GUIDE_PTS; ++k) {
-            const bool pinned = k <= guide.pin_end;
-            const float left = k > 0 ? guide.arc[k] - guide.arc[k - 1u] : 0.f;
-            const float right = k + 1u < XPBD_GUIDE_PTS ? guide.arc[k + 1u] - guide.arc[k] : 0.f;
-            // The native strand topology uses a 2.5 mm effective width and
-            // 0.18 kg/m². Lump half of each incident segment onto the knot.
-            const float line_length_m = .5f * (left + right) / world_units_per_meter;
-            const float inv_mass = pinned ? 0.f : 1.f / (.0025f * .18f * std::max(line_length_m, .0001f));
-            float pin = 1.f;
-            if (!pinned) {
-                const uint32_t j = k - guide.pin_end;
-                if (j == 1u) pin = .030f;
-                else if (j == 2u) pin = .0088f;
-                else {
-                    const uint32_t n = XPBD_GUIDE_PTS - 1u - guide.pin_end;
-                    pin = std::lerp(.0017f, .00060f, float(j - 3u) / float(std::max(1u, n - 3u)));
-                }
-                pin *= bang_keep;
-            }
-            const V3 p = guide.points[k];
-            out.xpbd_guides.insert(out.xpbd_guides.end(), {p.x, p.y, p.z, inv_mass, right,
-                std::max(0.f, guide.arc[k] - guide.arc[guide.pin_end]), pin, float(guide.mate[k])});
-        }
-    }
+    pack_physics_guides(out.xpbd_guides, sim_guides, world_units_per_meter);
 
     // Median reference color for matte scalp shading
     const uint32_t r_start_all = static_cast<uint32_t>(offsets[guide_count]);

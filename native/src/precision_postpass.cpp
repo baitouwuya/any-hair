@@ -399,8 +399,7 @@ std::pair<TubeSpan, TubeSpan> split_tube(const TubeSpan &span) {
 bool clears_inferred_or_authored(const SourceAnalysis &a, const LaunchChecks &checks, Vec3f center, float extent) {
     if ((a.explicit_head && a.explicit_head->closed_oriented) || clears_inferred_volume(a, center, extent))
         return true;
-    // A nearby measured sheet supersedes the approximate fit on its exterior
-    // side. Away from the sheet, keep the inferred skull and finite neck.
+    // Only supported exterior spans can supersede the inferred skull and neck.
     if (checks.scalp.active()) {
         const auto collar = .12f * a.cranial.skull_radius;
         if (extent < collar) {
@@ -410,15 +409,7 @@ bool clears_inferred_or_authored(const SourceAnalysis &a, const LaunchChecks &ch
                 return true;
         }
     }
-    if (a.explicit_head) {
-        const auto collar = .08f * a.cranial.skull_radius;
-        if (extent < collar) {
-            const auto hit = project_open_head(a, center, collar - extent);
-            if (hit && open_head_normal_supported(a, *hit) && local_sheet_side(center, hit->position, hit->normal) > extent)
-                return true;
-        }
-    }
-    return false;
+    return a.explicit_head && open_head_exterior(a, center, extent);
 }
 
 struct AuthoredContact {
@@ -616,8 +607,14 @@ AuthoredClearance clear_authored_tube(const SourceAnalysis &a, const DraftCurve 
                 std::max(2.5f * scene_mm + gauge, local->distance + 2.f * gauge));
             checks.head = make_launch_patch(head.mesh, head.bvh, *local, checks.root, head_patch_reach, seating);
         }
-    } else if (!explicit_head_clear(a, checks.root, gauge)) {
-        return {TubeClearance::blocked_pin};
+    } else {
+        // An open sheet has no global inside test. Reject a pin already below
+        // supported crown skin even when it lies outside the inferred skull.
+        if (!explicit_head_clear(a, checks.root, gauge))
+            return {TubeClearance::blocked_pin};
+        const auto skin = project_open_crown(a, checks.root, 0.f);
+        if (skin && open_head_normal_supported(a, *skin) && checks.root.z < skin->position.z)
+            return {TubeClearance::blocked_pin};
     }
 
     const auto root_clear = [&](const CanonicalMesh &mesh, const TriangleBvh &bvh, const LaunchPatch &patch) {
@@ -2973,6 +2970,12 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
                            const SolveOptions &o, GroomDraft &d) {
     refine_diagnostics = {};
     RootedRefinement work{a, f, g, o, d};
+    if (!a.strips.empty()) {
+        // These lanes are already sampled and pinned in their own chart.
+        // Volume combing/refill would transfer them across UV seams and masks.
+        work.clear_and_compact();
+        return 0.;
+    }
     work.fit_and_comb();
     auto stage = PostpassClock::now();
     work.recover_siblings();

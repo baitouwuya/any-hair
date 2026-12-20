@@ -297,9 +297,9 @@ def encode_png(pixels: np.ndarray) -> bytes:
 def _atlas_pngs(cards):
     bridge = import_addon_core("native_bridge")
     groups = {
-        "albedo": (bridge.AH_CARD_RGBA8_BASE_ALPHA_SRGB, getattr(bridge, "AH_CARD_V2_ALBEDO_ALPHA_SRGB", 513)),
-        "normal": (bridge.AH_CARD_RGBA8_TANGENT_NORMAL_LINEAR, getattr(bridge, "AH_CARD_V2_NORMAL_FLOW_LINEAR", 514)),
-        "data": (bridge.AH_CARD_RGBA8_DATA_ID_ROOT_DEPTH_AO_LINEAR, getattr(bridge, "AH_CARD_V2_ATTR_ID_DEPTH_LINEAR", 515)),
+        "albedo": (bridge.AH_CARD_RGBA8_BASE_ALPHA_SRGB, bridge.AH_CARD_V2_ALBEDO_ALPHA_SRGB),
+        "normal": (bridge.AH_CARD_RGBA8_TANGENT_NORMAL_LINEAR, bridge.AH_CARD_V2_NORMAL_FLOW_LINEAR),
+        "data": (bridge.AH_CARD_RGBA8_DATA_ID_ROOT_DEPTH_AO_LINEAR, bridge.AH_CARD_V2_ATTR_ID_DEPTH_LINEAR),
     }
     out = {}
     for name, semantics in groups.items():
@@ -349,7 +349,7 @@ def validate_alpha(alpha_mode, alpha_cutoff):
 
 
 def _card_arrays(cards):
-    xyz = _finite(cards.vertices, 3, "Card vertices")
+    xyz = _finite(cards.vertices, 3, "Card vertices", dtype=np.float64)
     normals = _finite(cards.normals, 3, "Card normals")
     rgba = _finite(cards.colors, 4, "Card colors")
     triangles = _indices(cards.indices, 3, len(xyz), "Card triangles")
@@ -471,12 +471,19 @@ def export_cards_glb(cards: CardsResult, output_path: Path, *, alpha_mode="MASK"
         elif uv is not None:
             uv = np.asarray(cards.uvs, dtype="<f4")
         units = _units(cards.stats.get("meters_per_world_unit", 1.))
-        pos = _finite((xyz[vertex_ids] @ _Z_UP_TO_Y_UP.T) * units, 3, "glTF positions")
+        # glTF accessors are float32. Carry a distant origin on the node so
+        # individual vertices and UV seams survive the conversion.
+        anchor = xyz.min(axis=0) * .5 + xyz.max(axis=0) * .5
+        if np.max(np.abs(anchor)) <= 16.:
+            anchor[:] = 0.
+        pos = _finite(((xyz[vertex_ids] - anchor) @ _Z_UP_TO_Y_UP.T) * units, 3, "glTF positions")
         norm = np.ascontiguousarray(normals[vertex_ids] @ _Z_UP_TO_Y_UP.T, dtype="<f4")
         color = np.clip(rgba[vertex_ids], 0., 1.).astype("<f4")
         doc = dict(asset=dict(version="2.0", generator="AnyHair", extras={"anyhair": _card_extras(cards)}),
                    scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0, name="AnyHair Cards")],
                    meshes=[], bufferViews=[], accessors=[])
+        if anchor.any():
+            doc["nodes"][0]["translation"] = ((anchor @ _Z_UP_TO_Y_UP.T) * units).tolist()
         buffer = _GltfBuffer(doc)
         attrs = dict(POSITION=buffer.accessor(pos, position=True), NORMAL=buffer.accessor(norm),
                      COLOR_0=buffer.accessor(color))
@@ -584,7 +591,7 @@ def export_cards_obj(cards: CardsResult, output_path: Path, *, export_atlas_pngs
             text = io.TextIOWrapper(stream, encoding="utf-8", newline="\n")
             try:
                 text.write(f"mtllib {_obj_ref(material)}\no AnyHairCards\nusemtl AnyHairCards\ns 1\n")
-                _obj_rows(text, "v", rows)
+                _obj_rows(text, "v", rows, precision="%.17g")
                 _obj_rows(text, "vn", normals)
                 vt = 1
                 for faces, uv in groups:
@@ -615,18 +622,30 @@ def require_blender(blender=None):
     return executable
 
 
+_BLEND_CURVE_FIELDS = ("guide_curve_index", "parent_lock_id", "parent_u", "root_triangle", "root_barycentric",
+                       "scalp_gather_end", "volume_layer", "updo_region", "braid_bundle", "flyaway_key")
+_BLEND_POINT_FIELDS = ("xpbd_bind_u", "parent_point_u", "volume_depth", "inner_ao", "ombre_factor")
+
+
 def _blender_groom(payload):
     import bpy
 
     bridge = import_addon_core("native_bridge")
     with np.load(payload, allow_pickle=False) as data:
+        facial = bool(data["facial"].item())
         mesh = bpy.data.meshes.new("AnyHair Scalp")
+        mesh["any_hair_owned"] = True
         mesh.from_pydata(data["scalp_xyz"], [], data["scalp_faces"])
         mesh.update()
         verts = bridge._read(mesh.loops, "vertex_index", 1, np.int32).ravel()
         mesh.uv_layers.new(name="UVMap").uv.foreach_set("vector", data["scalp_uv"][verts].ravel())
         surface = bpy.data.objects.new(mesh.name, mesh)
         bpy.context.collection.objects.link(surface)
+        surface["is_groom_scalp"] = True
+        surface["groom_mm_world"] = float(data["mm_world"].item())
+        surface.location = data["origin"].tolist()
+        surface.add_rest_position_attribute = True
+        surface.hide_render = surface.hide_viewport = True
         offsets = data["offsets"]
         split = int(data["split"].item())
         bpy.context.scene.unit_settings.scale_length = float(data["meters_per_unit"].item())
@@ -638,14 +657,19 @@ def _blender_groom(payload):
             obj = bpy.data.objects.new(name, hair)
             bpy.context.collection.objects.link(obj)
             obj.parent = surface
+            hair["any_hair_owned"] = True
+            if facial:
+                obj["any_hair_groom_mode"] = "FACIAL"
+                obj["detected_up_axis"] = str(data["up"].item())
             hair.surface, hair.surface_uv_map = surface, "UVMap"
             rows = slice(first, last)
             counts = np.diff(offsets[first:last + 1])
             hair.add_curves(counts.tolist())
-            if np.all(counts >= 4):
-                hair.set_types(type="NURBS")
-                bridge._attribute(hair, "nurbs_order", "CURVE", "INT8", np.full(len(counts), 4, np.int32))
-                bridge._attribute(hair, "knots_mode", "CURVE", "INT8", np.ones(len(counts), np.int32))
+            if np.any(counts < 4):
+                raise ValueError("A cubic Blender groom requires at least four controls per curve")
+            hair.set_types(type="NURBS")
+            bridge._attribute(hair, "nurbs_order", "CURVE", "INT8", np.full(len(counts), 4, np.int32))
+            bridge._attribute(hair, "knots_mode", "CURVE", "INT8", np.ones(len(counts), np.int32))
             span = slice(offsets[first], offsets[last])
             hair.position_data.foreach_set("vector", data["positions"][span].astype(np.float32).ravel())
             bridge._attribute(hair, "radius", "POINT", "FLOAT", data["radius"][span])
@@ -653,14 +677,36 @@ def _blender_groom(payload):
             bridge._attribute(hair, "lock_id", "CURVE", "INT", data["groups"][rows])
             bridge._attribute(hair, "groom_id", "CURVE", "INT", np.arange(first, last, dtype=np.int32))
             bridge._attribute(hair, "groom_guide", "CURVE", "INT", data["guide_flags"][rows])
+            for field in _BLEND_CURVE_FIELDS:
+                values = data[field][rows]
+                kind = "FLOAT" if values.dtype.kind == "f" else "INT"
+                attr, kind, _ = bridge._CURVE_FORMAT.get(field, (field, kind, 1))
+                bridge._attribute(hair, attr, "CURVE", kind, values)
+            for field in _BLEND_POINT_FIELDS:
+                bridge._attribute(hair, field, "POINT", "FLOAT", data[field][span])
             for attr in ("surface_uv_coordinate", "groom_root_uv"):
                 bridge._attribute(hair, attr, "CURVE", "FLOAT2", data["uv"][rows])
             if is_guide:
                 bridge._attribute(hair, "groom_width", "POINT", "FLOAT", data["radius"][span] * 2.)
                 obj["any_hair_guides"] = True
+                obj.hide_render = obj.hide_viewport = True
                 guide = obj
             else:
+                obj["any_hair_generated"] = True
                 obj["any_hair_guide_object"] = guide
+                obj["detected_front_axis"] = str(data["front"].item())
+                obj["export_geometry_mode"] = "evaluated_nurbs"
+                colors = data["rgba"][span, :3]
+                obj["source_color_reference"] = np.median(colors[::max(1, len(colors) // 4096)], axis=0).tolist()
+                obj["scale_to_canon"] = float(data["scale"].item())
+                obj["groom_head_center"] = data["head_center"].tolist()
+                if not facial:
+                    obj["groom_head_radius"] = float(data["radius_world"].item())
+                    obj["any_hair_cranial_center"] = data["cranial_center"].tolist()
+                    if "updo_mount" in data:
+                        obj["any_hair_updo_mount"] = data["updo_mount"].tolist()
+                bpy.context.view_layer.objects.active = obj
+                obj.select_set(True)
 
 
 def _write_blender_scene(payload: Path, destination: Path, kind: str):
@@ -671,6 +717,11 @@ def _write_blender_scene(payload: Path, destination: Path, kind: str):
     if kind == "cards":
         if "FINISHED" not in bpy.ops.import_scene.gltf(filepath=str(payload)):
             raise ValueError("Blender could not import the card interchange")
+        if destination.suffix.lower() == ".blend":
+            for obj in bpy.context.scene.objects:
+                if obj.type == "MESH":
+                    obj["any_hair_cards"] = True
+                    obj["any_hair_owned"] = obj.data["any_hair_owned"] = True
     else:
         _blender_groom(payload)
     if destination.suffix.lower() == ".blend":
@@ -748,9 +799,23 @@ def _export_via_blender(result, path, blender, timeout, *, alpha_mode="MASK", al
             kind, payload = "groom", scratch / "groom.npz"
             offsets, points, flags, groups, uv, radius, rgba, split = _groom_streams(result)
             xyz, faces, scalp_uv = _scalp(result)
-            np.savez(payload, positions=points, offsets=offsets, guide_flags=flags.astype(np.int32),
+            bridge = import_addon_core("native_bridge")
+            facial = result.stats.get("solver_mode") == "facial"
+            origin = np.asarray(result.frame["origin_world"], dtype=np.float32).astype(np.float64)
+            binding = {key: result.curves[key] for key in _BLEND_CURVE_FIELDS}
+            binding.update({key: result.points[key] for key in _BLEND_POINT_FIELDS})
+            if not facial:
+                binding.update(radius_world=result.stats["skull_radius_world"],
+                               cranial_center=result.stats["cranial_center_world"] - origin)
+                if "updo_mount_world" in result.stats:
+                    binding["updo_mount"] = result.stats["updo_mount_world"] - origin
+            np.savez(payload, **binding, facial=facial, origin=origin,
+                     scale=result.frame["world_units_per_canonical_unit"], head_center=result.frame["origin_world"] - origin,
+                     front=bridge.FACIAL_AXES[result.frame["front_axis"]], up=result.frame.get("up_axis_name", "POS_Z"),
+                     mm_world=result.stats["world_units_per_mm" if facial else "groom_mm_world"],
+                     positions=points - origin, offsets=offsets, guide_flags=flags.astype(np.int32),
                      groups=groups.astype(np.int32), uv=uv, radius=radius.astype(np.float32), rgba=rgba, split=split,
-                     scalp_xyz=xyz, scalp_faces=faces, scalp_uv=scalp_uv, meters_per_unit=_units(result.meters_per_unit))
+                     scalp_xyz=xyz - origin, scalp_faces=faces, scalp_uv=scalp_uv, meters_per_unit=_units(result.meters_per_unit))
         output = scratch / "output"
         output.mkdir()
         dest = output / path.name

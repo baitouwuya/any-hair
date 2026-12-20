@@ -1,13 +1,14 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
 import { initRuntimeDiagnostics, recordLog } from './diagnostics';
+import { exportCardsAtlasPng, exportCardsGlb } from './cardsGltfExport';
 import { exportXGenBundleZip } from './xgenExport';
 import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
 import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangChange, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey, type Lang } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareColliders, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
-import type { FinishParams, GroomBuffers, GroomWithPreview, HeadHairStyle, HeadHairStyleId, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
-import { WebGPUGroomRenderer } from './webgpuRenderer';
+import type { CardsBuffers, CardsDoneResponse, CardsSolveParams, CardsWorkerRequest, SolverHeadPayload, FinishParams, GroomBuffers, GroomWithPreview, HeadHairStyle, HeadHairStyleId, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
+import { WebGPUGroomRenderer, type CardsLookDev } from './webgpuRenderer';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -74,6 +75,7 @@ async function bootstrap() {
   const btnDockSolve = document.getElementById('btn-dock-solve') as HTMLButtonElement | null;
   const groomMode = $<HTMLSelectElement>('sel-groom-mode');
   const isFacial = () => groomMode.value === 'facial';
+  const isCards = () => groomMode.value === 'cards';
   const bottomSolverModule = document.getElementById('bottom-solver-module');
   const solverBottomLabel = document.getElementById('solver-bottom-label');
   const btnExportAbc = $<HTMLButtonElement>('btn-export-abc');
@@ -81,17 +83,24 @@ async function bootstrap() {
   const btnExportScalp = $<HTMLButtonElement>('btn-export-scalp');
   const btnExportXgenGuides = $<HTMLButtonElement>('btn-export-xgen-guides');
   const btnExportXgenInteractive = $<HTMLButtonElement>('btn-export-xgen-interactive');
+  const btnExportCardsGlb = $<HTMLButtonElement>('btn-export-cards-glb');
+  const btnExportCardsAtlas = $<HTMLButtonElement>('btn-export-cards-atlas');
+  const exportCardsPlane = $<HTMLSelectElement>('sel-export-cards-plane');
+  const cardsStyle = $<HTMLSelectElement>('sel-cards-style');
+  const cardsAtlas = $<HTMLSelectElement>('sel-cards-atlas');
+  const cardsBudget = $<HTMLInputElement>('inp-cards-budget');
+  const cardsAlpha = $<HTMLSelectElement>('sel-cards-alpha');
+  const cardPresets = document.querySelectorAll<HTMLButtonElement>('[data-card-budget]');
   const btnHeadShake = $<HTMLButtonElement>('btn-head-shake');
   const btnDockShake = document.getElementById('btn-dock-shake') as HTMLButtonElement | null;
   const btnXpbdReset = $<HTMLButtonElement>('btn-xpbd-reset');
-  const btnModeRadial = document.getElementById('btn-mode-radial') as HTMLButtonElement | null;
-  const btnModeDrawer = document.getElementById('btn-mode-drawer') as HTMLButtonElement | null;
+  const btnModeDrawer = $<HTMLButtonElement>('btn-mode-drawer');
   const btnDockCollapse = document.getElementById('btn-dock-collapse') as HTMLButtonElement | null;
   const btnDockResetCam = document.getElementById('btn-dock-reset-cam') as HTMLButtonElement | null;
   const btnDrawerToRadial = document.getElementById('btn-drawer-to-radial') as HTMLButtonElement | null;
   const btnDrawerClose = document.getElementById('btn-drawer-close') as HTMLButtonElement | null;
 
-  const bentoModules = Array.from(document.querySelectorAll<HTMLElement>('.bento-module'));
+  const bentoModules = Array.from(document.querySelectorAll<HTMLElement>('.bento-module[data-module]'));
 
   const setModuleExpanded = (mod: HTMLElement, expanded: boolean) => {
     mod.classList.toggle('expanded', expanded);
@@ -105,10 +114,11 @@ async function bootstrap() {
   };
 
   const setSpatialLayout = (layout: 'radial' | 'drawer', openDrawer = true) => {
+    if (layout !== app.dataset.layout) collapseAllModules();
     app.dataset.layout = layout;
     app.dataset.drawerOpen = String(openDrawer);
-    btnModeRadial?.classList.toggle('active', layout === 'radial');
-    btnModeDrawer?.classList.toggle('active', layout === 'drawer' && openDrawer);
+    btnModeDrawer.setAttribute('aria-expanded', String(layout === 'drawer' && openDrawer));
+    $('spatial-ui').inert = layout === 'drawer' && !openDrawer;
   };
 
   bentoModules.forEach((mod) => {
@@ -121,7 +131,7 @@ async function bootstrap() {
       if (willExpand && app.dataset.layout === 'radial') {
         const side = mod.dataset.side;
         bentoModules.forEach((other) => {
-          if (other !== mod && other.dataset.side === side) {
+          if (other !== mod && (other.dataset.side === side || window.innerWidth <= 700)) {
             setModuleExpanded(other, false);
           }
         });
@@ -130,8 +140,7 @@ async function bootstrap() {
     });
   });
 
-  btnModeRadial?.addEventListener('click', () => setSpatialLayout('radial', true));
-  btnModeDrawer?.addEventListener('click', () => {
+  btnModeDrawer.addEventListener('click', () => {
     if (app.dataset.layout === 'drawer') {
       const nextOpen = app.dataset.drawerOpen !== 'true';
       setSpatialLayout('drawer', nextOpen);
@@ -191,11 +200,12 @@ async function bootstrap() {
   let solverSettingsPending = false;
   const setDockSolveLabel = (busyText: string | null) => {
     const isBusy = busyText !== null;
-    const triggerText = t(isFacial() ? 'facial.trigger' : 'solver.trigger');
+    const triggerText = t(isCards() ? 'cards.trigger' : isFacial() ? 'facial.trigger' : 'solver.trigger');
     const settings = bottomSolverModule?.querySelector<HTMLElement>('.bento-body');
     if (settings) settings.inert = isBusy;
     const stylePending = currentGroom && !currentGroom.facial && !isFacial() && committedStyle !== headStyle();
-    const idleBtn = solverSettingsPending || stylePending ? t('solver.regen') : t('solver.confirm');
+    const pending = solverSettingsPending || stylePending;
+    const idleBtn = t(isCards() ? (pending ? 'cards.regen' : 'cards.generate') : pending ? 'solver.regen' : 'solver.confirm');
     if (btnDockSolve) {
       const span = btnDockSolve.querySelector('span');
       const dockText = isBusy ? busyText : triggerText;
@@ -308,7 +318,7 @@ async function bootstrap() {
           break;
         }
       }
-      setStatus(`${t(isFacial() ? 'facial.solving' : phaseKey)} (${threadCount}T)`, false, pct, phaseIdx);
+      setStatus(`${t(isCards() ? 'cards.solving' : isFacial() ? 'facial.solving' : phaseKey)} (${threadCount}T)`, false, pct, phaseIdx);
     }, 90);
   };
 
@@ -342,6 +352,9 @@ async function bootstrap() {
   let lastLocalModelFile: File | null = null;
   let headMesh: LoadedMesh | null = null;
   let currentGroom: GroomBuffers | null = null;
+  let currentCards: CardsBuffers | null = null;
+  let cardsElapsedMs = 0;
+  let pendingCardsHead: SolverHeadPayload | null = null;
   let activeSampleIdRef = '';
   let gpuInitialized = false;
 
@@ -392,11 +405,10 @@ async function bootstrap() {
   const headStyle = () => HEAD_STYLES[styleSelect.value as HeadHairStyleId];
   let solvingStyle = HEAD_STYLES.default;
   let committedStyle = HEAD_STYLES.default;
-  // Split the shared slider only once a head preset overrides it. The preview may
-  // still be facial while the user is configuring the next head solve.
+  // One live Shader slider, independent material values per preview family.
   const roughnessInput = $<HTMLInputElement>('inp-roughness');
-  let styleRoughness: { head: string; facial: string } | undefined;
-  const previewMode = () => (currentGroom?.facial ?? isFacial()) ? 'facial' : 'head';
+  const styleRoughness = { head: roughnessInput.value, facial: roughnessInput.value, cards: '0.38' };
+  const previewMode = () => isCards() ? 'cards' : (currentGroom?.facial ?? isFacial()) ? 'facial' : 'head';
   let pendingPresetChildren: number | null = null;
   let solving = false;
   let autoFrontRetried = false;
@@ -449,10 +461,11 @@ async function bootstrap() {
     clearWorkerAckTimer();
     stopProgressTimers();
     solving = false;
+    pendingCardsHead = null;
     btnSolve.disabled = !sourceMesh;
     if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
     setDockSolveLabel(null);
-    showAppError('solve', rawError, { hasHeadMesh: Boolean(headMesh), frontAxis: lastSolveFrontAxis });
+    showAppError('solve', rawError, { hasHeadMesh: Boolean(headMesh), frontAxis: lastSolveFrontAxis, cards: isCards() });
     if (recreateWorker) {
       releaseSolverWorker();
     } else {
@@ -469,6 +482,7 @@ async function bootstrap() {
       case 'wasm_init':
         return data.is64 ? 'Initializing 64-bit worker pool & memory (16GB)...' : 'Initializing worker pool & memory...';
       case 'solving':
+        if (isCards()) return `${t('cards.solving')} (${data.threadCount ?? 1}T)`;
         return `Solving ${(data.strandCount ?? 20000).toLocaleString()} strands (${data.threadCount ?? 16}T)...`;
       case 'pack_gpu':
         return 'Packing WebGPU buffers & clump guides...';
@@ -479,15 +493,31 @@ async function bootstrap() {
     }
   };
 
+  const cardCountLabel = (n: number) => `${n.toLocaleString()} ${getLang() === 'en' ? 'cards' : '片'}`;
   const syncExportSummary = () => {
-    if (currentGroom) {
+    const strands = Boolean(currentGroom);
+    $('sum-export-formats').textContent = isCards() ? 'GLB / PNG' : 'ABC / XGEN';
+    for (const btn of [btnExportAbc, btnExportGuides, btnExportScalp, btnExportXgenGuides, btnExportXgenInteractive]) {
+      btn.disabled = !strands;
+    }
+    btnExportCardsGlb.disabled = !currentCards;
+    for (const option of exportCardsPlane.options) {
+      option.disabled = !currentCards?.atlasPlanes.some(p => p.semantic === Number(option.value));
+    }
+    const first = Array.from(exportCardsPlane.options).find(o => !o.disabled);
+    if (first && (!exportCardsPlane.value || exportCardsPlane.selectedOptions[0]?.disabled)) exportCardsPlane.value = first.value;
+    exportCardsPlane.disabled = btnExportCardsAtlas.disabled = !first;
+    $('cards-atlas-export').classList.toggle('hidden', currentCards ? !first : cardsStyle.value === '1');
+    if (currentCards) {
+      $('sum-export').textContent = `${cardCountLabel(currentCards.stats.cardCount)} · GLB`;
+    } else if (currentGroom) {
       $('sum-export').textContent = getLang() === 'en'
         ? `${currentGroom.renderCount.toLocaleString()} strands ready`
         : `${currentGroom.renderCount.toLocaleString()} 发丝就绪`;
     } else if (sourceMesh) {
       $('sum-export').textContent = t('export.pending');
     } else {
-      $('sum-export').textContent = 'UE / Maya XGen';
+      $('sum-export').textContent = isCards() ? t('cards.trigger') : 'UE / Maya XGen';
     }
   };
 
@@ -499,7 +529,7 @@ async function bootstrap() {
       workerBootError = null;
       return;
     }
-    if (data.id !== reqId) return;
+    if (data.id !== reqId || !solving) return;
     clearWorkerAckTimer();
     if (data.type === 'progress') {
       const pct = typeof data.percent === 'number' ? data.percent : null;
@@ -507,7 +537,7 @@ async function bootstrap() {
       if (data.stage === 'solving') {
         setStatus(msg, false, pct ?? 14, 1);
         startSolveStageTicker(
-          data.strandCount ?? 20000,
+          isCards() ? readCardsSolveParams().triangleBudget ?? 15000 : data.strandCount ?? 20000,
           data.triangleCount ?? 40000,
           data.threadCount ?? 16,
         );
@@ -519,6 +549,36 @@ async function bootstrap() {
           setStatus(msg, false, pct, 1);
         }
       }
+    } else if (data.type === 'cardsDone') {
+      const next = (data as CardsDoneResponse).cards;
+      stopProgressTimers();
+      setStatus(t('cards.upload'), false, 96, 5);
+      try {
+        if (!await renderer.setCards(next, () => solving && data.id === reqId, pendingCardsHead)) return;
+      } catch (err) {
+        if (solving && data.id === reqId) failSolve(err, false);
+        return;
+      }
+      if (!solving || data.id !== reqId) return;
+      pendingCardsHead = null;
+      currentGroom = null;
+      currentCards = next;
+      document.documentElement.dataset.wasmMode = next.stats.wasmMode;
+      solving = false;
+      solverSettingsPending = false;
+      autoFrontNoticeAxis = null;
+      btnSolve.disabled = false;
+      if (btnDockSolve) btnDockSolve.disabled = false;
+      setDockSolveLabel(null);
+      syncPreviewMode();
+      syncExportSummary();
+      const { cardCount, indexCount, wasmMode } = next.stats;
+      cardsElapsedMs = performance.now() - solveStartMs;
+      recordLog('solve_done', `${sourceMesh?.name ?? 'unknown'}: ${cardCount} cards / ${indexCount / 3} triangles, ${cardsElapsedMs.toFixed(0)} ms, ${wasmMode}`);
+      setStatus(`${cardCount.toLocaleString()} ${t('cards.count')} · ${cardsElapsedMs.toFixed(0)} ms`, false, 100, 5);
+      solveDoneHideTimer = window.setTimeout(() => { if (!solving) setStatus(null); }, 1000);
+      updateHud(renderer.currentFps, lastIdle, true);
+      scheduleWorkerReclaim(15000);
     } else if (data.type === 'done') {
       stopProgressTimers();
       const next = data.groom as GroomWithPreview;
@@ -539,6 +599,7 @@ async function bootstrap() {
       }
       // Exporters retain the lossless arrays. The staging payload can now be collected.
       const { gpu: _uploadedPreview, ...exportGroom } = next;
+      currentCards = null;
       currentGroom = exportGroom;
       committedStyle = solvingStyle;
       solving = false;
@@ -552,14 +613,6 @@ async function bootstrap() {
         $('val-children').textContent = $<HTMLInputElement>('inp-children').value;
       }
       syncPreviewMode();
-      btnExportAbc.disabled = false;
-      btnExportGuides.disabled = false;
-      btnExportScalp.disabled = false;
-      btnExportXgenGuides.disabled = false;
-      btnExportXgenInteractive.disabled = false;
-      btnHeadShake.disabled = next.facial;
-      if (btnDockShake) btnDockShake.disabled = next.facial;
-      btnXpbdReset.disabled = next.facial;
       syncExportSummary();
       const fallbackAxisLabel = autoFrontNoticeAxis !== null ? (FRONT_LABELS[autoFrontNoticeAxis] ?? '+X') : null;
       const sparseThreshold = Math.max(200, Math.round(lastSolveTargetStrands * 0.15));
@@ -592,7 +645,7 @@ async function bootstrap() {
           if (!solving) setStatus(null);
         }, doneHideDelay);
       }
-      updateHud();
+      updateHud(renderer.currentFps, lastIdle, true);
       // Reclaim multi-GB WASM heap + 24 pthreads after 15s idle (GPU rendering & export keep working!)
       scheduleWorkerReclaim(15000);
     } else if (data.type === 'error') {
@@ -695,6 +748,45 @@ async function bootstrap() {
     } : undefined,
   });
 
+  const readCardsSolveParams = (): CardsSolveParams => {
+    const { frontAxis, partingMode, seed, flowPrecision, threadMode, volumeLoft, headClearanceMm } = readSolveParams();
+    const anime = cardsStyle.value === '1';
+    const atlasSize = Number(cardsAtlas.value);
+    return { frontAxis, partingMode, seed, flowPrecision, threadMode, volumeLoft, headClearanceMm,
+      styleMode: anime ? 1 : 2, materialMode: anime ? 1 : 2, triangleBudget: cardsBudget.valueAsNumber,
+      atlasWidth: anime ? 0 : atlasSize, atlasHeight: anime ? 0 : atlasSize, cardFlags: anime ? 8 : 0 };
+  };
+
+  const readCardsLook = (): CardsLookDev => ({
+    alphaMode: cardsAlpha.value === 'blend' || cardsAlpha.value === 'mask' ? cardsAlpha.value : 'a2c',
+    alphaCutoff: $<HTMLInputElement>('inp-cards-cutoff').valueAsNumber,
+    normalStrength: $<HTMLInputElement>('inp-cards-normal').valueAsNumber,
+    roughness: roughnessInput.valueAsNumber,
+  });
+
+  const syncCardsLook = () => {
+    const look = readCardsLook();
+    // Pending solver changes must not mislabel, or change the export of, a live result.
+    const alphaAtlas = currentCards
+      ? currentCards.stats.materialMode === 2 && currentCards.atlasPlanes.some(p => p.semantic === 0x201)
+      : cardsStyle.value !== '1';
+    const normalAtlas = currentCards ? currentCards.atlasPlanes.some(p => p.semantic === 0x202) : alphaAtlas;
+    $('cards-atlas-field').classList.toggle('hidden', cardsStyle.value === '1');
+    $('cards-alpha-field').classList.toggle('hidden', !alphaAtlas);
+    $('cards-cutoff-field').classList.toggle('hidden', !alphaAtlas || look.alphaMode === 'blend');
+    $('cards-normal-field').classList.toggle('hidden', !normalAtlas);
+    $('cards-opaque').classList.toggle('hidden', alphaAtlas);
+    $('val-cards-cutoff').textContent = look.alphaCutoff.toFixed(2);
+    $('val-cards-normal').textContent = look.normalStrength.toFixed(2);
+    renderer.setCardsLookDev(look);
+    if (isCards()) {
+      const normal = `N ${look.normalStrength.toFixed(1)}`;
+      const mode = look.alphaMode === 'a2c' ? 'A2C' : 'Mask';
+      $('sum-finish').textContent = !alphaAtlas ? `${t('cards.tubes')} · ${normal}`
+        : look.alphaMode === 'blend' ? `Blend · ${normal}` : `${mode} · ${look.alphaCutoff.toFixed(2)}`;
+    }
+  };
+
   const readFinishParams = (): FinishParams => ({
     hairTipTaper: $<HTMLInputElement>('hairTipTaper').valueAsNumber,
     hairFrizzWave: $<HTMLInputElement>('hairFrizzWave').valueAsNumber,
@@ -709,7 +801,7 @@ async function bootstrap() {
   });
 
   const readXpbdParams = (): XpbdParams => ({
-    enabled: $<HTMLInputElement>('chk-xpbd').checked,
+    enabled: !currentGroom?.facial && $<HTMLInputElement>('chk-xpbd').checked,
     inertia: Number($<HTMLInputElement>('inp-inertia').value),
     stiffness: Number($<HTMLInputElement>('inp-stiffness').value),
     damping: Number($<HTMLInputElement>('inp-damping').value),
@@ -758,6 +850,30 @@ async function bootstrap() {
     const fpsText = idle ? (isEn ? `Idle · ${fpsNum} FPS` : `待机 · ${fpsNum} FPS`) : `${fpsNum} FPS`;
     if (sumStatsFps) sumStatsFps.textContent = `${fpsNum} FPS`;
     const detailsOpen = forceDetails || Boolean(statusModule?.classList.contains('expanded'));
+    const stat = (label: string, value: string) => `<span class="stats-kv"><em>${label}</em><strong>${value}</strong></span>`;
+    if (currentCards) {
+      const { stats, atlasPlanes } = currentCards;
+      const plane = atlasPlanes[0];
+      const atlas = plane ? `${plane.width}×${plane.height}` : t('cards.noAtlas');
+      const totalMs = cardsElapsedMs.toFixed(0);
+      const mode = stats.wasmMode === 'wasm64' ? '64b' : '32b';
+      const hints = [stats.outputFlags & 1 ? t('cards.reduced') : '', stats.outputFlags & 2 ? t('cards.rejected') : ''].filter(Boolean);
+      const count = (n: number) => n.toLocaleString();
+      if (sumStatsMain) {
+        const triangles = stats.indexCount / 3;
+        const compact = triangles < 1000 ? String(triangles) : `${Math.round(triangles / 1000)}k`;
+        sumStatsMain.textContent = `${cardCountLabel(stats.cardCount)} · ${compact}${isEn ? '' : ' 面'}`;
+        sumStatsMain.title = hints.join(' · ');
+      }
+      if (detailsOpen) {
+        statsBar.innerHTML = stat(t('cards.count'), count(stats.cardCount)) + stat(t('cards.triangles'), count(stats.indexCount / 3)) +
+          stat(t('status.vertsLabel'), count(stats.vertexCount)) + stat(t('cards.atlasSize'), atlas) +
+          stat(t('status.timeLabel'), `${totalMs} ms · ${mode}`) + stat(t('status.fpsLabel'), fpsText) +
+          (hints.length ? `<p class="stats-cards-hint">${hints.join(' · ')}</p>` : '');
+      }
+      return;
+    }
+    if (sumStatsMain) sumStatsMain.removeAttribute('title');
     if (!currentGroom) {
       if (!sourceMesh) {
         if (sumStatsMain) sumStatsMain.textContent = t('status.ready');
@@ -790,7 +906,11 @@ async function bootstrap() {
         `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()}</strong></span>` +
         `<span class="stats-kv"><em>${t('status.guidesLabel')}</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
         `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T${currentGroom.stats?.wasm_mode === 'wasm64' ? ' · 64b' : ''})</strong></span>` +
-        `<span class="stats-kv"><em>${t('status.frontFpsLabel')}</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
+        `<span class="stats-kv"><em>${t('status.frontFpsLabel')}</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>` +
+        (!currentGroom.facial && (currentGroom.stats.hair_card_strips ?? 0) > 0
+          ? stat(t('cards.strips'), currentGroom.stats.hair_card_strips!.toLocaleString()) : '') +
+        (!currentGroom.facial && (currentGroom.stats.alpha_card_strips ?? 0) > 0
+          ? stat(t('cards.alphaStrips'), currentGroom.stats.alpha_card_strips!.toLocaleString()) : '');
     }
   };
   statusTrigger?.addEventListener('click', () => {
@@ -900,7 +1020,7 @@ async function bootstrap() {
       ? (getLang() === 'en'
         ? `Symmetric hair · retrying with view front (${retryAxisLabel})`
         : `模型轮廓对称 · 已按当前视角正脸 (${retryAxisLabel}) 自动求解`)
-      : t(params.facial ? 'facial.solving' : 'solver.stage1');
+      : t(isCards() ? 'cards.solving' : params.facial ? 'facial.solving' : 'solver.stage1');
     setStatus(initialStageMsg, false, 2, 1);
     const id = ++reqId;
     clearWorkerAckTimer();
@@ -920,6 +1040,17 @@ async function bootstrap() {
       const baseMesh = base ? { ...prepareHeadMeshForSolver(base), triangleUv: base.triangleUv } : undefined;
       const collisionIds = checkedParts();
       const solverHead = prepareColliders(asset, collisionIds, skin === 'external' ? null : headMesh);
+      const wasmBaseUrl = new URL(`${import.meta.env.BASE_URL}wasm/`, document.baseURI).href;
+      if (isCards()) {
+        const cardsParams = readCardsSolveParams();
+        const request: CardsWorkerRequest = { type: 'solveCards', id, mesh: solverMesh, headMesh: solverHead,
+          params: cardsParams, wasmBaseUrl };
+        // Keep the optional collider for the Cards viewport's scalp layer.
+        pendingCardsHead = solverHead;
+        recordLog('solve_start', `#${id} ${sourceMesh.name}: Cards v2 style=${cardsParams.styleMode}, budget=${cardsParams.triangleBudget}`);
+        ensureSolverWorker().postMessage(request);
+        return;
+      }
       const compactNote =
         solverMesh.vertexCount < solverMesh.originalVertexCount
           ? `, compact=${solverMesh.originalVertexCount}v->${solverMesh.vertexCount}v`
@@ -943,7 +1074,7 @@ async function bootstrap() {
         headMesh: solverHead,
         baseMesh,
         params,
-        wasmBaseUrl: new URL(`${import.meta.env.BASE_URL}wasm/`, document.baseURI).href,
+        wasmBaseUrl,
         previewBudget: renderer.getPreviewBudget(),
       }, transfer);
     } catch (err) {
@@ -957,6 +1088,7 @@ async function bootstrap() {
     clearWorkerAckTimer();
     stopProgressTimers();
     solving = false;
+    pendingCardsHead = null;
     setDockSolveLabel(null);
     releaseSolverWorker();
   };
@@ -978,6 +1110,7 @@ async function bootstrap() {
       sourceMesh = loaded;
       syncPartPicker(!switchingPart);
       currentGroom = null;
+      currentCards = null;
       syncPreviewMode();
       solverSettingsPending = false;
       autoFrontRetried = false;
@@ -985,14 +1118,6 @@ async function bootstrap() {
       lastActiveError = null;
       $<HTMLSelectElement>('sel-front').value = '0';
       setDockSolveLabel(null);
-      btnExportAbc.disabled = true;
-      btnExportGuides.disabled = true;
-      btnExportScalp.disabled = true;
-      btnExportXgenGuides.disabled = true;
-      btnExportXgenInteractive.disabled = true;
-      btnHeadShake.disabled = true;
-      if (btnDockShake) btnDockShake.disabled = true;
-      btnXpbdReset.disabled = true;
       syncExportSummary();
       // Default untextured clay meshes to Golden Champagne for rich preview; textured meshes use Source Color
       const hasColorData = Boolean(sourceMesh.baseColorTex || sourceMesh.vertexColors);
@@ -1010,7 +1135,7 @@ async function bootstrap() {
       if (btnRotateUp) btnRotateUp.disabled = false;
       updateMeshMeta();
       updateHud();
-      const warnKind = isFacial() || sourceMesh.parts ? null : sourceMesh.diagnostics?.warningKind ?? null;
+      const warnKind = isFacial() || isCards() || sourceMesh.parts ? null : sourceMesh.diagnostics?.warningKind ?? null;
       const texTags: string[] = [];
       if (sourceMesh.baseColorTex) texTags.push(`baseColor(${sourceMesh.baseColorTex.width}x${sourceMesh.baseColorTex.height})`);
       if (sourceMesh.normalTex) texTags.push(`normal(${sourceMesh.normalTex.width}x${sourceMesh.normalTex.height})`);
@@ -1091,6 +1216,7 @@ async function bootstrap() {
       sourceAsset = rotateMeshUpAxis(sourceAsset ?? sourceMesh);
       sourceMesh = selectMeshPart(sourceAsset, Number(sourcePart.value));
       currentGroom = null;
+      currentCards = null;
       syncPreviewMode();
       solverSettingsPending = false;
       autoFrontRetried = false;
@@ -1104,14 +1230,6 @@ async function bootstrap() {
         selFront.value = '0';
       }
       recordLog('rotate_up', `Rotated up-axis for ${sourceMesh.name} (front=${prevFront}->${selFront.value})`);
-      btnExportAbc.disabled = true;
-      btnExportGuides.disabled = true;
-      btnExportScalp.disabled = true;
-      btnExportXgenGuides.disabled = true;
-      btnExportXgenInteractive.disabled = true;
-      btnHeadShake.disabled = true;
-      if (btnDockShake) btnDockShake.disabled = true;
-      btnXpbdReset.disabled = true;
       syncExportSummary();
       renderer.setSourceMesh(sourceMesh);
       updateHud();
@@ -1262,9 +1380,9 @@ async function bootstrap() {
   // Presets & solver settings: stage changes only — never mutate already-solved hair until user re-solves!
   const presetButtons = document.querySelectorAll<HTMLButtonElement>('.btn-preset');
   const markSolverSettingsPending = () => {
-    if (currentGroom && !solving) {
+    if ((currentGroom || currentCards) && !solving) {
       solverSettingsPending = true;
-      btnSolve.textContent = t('solver.regen');
+      setDockSolveLabel(null);
     }
   };
   const syncAxes = () => {
@@ -1276,7 +1394,17 @@ async function bootstrap() {
     if (forward.selectedOptions[0]?.disabled) forward.value = '0';
   };
   syncAxes();
-  bottomSolverModule?.classList.toggle('facial-mode', isFacial());
+  const syncModeControls = () => { app.dataset.groomMode = groomMode.value; };
+  const syncCardsBudget = () => {
+    $('val-cards-budget').textContent = cardsBudget.valueAsNumber.toLocaleString();
+    for (const btn of cardPresets) {
+      const selected = Number(btn.dataset.cardBudget) === cardsBudget.valueAsNumber;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    }
+    syncSolverSummary();
+  };
+  syncModeControls();
   $('facial-up').addEventListener('change', syncAxes);
   $('facial-preset').addEventListener('change', () => {
     // Preset budgets, launch and clearance mirror facial_hair.cpp; keep styling overrides.
@@ -1300,16 +1428,38 @@ async function bootstrap() {
   collisionOptions.addEventListener('change', markSolverSettingsPending);
   basePart.addEventListener('change', () => syncPartPicker());
   groomMode.addEventListener('change', () => {
-    bottomSolverModule?.classList.toggle('facial-mode', isFacial());
-    if (!currentGroom && styleRoughness) {
-      roughnessInput.value = styleRoughness[previewMode()];
-      syncShader();
-    }
+    cancelActiveSolve();
+    stopProgressTimers();
+    currentCards = null;
+    currentGroom = null;
+    renderer.clearGroom();
+    void renderer.setCards(null);
+    if (sourceMesh) renderer.resetSourceView();
+    lastActiveError = null;
+    solverSettingsPending = false;
+    btnSolve.disabled = !sourceMesh;
+    if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
+    syncModeControls();
+    syncPreviewMode();
     syncPartPicker();
-    if (isFacial() && activeWarnKind) setStatus(null);
-    markSolverSettingsPending();
+    syncSolverSummary();
+    syncExportSummary();
     setDockSolveLabel(null);
+    setStatus(null);
+    updateHud(renderer.currentFps, lastIdle, true);
   });
+  cardsStyle.addEventListener('change', () => { syncCardsLook(); syncExportSummary(); markSolverSettingsPending(); });
+  cardsAtlas.addEventListener('change', markSolverSettingsPending);
+  cardsBudget.addEventListener('input', () => { syncCardsBudget(); markSolverSettingsPending(); });
+  for (const button of cardPresets) {
+    button.addEventListener('click', () => {
+      cardsBudget.value = button.dataset.cardBudget!;
+      syncCardsBudget();
+      markSolverSettingsPending();
+    });
+  }
+  $('cards-look').addEventListener('input', syncCardsLook);
+  cardsAlpha.addEventListener('change', syncCardsLook);
   sourcePart.addEventListener('change', () => {
     if (!sourceAsset || solving) return;
     const asset = sourceAsset;
@@ -1323,10 +1473,16 @@ async function bootstrap() {
     $('val-strands').textContent = String(strands);
     $('val-points').textContent = pts;
     $('val-loft').textContent = loft;
-    const sumSolver = document.getElementById('sum-solver');
-    if (sumSolver) sumSolver.textContent = `${Math.round(strands / 1000)}k · ${pts}pt · Loft ${loft}`;
+    syncSolverSummary();
     markSolverSettingsPending();
   };
+  function syncSolverSummary() {
+    const sum = document.getElementById('sum-solver');
+    if (!sum) return;
+    const loft = Number($<HTMLInputElement>('inp-loft').value).toFixed(2);
+    sum.textContent = isCards() ? `${cardsBudget.valueAsNumber / 1000}k △ · Loft ${loft}`
+      : `${Math.round($<HTMLInputElement>('inp-strands').valueAsNumber / 1000)}k · ${$<HTMLInputElement>('inp-points').value}pt · Loft ${loft}`;
+  }
   presetButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
       presetButtons.forEach((b) => b.classList.remove('active'));
@@ -1360,6 +1516,7 @@ async function bootstrap() {
 
   // Real-time WebGPU Finish controls (instant 60 FPS update!)
   const syncFinish = () => {
+    if (isCards()) return syncCardsLook();
     const fp = readFinishParams();
     $('val-children').textContent = String(fp.children);
     $('val-density').textContent = fp.density.toFixed(2);
@@ -1391,7 +1548,7 @@ async function bootstrap() {
     return t(keys[mode] ?? 'shader.short0');
   };
   const syncShader = () => {
-    if (styleRoughness) styleRoughness[previewMode()] = roughnessInput.value;
+    styleRoughness[previewMode()] = roughnessInput.value;
     const sp = readShaderParams();
     $('val-light').textContent = `${sp.lightAngleDeg}°`;
     $('val-roughness').textContent = sp.roughness.toFixed(2);
@@ -1425,8 +1582,8 @@ async function bootstrap() {
     $<HTMLInputElement>('inp-children').value = String(style.gnChildren);
     $<HTMLInputElement>('inp-clump').value = String(style.gnClump);
     $<HTMLInputElement>('inp-flyaways').value = String(style.gnFlyaways);
-    styleRoughness = { head: String(style.roughness), facial: styleRoughness?.facial ?? roughnessInput.value };
-    if (!currentGroom?.facial) roughnessInput.value = styleRoughness.head;
+    styleRoughness.head = String(style.roughness);
+    if (previewMode() === 'head') roughnessInput.value = styleRoughness.head;
     for (const key of HEAD_LOOK_KEYS) {
       const input = $<HTMLInputElement>(key);
       input.valueAsNumber = style[key];
@@ -1445,8 +1602,8 @@ async function bootstrap() {
     $('val-stiffness').textContent = xp.stiffness.toFixed(2);
     $('val-damping').textContent = xp.damping.toFixed(3);
     $('val-wind').textContent = xp.wind.toFixed(2);
-    $('sum-xpbd').textContent = currentGroom?.facial ? t('physics.off') : xp.enabled
-      ? (getLang() === 'en' ? `XPBD On · Inertia ${xp.inertia.toFixed(2)}` : `XPBD 开启 · 惯性 ${xp.inertia.toFixed(2)}`)
+    $('sum-xpbd').textContent = xp.enabled
+      ? (getLang() === 'en' ? `XPBD On · ${xp.inertia.toFixed(2)}` : `XPBD 开启 · ${xp.inertia.toFixed(2)}`)
       : t('physics.off');
     renderer.updateXpbd(xp);
   };
@@ -1461,7 +1618,11 @@ async function bootstrap() {
       'chk-xpbd', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind']) {
       $<HTMLInputElement>(id).disabled = facial;
     }
-    if (styleRoughness) roughnessInput.value = styleRoughness[previewMode()];
+    const canAnimate = Boolean(currentCards || (currentGroom && !facial));
+    btnHeadShake.disabled = btnXpbdReset.disabled = !canAnimate;
+    if (btnDockShake) btnDockShake.disabled = !canAnimate;
+    roughnessInput.max = isCards() ? '0.85' : '0.60';
+    roughnessInput.value = styleRoughness[previewMode()];
     syncFinish();
     syncShader();
     syncXpbd();
@@ -1479,12 +1640,13 @@ async function bootstrap() {
 
   // Export buttons (guarded against browser Blob/ArrayBuffer OOM)
   const runExport = (kind: string, fn: () => { filename: string; size: number }) => {
-    if (!currentGroom) return;
+    const cards = kind.startsWith('cards_');
+    if (cards ? !currentCards : !currentGroom) return;
     try {
       const { filename, size } = fn();
       recordLog('export', `${kind}: ${filename} (${(size / 1024).toFixed(1)} KB)`);
     } catch (err) {
-      showAppError('export', err);
+      showAppError('export', err, { cards });
     }
   };
   btnExportAbc.addEventListener('click', () => runExport('abc_groom', () => {
@@ -1517,6 +1679,23 @@ async function bootstrap() {
   btnExportXgenInteractive.addEventListener('click', () => runExport('xgen_interactive', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
     const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_INTERACTIVE');
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
+  }));
+
+  const cardsExportBase = () => (sourceMesh?.name ?? 'hair').replace(/\.[^.]+$/, '');
+  btnExportCardsGlb.addEventListener('click', () => runExport('cards_glb', () => {
+    const blob = exportCardsGlb(currentCards!, readCardsLook());
+    const filename = `${cardsExportBase()}_cards.glb`;
+    triggerDownload(blob, filename);
+    return { filename, size: blob.size };
+  }));
+  btnExportCardsAtlas.addEventListener('click', () => runExport('cards_atlas', () => {
+    const plane = currentCards!.atlasPlanes.find(p => p.semantic === Number(exportCardsPlane.value));
+    if (!plane) throw new Error('No selected Cards atlas plane.');
+    const kind = { 513: 'albedo_alpha', 514: 'normal_flow', 515: 'fiber_depth' }[plane.semantic];
+    const blob = exportCardsAtlasPng(plane);
+    const filename = `${cardsExportBase()}_cards_${kind}.png`;
     triggerDownload(blob, filename);
     return { filename, size: blob.size };
   }));
@@ -1554,9 +1733,8 @@ async function bootstrap() {
     }
   };
   syncSampleCountSummary();
-  syncFinish();
-  syncShader();
-  syncXpbd();
+  syncCardsBudget();
+  syncPreviewMode();
   syncExportSummary();
   updateMeshMeta();
   updateHud();
@@ -1564,6 +1742,7 @@ async function bootstrap() {
     syncPartPicker();
     syncThreadOptions();
     syncSampleCountSummary();
+    syncCardsBudget();
     syncFinish();
     syncShader();
     syncXpbd();

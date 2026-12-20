@@ -11,8 +11,8 @@ from bpy.props import (
     StringProperty,
 )
 
-from .core.card_setup import CardConfig
-from .core.types import (
+from .core.presets import (
+    CardConfig,
     AUTO_BUDGET_DEFAULT,
     FACIAL_FORWARD_ITEMS,
     FACIAL_PRESET_ITEMS,
@@ -106,15 +106,16 @@ def _live_facial_shader(self, context):
 
 
 class AnyHairSettings(bpy.types.PropertyGroup):
+    mcp_bridge_port: IntProperty(name="MCP Port", min=1, max=65535, default=9876)
     groom_mode: EnumProperty(name="Groom Type", items=GROOM_MODE_ITEMS, default=GroomConfig.groom_mode)
     hair_style_preset: EnumProperty(name="头发风格 / Hair Style", items=HAIR_STYLE_PRESET_ITEMS,
         default=GroomConfig.hair_style_preset, update=_update_hair_style_preset)
-    hair_tip_taper: FloatProperty(name="Tip Taper", default=.50, min=0., max=1., update=_live_head_finish("hair_tip_taper", "Tip Taper"))
-    hair_frizz_wave: FloatProperty(name="Frizz / Wave", default=0., min=0., max=1., update=_live_head_finish("hair_frizz_wave", "Frizz / Wave"))
-    hair_root_shadow: FloatProperty(name="Root Shadow", default=.50, min=0., max=1., update=_live_head_shader)
-    hair_color_contrast: FloatProperty(name="Color Contrast", default=.50, min=0., max=1., update=_live_head_shader)
-    hair_saturation: FloatProperty(name="Saturation", default=1., min=.5, max=1.5, update=_live_head_shader)
-    hair_lock_variation: FloatProperty(name="Lock Variation", default=.25, min=0., max=1., update=_live_head_shader)
+    hair_tip_taper: FloatProperty(name="Tip Taper", default=GroomConfig.hair_tip_taper, min=0., max=1., update=_live_head_finish("hair_tip_taper", "Tip Taper"))
+    hair_frizz_wave: FloatProperty(name="Frizz / Wave", default=GroomConfig.hair_frizz_wave, min=0., max=1., update=_live_head_finish("hair_frizz_wave", "Frizz / Wave"))
+    hair_root_shadow: FloatProperty(name="Root Shadow", default=GroomConfig.hair_root_shadow, min=0., max=1., update=_live_head_shader)
+    hair_color_contrast: FloatProperty(name="Color Contrast", default=GroomConfig.hair_color_contrast, min=0., max=1., update=_live_head_shader)
+    hair_saturation: FloatProperty(name="Saturation", default=GroomConfig.hair_saturation, min=.5, max=1.5, update=_live_head_shader)
+    hair_lock_variation: FloatProperty(name="Lock Variation", default=GroomConfig.hair_lock_variation, min=0., max=1., update=_live_head_shader)
     facial_preset: EnumProperty(name="Beard Preset", items=FACIAL_PRESET_ITEMS, default=GroomConfig.facial_preset,
         update=_update_facial_preset)
     facial_base_mesh: PointerProperty(name="Binding Skin", type=bpy.types.Object, poll=_poll_mesh_object,
@@ -167,10 +168,10 @@ class AnyHairSettings(bpy.types.PropertyGroup):
 
     output_mode: EnumProperty(
         name="输出类型",
-        description="选择将源发块转换为原生 Hair Curves 发丝曲线（发片头发待开发中）",
+        description="选择将源发块转换为原生 Hair Curves 发丝曲线，或游戏/实时可用的 Hair Cards 发片网格",
         items=[
             ("CURVES", "发丝曲线 (Curves)", "生成原生可雕刻 Blender Hair Curves 与 UE Groom 导向曲线"),
-            ("CARDS", "发片头发 (待开发中)", "发片头发模式正在持续开发中"),
+            ("CARDS", "发片头发 (Cards · Beta)", "Beta 功能：生成多层立体拱形/V折发片网格、UV、程序化/外部贴图集与 glTF 导出"),
         ],
         default="CURVES",
     )
@@ -231,7 +232,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             ("POS_X", "+X (Tripo 默认)", "正脸朝向 +X（如 Tripo 导出发壳）"),
             ("NEG_X", "-X", "正脸朝向 -X"),
         ],
-        default="AUTO",
+        default=GroomConfig.front_axis,
     )
     parting_mode: EnumProperty(
         name="头顶分缝模式",
@@ -264,7 +265,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     points_per_strand: IntProperty(
         name="每根控制点数",
         description="每根毛发曲线的目标控制点数，包含发根与头皮连接段。急弯会自适应分配控制点，上限 36。",
-        default=32,
+        default=GroomConfig.points_per_strand,
         min=12,
         max=36,
     )
@@ -315,7 +316,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     seed: IntProperty(
         name="随机种子",
         description="确定性随机种子，相同参数与种子保证 100% 一致结果",
-        default=519201,
+        default=GroomConfig.seed,
         min=0,
         max=9999999,
     )
@@ -323,7 +324,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     volume_loft: FloatProperty(
         name="三维体积蓬松度",
         description="头皮至外轮廓之间的四层径向/局部厚度缩放倍率",
-        default=1.0,
+        default=GroomConfig.volume_loft,
         min=0.30,
         max=2.0,
         subtype="FACTOR",
@@ -331,7 +332,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     scalp_inset_ratio: FloatProperty(
         name="头皮内缩比例",
         description="代理 UV 头皮相对内层发壳的内缩比例",
-        default=0.022,
+        default=GroomConfig.scalp_inset_ratio,
         min=0.002,
         max=0.080,
         precision=3,
@@ -339,7 +340,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     head_clearance_mm: FloatProperty(
         name="头颈避让净空 (mm)",
         description="发丝相对头模或解剖头颈排斥场的最小安全净空（物理毫米）",
-        default=1.5,
+        default=GroomConfig.head_clearance_mm,
         min=0.2,
         max=12.0,
     )
@@ -371,27 +372,27 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     )
     gn_density: FloatProperty(
         name="初始显示密度",
-        default=1.0,
+        default=GroomConfig.gn_density,
         min=0.05,
         max=1.0,
         subtype="FACTOR",
     )
     gn_radius_scale: FloatProperty(
         name="初始半径缩放",
-        default=1.0,
+        default=GroomConfig.gn_radius_scale,
         min=0.1,
         max=4.0,
     )
     gn_clump_factor: FloatProperty(
         name="初始聚拢强度",
-        default=0.35,
+        default=GroomConfig.gn_clump_factor,
         min=0.0,
         max=1.5,
         subtype="FACTOR",
     )
     gn_flyaway_strength: FloatProperty(
         name="初始碎发强度",
-        default=0.25,
+        default=GroomConfig.gn_flyaway_strength,
         min=0.0,
         max=2.0,
     )
@@ -408,7 +409,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             ("KEEP", "保留现有材质 / 不创建", "不覆盖当前材质"),
             ("GOLDEN_CHAMPAGNE", "香槟金 (Golden Champagne)", "柔金色发丝，按纤维变化，并为内层束保留暖蜜色阴影"),
         ],
-        default="SOURCE_TEXTURE",
+        default=GroomConfig.shader_mode,
     )
     root_color: FloatVectorProperty(
         name="发根颜色",
@@ -416,7 +417,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         size=3,
         min=0.0,
         max=1.0,
-        default=(0.0033, 0.0024, 0.0027),
+        default=GroomConfig.root_color,
     )
     mid_color: FloatVectorProperty(
         name="中段主色",
@@ -424,7 +425,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         size=3,
         min=0.0,
         max=1.0,
-        default=(0.0145, 0.0068, 0.0068),
+        default=GroomConfig.mid_color,
     )
     tip_color: FloatVectorProperty(
         name="发尾挑染色",
@@ -432,18 +433,18 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         size=3,
         min=0.0,
         max=1.0,
-        default=(0.680, 0.295, 0.038),
+        default=GroomConfig.tip_color,
     )
     ombre_start: FloatProperty(
         name="挑染起始位置",
-        default=0.56,
+        default=GroomConfig.ombre_start,
         min=0.05,
         max=0.95,
         subtype="FACTOR",
     )
     ombre_softness: FloatProperty(
         name="渐变过渡柔和度",
-        default=0.36,
+        default=GroomConfig.ombre_softness,
         min=0.05,
         max=0.90,
         subtype="FACTOR",
@@ -457,14 +458,14 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     )
     melanin: FloatProperty(
         name="黑色素浓度",
-        default=0.78,
+        default=GroomConfig.melanin,
         min=0.0,
         max=1.0,
         subtype="FACTOR",
     )
     melanin_redness: FloatProperty(
         name="红棕色调",
-        default=0.32,
+        default=GroomConfig.melanin_redness,
         min=0.0,
         max=1.0,
         subtype="FACTOR",
@@ -497,41 +498,26 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     )
     card_collection_name: StringProperty(
         name="发片输出集合名称",
-        default="AnyHair · 发片头发",
+        default=CardConfig.collection_name,
     )
     card_style: EnumProperty(
-        name="发片风格分支",
-        description="基于 C++ Stage 0-2 共享结构核心直出：VRoid 动漫闭合 3D 发束管（不透明）或 MetaHuman 写实多层发片（16-20 格梯度图集）",
+        name="发片风格分支 (Beta)",
+        description="Beta 发片流程：支持写实 Groom-to-Cards 多层发片（基于发丝流场自动聚类成片 + 梯度图集）或 VRoid 动漫闭合 3D 发束管",
         items=[
-            ("ANIME", "动漫发束 (VRoid / VRM / MMD)", "原生 Stage 0-2 动漫后端：生成 75-100 条闭合 4 面菱形 3D 发束管 + 全不透明渐变贴图，零 Alpha 排序穿帮，天然适配 VRM MToon / SpringBone"),
-            ("REALISTIC", "写实发片 (MetaHuman / UE)", "原生 Stage 0-2 写实后端：2-3 列高片数四层发片 + 宽平/多叉发尾 + 16-20 格含 2-5 根飞丝密度梯度图集，无需等待 Groom 发丝合成"),
+            ("ANIME", "动漫发束 (VRoid / VRM · Beta)", "Beta 动漫后端：生成闭合 4 面菱形 3D 发束管 + 全不透明渐变贴图，零 Alpha 排序穿帮，适配 VRM MToon / SpringBone"),
+            ("REALISTIC", "写实发片 (Groom-to-Cards · Beta)", "Beta 写实后端：基于完整 Groom 发丝结果自动分层聚类为 2-3 列自适应多层发片，附带 16-20 格密度梯度图集与运动引导发"),
         ],
-        default="REALISTIC",
+        default=CardConfig.style,
     )
     card_triangle_budget: IntProperty(
         name="发片三角面预算",
         description="目标发片/发束网格三角面总数（范围 5k–80k；推荐动漫 16k / 写实 25k–40k）",
-        default=15000,
+        default=CardConfig.triangle_budget,
         min=5000,
         max=80000,
         soft_min=5000,
         soft_max=40000,
         step=1000,
-    )
-    card_profile: EnumProperty(
-        name="发片截面形态",
-        description="控制每张发片的横截面立体弯曲形态，避免掠射角发片变薄消失",
-        items=[
-            ("ARCH", "立体拱形 (Arch)", "四顶点弧形截面，兼顾多角度立体覆盖与柔和平滑光照"),
-            ("VFOLD", "V 形折面 (V-Fold)", "三顶点 V 形折脊截面，低面数下保留斜视角立体感"),
-            ("FLAT", "平面发片 (Flat)", "双顶点平面条带，适合超低面数移动端预算"),
-        ],
-        default="ARCH",
-    )
-    card_include_undercoat_cap: BoolProperty(
-        name="包含贴皮底衬层",
-        description="在头皮足迹内自动生成防露头皮的内层底衬发片",
-        default=True,
     )
     card_atlas_resolution: EnumProperty(
         name="内置图集分辨率",
@@ -548,7 +534,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         name="外部发片图集（可选）",
         description="留空则自动生成内置 6 族发片贴图集；指定 RGBA 图片路径则改用外部图集",
         subtype="FILE_PATH",
-        default="",
+        default=CardConfig.external_atlas_path,
     )
     card_alpha_mode: EnumProperty(
         name="透明裁剪模式",
@@ -557,12 +543,12 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             ("MASK", "镂空裁剪 (MASK)", "Blender 中使用柔化的内置发丝边缘，glTF 2.0 使用确定性的 Alpha Cutoff"),
             ("DITHERED", "柔边抖动 (Dithered)", "直接使用软 Alpha（EEVEE Dithered / Cycles 柔和边缘）"),
         ],
-        default="MASK",
+        default=CardConfig.alpha_mode,
     )
     card_alpha_cutoff: FloatProperty(
         name="Alpha 裁剪阈值",
         description="MASK 模式下判定不透明像素的 Alpha 阈值",
-        default=0.42,
+        default=CardConfig.alpha_cutoff,
         min=0.05,
         max=0.95,
         subtype="FACTOR",
@@ -575,7 +561,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             ("ATLAS_ONLY", "仅图集原色", "直接使用图集 RGB（适合自带完整发色的外部贴图）"),
             ("CUSTOM_COLOR", "自定义发色染色", "使用下方自定义颜色与图集明暗纹理相乘"),
         ],
-        default="SOURCE_TINT",
+        default=CardConfig.color_mode,
     )
     card_custom_color: FloatVectorProperty(
         name="自定义发片颜色",
@@ -583,36 +569,35 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         size=3,
         min=0.0,
         max=1.0,
-        default=(0.18, 0.12, 0.09),
+        default=CardConfig.custom_color,
     )
     card_roughness: FloatProperty(
         name="发片粗糙度",
-        default=0.38,
+        default=CardConfig.roughness,
         min=0.05,
         max=0.95,
         subtype="FACTOR",
     )
     card_normal_strength: FloatProperty(
         name="法向贴图强度",
-        default=0.65,
+        default=CardConfig.normal_strength,
         min=0.0,
         max=2.0,
     )
+    hide_source_mesh: BoolProperty(name="生成后隐藏源发块", default=GroomConfig.hide_source_mesh)
     last_summary: StringProperty(
         name="最近生成摘要",
         default="",
     )
 
-    max_macro_locks: IntProperty(name="Macro-lock limit (0 = adaptive)", default=0, min=0, max=32768)
-    thread_count: IntProperty(name="Solver threads (0 = automatic)", default=0, min=0, max=1024)
-    depth_step_mm: FloatProperty(name="Curl depth step (mm)", default=2.5, min=0.01)
+    max_macro_locks: IntProperty(name="Macro-lock limit (0 = adaptive)", default=GroomConfig.max_macro_locks, min=0, max=32768)
+    thread_count: IntProperty(name="Solver threads (0 = automatic)", default=GroomConfig.thread_count, min=0, max=1024)
+    depth_step_mm: FloatProperty(name="Curl depth step (mm)", default=GroomConfig.depth_step_mm, min=0.01)
 
     def to_card_config(self):
         return CardConfig(
             style=self.card_style,
             triangle_budget=int(self.card_triangle_budget),
-            profile=self.card_profile,
-            include_undercoat_cap=bool(self.card_include_undercoat_cap),
             atlas_resolution=int(self.card_atlas_resolution),
             external_atlas_path=self.card_external_atlas.strip(),
             alpha_mode=self.card_alpha_mode,
@@ -622,12 +607,13 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             roughness=float(self.card_roughness),
             normal_strength=float(self.card_normal_strength),
             seed=int(self.seed),
-            collection_name=self.card_collection_name.strip() or "AnyHair · 发片头发",
+            collection_name=self.card_collection_name.strip() or CardConfig.collection_name,
         )
 
     def to_config(self) -> GroomConfig:
         return GroomConfig(
             groom_mode=self.groom_mode,
+            hide_source_mesh=self.hide_source_mesh,
             hair_style_preset=self.hair_style_preset,
             hair_tip_taper=self.hair_tip_taper,
             hair_frizz_wave=self.hair_frizz_wave,
@@ -687,7 +673,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             roughness=float(self.roughness),
             radial_roughness=float(self.radial_roughness),
             coat=float(self.coat),
-            collection_name=self.collection_name.strip() or "Groom · 体积毛发",
+            collection_name=self.collection_name.strip() or GroomConfig.collection_name,
         )
 
 

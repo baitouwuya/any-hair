@@ -32,6 +32,9 @@ struct XpbdUniforms {
   movePrev: vec4<f32>,
   moveNow: vec4<f32>,
   inertialForce: vec4<f32>, // xyz = smooth orbit inertial accel (world), w = end-of-settle extra damping
+  headRadii: vec4<f32>, // xyz in the authored head frame; w explicitly selects a fitted collider
+  neckSpan: vec4<f32>, // centre XY, bottom/top Z relative to headCenter
+  neckRadii: vec4<f32>, // bottom XY, top XY
 };
 
 @group(0) @binding(0) var<uniform> u: XpbdUniforms;
@@ -155,6 +158,17 @@ fn ellipsoidContact(p: vec3<f32>, old: vec3<f32>, offset: vec3<f32>, invAxes: ve
   return surface - slide * min(1.0, 0.25 * length(surface - p) / max(length(slide), 1e-8));
 }
 
+// Clamp the closest axial station to get rounded end caps. Use the same
+// tapered cross section for the rest-distance limiter and the live contact.
+struct NeckSlice { center: vec3<f32>, invAxes: vec3<f32> };
+fn neckSlice(z: f32, margin: f32) -> NeckSlice {
+  let span = u.neckSpan;
+  let t = clamp((z - span.z) / max(span.w - span.z, 1e-8), 0.0, 1.0);
+  let radii = mix(u.neckRadii.xy, u.neckRadii.zw, t);
+  let axes = vec3<f32>(radii, min(radii.x, radii.y)) + margin;
+  return NeckSlice(vec3<f32>(span.xy, mix(span.z, span.w, t)), 1.0 / axes);
+}
+
 @compute @workgroup_size(32)
 fn xpbd_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
   let gi = gid.x;
@@ -191,12 +205,17 @@ fn xpbd_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
   let front = u.frontAndUnit.xyz;
   let side = cross(-DOWN, front);
   // Orthonormal, right handed anatomy axes: forward, side = up × forward, up.
-  let anatomy = mat3x3<f32>(front, side, -DOWN);
+  let fitted = u.headRadii.w > 0.5;
+  var anatomy = mat3x3<f32>(front, side, -DOWN);
+  if (fitted) {
+    // Fitted axes and neck coordinates are already in co-moving XYZ, not forward/side/Z.
+    anatomy = mat3x3<f32>(vec3<f32>(1, 0, 0), vec3<f32>(0, 1, 0), -DOWN);
+  }
   let toAnatomy = transpose(anatomy);
   let neck = radius * vec3<f32>(-0.10, 0.0, -1.28);
   let shoulders = radius * vec3<f32>(-0.12, 0.0, -2.18);
   let margin = vec3<f32>(0.0045 * unit);
-  let skullAxes = 1.0 / (radius * vec3<f32>(0.96, 0.92, 1.03) + margin);
+  let skullAxes = 1.0 / (select(radius * vec3<f32>(0.96, 0.92, 1.03), u.headRadii.xyz, fitted) + margin);
   let neckAxes = 1.0 / (radius * vec3<f32>(0.46, 0.45, 0.88) + margin);
   let shoulderAxes = 1.0 / (radius * vec3<f32>(0.54, 1.38, 0.46) + margin);
   let bendCompliance = 0.045 * (1.0 - u.shapeRetention) * (1.0 - u.shapeRetention) + 0.0001;
@@ -212,6 +231,10 @@ fn xpbd_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
         contactLimits[k] = min(vec3<f32>(1.0), vec3<f32>(
           length(restLocal * skullAxes), length((restLocal - neck) * neckAxes),
           length((restLocal - shoulders) * shoulderAxes)) * 0.992);
+        if (fitted) {
+          let slice = neckSlice(restLocal.z, margin.x);
+          contactLimits[k].y = min(1.0, 0.992 * length((restLocal - slice.center) * slice.invAxes));
+        }
         if (r[k].material.w > 0.0) {
           let mate = guideRest[u32(r[k].material.w) - 1u].posInvMass;
           let gap = length(mate.xyz - r[k].posInvMass.xyz);
@@ -330,8 +353,13 @@ fn xpbd_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
         var local = toAnatomy * quatRotate(inverse, p[k] - c - translation);
         let limits = contactLimits[k];
         local = ellipsoidContact(local, oldLocal, vec3<f32>(0.0), skullAxes, limits.x);
-        local = ellipsoidContact(local, oldLocal, neck, neckAxes, limits.y);
-        local = ellipsoidContact(local, oldLocal, shoulders, shoulderAxes, limits.z);
+        if (fitted) {
+          let slice = neckSlice(local.z, margin.x);
+          local = ellipsoidContact(local, oldLocal, slice.center, slice.invAxes, limits.y);
+        } else {
+          local = ellipsoidContact(local, oldLocal, neck, neckAxes, limits.y);
+          local = ellipsoidContact(local, oldLocal, shoulders, shoulderAxes, limits.z);
+        }
         p[k] = c + translation + quatRotate(q, anatomy * local);
       }
       // One clean post-collision stretch pass eliminates constraint-fighting jitter

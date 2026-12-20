@@ -1,14 +1,14 @@
 <p align="right">
-  <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="https://baitouwuya.github.io/any-hair/">在线体验 WebGPU 版 →</a> · <a href="https://github.com/baitouwuya/any-hair/releases/tag/v1.2.0">下载正式版 (v1.2.0)</a> · <a href="./docs/cli.md">CLI 文档</a>
+  <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="https://baitouwuya.github.io/any-hair/">在线体验 WebGPU 版 →</a> · <a href="https://github.com/baitouwuya/any-hair/releases/tag/v1.3.0">下载正式版 (v1.3.0)</a> · <a href="./docs/cli.md">CLI 文档</a> · <a href="./docs/mcp_setup.md">MCP 配置</a>
 </p>
 
 <p align="center">
   <a href="https://baitouwuya.github.io/any-hair/">
-    <img src="./assets/readme/zh/hero.webp" width="100%" alt="AnyHair v1.2.0：一键将任意多边形发块与胡须网格转化为可梳理、可贴头、可驱动物理的 3D 体积毛发，覆盖 Blender 5.3+、独立 CLI 与浏览器 WebGPU，右侧为多边形网格到实机三维毛发的真实前后对比。">
+    <img src="./assets/readme/zh/hero.webp" width="100%" alt="AnyHair v1.3.0：一键将任意多边形发块与胡须网格转化为可梳理、可贴头、可驱动物理的 3D 体积毛发与 Beta 版发片，覆盖 Blender 5.3+、独立 CLI/MCP 与浏览器 WebGPU，右侧为多边形网格到实机三维毛发的真实前后对比。">
   </a>
 </p>
 
-面向 **Blender 5.3+**、**独立 CLI** 与 **WebGPU** 的**零门槛活动毛发工具套件**：将 AI 生成或雕刻的多边形头发与胡须网格（[Tripo Studio](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607) / ZBrush / Blender Sculpt `.glb` · `.fbx` · `.obj`）一键转换为可直接梳发、贴合角色并接入物理动效的原生 **Blender Hair Curves（`CURVES`）**、**Unreal Engine `.abc` 毛发**与**可编辑 Maya XGen 工程包**。*（发片头发：待开发中）*
+面向 **Blender 5.3+**、**独立 CLI / MCP** 与 **WebGPU** 的**零门槛活动毛发工具套件**：将 AI 生成或雕刻的多边形头发与胡须网格（[Tripo Studio](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607) / ZBrush / Blender Sculpt `.glb` · `.fbx` · `.obj`）一键转换为可直接梳发、贴合角色并接入物理动效的原生 **Blender Hair Curves（`CURVES`）**、**Beta 版发片头发（`.glb` + 自动烘焙图集）**、**Unreal Engine `.abc` 毛发**与**可编辑 Maya XGen 工程包**。
 
 > **浏览器零安装直接体验：** [打开 AnyHair WebGPU Studio →](https://baitouwuya.github.io/any-hair/)
 > **使用 Tripo 生成 AI 3D 发块模型：** [立即体验 Tripo Studio（创作者邀请）→](https://studio.tripo3d.ai/?utm_source=creator_invite&utm_medium=linkcopy&utm_campaign=referral_landing_page&invite_code=5G0XIM&uid=78607)
@@ -23,7 +23,7 @@
   <img src="./assets/readme/zh/proof-board.webp" width="100%" alt="AnyHair v1.2.0 实机渲染画廊：UE 5.9 银发交互物理、最新 V8 表情贴皮实机、雕刻胡须网格对半对比原生蓬松体积胡须，以及二次元双马尾、呆毛卷发与头顶自然发缝实机效果。">
 </p>
 
-*上方所有画面均为 Unreal Engine 5.9 与 Blender Cycles 实机渲染成果（零概念假图），完整三维体积头发与原生面部毛发 / 胡须管线均已在 `v1.2.0` 正式发布。*
+*上方所有画面均为 Unreal Engine 5.9 与 Blender Cycles 实机渲染成果（零概念假图），完整三维体积头发、原生面部毛发 / 胡须管线以及 Beta 版发片流程均已在 `v1.3.0` 发布。*
 
 ### 视频实录演示
 
@@ -36,7 +36,7 @@
 
 ### 浏览器端工作台（WebGPU + WASM64）
 
-内置 27 套发型样例并支持拖拽上传自定义 `.glb` / `.obj` 模型，直接在浏览器中体验 3D 体积 Self-AO 着色、XPBD 甩头物理预览，并导出 `.abc` / Maya XGen：
+内置 27 套发型样例并支持拖拽上传自定义 `.glb` / `.obj` 模型，直接在浏览器中体验 3D 体积 Self-AO 着色、**Beta 版发片模式（WebGPU 实时着色 + XPBD 动效 + `.glb` 导出）**、甩头物理预览，以及 `.abc` / Maya XGen 导出：
 
 <p align="center">
   <a href="https://baitouwuya.github.io/any-hair/">
@@ -64,25 +64,28 @@
 
 使用支持 WebGPU 的 Chrome / Edge 打开 **[AnyHair WebGPU Studio](https://baitouwuya.github.io/any-hair/)**，选择 27 套内置样例或上传自己的发块网格即可实时解算并导出。
 
-### 2 · Blender 5.3+ 插件安装（`v1.2.0`）
+### 2 · Blender 5.3+ 插件安装（`v1.3.0`）
 
-1. 前往 **[GitHub Releases (`v1.2.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.2.0)** 下载 `any_hair-1.2.0-windows-x64.zip`。
+1. 前往 **[GitHub Releases (`v1.3.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.3.0)** 下载 `any_hair-1.3.0-windows-x64.zip`。
 2. 在 Blender 中打开 `编辑 > 偏好设置 > 获取扩展（Get Extensions）> 从磁盘安装（Install from Disk）` 安装压缩包。
-3. 选中发块或胡须网格，打开 `3D 视图 > N 面板 > AnyHair`，选择 **头发** 或 **面部毛发** 模式一键转换，即刻获得带非破坏性修改器栈的原生 `CURVES` 毛发。
+3. 选中发块或胡须网格，打开 `3D 视图 > N 面板 > AnyHair`，选择 **发丝曲线**（头发 / 面部毛发）或 **发片头发（Beta）** 一键转换，即刻获得原生 `CURVES` 毛发或游戏可用发片网格。
 
-### 3 · 独立命令行工具 AnyHair CLI（`anyhair`，无需安装 Blender）
+### 3 · 独立命令行工具与 MCP 服务（`anyhair` / `anyhair-mcp`，无需安装 Blender）
 
-从 **[Releases (`v1.2.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.2.0)** 下载内嵌原生 C++20 DLL 的独立 Wheel 包，或解压便携压缩包 `anyhair-cli-1.2.0-windows-x64.zip`：
+从 **[Releases (`v1.3.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.3.0)** 下载内嵌原生 C++20 DLL 的独立 Wheel 包，或解压便携压缩包 `anyhair-cli-1.3.0-windows-x64.zip`：
 
 ```bash
-# 安装独立 Wheel 包（也可使用：uv tool install anyhair-1.2.0-py3-none-win_amd64.whl）
-pip install anyhair-1.2.0-py3-none-win_amd64.whl
+# 安装独立 Wheel 包（也可使用：uv tool install anyhair-1.3.0-py3-none-win_amd64.whl）
+pip install anyhair-1.3.0-py3-none-win_amd64.whl
 
-# 检查原生求解器环境，随后即可执行网格体检与批量导出（支持头发、胡须与多部件 GLB）
+# 检查原生求解器环境（ABI 101 + Cards v1/v2），随后即可执行网格体检与批量导出
 anyhair doctor --json
+
+# 生成 Beta 版发片网格（.glb + 自动烘焙 PNG 图集）
+anyhair cards path/to/hair.glb -o cards.glb --style REALISTIC --export-atlas-pngs --json
 ```
 
-完整命令行参数、UE `.abc` / Maya XGen 批量转换说明与 `--json` 输出结构请参阅 **[docs/cli.md](./docs/cli.md)**。
+完整命令行参数（头发、胡须、Beta 发片与多部件 `.glb`）请参阅 **[docs/cli.md](./docs/cli.md)**；如需接入 AI Agent 的 MCP 自动化工作流，请参阅 **[docs/mcp_setup.md](./docs/mcp_setup.md)**。
 
 <details>
 <summary><strong>从源码本地编译打包（Windows / macOS / Linux）与本地启动 WebGPU Studio</strong></summary>
@@ -90,7 +93,7 @@ anyhair doctor --json
 推荐 Python 3.11+（macOS 自带 Python 3.9 亦可运行）及 C++20 编译器：
 
 ```bash
-# 仅编译打包 Blender 插件 -> dist/any_hair-1.2.0-{platform}.zip
+# 仅编译打包 Blender 插件 -> dist/any_hair-1.3.0-{platform}.zip
 python3 build.py
 
 # 同时编译打包 Blender 插件 + 独立 CLI 编译包（zip 与 wheel）
@@ -113,14 +116,14 @@ pnpm dev
   <img src="./assets/readme/zh/section-capabilities.svg" width="100%" alt="04 核心能力与物理联动：面向真实角色生产管线打造。">
 </p>
 
-| 模块 | `v1.2.0` 实际产出能力 |
+| 模块 | `v1.3.0` 实际产出能力 |
 | :--- | :--- |
-| **立体头发与原生面部毛发** | 支持最高 500 万面头发与胡须网格，自动剔除内腔衬壁，生成四层三维体积发丝与发根 8 mm 清距保护；内置全新 C++20/WASM **面部毛发 / 胡须求解器**（`stubble / scruffy / short / full / long`），支持宏观发簇粗犷度、浮雕沟壑雕刻与脸颊斑驳羽化过渡。 |
+| **发片头发流程（Hair Cards · Beta）** | 跨 **Blender、CLI 与 WebGPU Studio** 正式上线原生 C++20/WASM **Beta 版发片流程**：支持写实 Groom-to-Cards（`REALISTIC`）与二次元（`ANIME`）双风格、`LOW/MEDIUM/HIGH/ULTRA` 多档面数预算、自动烘焙多通道图集（Albedo+Alpha / Normal+Flow / Data）、WebGPU 发片 XPBD 实时物理与一键导出 `.glb` / 独立 PNG 图集。 |
+| **立体头发与原生面部毛发** | 支持最高 500 万面头发与胡须网格（并优化发片源网格逆向转立体毛发），修复开放头顶防秃与发缝偏置，生成四层三维体积发丝与发根 8 mm 清距保护；内置原生 **面部毛发 / 胡须求解器**（`stubble / scruffy / short / full / long`）。 |
 | **显式头皮绑定与复杂发型** | 直接绑定角色头模（`Character Head`）或自动拟合代理头皮（CLI 与 Web 均支持多部件 `.glb` 部件筛选）；升级显式头皮生根与结构证据分析，支持自然中分/偏分/发旋、分层刘海、双清距呆毛、编发与双马尾/马尾束口收束。 |
-| **风格预设与实时 Look-dev** | 跨 **Blender、CLI、WebGPU** 同步提供头发风格预设（`Default / Realistic Fine / Tousled`）与重胡茬等面部预设；实时微调 `Children`、`Density`、`Tip Taper`、`Frizz Wave`、`Root Shadow`、`Contrast`、`Saturation`、`Lock Variation` 及 Chiang 物理黑色素着色，一键进出 `SCULPT_CURVES` 梳发。 |
-| **原生性能（C++20 + GPU）** | 统一 C++20 求解内核（`ABI 101`），配备 4 路 BVH4 SIMD（原生提速约 2.2×）、Windows **D3D11 GPU 表面查询与曲线松弛加速**（带精确 CPU 回退）、大场景远原点自动重基准与显存预算化 `wasm64`/`wasm32` 打包。 |
-| **多引擎无损导出** | 导出 **5 µm 精确三次 Bézier 细分的 Unreal / Blender Groom `.abc`**、**可编辑 Maya XGen 工程包**（独立 NURBS 导发、可调导发数/CV 数、绑定头皮与一键 `.py` 加载脚本），以及头皮 `.obj`。 |
-| **发片头发（Hair Cards）** | *待开发中。* |
+| **统一预设与实时 Look-dev** | Blender 与 CLI 共享预设注册表，同步提供头发风格预设（`Default / Realistic Fine / Tousled`）与重胡茬等面部预设；实时微调 `Children`、`Density`、`Tip Taper`、`Frizz Wave`、`Root Shadow`、`Contrast`、`Saturation`、`Lock Variation` 及 Chiang 物理黑色素着色，一键进出 `SCULPT_CURVES` 梳发。 |
+| **原生性能（C++20 + GPU）** | 统一 C++20 求解内核（`ABI 101` + Cards `v1`/`v2`），配备 4 路 BVH4 SIMD（原生提速约 2.2×）、Windows **D3D11 GPU 表面查询与曲线松弛加速**（带精确 CPU 回退）、大场景远原点自动重基准与显存预算化 `wasm64`/`wasm32` 打包。 |
+| **多引擎导出与 MCP 服务** | 导出 **5 µm 精确三次 Bézier 细分的 Unreal / Blender Groom `.abc`**、**可编辑 Maya XGen 工程包**、**Beta 发片 `.glb`** 与头皮 `.obj`，并内置 **MCP Server（`anyhair-mcp`）**、无头渲染预览与 Blender 实时桥接 —— 详见 [docs/mcp_setup.md](./docs/mcp_setup.md)。 |
 
 ### GPU 头发物理联动
 
@@ -133,7 +136,7 @@ pnpm dev
 <details>
 <summary><strong>原生求解内核与 GPU XPBD World 技术细节（ABI 101 / HAIR_GUIDE_BAKE_ABI 4）</strong></summary>
 
-`v1.2.0` 先在 `Groom | Scalp` 到发梢之间建立完整导发，再沿平行传输的导发截面采样每根发丝的三维偏移，并预留向后兼容的神经网络流场先验接口（`mtg_solve_groom_with_prior`）：
+`v1.3.0` 先在 `Groom | Scalp` 到发梢之间建立完整导发，再沿平行传输的导发截面采样每根发丝的三维偏移，并预留向后兼容的神经网络流场先验接口（`mtg_solve_groom_with_prior`）：
 
 - `xpbd_bind_u` 保留每根发丝对应导发的弧长坐标，独立的 `xpbd_surface_hold` 按实际物理长度平滑退出贴头皮区域，默认渲染带根色的哑光 UV 代理头皮。
 - 针对扎发结构，曲线域的 `xpbd_tie_group` 与 `xpbd_tie_index` 记录收束束组及最后一个贴头控制点；`xpbd_tail_u` 按束的共同纵向截面对齐不同长度发丝。

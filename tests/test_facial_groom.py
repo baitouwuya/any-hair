@@ -231,6 +231,7 @@ class FacialGroomTest(unittest.TestCase):
             np.testing.assert_array_equal(parent, parent[guide])
             np.testing.assert_array_equal(parent[parent], parent)
             np.testing.assert_array_equal(scalar(out.curves.parent_u, total), -1.)  # Still scalp-pinned.
+            np.testing.assert_array_equal(scalar(out.points.parent_point_u, points), -1.)
             np.testing.assert_array_equal(scalar(out.curves.groom_guide, total), np.arange(total) < split)
             station = scalar(out.points.xpbd_bind_u, points).reshape(total, -1)
             self.assertTrue(np.all(np.diff(station, axis=1) >= 0))
@@ -254,6 +255,57 @@ class FacialGroomTest(unittest.TestCase):
             if skin is not None:
                 config.base_mesh = C.POINTER(abi.MtgScalpInputV1)()
             del borrowed, base_borrowed, skin
+
+    def test_either_pinned_station_domain_distinguishes_grouping_from_attachment(self):
+        from any_hair.core.xpbd_conformal_adapter import ConformalBinding
+        points = np.array([[0., 0., 0.], [0., 0., 1.]])
+        args = ({2: points}, points, [0, 2], [2], [0])
+        for root, stations in ((-1., [0., 1.]), (0., [-1., -1.]), (-1., [-1., -1.])):
+            binding = ConformalBinding.bind(*args, [root], stations)
+            np.testing.assert_array_equal(binding.locks[2].u, [0., 1.])
+        for root, stations in ((-1., [-1., 1.]), (0., [0., 1.]), (-2., [-1., -1.])):
+            with self.assertRaises(ValueError):
+                ConformalBinding.bind(*args, [root], stations)
+
+    def test_bind_blender_facial_macro_groups_follow_individual_guides_on_both_z_axes(self):
+        from any_hair.core.xpbd_conformal_adapter import bind_blender, macro_guides
+
+        class Rows(np.ndarray):
+            def foreach_get(self, prop, destination):
+                destination[:] = self.ravel()
+
+        def curves(rows, is_guide):
+            xyz = positions[rows]
+            count, width = xyz.shape[:2]
+            data = SimpleNamespace(curves=range(count), position_data=xyz.reshape(-1, 3).view(Rows),
+                                   curve_offset_data=(np.arange(count + 1) * width).view(Rows), attributes={})
+            for key, values in dict(lock_id=fibers.guide[rows], guide_curve_index=fibers.guide[rows],
+                                    parent_lock_id=fibers.parent[rows], parent_u=np.full(count, -1.),
+                                    groom_guide=np.full(count, int(is_guide)), scalp_gather_end=np.full(count, 2),
+                                    parent_point_u=np.full(count * width, -1.), xpbd_bind_u=fibers.station[rows].ravel()).items():
+                data.attributes[key] = SimpleNamespace(domain='CURVE' if len(values) == count else 'POINT',
+                                                       data=values.view(Rows))
+            matrix = np.eye(4) if is_guide else SimpleNamespace(inverted=lambda: np.eye(4))
+            return SimpleNamespace(data=data, matrix_world=matrix)
+
+        vertices, faces = open_annulus()
+        for sign, front, up in ((1, 5, 3), (-1, 6, 4)):
+            with self.subTest(front=front):
+                fixture = vertices[:, [0, 2, 1]] * [1, sign, -sign], faces
+                cfg = self.config(forward_axis=front, up_axis=up, guide_count=90, render_count=800)
+                meta, positions, _, fibers = self.call(fixture, cfg, with_fibers=True)
+                self.assertEqual((meta['forward_axis'], meta['up_axis']), (front, up))
+                split = cfg.guide_count
+                guides, render = curves(slice(0, split), True), curves(slice(split, None), False)
+                binding = bind_blender(render, guides)
+                rest = macro_guides(guides.data)
+                ids = fibers.guide[split:]
+                self.assertGreater(np.bincount(ids).max(), 1)
+                self.assertGreater(len(binding.locks), len(np.unique(fibers.parent)))
+                shifts = np.arange(split)[:, None] * np.array([[.0001, 0., -.0002]])
+                posed = binding.deform({k: v + shifts[k] for k, v in rest.items()})
+                expected = positions[split:] + shifts[ids, None, :]
+                np.testing.assert_allclose(posed, expected.reshape(-1, 3), atol=2e-7)
 
     def test_open_annulus_and_evaluated_aperture(self):
         meta, curves, chart = self.call(open_annulus(), self.config(), colored=True)

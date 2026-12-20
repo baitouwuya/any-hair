@@ -99,7 +99,8 @@ enum { MTG_UPDO_CAP = 0, MTG_UPDO_COIL = 1, MTG_UPDO_PLAIT = 2, MTG_UPDO_TEMPLE 
  * CLIP gives transparent black outside the image. Decode sRGB texels before
  * color interpolation. NormalGL is non-color data with RGB in [0,1], decoded
  * as 2*RGB-1 in tangent (+U,+V,+N) space. It supplies flow cues. Mesh winding
- * supplies geometric normals. Alpha is ignored by the groom solver. */
+ * supplies geometric normals. For hair-card input, BaseColor A is effective
+ * linear opacity (1 if unused). NormalGL alpha is ignored. */
 typedef struct MtgTextureView {
     uint32_t struct_size; /* sizeof(MtgTextureView) */
     uint32_t width;

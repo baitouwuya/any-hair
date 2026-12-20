@@ -557,6 +557,41 @@ class BlenderGroomProcessingTests(unittest.TestCase):
     def setUp(self):
         bpy.ops.wm.read_factory_settings(use_empty=True)
 
+    def test_live_targets_and_shrinkwrap_units(self):
+        from any_hair import operators
+        from any_hair.core import groom_setup as setup
+        context = bpy.context
+
+        def obj(name, registry):
+            result = bpy.data.objects.new(name, registry.new(name))
+            context.collection.objects.link(result)
+            return result
+
+        head = obj('Head', bpy.data.meshes)
+        head.scale = (2., 2., 2.)
+        cap = obj('Cap', bpy.data.meshes)
+        cap['is_groom_scalp'] = True
+        groom = obj('Render', bpy.data.hair_curves)
+        groom['any_hair_generated'] = True
+        groom.parent = cap
+        cards = obj('Cards', bpy.data.meshes)
+        cards['any_hair_cards'] = True
+        context.view_layer.objects.active = head
+        context.view_layer.update()
+        self.assertIsNone(operators.resolve_active_groom(context))
+        self.assertIsNone(operators.resolve_active_cards(context))
+        context.view_layer.objects.active = cap
+        self.assertEqual(operators.resolve_active_groom(context), groom)
+        context.view_layer.objects.active = cards
+        self.assertEqual(operators.resolve_active_cards(context), cards)
+        self.assertIsNone(operators.resolve_active_groom(context))
+        context.scene.unit_settings.scale_length = .01
+        setup.attach_scalp_shrinkwrap(cap, head, .5)
+        self.assertAlmostEqual(cap.modifiers[0].offset, .025)
+        cap['groom_mm_world'] = .004
+        setup.attach_scalp_shrinkwrap(cap, head, .5)
+        self.assertAlmostEqual(cap.modifiers[0].offset, .001)
+
     def test_chiang_facial_lock_tone_does_not_leak_to_head(self):
         from any_hair.core import groom_setup as setup
 

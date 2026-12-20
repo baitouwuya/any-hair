@@ -49,10 +49,8 @@ def _input_options(parser):
 
 
 def _hair_style(value):
-    aliases = {"default": "DEFAULT", "realistic-fine": "REALISTIC_FINE", "realistic": "REALISTIC_FINE",
-               "fine": "REALISTIC_FINE", "tousled": "TOUSLED", "weathered": "TOUSLED"}
     try:
-        return aliases[value.lower()]
+        return commands.HAIR_STYLE_ALIASES[value.lower()]
     except KeyError as exc:
         raise argparse.ArgumentTypeError(f"unknown hair style {value!r}") from exc
 
@@ -63,8 +61,6 @@ def _facial_preset(value):
 
 
 def _groom_options(parser):
-    parser.add_argument("--scalp", dest="scalp_path", metavar="PATH",
-                        help="Optional groom root surface in the same world space, with authored face-corner UVs.")
     parser.add_argument("--groom-mode", type=str.lower, choices=commands.GROOM_MODES,
                         help="Head hair (default) or facial hair (alias: beard).")
     for role in ("base", "collider"):
@@ -83,7 +79,7 @@ def _groom_options(parser):
         parser.add_argument("--" + key.replace("_", "-"), type=value_type, metavar=metavar,
                             help=f"Override {key.replace('_', ' ')} after applying --hair-style.")
     parser.add_argument("--hair-style", dest="hair_style_preset", type=_hair_style,
-                        choices=("DEFAULT", "REALISTIC_FINE", "TOUSLED"),
+                        choices=tuple(dict.fromkeys(commands.HAIR_STYLE_ALIASES.values())),
                         help="Head-hair style defaults: default, realistic-fine (aliases realistic/fine), or tousled (weathered).")
     group = parser.add_argument_group("facial hair")
     group.add_argument("--facial-base", metavar="PATH", help="Authored binding skin; UVs optional.")
@@ -104,6 +100,13 @@ def _groom_options(parser):
 
 
 def _solve_options(parser, *, sampling=True):
+    parser.add_argument("--scalp", dest="scalp_path", metavar="PATH",
+                        help="Authored root surface in hair world space (UVs required for head hair and Cards v2).")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--scalp-vertex-group", metavar="NAME",
+                           help="Select a vertex group on --scalp (or --head) via Blender; all three weights must be >= 0.5.")
+    selection.add_argument("--scalp-mask", metavar="PATH", help="JSON array of 0/1 per --scalp triangle, in import order.")
+    parser.add_argument("--scalp-flip-normals", action="store_true", help="Reverse the authored scalp normals.")
     parser.add_argument("--native-lib", metavar="PATH", help="Path to the AnyHair native shared library.")
     parser.add_argument("--preset", help="Apply an addon preset before explicit parameters.")
     params = parser.add_mutually_exclusive_group()
@@ -129,7 +132,7 @@ def _cards_options(parser):
 
 
 def build_parser():
-    parser = _Parser(prog="anyhair", description="Convert polygon hair and facial hair meshes to volumetric grooms (Hair Cards in development).", allow_abbrev=False)
+    parser = _Parser(prog="anyhair", description="Convert polygon hair meshes to grooms or hair cards.", allow_abbrev=False)
     _json_option(parser)
     parser.add_argument("--version", action="version", version=f"anyhair {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -139,34 +142,43 @@ def build_parser():
         _json_option(child)
         return child
 
+    subparsers.add_parser("mcp", help="Serve AnyHair tools and resources over MCP stdio.")
     doctor = add("doctor", "Check the native library, Blender and optional dependencies.")
     doctor.add_argument("--native-lib", metavar="PATH", help="Path to the AnyHair native shared library.")
     doctor.add_argument("--blender", metavar="PATH", help="Path to the Blender executable.")
     presets = add("presets", "List the addon presets and their native settings.")
-    presets.add_argument("target", nargs="?", default="all", choices=("all", "groom"))
+    presets.add_argument("target", nargs="?", default="all", choices=("all", "groom", "cards", "head", "facial"))
     schema = add("schema", "Describe command options, solver parameter types and exit codes.")
     schema.add_argument("schema_command", nargs="?", default="all", choices=("all", *commands.COMMANDS))
     _input_options(add("inspect", "Report geometry, topology and hair-readiness diagnostics."))
-    groom = add("groom", "Solve and export a volumetric groom (head hair or facial hair).")
-    _input_options(groom)
-    groom.add_argument("output_path", nargs="?", metavar="OUTPUT", help="Output filename or directory (or pass -o/--output).")
-    groom.add_argument("-o", "--output", dest="output_option", metavar="OUTPUT", help="Output filename or directory.")
-    groom.add_argument("--format", dest="formats", action="append", metavar="FORMAT",
-                       help=f"Export format ({', '.join(commands.GROOM_FORMATS)}). Repeat or separate names with commas.")
-    _solve_options(groom, sampling=True)
-    _groom_options(groom)
+    for name, formats in (("groom", commands.GROOM_FORMATS), ("cards", commands.CARD_FORMATS)):
+        child = add(name, "Solve and export a groom." if name == "groom" else "Solve and export hair cards (Beta).")
+        _input_options(child)
+        child.add_argument("output_path", nargs="?", metavar="OUTPUT", help="Output filename or directory (or pass -o/--output).")
+        child.add_argument("-o", "--output", dest="output_option", metavar="OUTPUT", help="Output filename or directory.")
+        child.add_argument("--format", dest="formats", action="append", metavar="FORMAT",
+                           help=f"Export format ({', '.join(formats)}). Repeat or separate names with commas.")
+        _solve_options(child, sampling=name == "groom")
+        if name == "groom":
+            _groom_options(child)
+        else:
+            _cards_options(child)
     convert = add("convert", "Solve and write a deliverable directory and manifest.")
     _input_options(convert)
     _groom_options(convert)
     convert.add_argument("output_dir", nargs="?", metavar="OUTPUT_DIR", help="Directory for the requested deliverables (or pass -o/--output).")
     convert.add_argument("-o", "--output", dest="output_option", metavar="OUTPUT_DIR", help="Directory for the requested deliverables.")
-    convert.add_argument("--target", choices=commands.TARGETS, default="groom", help="Asset type to generate (groom; hair cards in development).")
+    convert.add_argument("--target", choices=commands.TARGETS, default="groom", help="Asset types to generate (cards is Beta).")
     convert.add_argument("--groom-format", dest="groom_formats", action="append", metavar="FORMAT",
                          help="Groom format. Repeat or separate names with commas.")
     convert.add_argument("--format", dest="target_formats", action="append", metavar="FORMAT",
-                         help="Export format for the groom target.")
+                         help="Export format for a single target. Use target-specific flags with --target both.")
+    convert.add_argument("--card-format", "--cards-format", dest="card_formats", action="append", metavar="FORMAT",
+                         help="Cards format. Repeat or separate names with commas.")
     convert.add_argument("--groom-preset", metavar="NAME", help="Preset for the groom target.")
+    convert.add_argument("--card-preset", metavar="NAME", help="Preset for the cards target.")
     _solve_options(convert)
+    _cards_options(convert)
     return parser
 
 
@@ -336,6 +348,9 @@ def main(argv=None) -> int:
                 _write_json({"ok": True, "help" if any(a in {"--help", "-h"} for a in argv) else "message": captured.getvalue()})
             return int(exc.code)
         command = args.command
+        if command == "mcp":
+            from .mcp_server import main as serve
+            return serve()
         with redirect_stdout(sys.stderr) if json_mode else nullcontext():
             result = _dispatch(args)
         if json_mode:

@@ -3,7 +3,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
-import { getLang } from './i18n';
+import { getLang } from './i18n.ts';
 import type {
   LoadedMesh,
   MeshDiagnostics,
@@ -73,12 +73,11 @@ function disposeObject3D(root: THREE.Object3D): void {
   });
 }
 
-function extractTextureRgba8(
-  tex: THREE.Texture | null | undefined,
-  maxSize = 1024,
-  bleedAlpha = false,
-): { width: number; height: number; rgba8: Uint8Array; alphaCutoutRatio: number } | null {
-  if (!tex || !tex.image) return null;
+type Rgba8Texture = NonNullable<LoadedMesh['baseColorTex']>;
+
+// Inputs to WASM are canvas rows from top to bottom (native MTG_ROW_V1_FIRST).
+function extractTextureRgba8(tex: THREE.Texture | null | undefined, maxSize = 1024): Rgba8Texture | null {
+  if (!tex?.image) return null;
   const img = tex.image as HTMLImageElement | ImageBitmap | HTMLCanvasElement;
   const srcW = (img as HTMLImageElement).naturalWidth || img.width || 0;
   const srcH = (img as HTMLImageElement).naturalHeight || img.height || 0;
@@ -90,17 +89,20 @@ function extractTextureRgba8(
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.drawImage(img as CanvasImageSource, 0, 0, w, h);
-  const data = ctx.getImageData(0, 0, w, h).data;
-  const out = new Uint8Array(data.buffer.slice(0));
-  canvas.width = 0;
-  canvas.height = 0;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img as CanvasImageSource, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    return { width: w, height: h, rgba8: new Uint8Array(data) };
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
 
+function bleedTransparentRgb(out: Uint8Array, w: number, h: number, donorAlpha: number): void {
   const pixelCount = w * h;
-  let alphaLt128 = 0;
-  let alphaLt48 = 0;
+  let holes = 0;
   let rSum = 0;
   let gSum = 0;
   let bSum = 0;
@@ -108,9 +110,8 @@ function extractTextureRgba8(
   for (let i = 0; i < pixelCount; i++) {
     const o = i * 4;
     const a = out[o + 3];
-    if (a < 128) alphaLt128++;
-    if (a < 48) {
-      alphaLt48++;
+    if (a < donorAlpha) {
+      holes++;
     } else {
       rSum += out[o];
       gSum += out[o + 1];
@@ -118,19 +119,16 @@ function extractTextureRgba8(
       opaqueCount++;
     }
   }
-  const alphaCutoutRatio = alphaLt128 / Math.max(1, pixelCount);
-
   // Inpaint transparent hair-card / UV-padding holes via fast 4-neighbor RGB dilation so
   // alpha=0 black pixels never create dark zebra stripes or fool aperture/mannequin filtering.
-  if (bleedAlpha && alphaLt48 > 0 && opaqueCount > 0) {
+  if (holes > 0 && opaqueCount > 0) {
     let valid = new Uint8Array(pixelCount);
     let nextValid = new Uint8Array(pixelCount);
     const nextRgb = new Uint8Array(pixelCount * 3);
     for (let i = 0; i < pixelCount; i++) {
       const o = i * 4;
-      if (out[o + 3] >= 48) {
+      if (out[o + 3] >= donorAlpha) {
         valid[i] = 1;
-        out[o + 3] = 255;
       }
     }
     const maxPasses = Math.min(28, Math.max(8, Math.round(Math.max(w, h) / 24)));
@@ -180,8 +178,7 @@ function extractTextureRgba8(
           out[o] = nextRgb[n3];
           out[o + 1] = nextRgb[n3 + 1];
           out[o + 2] = nextRgb[n3 + 2];
-          out[o + 3] = 255;
-        }
+          }
       }
       const tmp = valid;
       valid = nextValid;
@@ -196,12 +193,47 @@ function extractTextureRgba8(
         out[o] = meanR;
         out[o + 1] = meanG;
         out[o + 2] = meanB;
-        out[o + 3] = 255;
       }
     }
   }
 
-  return { width: w, height: h, rgba8: out, alphaCutoutRatio };
+}
+
+// Map a canonical texel center into the imported image, using Three's UV0
+// transform and wrapping. The packed solver texture itself repeats outside UV0's unit tile.
+function textureSampler(tex: THREE.Texture, image: Rgba8Texture, flipV: boolean) {
+  if (tex.matrixAutoUpdate) tex.updateMatrix();
+  const uv = new THREE.Vector2();
+  const greenLinear = tex.colorSpace === THREE.SRGBColorSpace
+    ? Float32Array.from({ length: 256 }, (_, v) => THREE.ColorManagement.convert(
+      new THREE.Color().setRGB(v / 255, 0, 0), THREE.SRGBColorSpace, THREE.LinearSRGBColorSpace).r * 255)
+    : null;
+  const addr = (i: number, size: number, wrap: THREE.Wrapping) => {
+    if (wrap === THREE.ClampToEdgeWrapping) return Math.max(0, Math.min(size - 1, i));
+    const period = wrap === THREE.MirroredRepeatWrapping ? 2 * size : size;
+    const k = ((i % period) + period) % period;
+    return k < size ? k : period - 1 - k;
+  };
+  let a = 0, b = 0, c = 0, d = 0, tx = 0, ty = 0;
+  const { width, height, rgba8 } = image;
+  return {
+    move(u: number, row: number) {
+      tex.transformUv(uv.set(u, flipV ? row : 1 - row));
+      const fx = uv.x * width - 0.5, fy = uv.y * height - 0.5;
+      const x = Math.floor(fx), y = Math.floor(fy);
+      tx = fx - x; ty = fy - y;
+      const x0 = addr(x, width, tex.wrapS) * 4, x1 = addr(x + 1, width, tex.wrapS) * 4;
+      const y0 = addr(y, height, tex.wrapT) * width * 4, y1 = addr(y + 1, height, tex.wrapT) * width * 4;
+      a = x0 + y0; b = x1 + y0; c = x0 + y1; d = x1 + y1;
+    },
+    channel(k: number, linearize = false) {
+      const lookup = linearize && greenLinear;
+      const av = rgba8[a + k], bv = rgba8[b + k], cv = rgba8[c + k], dv = rgba8[d + k];
+      const top = (lookup ? lookup[av] : av) * (1 - tx) + (lookup ? lookup[bv] : bv) * tx;
+      const bottom = (lookup ? lookup[cv] : cv) * (1 - tx) + (lookup ? lookup[dv] : dv) * tx;
+      return top * (1 - ty) + bottom * ty;
+    },
+  };
 }
 
 function isObjectVisible(obj: THREE.Object3D): boolean {
@@ -304,13 +336,6 @@ function repairAndDiagnoseUserMesh(
 
     if (found >= 0) {
       weldedId[i] = found;
-      const fo = found * 3;
-      if (positions[o] !== positions[fo] || positions[o + 1] !== positions[fo + 1] || positions[o + 2] !== positions[fo + 2]) {
-        positions[o] = positions[fo];
-        positions[o + 1] = positions[fo + 1];
-        positions[o + 2] = positions[fo + 2];
-        repairedSeams++;
-      }
     } else {
       weldedId[i] = i;
       const key = (((gx & 0x1ffff) * 131072) + (gy & 0x1ffff)) * 131072 + (gz & 0x1ffff);
@@ -354,6 +379,23 @@ function repairAndDiagnoseUserMesh(
 
   let boundaryEdges = 0;
   let inconsistentEdges = 0;
+  let hasSharpSplit = false;
+  const edgeHasSplit = (lo: number, hi: number, t1: number, t2: number) => {
+    const i = 3 * t1, j = 3 * t2;
+    for (let k = 0; k < 3; k++) {
+      const id = indices[i + k];
+      if ((weldedId[id] === lo || weldedId[id] === hi) &&
+          id !== indices[j] && id !== indices[j + 1] && id !== indices[j + 2]) return true;
+    }
+    return false;
+  };
+  const p = new THREE.Vector3(), n0 = new THREE.Vector3(), n1 = new THREE.Vector3();
+  const faceNormal = (t: number, normal: THREE.Vector3) => {
+    const a = indices[3 * t] * 3, b = indices[3 * t + 1] * 3, c = indices[3 * t + 2] * 3;
+    p.fromArray(positions, c).set(p.x - positions[a], p.y - positions[a + 1], p.z - positions[a + 2]);
+    return normal.set(positions[b] - positions[a], positions[b + 1] - positions[a + 1],
+      positions[b + 2] - positions[a + 2]).cross(p).normalize();
+  };
   const totalEdges = edgeMap.size;
   // Adjacency lists for 2-face manifold edges: adjTri[3*t + slot] = neighborTri, adjFlip[3*t + slot] = 1 if same dir
   const adjTri = new Int32Array(tCount * 3).fill(-1);
@@ -372,6 +414,8 @@ function repairAndDiagnoseUserMesh(
     }
     const t2 = e2 >> 1;
     if (t1 === t2) continue;
+    if (!hasSharpSplit && edgeHasSplit(Math.floor(key / edgeStride), key % edgeStride, t1, t2) &&
+        faceNormal(t1, n0).dot(faceNormal(t2, n1)) < 0.65) hasSharpSplit = true;
     const sameDir = ((e1 & 1) === (e2 & 1)) ? 1 : 0;
     if (sameDir) inconsistentEdges++;
     const d1 = triDeg[t1];
@@ -391,6 +435,7 @@ function repairAndDiagnoseUserMesh(
   edgeSecond.clear();
   edgeMulti.clear();
 
+  const pendingFlips = new Uint8Array(tCount);
   const flipTri = (t: number) => {
     const tmp = indices[3 * t + 1];
     indices[3 * t + 1] = indices[3 * t + 2];
@@ -412,6 +457,7 @@ function repairAndDiagnoseUserMesh(
   const queue = new Int32Array(tCount);
   let componentCount = 0;
   let repairedWindingTris = 0;
+  let hasOpenComponent = false;
   const cx = (boundsMin[0] + boundsMax[0]) * 0.5;
   const cy = (boundsMin[1] + boundsMax[1]) * 0.5;
   const cz = (boundsMin[2] + boundsMax[2]) * 0.5;
@@ -452,8 +498,7 @@ function repairAndDiagnoseUserMesh(
         const t = queue[i];
         const shouldFlip = invertMajority ? triFlipState[t] === 0 : triFlipState[t] === 1;
         if (shouldFlip) {
-          flipTri(t);
-          repairedWindingTris++;
+          pendingFlips[t] ^= 1;
         }
       }
     }
@@ -467,8 +512,8 @@ function repairAndDiagnoseUserMesh(
       const t = queue[i];
       compBound += triBoundaryCnt[t];
       const i0 = indices[3 * t] * 3;
-      const i1 = indices[3 * t + 1] * 3;
-      const i2 = indices[3 * t + 2] * 3;
+      const i1 = indices[3 * t + 1 + pendingFlips[t]] * 3;
+      const i2 = indices[3 * t + 2 - pendingFlips[t]] * 3;
       const ax = positions[i0], ay = positions[i0 + 1], az = positions[i0 + 2];
       const bx = positions[i1], by = positions[i1 + 1], bz = positions[i1 + 2];
       const cxp = positions[i2], cyp = positions[i2 + 1], czp = positions[i2 + 2];
@@ -490,10 +535,10 @@ function repairAndDiagnoseUserMesh(
     }
 
     const compBoundRatio = compBound / Math.max(1, qTail * 1.5);
+    hasOpenComponent ||= compBound > 0;
     if (qTail >= 12 && compBoundRatio < 0.12 && compVol < -1e-6 * bboxVol) {
       for (let i = 0; i < qTail; i++) {
-        flipTri(queue[i]);
-        repairedWindingTris++;
+        pendingFlips[queue[i]] ^= 1;
       }
       compRadDot = -compRadDot;
     }
@@ -505,9 +550,8 @@ function repairAndDiagnoseUserMesh(
   const avgRadDot = globalRadDot / Math.max(1e-9, globalArea);
   if (boundaryRatio >= 0.12 && avgRadDot < -0.25) {
     for (let t = 0; t < tCount; t++) {
-      flipTri(t);
+      pendingFlips[t] ^= 1;
     }
-    repairedWindingTris = tCount;
   }
 
   let warningKind: MeshWarningKind = null;
@@ -523,6 +567,23 @@ function repairAndDiagnoseUserMesh(
     warningKind = 'full_body';
   } else if (tCount < 2500) {
     warningKind = 'low_poly';
+  }
+
+  // A small open strip can be attached to a much larger mesh and evade the
+  // whole-mesh warning thresholds. Leave open/cutout inputs to native topology.
+  if (!hasOpenComponent && !hasSharpSplit && warningKind !== 'hair_cards' && warningKind !== 'open_sheets' && alphaCutoutRatio === 0) {
+    for (let i = 0; i < vCount; i++) {
+      const o = 3 * i, from = 3 * weldedId[i];
+      if (positions[o] !== positions[from] || positions[o + 1] !== positions[from + 1] || positions[o + 2] !== positions[from + 2]) {
+        positions.copyWithin(o, from, from + 3);
+        repairedSeams++;
+      }
+    }
+    for (let t = 0; t < tCount; t++) {
+      if (!pendingFlips[t]) continue;
+      flipTri(t);
+      repairedWindingTris++;
+    }
   }
 
   return {
@@ -544,12 +605,13 @@ export function rotateMeshUpAxis(mesh: LoadedMesh): LoadedMesh {
   const normals = mesh.normals ? new Float32Array(mesh.normals.length) : null;
   const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
   const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  // Rotate -90 deg around X: (x, y, z) -> (x, z, -y), cycling Z-up / Y-up orientations cleanly
+  // One click converts Y-up OBJ to Z-up, or undoes glTF's automatic conversion.
+  const direction = mesh.name.toLowerCase().endsWith('.obj') ? 1 : -1;
   for (let i = 0; i < vCount; i++) {
     const o = i * 3;
     const x = mesh.positions[o];
-    const y = mesh.positions[o + 2];
-    const z = -mesh.positions[o + 1];
+    const y = -direction * mesh.positions[o + 2];
+    const z = direction * mesh.positions[o + 1];
     positions[o] = x;
     positions[o + 1] = y;
     positions[o + 2] = z;
@@ -561,8 +623,8 @@ export function rotateMeshUpAxis(mesh: LoadedMesh): LoadedMesh {
     if (z > boundsMax[2]) boundsMax[2] = z;
     if (normals && mesh.normals) {
       normals[o] = mesh.normals[o];
-      normals[o + 1] = mesh.normals[o + 2];
-      normals[o + 2] = -mesh.normals[o + 1];
+      normals[o + 1] = -direction * mesh.normals[o + 2];
+      normals[o + 2] = direction * mesh.normals[o + 1];
     }
   }
   return {
@@ -730,18 +792,54 @@ function compactPositionsForSolver(
   };
 }
 
+function compactSourceIndices(mesh: LoadedMesh) {
+  const { vertexCount, triangleCount, positions, indices, vertexColors } = mesh;
+  if (positions.length !== vertexCount * 3 || indices.length !== triangleCount * 3 ||
+      (vertexColors && vertexColors.length !== vertexCount * 4) ||
+      (mesh.triangleUv && mesh.triangleUv.length !== triangleCount * 6)) {
+    throw new Error('Invalid source mesh attribute lengths');
+  }
+  const remap = new Int32Array(vertexCount).fill(-1);
+  let referenced = 0;
+  for (const id of indices) {
+    if (id < 0 || id >= vertexCount) throw new Error('Source mesh index out of range');
+    if (remap[id] === -1) { remap[id] = 0; referenced++; }
+  }
+  const authored = mesh.sourceVertexIds;
+  if (authored && authored.length !== vertexCount) throw new Error('Invalid OBJ source index lengths');
+  if (!authored && referenced === vertexCount) return { vertexCount, positions, indices, vertexColors };
+  const aliases = authored && new Map<number, number>();
+  let used = 0;
+  for (let i = 0; i < vertexCount; i++) {
+    if (remap[i] === -1) continue;
+    const originalId = authored?.[i] ?? i;
+    const existing = aliases?.get(originalId);
+    if (existing !== undefined) { remap[i] = existing; continue; }
+    aliases?.set(originalId, used);
+    remap[i] = used++;
+  }
+  if (used === vertexCount) return { vertexCount, positions, indices, vertexColors };
+  const packedPositions = new Float32Array(used * 3);
+  const packedColors = vertexColors && new Float32Array(used * 4);
+  for (let i = 0, next = 0; i < vertexCount; i++) {
+    const j = remap[i];
+    if (j !== next) continue;
+    next++;
+    for (let k = 0; k < 3; k++) packedPositions[j * 3 + k] = positions[i * 3 + k];
+    if (packedColors && vertexColors) {
+      for (let k = 0; k < 4; k++) packedColors[j * 4 + k] = vertexColors[i * 4 + k];
+    }
+  }
+  return { vertexCount: used, positions: packedPositions, indices: indices.map(i => remap[i]), vertexColors: packedColors };
+}
+
 const solverMeshCache = new WeakMap<LoadedMesh, SolverMeshPayload>();
 const solverHeadCache = new WeakMap<LoadedMesh, SolverHeadPayload>();
 
 export function prepareMeshForSolver(mesh: LoadedMesh): SolverMeshPayload {
   const cached = solverMeshCache.get(mesh);
   if (cached) return cached;
-  const compacted = compactPositionsForSolver(
-    mesh.positions,
-    mesh.indices,
-    mesh.vertexColors,
-    (mesh.diagnostics?.repairedSeams ?? 0) > 0,
-  );
+  const compacted = compactSourceIndices(mesh);
   const payload: SolverMeshPayload = {
     vertexCount: compacted.vertexCount,
     triangleCount: mesh.triangleCount,
@@ -799,6 +897,7 @@ export function selectMeshPart(mesh: LoadedMesh, id: number): LoadedMesh {
     name: `${mesh.name.replace(/\.gl(?:b|tf)$/i, '')}_${part.name.replace(/[\\/:*?"<>|]/g, '_')}.${mesh.name.split('.').pop()}`,
     vertexCount, triangleCount, positions, indices, boundsMin, boundsMax, ...part.material,
     normals: mesh.normals?.slice(3 * v, 3 * (v + vertexCount)),
+    sourceVertexIds: mesh.sourceVertexIds?.slice(v, v + vertexCount),
     vertexUv: part.hasUv ? mesh.vertexUv?.slice(2 * v, 2 * (v + vertexCount)) : null,
     triangleUv: part.hasUv ? mesh.triangleUv?.slice(6 * t, 6 * (t + triangleCount)) ?? null : null,
     vertexColors: part.hasColor ? mesh.vertexColors?.slice(4 * v, 4 * (v + vertexCount)) ?? null : null,
@@ -829,8 +928,16 @@ export function prepareColliders(mesh: LoadedMesh, ids: number[], external: Load
   return { vertexCount, triangleCount, positions, indices, originalVertexCount: vertexCount };
 }
 
-async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean, repairUserMesh = false,
-  nodeFor?: (mesh: THREE.Mesh) => THREE.Object3D): Promise<LoadedMesh> {
+interface MeshImportOptions {
+  rotateYUpToZUp: boolean;
+  flipV: boolean;
+  repairUserMesh: boolean;
+  nodeFor?: (mesh: THREE.Mesh) => THREE.Object3D;
+  alphaModeFor?: (material: THREE.Material) => string | undefined;
+}
+
+async function parseObject3D(root: THREE.Object3D, name: string, options: MeshImportOptions): Promise<LoadedMesh> {
+  const { rotateYUpToZUp, flipV, repairUserMesh, nodeFor } = options;
   root.updateMatrixWorld(true);
 
   const meshNodes: THREE.Mesh[] = [];
@@ -903,8 +1010,7 @@ async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean
   const triangleUv = hasAnyUv ? new Float32Array(totalTris * 6) : null;
   const vertexColors = hasAnyColor ? new Float32Array(totalVerts * 4) : null;
 
-  // glTF / Three.js uses +Y up; Mesh-to-Groom native solver expects Blender +Z up:
-  // (x, y, z)_glTF -> (x, -z, y)_Blender (right-handed +90 deg around X)
+  // Y-up inputs map to the solver's Z-up frame via (x, y, z) -> (x, -z, y).
   const zUpMat = new THREE.Matrix4().makeRotationX(Math.PI * 0.5);
   const world = new THREE.Matrix4();
   const v = new THREE.Vector3();
@@ -932,9 +1038,10 @@ async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean
     const colAttr = geom.getAttribute('color');
 
     world.copy(obj.matrixWorld);
-    if (isGltf) {
+    if (rotateYUpToZUp) {
       world.premultiply(zUpMat);
     }
+    // Reverse mirrored winding once; the inverse-transpose already maps outward normals.
     const flipped = world.determinant() < 0;
     normMat.getNormalMatrix(world);
 
@@ -955,7 +1062,6 @@ async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean
 
       if (normals && normAttr) {
         nVec.fromBufferAttribute(normAttr, i).applyMatrix3(normMat).normalize();
-        if (flipped) nVec.negate();
         normals[o3] = nVec.x;
         normals[o3 + 1] = nVec.y;
         normals[o3 + 2] = nVec.z;
@@ -964,7 +1070,7 @@ async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean
         const o2 = (baseVertex + i) * 2;
         // glTF V=0 is top; flip V to match Blender bottom-up UV (+V up)
         vertexUv[o2] = uvAttr.getX(i);
-        vertexUv[o2 + 1] = isGltf ? 1.0 - uvAttr.getY(i) : uvAttr.getY(i);
+        vertexUv[o2 + 1] = flipV ? 1.0 - uvAttr.getY(i) : uvAttr.getY(i);
       }
       if (vertexColors) {
         const o4 = (baseVertex + i) * 4;
@@ -989,6 +1095,10 @@ async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean
       const i0 = indexAttr ? indexAttr.getX(3 * t) : 3 * t;
       let i1 = indexAttr ? indexAttr.getX(3 * t + 1) : 3 * t + 1;
       let i2 = indexAttr ? indexAttr.getX(3 * t + 2) : 3 * t + 2;
+      if ((i0 | 0) !== i0 || (i1 | 0) !== i1 || (i2 | 0) !== i2 ||
+          i0 < 0 || i0 >= vCount || i1 < 0 || i1 >= vCount || i2 < 0 || i2 >= vCount) {
+        throw new Error('Source mesh index out of range');
+      }
       if (flipped) {
         const tmp = i1;
         i1 = i2;
@@ -1016,22 +1126,85 @@ async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean
     triOffset += triCount;
   }
 
-  // Capture materials before disposing Three.js resources. Shared maps are decoded once.
-  const maps = new Map<THREE.Texture, ReturnType<typeof extractTextureRgba8>>();
-  const texture = (map: THREE.Texture | null, bleed: boolean) => {
+  // Cache raw images by texture and effective textures by material: shared PNGs
+  // can be used by both OPAQUE and MASK/BLEND materials.
+  const maps = new Map<THREE.Texture, Rgba8Texture | null>();
+  const texture = (map: THREE.Texture | null | undefined) => {
     if (!map) return null;
-    if (!maps.has(map)) maps.set(map, extractTextureRgba8(map, 1024, bleed));
+    if (!maps.has(map)) maps.set(map, extractTextureRgba8(map));
     return maps.get(map) ?? null;
   };
-  const materialFor = (material: THREE.Material | null) => {
+  type MaterialData = MeshPart['material'] & { alphaCutoutRatio: number };
+  const materials = new Map<THREE.Material | null, MaterialData>();
+  const materialFor = (material: THREE.Material | null): MaterialData => {
+    const cached = materials.get(material);
+    if (cached) return cached;
     const m = material as THREE.MeshStandardMaterial | null;
     const baseColorLinear: LoadedMesh['baseColorLinear'] = m?.color
       ? [m.color.r, m.color.g, m.color.b] : [0.08, 0.06, 0.05];
-    return { baseColorLinear, baseColorTex: texture(m?.map ?? null, repairUserMesh),
-      normalTex: texture(m?.normalMap ?? null, false) };
+    const alphaMode = m && (options.alphaModeFor?.(m) ?? m.userData.alphaMode);
+    // glTF MASK with cutoff zero is a no-op (including fully transparent texels).
+    const usesAlpha = !!(m?.transparent || (m?.alphaTest ?? 0) > 0 || m?.alphaMap || alphaMode === 'BLEND');
+    const opacity = usesAlpha && m && Number.isFinite(m.opacity) ? Math.max(0, Math.min(1, m.opacity)) : 1;
+    const baseMap = m?.map;
+    const alphaMap = usesAlpha ? m?.alphaMap : null;
+    const base = texture(baseMap);
+    // The existing native source bridge accepts only one UV set for both maps.
+    // Do not apply a mask in a different UV domain to TEXCOORD_0.
+    const mask = alphaMap?.channel === 0 ? texture(alphaMap) : null;
+    const width = Math.max(base?.width ?? 1, mask?.width ?? 1);
+    const height = Math.max(base?.height ?? 1, mask?.height ?? 1);
+    let baseColorTex: Rgba8Texture | null = null;
+    let alphaCutoutRatio = 0;
+    if (base || mask || opacity < 1) {
+      const rgba8 = new Uint8Array(width * height * 4);
+      const isDirect = (map: THREE.Texture, image: Rgba8Texture) => {
+        if (map.matrixAutoUpdate) map.updateMatrix();
+        const m = map.matrix.elements;
+        return map.flipY !== flipV && image.width === width && image.height === height &&
+          m[0] === 1 && m[1] === 0 && m[3] === 0 && m[4] === 1 && m[6] === 0 && m[7] === 0;
+      };
+      const baseSample = base && baseMap && !isDirect(baseMap, base) ? textureSampler(baseMap, base, flipV) : null;
+      const maskSample = mask && alphaMap && (!isDirect(alphaMap, mask) || alphaMap.colorSpace === THREE.SRGBColorSpace)
+        ? textureSampler(alphaMap, mask, flipV) : null;
+      const rgb = new THREE.Color(...baseColorLinear).convertLinearToSRGB().toArray().map(x =>
+        Math.round(Math.max(0, Math.min(1, x)) * 255));
+      let cutout = 0, minAlpha = 255, maxAlpha = 0;
+      for (let y = 0, i = 0; y < height; y++) {
+        for (let x = 0; x < width; x++, i += 4) {
+          if (baseSample || maskSample) {
+            const u = (x + 0.5) / width, row = (y + 0.5) / height;
+            baseSample?.move(u, row);
+            maskSample?.move(u, row);
+          }
+          for (let c = 0; c < 3; c++) rgba8[i + c] = Math.round(baseSample?.channel(c) ?? base?.rgba8[i + c] ?? rgb[c]);
+          // Three uses green, not alpha or RGB luminance, for alphaMap. Base A is linear.
+          const baseAlpha = baseSample?.channel(3) ?? base?.rgba8[i + 3] ?? 255;
+          const alpha = usesAlpha ? Math.round(baseAlpha *
+            ((maskSample?.channel(1, true) ?? mask?.rgba8[i + 1] ?? 255) / 255) * opacity) : Math.round(baseAlpha);
+          rgba8[i + 3] = alpha;
+          minAlpha = Math.min(minAlpha, alpha);
+          maxAlpha = Math.max(maxAlpha, alpha);
+          if (alpha < 128) cutout++;
+        }
+      }
+      // Canvas can lose RGB where decoded alpha was near zero, even for opaque
+      // materials. Repair RGB before enforcing their effective A=1.
+      if (base && repairUserMesh && maxAlpha > 0) {
+        bleedTransparentRgb(rgba8, width, height, Math.min(48, maxAlpha));
+      }
+      if (!usesAlpha) {
+        for (let i = 3; i < rgba8.length; i += 4) rgba8[i] = 255;
+      } else if (minAlpha < maxAlpha) {
+        alphaCutoutRatio = cutout / (width * height);
+      }
+      baseColorTex = { width, height, rgba8 };
+    }
+    const result = { baseColorLinear, baseColorTex, normalTex: texture(m?.normalMap), alphaCutoutRatio };
+    materials.set(material, result);
+    return result;
   };
-  const { baseColorLinear, baseColorTex, normalTex } = materialFor(dominantMat);
-  const alphaCutoutRatio = baseColorTex?.alphaCutoutRatio ?? 0;
+  const { baseColorLinear, baseColorTex, normalTex, alphaCutoutRatio } = materialFor(dominantMat);
   const parts: MeshPart[] | undefined = spans.length > 1 ? [] : undefined;
   if (parts) {
     for (const { node, mat, weight, ...span } of spans) {
@@ -1078,10 +1251,38 @@ async function parseObject3D(root: THREE.Object3D, name: string, isGltf: boolean
   };
 }
 
+// OBJLoader expands all face corners for rendering. Recover its original `v`
+// indices for the solver: a curved, UV-less strip needs its connected rim, while
+// independent cards with coincident positions must stay split. The loader fans
+// polygons in file order. Mixed non-face primitives can change emission order;
+// in that case, safely keep the expanded IDs rather than guessing a mapping.
+function objSourceVertexIds(text: string, renderVertexCount: number): Int32Array | undefined {
+  const ids = new Int32Array(renderVertexCount);
+  let written = 0, vertices = 0;
+  const lines = text.replace(/\r\n/g, '\n').replace(/\\\n/g, '');
+  for (const [, kind, body] of lines.matchAll(/^[ \t]*([vflp])[ \t]+([^\r\n]*)/gm)) {
+    if (kind === 'v') { vertices++; continue; }
+    if (kind !== 'f') return undefined;
+    const corners = body.trim().split(/\s+/).map(token => {
+      const ref = Number.parseInt(token, 10); // like OBJLoader's vertex part before '/'
+      return ref < 0 ? vertices + ref : ref - 1;
+    });
+    if (corners.some(i => !Number.isSafeInteger(i) || i < 0 || i >= vertices)) return undefined;
+    for (let j = 1; j + 1 < corners.length; j++) {
+      if (written + 3 > ids.length) return undefined;
+      ids[written++] = corners[0];
+      ids[written++] = corners[j];
+      ids[written++] = corners[j + 1];
+    }
+  }
+  return written === ids.length ? ids : undefined;
+}
+
 export async function loadMeshFromArrayBuffer(
   buffer: ArrayBuffer,
   filename: string,
   repairUserMesh = true,
+  objUpAxis: 'y' | 'z' = 'z',
 ): Promise<LoadedMesh> {
   if (!buffer || buffer.byteLength === 0) {
     throw new Error('EMPTY_FILE');
@@ -1097,8 +1298,12 @@ export async function loadMeshFromArrayBuffer(
     const loader = new OBJLoader();
     const group = loader.parse(text);
     try {
-      // OBJ files from Maya/ZBrush/Blender default OBJ exporter are +Y up; convert to +Z up
-      return await parseObject3D(group, filename, true, repairUserMesh);
+      // Match CLI --up-axis auto: OBJ defaults to Z-up and always has bottom-origin UVs.
+      const mesh = await parseObject3D(group, filename, {
+        rotateYUpToZUp: objUpAxis === 'y', flipV: false, repairUserMesh,
+      });
+      mesh.sourceVertexIds = objSourceVertexIds(text, mesh.vertexCount);
+      return mesh;
     } finally {
       disposeObject3D(group);
     }
@@ -1110,11 +1315,18 @@ export async function loadMeshFromArrayBuffer(
   try {
     const gltf = await loader.parseAsync(buffer, '');
     try {
-      return await parseObject3D(gltf.scene, filename, true, repairUserMesh, (mesh) => {
-        for (let node: THREE.Object3D | null = mesh; node; node = node.parent) {
-          if (gltf.parser.associations.get(node)?.nodes !== undefined) return node;
-        }
-        return mesh;
+      return await parseObject3D(gltf.scene, filename, {
+        rotateYUpToZUp: true, flipV: true, repairUserMesh,
+        alphaModeFor(material) {
+          const i = gltf.parser.associations.get(material)?.materials;
+          return i === undefined ? undefined : gltf.parser.json.materials?.[i]?.alphaMode;
+        },
+        nodeFor(mesh) {
+          for (let node: THREE.Object3D | null = mesh; node; node = node.parent) {
+            if (gltf.parser.associations.get(node)?.nodes !== undefined) return node;
+          }
+          return mesh;
+        },
       });
     } finally {
       disposeObject3D(gltf.scene);

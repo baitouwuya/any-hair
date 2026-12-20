@@ -302,6 +302,17 @@ class PurePythonTests(_GeometryAssertions, unittest.TestCase):
             with self.subTest(scale=scale), self.assertRaisesRegex(ValueError, "scale_cm"):
                 xgen.blender_to_maya_cm(points, scale)
 
+    def test_facial_binding_archive_is_hidden(self):
+        skin = xgen._validate_scalp(xgen.XGenScalpData(
+            np.eye(3, dtype='<f4'), [[0, 1, 2]], [[0., 0.], [1., 0.], [0., 1.]], [[0., 0., 1.]] * 3))
+        with _scratch() as scratch:
+            path = scratch / 'facial_binding.abc'
+            with path.open('wb') as stream:
+                xgen._write_archive(stream, None, skin, xgen.XGEN_GUIDES, 'Binding', hidden_binding=True)
+            root = self.archive_root(path)
+            self.assertEqual(root.props.children['visible'], _Leaf(1, 2, 1, {}, b'\0'))
+            self.assertIn('Scalp', root.children)
+
     def test_exact_linear_schema(self):
         data = _curves()
         with _scratch() as scratch:
@@ -947,6 +958,46 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
 
     def test_classic_guides_and_binding_scalp_roundtrip(self):
         self._assert_roundtrip(xgen.XGEN_GUIDES)
+
+    def test_operator_centimeter_scene_roundtrip(self):
+        from mathutils import Vector
+        from mathutils.bvhtree import BVHTree
+        from any_hair import properties
+        from any_hair.operators import ANY_HAIR_OT_export_xgen
+
+        properties.register()
+        try:
+            bpy.utils.register_class(ANY_HAIR_OT_export_xgen)
+            try:
+                with _scratch() as scratch:
+                    scalp, guide, groom, faces, _ = self._fixture()
+                    bpy.context.scene.unit_settings.scale_length = .01
+                    bpy.context.view_layer.objects.active = groom
+                    path = scratch / 'cm.abc'
+                    self.assertEqual(bpy.ops.any_hair.export_xgen(
+                        filepath=str(path), profile=xgen.XGEN_GUIDES, export_scalp=True,
+                        export_maya_script=False, guide_count=0, guide_cv_count=32), {'FINISHED'})
+                    expected = self._world(guide, [p.vector for p in guide.data.position_data])
+                    imports = self._import_all(path, 'CURVES')
+                    points = np.vstack([self._world(obj, [p.vector for p in obj.data.position_data])
+                                        for obj in imports])
+                    np.testing.assert_allclose(points, expected, atol=2e-7, rtol=0.)
+                    for a, b in ((0, 4), (4, 10)):
+                        self.assertAlmostEqual(np.linalg.norm(np.diff(points[a:b], axis=0), axis=1).sum(),
+                                               np.linalg.norm(np.diff(expected[a:b], axis=0), axis=1).sum(), places=6)
+                    np.testing.assert_allclose([r.value for obj in imports for r in obj.data.attributes['radius'].data],
+                                               .001 * 1.25 / 2., atol=1e-9, rtol=0.)
+                    imported_scalp = self._import(scratch / 'cm_scalp.abc', 'MESH')
+                    skin = self._world(imported_scalp, [v.co for v in imported_scalp.data.vertices])
+                    np.testing.assert_allclose(skin, self._world(scalp, [v.co for v in scalp.data.vertices]),
+                                               atol=2e-7, rtol=0.)
+                    bvh = BVHTree.FromPolygons(skin.tolist(), faces)
+                    for root in points[[0, 4]]:
+                        self.assertLess(bvh.find_nearest(Vector(root))[3], 2e-7)
+            finally:
+                bpy.utils.unregister_class(ANY_HAIR_OT_export_xgen)
+        finally:
+            properties.unregister()
 
     def test_interactive_evaluated_groom_and_scalp_roundtrip(self):
         self._assert_roundtrip(xgen.XGEN_INTERACTIVE)

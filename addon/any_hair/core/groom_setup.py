@@ -967,6 +967,17 @@ def attach_scalp_shrinkwrap(scalp_obj, head_obj, offset_mm=.5) -> None:
     if abs(np.linalg.det(linear)) <= 1e-20:
         raise ValueError("Shrinkwrap requires a nonsingular head transform")
 
+    # A fitted groom's millimetre already includes the native scale calibration.
+    # Legacy/unfitted caps only have the scene's physical unit conversion.
+    mm_world = scalp_obj.get("groom_mm_world")
+    if mm_world is None:
+        units = bpy.context.scene.unit_settings.scale_length
+        if not np.isfinite(units) or units <= 0:
+            raise ValueError("Scene scale must be finite and positive")
+        mm_world = .001 / units
+    if not np.isfinite(mm_world) or mm_world <= 0:
+        raise ValueError("Invalid fitted groom millimetre scale")
+
     # OUTSIDE alone only pushes outward; a scale-free constraint carries the groom with rigid head motion.
     follow = scalp_obj.constraints.get(_HEAD_FOLLOW)
     if follow is None:
@@ -984,7 +995,7 @@ def attach_scalp_shrinkwrap(scalp_obj, head_obj, offset_mm=.5) -> None:
     mod.wrap_method = "NEAREST_SURFACEPOINT"
     # Do not pull an already collision-fitted cap inward and invalidate its rest clearance.
     mod.wrap_mode = "OUTSIDE" if scalp_obj.get("any_hair_fitted_head") == head_obj else "OUTSIDE_SURFACE"
-    mod.offset = offset_mm * .001 / scale
+    mod.offset = offset_mm * mm_world / scale
 
 
 def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = None):
@@ -1419,6 +1430,9 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                 native_bridge.write_scalp(scalp.data, out.scalp)
                 scalp.location = origin.tolist()
                 scalp[_SCALP] = True
+                calibration = 'world_units_per_mm' if facial else 'groom_mm_world'
+                if calibration in stats:
+                    scalp['groom_mm_world'] = stats[calibration]
                 scalp.add_rest_position_attribute = True
                 if head_obj:
                     scalp['any_hair_fitted_head'] = head_obj
@@ -1453,6 +1467,7 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                     groom = obj
                     groom[_GROOM], groom[_GUIDES_LINK] = True, guide
                     groom['source_color_reference'] = reference
+                    groom['export_geometry_mode'] = 'evaluated_nurbs'
                     groom['detected_front_axis'], groom['scale_to_canon'] = axis, scale
                     groom['groom_head_center'] = tuple(out.frame.origin_world)
                     if not facial:

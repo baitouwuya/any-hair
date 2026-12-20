@@ -8,9 +8,15 @@
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
-  <div id="app" data-layout="radial" data-drawer-open="true" data-stage="landing" data-entering="false">
+  <div id="app" data-layout="radial" data-groom-mode="head" data-drawer-open="true" data-stage="landing" data-entering="false">
     <!-- Global Frosted-Glass Top-Right Controls: Feedback + Language Switcher (Start Screen + Studio) -->
     <div class="top-right-tools">
+      <button type="button" id="btn-mode-drawer" class="feedback-trigger-btn" aria-controls="spatial-ui" aria-expanded="false"
+        data-i18n-title="drawer.title" data-i18n-aria="drawer.title" aria-label="便当盒参数抽屉">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14 4v16"/>
+        </svg>
+      </button>
       <button type="button" id="btn-feedback-open" class="feedback-trigger-btn" title="提交问题反馈或上传复现模型" aria-label="问题反馈">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -206,7 +212,8 @@
               </span>
               <span class="bento-meta">
                 <span class="bento-kicker" data-i18n="finish.kicker">01 · FINISH</span>
-                <span class="bento-title" data-i18n="finish.title">实时造型</span>
+                <span class="bento-title strands-only" data-i18n="finish.title">实时造型</span>
+                <span class="bento-title cards-only" data-i18n="cards.finishTitle">发片材质</span>
               </span>
               <span class="bento-chevron" aria-hidden="true">+</span>
             </div>
@@ -217,19 +224,19 @@
           </button>
           <div class="bento-body">
             <div class="bento-grid">
-              <div class="bento-tile">
+              <div class="bento-tile strands-only">
                 <div class="field compact">
                   <label><span data-i18n="finish.children">子发倍率</span> <span id="val-children">2</span></label>
                   <input id="inp-children" type="range" min="1" max="5" step="1" value="2" />
                 </div>
               </div>
-              <div class="bento-tile">
+              <div class="bento-tile strands-only">
                 <div class="field compact">
                   <label><span data-i18n="finish.density">密度</span> <span id="val-density">1.00</span></label>
                   <input id="inp-density" type="range" min="0.05" max="1.0" step="0.01" value="1.0" />
                 </div>
               </div>
-              <div class="bento-tile span-2">
+              <div class="bento-tile strands-only span-2">
                 <div class="tile-head">
                   <span class="tile-label" data-i18n="finish.shaping">发丝微调</span>
                   <span class="tag-gpu">GPU Compute</span>
@@ -245,6 +252,28 @@
                 <div class="field compact">
                   <label><span data-i18n="finish.flyaways">碎发 Flyaways</span> <span id="val-flyaways">0.25</span></label>
                   <input id="inp-flyaways" type="range" min="0.0" max="2.0" step="0.01" value="0.25" />
+                </div>
+              </div>
+              <div id="cards-look" class="bento-tile span-2 cards-only">
+                <div class="field compact" id="cards-alpha-field">
+                  <label for="sel-cards-alpha" data-i18n="cards.alpha">透明模式</label>
+                  <select id="sel-cards-alpha">
+                    <option value="a2c" data-i18n="cards.a2c" selected>柔边 A2C</option>
+                    <option value="mask" data-i18n="cards.mask">Mask 裁切</option>
+                    <option value="blend" data-i18n="cards.blend">Blend 混合</option>
+                  </select>
+                </div>
+                <div class="field compact" id="cards-cutoff-field">
+                  <label for="inp-cards-cutoff"><span data-i18n="cards.cutoff">裁切阈值 Cutoff</span> <output id="val-cards-cutoff">0.35</output></label>
+                  <input id="inp-cards-cutoff" type="range" min="0.05" max="0.95" step="0.01" value="0.35" />
+                </div>
+                <div class="field compact" id="cards-normal-field">
+                  <label for="inp-cards-normal"><span data-i18n="cards.normal">法线强度 Normal</span> <output id="val-cards-normal">1.00</output></label>
+                  <input id="inp-cards-normal" type="range" min="0" max="2" step="0.01" value="1" />
+                </div>
+                <div id="cards-opaque" class="hidden">
+                  <div class="tile-head"><span class="tile-label" data-i18n="cards.opaque">不透明材质</span><span class="tag-gpu">Opaque</span></div>
+                  <p data-i18n="cards.opaqueHint">使用几何轮廓，在着色面板调整颜色与粗糙度。</p>
                 </div>
               </div>
             </div>
@@ -263,7 +292,8 @@
               </span>
               <span class="bento-meta">
                 <span class="bento-kicker" data-i18n="shader.kicker">02 · SHADER</span>
-                <span class="bento-title" data-i18n="shader.title">发丝着色</span>
+                <span class="bento-title strands-only" data-i18n="shader.title">发丝着色</span>
+                <span class="bento-title cards-only" data-i18n="cards.shaderTitle">发片着色</span>
               </span>
               <span class="bento-chevron" aria-hidden="true">+</span>
             </div>
@@ -306,22 +336,22 @@
                   <label><span data-i18n="shader.shadow">体积自阴影 Shadow</span> <span id="val-shadow">1.00</span></label>
                   <input id="inp-shadow" type="range" min="0.0" max="1.5" step="0.05" value="1.00" />
                 </div>
-                <div class="field compact" style="margin-top:6px;">
+                <div class="field compact strands-only" style="margin-top:6px;">
                   <label><span data-i18n="shader.selfAo">发丝自遮蔽 Self-AO</span> <span id="val-self-ao">0.85</span></label>
                   <input id="inp-self-ao" type="range" min="0.0" max="1.5" step="0.05" value="0.85" />
                 </div>
-                <div class="toggle-grid" style="margin-top:6px;">
+                <div class="toggle-grid strands-only" style="margin-top:6px;">
                   <label class="chk"><input id="chk-ao" type="checkbox" checked /> Inner AO</label>
                   <label class="chk"><input id="chk-cavity" type="checkbox" checked /> <span data-i18n="shader.cavity">Cavity 压暗</span></label>
                 </div>
               </div>
               <div class="bento-tile span-2">
                 <div class="tile-label" data-i18n="shader.layers">显示图层</div>
-                <div class="toggle-grid">
-                  <label class="chk"><input id="chk-show-hair" type="checkbox" checked /> <span data-i18n="shader.showHair">渲染发丝</span></label>
+                <div class="toggle-grid layer-grid">
+                  <label class="chk"><input id="chk-show-hair" type="checkbox" checked /> <span class="strands-only" data-i18n="shader.showHair">渲染发丝</span><span class="cards-only" data-i18n="cards.show">渲染发片</span></label>
                   <label class="chk"><input id="chk-show-scalp" type="checkbox" checked /> <span data-i18n="shader.showScalp">哑光头皮</span></label>
                   <label class="chk"><input id="chk-show-source" type="checkbox" /> <span data-i18n="shader.showSource">原模线框</span></label>
-                  <label class="chk"><input id="chk-show-guides" type="checkbox" /> <span data-i18n="shader.showGuides">宏观导发</span></label>
+                  <label class="chk strands-only"><input id="chk-show-guides" type="checkbox" /> <span data-i18n="shader.showGuides">宏观导发</span></label>
                 </div>
               </div>
             </div>
@@ -344,7 +374,7 @@
               <span class="bento-chevron" aria-hidden="true">+</span>
             </div>
             <div class="bento-mini-cells">
-              <span id="sum-xpbd" class="mini-cell">XPBD 开启 · 惯性 1.00</span>
+              <span id="sum-xpbd" class="mini-cell">XPBD 开启 · 1.00</span>
               <span class="mini-cell mini-tag">XPBD</span>
             </div>
           </button>
@@ -407,12 +437,12 @@
             </div>
             <div class="bento-mini-cells">
               <span id="sum-export" class="mini-cell">UE / Maya XGen</span>
-              <span class="mini-cell mini-tag">ABC / XGEN</span>
+              <span id="sum-export-formats" class="mini-cell mini-tag">ABC / XGEN</span>
             </div>
           </button>
           <div class="bento-body">
             <div class="bento-grid">
-              <div class="bento-tile span-2">
+              <div class="bento-tile span-2 strands-only">
                 <div class="tile-label" data-i18n="export.label">UE / Blender Alembic 毛发与头皮</div>
                 <div class="btn-row">
                   <button id="btn-export-abc" class="btn btn-primary" data-i18n="export.fullAbc" disabled>完整毛发 .abc</button>
@@ -422,11 +452,26 @@
                   <button id="btn-export-scalp" class="btn btn-subtle" data-i18n="export.scalpObj" disabled>导出绑定头皮 .obj</button>
                 </div>
               </div>
-              <div class="bento-tile span-2">
+              <div class="bento-tile span-2 strands-only">
                 <div class="tile-label" data-i18n="export.xgenLabel">Maya XGen (.abc + 头皮 + 一键导入脚本)</div>
                 <div class="btn-row">
                   <button id="btn-export-xgen-guides" class="btn btn-primary" data-i18n="export.xgenGuides" disabled>XGen 导发 .zip</button>
                   <button id="btn-export-xgen-interactive" class="btn" data-i18n="export.xgenInteractive" disabled>XGen 交互毛发 .zip</button>
+                </div>
+              </div>
+              <div class="bento-tile span-2 cards-only cards-export">
+                <div class="tile-label" data-i18n="cards.export">发片与贴图集</div>
+                <button id="btn-export-cards-glb" class="btn btn-primary" data-i18n="cards.glb" disabled>导出发片 .glb</button>
+                <div id="cards-atlas-export">
+                  <div class="field compact">
+                    <label for="sel-export-cards-plane" data-i18n="cards.plane">贴图通道</label>
+                    <select id="sel-export-cards-plane" disabled>
+                      <option value="513" data-i18n="cards.albedo">颜色与透明度</option>
+                      <option value="514" data-i18n="cards.normalFlow">法线与流向</option>
+                      <option value="515" data-i18n="cards.attributes">发丝属性与深度</option>
+                    </select>
+                  </div>
+                  <button id="btn-export-cards-atlas" class="btn" data-i18n="cards.png" disabled>导出贴图 .png</button>
                 </div>
               </div>
             </div>
@@ -499,11 +544,12 @@
       <section id="bottom-solver-module" class="bento-module bento-bottom collapsed" data-slot="bottom" data-side="bottom" data-module="solver">
         <div class="bento-body">
           <div class="bento-grid">
-            <div class="bento-tile span-2 field compact">
+            <div class="bento-tile span-2 field compact mode-field">
               <label for="sel-groom-mode" data-i18n="facial.mode">梳理模式</label>
               <select id="sel-groom-mode">
                 <option value="head" data-i18n="facial.head">头发</option>
                 <option value="facial" data-i18n="facial.beard">胡须 / 面部毛发</option>
+                <option value="cards" data-i18n="cards.mode">发片 (Beta)</option>
               </select>
             </div>
             <div id="part-picker" class="bento-tile span-2 field compact hidden">
@@ -514,6 +560,35 @@
                 <summary data-i18n="facial.colliders">碰撞部件（可多选）</summary>
                 <div id="collision-options"></div>
               </details>
+            </div>
+            <div id="cards-settings" class="bento-tile span-2 cards-only">
+              <p class="cards-beta" data-i18n="cards.beta">Beta · 发片与贴图支持 GLB / PNG 导出</p>
+              <div class="field-2col">
+                <div class="field compact">
+                  <label for="sel-cards-style" data-i18n="cards.style">发片风格</label>
+                  <select id="sel-cards-style">
+                    <option value="2" data-i18n="cards.realistic">写实分层发片</option>
+                    <option value="1" data-i18n="cards.anime">二次元实体管</option>
+                  </select>
+                </div>
+                <div class="field compact" id="cards-atlas-field">
+                  <label for="sel-cards-atlas" data-i18n="cards.atlasSize">贴图集分辨率</label>
+                  <select id="sel-cards-atlas">
+                    <option value="512">512 × 512</option>
+                    <option value="1024" selected>1024 × 1024</option>
+                    <option value="2048">2048 × 2048</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field compact">
+                <label for="inp-cards-budget"><span data-i18n="cards.budget">三角面预算</span> <output id="val-cards-budget">15,000</output></label>
+                <input id="inp-cards-budget" type="range" min="5000" max="35000" step="1000" value="15000" />
+                <div class="preset-row">
+                  <button type="button" class="btn" data-card-budget="8000">8k</button>
+                  <button type="button" class="btn active" data-card-budget="15000" aria-pressed="true">15k</button>
+                  <button type="button" class="btn" data-card-budget="25000">25k</button>
+                </div>
+              </div>
             </div>
             <div id="facial-settings" class="bento-tile span-2 facial-only">
               <div class="field compact span-2 hidden" id="skin-picker">
@@ -687,7 +762,7 @@
               </div>
             </div>
             <div class="bento-tile span-2">
-              <div class="field-2col head-only">
+              <div class="field-2col head-or-cards">
                 <div class="field compact">
                   <label data-i18n="solver.front">正脸朝向</label>
                   <select id="sel-front">
@@ -710,7 +785,7 @@
                 </div>
               </div>
               <div class="field-2col" style="margin-top:6px;">
-                <div class="field compact head-only">
+                <div class="field compact head-or-cards">
                   <label data-i18n="solver.flow">流场精度</label>
                   <select id="sel-flow">
                     <option value="2" selected>Standard (10mm)</option>
@@ -729,7 +804,7 @@
                   </select>
                 </div>
               </div>
-              <div class="field compact head-only" style="margin-top:6px;">
+              <div class="field compact head-or-cards" style="margin-top:6px;">
                 <label><span data-i18n="solver.loft">体积蓬松 Loft</span> <span id="val-loft">1.00</span></label>
                 <input id="inp-loft" type="range" min="0.4" max="1.8" step="0.05" value="1.0" />
               </div>
