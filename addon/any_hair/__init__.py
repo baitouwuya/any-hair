@@ -4,7 +4,7 @@ import os
 
 bl_info = {
     "name": "AnyHair",
-    "author": "DSH Studio",
+    "author": "baitouwuya",
     "version": (1, 3, 0),
     "blender": (5, 0, 0),
     "location": "View3D > Sidebar (N) > AnyHair",

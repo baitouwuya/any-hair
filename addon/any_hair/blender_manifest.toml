@@ -4,7 +4,7 @@ id = "any_hair"
 version = "1.3.0"
 name = "AnyHair"
 tagline = "Convert hair meshes to Blender Hair Curves or Hair Cards"
-maintainer = "DSH Studio"
+maintainer = "baitouwuya"
 type = "add-on"
 
 platforms = ["windows-x64", "macos-arm64", "linux-x64"]
