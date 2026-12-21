@@ -163,6 +163,16 @@ std::vector<Vec3f> directed_field(const SourceAnalysis &a, const FlowAndFeatures
             const auto from_crown = unit(tangent(p - a.cranial.crown_center, n));
             auto reference = unit(from_crown * .62f + down * (.12f + .52f * (1 - std::abs(n.z))));
             auto axis = f.flow[i].tangent_axis;
+            // Preserve the measured curvature line on each plump lobe. Its
+            // longitudinal axis resolves polarity and stabilizes blunt ends;
+            // neither gravity, the part nor a pull to the bun defines this arc.
+            if (f.relief_lobe(a.faces[i].component)) {
+                const auto along = tangent(f.relief_axes[a.faces[i].component], n);
+                if (dot(axis, along) < 0.f)
+                    axis = axis * -1.f;
+                field[i] = unit(mix(unit(along), axis, .85f * f.flow[i].coherence));
+                continue;
+            }
             const auto intrinsic = unit(tangent(gradient, n));
             const auto apply_prior = [&](Vec3f axis) {
                 if (prior && uses_neural_direction(feat)) {
@@ -209,8 +219,10 @@ std::vector<Vec3f> directed_field(const SourceAnalysis &a, const FlowAndFeatures
                 }
                 return axis;
             };
+            const bool pulled_updo_sheet = !accent(feat) && f.gather_domain(p - head, r);
+            const bool gathered = pulled_updo_sheet && allows_ascending_tip(a, f, f.feature_by_face[i], p);
             if (feat == FeatureKind::ahoge || feat == FeatureKind::thin_wisp || feat == FeatureKind::drill ||
-                (forehead && std::abs(axis.z) < .52f && f.flow[i].coherence > .52f)) {
+                (!gathered && forehead && std::abs(axis.z) < .52f && f.flow[i].coherence > .52f)) {
                 if (dot(axis, intrinsic) < 0.f)
                     axis = axis * -1.f;
                 // The gradient supplies longitudinal direction through a
@@ -225,11 +237,20 @@ std::vector<Vec3f> directed_field(const SourceAnalysis &a, const FlowAndFeatures
                 field[i] = dot(axis, coil_ref) < 0 ? axis * -1 : axis;
                 continue;
             }
-            const bool pulled_updo_sheet =
-                f.has_updo_bun && (feat == FeatureKind::sheet || feat == FeatureKind::posterior) &&
-                p.x < head.x + .42f * r && p.z > head.z - 1.32f * r;
             if (pulled_updo_sheet) {
-                const auto to_bun = unit(tangent(f.updo_gather - p, n));
+                // A straight pull from below the temporal hairline projects
+                // back to a follicle outside the fitted bed. Sweep around the
+                // cranial axis first, then lift into the tie. Attenuate the
+                // detour on the far bank of an off-center gather.
+                const auto q = (p - head) * (1.f / r);
+                const auto delta = f.updo_gather - p;
+                const float side = smooth((std::abs(q.y) - .53f) / .30f);
+                const float bank = smooth(.5f + std::copysign(1.f, q.y) * (f.updo_gather.y - head.y) / r);
+                const float low = smooth(-q.z / .64f);
+                const float temple = side * bank * smooth((q.x + .78f + .12f * low) / .50f) * smooth((.55f - q.z) / .50f);
+                const float slope = std::clamp(2.f * (q.z - .30f), -1.80f, 0.f) * smooth((q.x + .40f + .30f * low) / .50f);
+                const auto sweep = unit(tangent({-std::abs(q.y), std::copysign(1.f, q.y) * q.x, slope}, n));
+                const auto to_bun = unit(mix(unit(tangent(delta, n)), sweep, temple));
                 if (length(to_bun) > .1f)
                     reference = to_bun;
             }
@@ -241,7 +262,7 @@ std::vector<Vec3f> directed_field(const SourceAnalysis &a, const FlowAndFeatures
                 const float curl = .34f + .33f * f.flow[i].coherence;
                 axis = unit(mix(down, axis, curl));
             } else if (length(reference) > .1f) {
-                const float trust = pulled_updo_sheet ? (.70f + .26f * f.flow[i].coherence)
+                const float trust = pulled_updo_sheet ? (.12f + .19f * f.flow[i].coherence)
                                                       : (.60f + .32f * f.flow[i].coherence);
                 axis = unit(mix(reference, axis, trust));
             }
@@ -322,6 +343,14 @@ Exit triangle_exit(const SourceAnalysis &a, SurfaceRef ref, Vec3f heading, int e
     return out;
 }
 
+// A sheet can continue into the bun mesh across a feature boundary. Use
+// the measured coil envelope as well as the seed label to protect its wrap.
+bool pulled_sheet(const SourceAnalysis &a, const FlowAndFeatures &f, FeatureId id, Vec3f p) {
+    return f.has_updo_bun && id >= 0 && !accent(kind(f, id)) && allows_ascending_tip(a, f, id, p) &&
+           (length(p - f.updo_center) > f.updo_coil_reach ||
+            length(p - a.cranial.head_center) < 1.36f * a.cranial.skull_radius);
+}
+
 // Integrate each open arm through real hinge crossings. Barycentric edge
 // fractions are carried into the receiving triangle without rounding to an
 // edge midpoint. Keep the transported heading through low-confidence turns.
@@ -334,6 +363,8 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
 #endif
     const float radius = a.cranial.skull_radius;
     auto heading = field[ref.face] * sign;
+    const auto component = a.faces[ref.face].component;
+    const bool relief = f.relief_lobe(component);
     std::vector<PathSample> path{sample(a, ref)};
     path.reserve(48);
     float traveled = 0, saved = 0;
@@ -345,9 +376,23 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
     float axial_station = 0.f;
     unsigned crown_end = 0;
     float crown_progress = -INFINITY, crown_station = 0.f;
+    // Transport is sign-ambiguous on a line field, but the pulled sheet
+    // has a sink. Do not transport one bank backwards out of the throat
+    // and around the opposite bank. The coil itself has no such potential.
+    const auto seed = path.front().position;
+    const bool pulled = !relief && pulled_sheet(a, f, f.feature_by_face[ref.face], seed);
+    float best_pull = -sign * length(seed - f.updo_gather);
+    std::size_t pull_end = 1;
     unsigned handoffs = 0;
     for (int step = 0; step < 8192 && traveled < limit; ++step) {
         auto line = field[ref.face];
+        // Stop at the upstream fringe; an ordinary descending lock must
+        // not continue backwards through the signed sheet either.
+        if (step && f.has_updo_bun) {
+            const bool on_cap = pulled_sheet(a, f, f.feature_by_face[ref.face], path.back().position);
+            if ((pulled && sign < 0.f && !on_cap) || (!pulled && on_cap && dot(line, heading) * sign < 0.f))
+                break;
+        }
         if (dot(line, heading) < 0)
             line = line * -1;
         auto dir = step ? unit(mix(heading, line, .34f + .28f * f.flow[ref.face].coherence)) : heading;
@@ -366,7 +411,9 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
             dir = heading;
             exit = triangle_exit(a, ref, dir, entered);
         }
-        if (exit.edge < 0)
+        // A rounded lobe has no open rim: stop at its longitudinal end
+        // instead of integrating around the cap and back along the underside.
+        if (exit.edge < 0 || (relief && dot(dir, f.relief_axes[component]) * sign < .52f))
             break;
         const float advance = std::min(exit.distance, limit - traveled);
         auto bary = ref.barycentric + exit.derivative * advance;
@@ -379,7 +426,7 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
             break;
         const SurfaceRef hit{ref.face, {w[0] / sum, w[1] / sum, w[2] / sum}};
         auto p = sample(a, hit);
-        if (!f.has_updo_bun && raised_region(a, f, ref.face) < 0 &&
+        if (!relief && !f.has_updo_bun && raised_region(a, f, ref.face) < 0 &&
             kind(f, f.feature_by_face[ref.face]) != FeatureKind::ahoge &&
 #if defined(MTG_BUILD_CARDS_V2)
             crosses_part(a, path.back().position, p.position)) {
@@ -433,8 +480,25 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
                 saved = traveled;
                 const auto relative = p.position - a.cranial.head_center;
                 const auto feature = kind(f, f.feature_by_face[ref.face]);
+                if (pulled) {
+                    const float progress = -sign * length(p.position - f.updo_gather);
+                    // Below the rim, distance to the tie can initially grow.
+                    // Require signed rearward progress instead, and only on
+                    // the lateral sweep. Keep the throat/return guard intact.
+                    const bool temple = relative.z < .20f * radius && std::abs(relative.y) > .60f * radius &&
+                        sign * (p.position.x - path[pull_end - 1].position.x) < 0.f && dir.x * sign < -.25f;
+                    if (progress >= best_pull || temple) {
+                        best_pull = progress;
+                        pull_end = path.size();
+                    } else if (best_pull - progress > .085f * radius ||
+                               traveled - stations[pull_end - 1] > .24f * radius) {
+                        path.resize(pull_end);
+                        break;
+                    }
+                }
                 const bool regular_crown = !f.has_updo_bun && raised_region(a, f, ref.face) < 0 &&
-                    (feature == FeatureKind::sheet || feature == FeatureKind::posterior || feature == FeatureKind::bang) &&
+                    (feature == FeatureKind::sheet || feature == FeatureKind::posterior || feature == FeatureKind::bang ||
+                     (crown_end && feature == FeatureKind::decorative_curl)) &&
                     relative.z > .43f * radius && relative.z < 1.30f * radius &&
                     std::hypot(relative.x, relative.y) < 1.37f * radius;
                 if (regular_crown && std::isfinite(g.distance[ref.face])) {
@@ -443,7 +507,7 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
                         crown_progress = progress;
                         crown_station = traveled;
                         crown_end = unsigned(path.size());
-                    } else if (crown_end > 2 && traveled - crown_station > .15f * radius &&
+                    } else if (crown_end && traveled - crown_station > .15f * radius &&
                                crown_progress - progress > .12f * radius && dot(dir, field[ref.face] * sign) < -.45f) {
                         // A coherent opposing heading combined with sustained
                         // potential loss identifies a return into a neighboring
@@ -500,6 +564,8 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
             }
         }
         if (h < 0) {
+            if (relief)
+                break;
 #if defined(MTG_BUILD_CARDS_V2)
             const bool can_resume = card_flow && p.position.z < a.cranial.head_center.z - .25f * radius;
             if (last || handoffs >= (card_flow ? 8u : 3u) || path.size() < 4 ||
@@ -519,7 +585,7 @@ std::vector<PathSample> trace_arm(const SourceAnalysis &a, const FlowAndFeatures
                 const auto q = nearest_exterior(a, p.position + dir * (step * mm), 1.8f * mm,
                                                 {wall.normal, .18f});
                 if (!q || q->ref.face == ref.face || length(q->position - p.position) < 1.6f * mm ||
-                    f.feature_by_face[q->ref.face] < 0)
+                    f.feature_by_face[q->ref.face] < 0 || f.relief_lobe(a.faces[q->ref.face].component))
                     continue;
                 const auto chord = unit(q->position - p.position);
                 const auto axis = field[q->ref.face];
@@ -626,10 +692,17 @@ bool geodesic_detail::open_barrier_crossed(const SourceAnalysis &a, Vec3f from, 
 
 namespace {
 
+// A cap can feed a mounted plait. Do not route a neighboring lock back
+// across the raised bank, including during disconnected-island recovery.
+bool can_feed(const SourceAnalysis &a, const FlowAndFeatures &f, FaceId from, FaceId to) {
+    return !f.relief_lobe(a.faces[from].component) || f.plait_by_face[from] == f.plait_by_face[to];
+}
+
 // Low-poly braids may consist of overlapping but disconnected lobes. The
 // exterior line field must not jump between them. The interior route can
 // cross at a measured contact, including a chain of successive plait lobes.
-void connect_core_islands(const SourceAnalysis &a, std::span<const Vec3f> centers, GeodesicField &g) {
+void connect_core_islands(const SourceAnalysis &a, const FlowAndFeatures &f, std::span<const Vec3f> centers,
+                          GeodesicField &g) {
     const auto n = g.upstream.size();
     std::vector<int> island(n, -1);
     std::vector<FaceId> pending;
@@ -703,7 +776,7 @@ void connect_core_islands(const SourceAnalysis &a, std::span<const Vec3f> center
                             continue;
                         for (const auto other : it->second) {
                             const auto to = other.face;
-                            if (island[to] >= island[from])
+                            if (island[to] >= island[from] || (island[to] == 0 && !can_feed(a, f, to, from)))
                                 continue;
                             const auto p = centers[from], q = centers[to];
                             const auto delta = q - p;
@@ -738,8 +811,10 @@ void connect_core_islands(const SourceAnalysis &a, std::span<const Vec3f> center
         }
     std::vector<std::vector<Contact>> graph(groups);
     for (const auto &[key, link] : contacts) {
-        graph[key.first].push_back(link);
-        graph[key.second].push_back({link.b, link.a, link.cost});
+        if (can_feed(a, f, link.a, link.b))
+            graph[key.first].push_back(link);
+        if (can_feed(a, f, link.b, link.a))
+            graph[key.second].push_back({link.b, link.a, link.cost});
     }
     using Step = std::tuple<float, FaceId, FaceId>;
     std::priority_queue<Step, std::vector<Step>, std::greater<>> queue;
@@ -790,8 +865,10 @@ GeodesicField solve_geodesic(const SourceAnalysis &a, const FlowAndFeatures &f, 
         if (raised_region(a, f, l.a.face) >= 0 || raised_region(a, f, l.b.face) >= 0 ||
             !scalp_approach_supported(a, position(a, l.a), position(a, l.b)))
             continue;
-        links[l.a.face].push_back({l.b.face, int(i)});
-        links[l.b.face].push_back({l.a.face, int(i)});
+        if (can_feed(a, f, l.a.face, l.b.face))
+            links[l.a.face].push_back({l.b.face, int(i)});
+        if (can_feed(a, f, l.b.face, l.a.face))
+            links[l.b.face].push_back({l.a.face, int(i)});
     }
     std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<>> q;
     for (std::size_t i = 0; i < f.seeds.size(); ++i) {
@@ -835,6 +912,14 @@ GeodesicField solve_geodesic(const SourceAnalysis &a, const FlowAndFeatures &f, 
                     std::min(1.f, std::abs(dot(delta, f.flow[face].tangent_axis)) / std::max(d, 1e-20f));
                 float weight = region >= 0
                     ? 1.f : 1.f + 1.65f * f.flow[face].coherence * (1 - alignment);
+                // Keep feeder paths on the buried bank and prefer forward
+                // progress over a return across the visible lobe.
+                if (f.relief_lobe(a.faces[face].component)) {
+                    const auto axis = f.relief_axes[a.faces[face].component];
+                    const auto outward = unit(centers[face] - a.cranial.head_center);
+                    weight += 3.f * (std::max(0.f, dot(outward, a.faces[face].normal)) +
+                                     std::max(0.f, -dot(unit(delta), axis)));
+                }
                 // Traveling sideways/upwards on a fringe below the crown is costly.
                 if (f.feature_by_face[j] >= 0 && kind(f, f.feature_by_face[j]) == FeatureKind::bang &&
                     centers[j].z < a.cranial.crown_center.z - .2f * a.cranial.skull_radius)
@@ -921,7 +1006,7 @@ GeodesicField solve_geodesic(const SourceAnalysis &a, const FlowAndFeatures &f, 
         extend(core_front.front());
         core_front.pop();
     }
-    connect_core_islands(a, centers, g);
+    connect_core_islands(a, f, centers, g);
     return g;
 }
 
@@ -968,6 +1053,10 @@ void rectify_directed_flow(const SourceAnalysis &a, FlowAndFeatures &f, const Ge
                 type == FeatureKind::ahoge || type == FeatureKind::drill || type == FeatureKind::thin_wisp)
                 continue;
             const auto p = position(a, {FaceId(i), center_bary});
+            // Dijkstra increases away from the attachment, not toward the
+            // tie. Its saddle can reverse whole patches of a gathered cap.
+            if (pulled_sheet(a, f, f.feature_by_face[i], p))
+                continue;
             cells[i] = {int(std::floor(p.x / pitch)), int(std::floor(p.y / pitch)), int(std::floor(p.z / pitch))};
             region[i] = FaceId(i);
         }
@@ -1260,6 +1349,45 @@ std::vector<PathSample> walk_raised_sections(const SourceAnalysis &a, std::span<
     }
     return rail;
 }
+
+// A two-sided trace may start at the blind end of a hanging tube. Once
+// rooted, such a rail traverses the tube inland and then doubles back on
+// its skin. Order it *before* selecting its scalp channel and depth samples.
+// A sustained retreat from an interior maximum is the opposite arm; keep
+// the outermost station, not the end of the return. A hooked free tip can
+// turn in height without coming back along the shaft.
+void orient_hanging_rail(const SourceAnalysis &a, const FlowAndFeatures &f, FeatureId feature,
+                         std::vector<PathSample> &path) {
+    const auto type = kind(f, feature);
+    if (path.size() < 3 || type == FeatureKind::ahoge || type == FeatureKind::updo_coil ||
+        type == FeatureKind::decorative_curl)
+        return;
+    const float r = a.cranial.skull_radius;
+    const auto head = a.cranial.head_center;
+    const auto reach = [&](const PathSample &q) { return length(q.position - head); };
+    const auto up = unit(a.cranial.crown_center - head);
+    const auto peak = std::ranges::max_element(path, {}, reach);
+    const auto face = peak->support.face;
+    // Retained graph rails have their own section order. Supplementary
+    // face ownership must not change the reach threshold for those rails.
+    const bool plait = !f.retain_braid_graph && face >= 0 && !f.plait_by_face.empty() && f.plait_by_face[face] >= 0;
+    const float extent = reach(*peak);
+    if ((!plait && type == FeatureKind::drill) || extent < (plait ? 1.30f : 1.55f) * r ||
+        dot(peak->position - head, up) > 0.f || (f.has_updo_bun && length(peak->position - f.updo_center) < f.updo_coil_reach))
+        return;
+    const float loss = (plait ? .18f : .34f) * r;
+    auto distal = peak;
+    if (reach(path.front()) - reach(path.back()) > .55f * loss &&
+        dot(path.back().position - path.front().position, up) > 0.f) {
+        distal = path.begin() + (path.end() - peak - 1);
+        std::reverse(path.begin(), path.end());
+    }
+    if (distal - path.begin() >= 2 && extent - reach(path.back()) > loss &&
+        dot(path.back().position - distal->position, up) > (plait ? .5f : 1.f) * loss &&
+        (plait || dot(unit(distal->position - path.front().position),
+                      unit(path.back().position - distal->position)) < -.65f))
+        path.erase(distal + 1, path.end());
+}
 } // namespace
 
 TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
@@ -1328,7 +1456,8 @@ TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f,
                 const float upstream = radius * (short_feature ? 1.35f : long_lock ? 5.3f : 3.0f);
                 const float downstream = radius * (short_feature ? .86f : long_lock ? 4.4f : 2.85f) *
                                          (.84f + .16f * variation);
-                const bool axial = !short_feature && !f.has_updo_bun &&
+                const bool relief = f.relief_lobe(a.faces[seed.face].component);
+                const bool axial = !relief && !short_feature && !f.has_updo_bun &&
                     (long_lock || (rel.z < -.20f * radius && g.distance[seed.face] > .75f * radius));
                 auto back = trace_arm(a, f, g, field, seed, -1, upstream, axial);
                 auto ahead = trace_arm(a, f, g, field, seed, 1, downstream, axial);
@@ -1336,6 +1465,11 @@ TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f,
                 path.reserve(back.size() + ahead.size() - 1);
                 path.insert(path.end(), back.rbegin(), back.rend());
                 path.insert(path.end(), ahead.begin() + 1, ahead.end());
+                if (relief) {
+                    if (path.size() < 3 || Arc(path).s.back() < .12f * radius)
+                        path.clear();
+                    continue;
+                }
                 const bool lifted = type == FeatureKind::ahoge || std::any_of(path.begin(), path.end(),
                     [&](const PathSample &q) { return lifted_crown(a, q.position); });
                 if (lifted) {
@@ -1355,6 +1489,8 @@ TraceSet trace_geodesic_paths(const SourceAnalysis &a, const FlowAndFeatures &f,
                     if (range.reverse)
                         std::reverse(path.begin(), path.end());
                 }
+                if (!lifted)
+                    orient_hanging_rail(a, f, f.feature_by_face[seed.face], path);
                 if (path.size() < 2 || Arc(path).s.back() < radius * (type == FeatureKind::thin_wisp ? .009f : .014f))
                     path.clear();
             }
@@ -1800,9 +1936,10 @@ PlumeEnvelope measure_plume(const SourceAnalysis &a, const GeodesicField &g, con
 struct PlumeTail {
     float taper_from{1.f}, terminal_width{}, stagger{};
     unsigned locks{};
+    float end{1.f};
 };
 
-PlumeTail plume_tail(const Lane &lane, const PlumeEnvelope &plume, float full, float mm) {
+PlumeTail plume_tail(const Lane &lane, const PlumeEnvelope &plume, float full, float mm, float r) {
     if (full <= 0.f || plume.widest <= 0.f)
         return {};
     // prepare_lane samples uniform arclength. Inspect the shoulder just
@@ -1816,6 +1953,11 @@ PlumeTail plume_tail(const Lane &lane, const PlumeEnvelope &plume, float full, f
     const float tip_z = lane.points.back().position.z;
     const bool rising = top->position.z - tip_z < .045f * full || tip_z > lane.points[4 * n / 5].position.z;
     const bool hooked = plume.taper_from < 1.f;
+    const float apex = float(top - lane.points.begin()) / float(n);
+    // A compact late arch has one terminal lock. Share its release station
+    // before fitting, rather than cutting each fiber at a different apex.
+    if (apex > .57f && full < 1.67f * r && top->position.z - tip_z > .052f * r)
+        return {apex - .22f, .10f, 2.f * mm / full, 1, std::min(1.f, apex + 12.f * mm / full)};
     if (!rising && !hooked && blunt < .5f)
         return {};
     const float run = std::clamp(1.35f * plume.widest / full, .20f, .39f);
@@ -2234,7 +2376,8 @@ ScalpRoute geodesic_detail::scalp_route(const SourceAnalysis &a, const GeodesicF
     };
     const auto inset = route_point(front);
     const auto stem_landing = [&](const ScalpPin &pin, PathSample entry, Vec3f inset_position) {
-        if (!stem || length(scalp_pin_position(a.scalp, pin) - entry.position) < .19f * r)
+        if (!stem || length(scalp_pin_position(a.scalp, pin) - entry.position) <
+            (allow_raised_entry && !a.scalp.is_explicit ? .38f : .19f) * r)
             return true;
         entry.position = inset_position;
         return a.scalp.is_explicit && authored_root_entry_supported(a, pin, entry);
@@ -2935,8 +3078,9 @@ void extend_rails(const SourceAnalysis &a, const FlowAndFeatures &f, const Geode
     std::vector<std::array<float, 2>> extent(lanes.size());
     for (std::size_t i = 0; i < lanes.size(); ++i) {
         auto &l = lanes[i];
-        if (l.points.empty() || l.raised_region >= 0)
-            continue;
+        if (l.points.empty() || l.raised_region >= 0 || f.relief_lobe(l.component) ||
+            pulled_sheet(a, f, l.feature, l.points[l.points.size() / 2].position))
+            continue; // Attachment distance on the cap runs opposite to the gather.
         auto front = rail_progress(a, g, l.points.front());
         auto back = rail_progress(a, g, l.points.back());
         if (front - back > .28f * r &&
@@ -2954,7 +3098,8 @@ void extend_rails(const SourceAnalysis &a, const FlowAndFeatures &f, const Geode
     parallel_ranges(lanes.size(), o.thread_count, 16, [&](auto first, auto last) {
         for (auto i = first; i < last; ++i) {
             const auto &rail = lanes[i];
-            if (rail.points.empty() || rail.raised_region >= 0)
+            if (rail.points.empty() || rail.raised_region >= 0 || f.relief_lobe(rail.component) ||
+                pulled_sheet(a, f, rail.feature, rail.points[rail.points.size() / 2].position))
                 continue;
             const auto lkind = kind(f, rail.feature);
             for (int side = 0; side < 2; ++side) {
@@ -3103,6 +3248,7 @@ void extend_rails(const SourceAnalysis &a, const FlowAndFeatures &f, const Geode
                 if (range.reverse)
                     std::reverse(path.begin(), path.end());
             }
+            orient_hanging_rail(a, f, own.feature, path);
             whole[i] = prepare_lane(a, path, own.feature, own.component, own.posterior, o);
         }
     });
@@ -3328,8 +3474,8 @@ StructuralLockSet build_structural_locks(const StructuralAnalysis &analysis, con
             if (lane.points.empty())
                 continue;
             stem_lanes[i] = lane.raised_region >= 0 || kind(f, lane.feature) == FeatureKind::ahoge ||
-                std::any_of(lane.points.begin(), lane.points.end(),
-                    [&](const PathSample &q) { return lifted_crown(a, q.position); });
+                (!f.relief_lobe(lane.component) && std::any_of(lane.points.begin(), lane.points.end(),
+                    [&](const PathSample &q) { return lifted_crown(a, q.position); }));
             auto &route = scalp_routes[i];
             const bool raised_entry = lane.raised_region >= 0;
             route = scalp_route(a, g, lane.points.front(), stem_lanes[i], false, raised_entry);
@@ -3460,6 +3606,10 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
     const auto &eligible = locks.eligible;
     const auto budget = o.render_budget();
     GroomDraft draft;
+    // Realistic v2 retains the graph but passes no legacy witness sink.
+    // Both card paths use local feature IDs, never groom tracking anchors.
+    const bool groom = !card_witnesses && !f.retain_braid_graph;
+    draft.tracked_plaits = groom && !f.plait_by_face.empty();
     draft.scalp_routes = std::move(locks.scalp_routes);
     draft.guide_curve_count = std::uint32_t(representative.size());
     const auto reserve = std::min(budget / 5u, budget - draft.guide_curve_count);
@@ -3490,7 +3640,7 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
     std::vector<double> cumulative;
     // Cache a depth profile per render lane rather than remeasuring its slab
     // for every variation. Raised sections have measured cross-sections.
-    struct DepthProfile { float loft{}; bool reversed{}; PlumeTail tail; };
+    struct DepthProfile { float loft{}; bool reversed{}; PlumeTail tail; FaceId plait{invalid_id}; };
     std::vector<DepthProfile> depth_profiles(lanes.size());
     const float mm = a.frame.canonical_mm(1);
     double total = 0;
@@ -3500,11 +3650,36 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
         const float full = Arc(lane.points).s.back();
         const float arc = full / a.cranial.skull_radius;
         const auto ltype = kind(f, lane.feature);
+        auto &plait = depth_profiles[index].plait;
+        if (draft.tracked_plaits && !lane.posterior && !stem_lanes[index] &&
+            ltype != FeatureKind::updo_coil && ltype != FeatureKind::bang && ltype != FeatureKind::cheek_petal) {
+            // Membership follows the measured rail, not just the original seed.
+            const auto &points = lane.points;
+            const auto face = points.back().support.face;
+            if (face >= 0)
+                plait = f.plait_by_face[face];
+            if (plait < 0 && ltype == FeatureKind::braid_lobe)
+                plait = f.plait_by_face[f.features[lane.feature].representative];
+        }
+        // Area draws on isolated lobes only cover the exterior fragment. The
+        // same fibers also have to carry the length back through the throat.
+        float fill = 1.f;
+        if (f.relief_lobe(lane.component)) {
+            // Short lobe rails cover only one bank; retain a full draw on
+            // both walls without weighting one end by distance to the mount.
+            fill = 2.f;
+        } else if (plait >= 0) {
+            const float distance = length(lane.points.back().position - position(a, {plait, center_bary}));
+            fill += .70f * smooth(distance / (1.45f * a.cranial.skull_radius));
+        }
         const double updo_boost =
             (f.has_updo_bun && (ltype == FeatureKind::sheet || ltype == FeatureKind::posterior)) ? 1.45 : 1.0;
+        // An axial rail replaces area draws. Scale short crests by both
+        // width and length; long ribbons retain their full allocation.
         const float axial_weight = lane.raised_region >= 0 ?
-            25.f * std::clamp(plumes[index].widest / a.frame.canonical_mm(4.f), 1.f, 5.5f) : 1.f;
-        total += (lane.posterior ? 3.4 : std::clamp(.80f + .42f * arc, .92f, 1.46f)) * updo_boost * axial_weight;
+            25.f * std::clamp(plumes[index].widest / a.frame.canonical_mm(4.f), 1.f, 5.5f) *
+            (groom ? std::clamp(.5f * arc, .35f, 1.f) : 1.f) : 1.f;
+        total += (lane.posterior ? 3.4 : std::clamp(.80f + .42f * arc, .92f, 1.46f)) * updo_boost * axial_weight * fill;
         cumulative.push_back(total);
         if (!card_witnesses && !lane.posterior) {
             const auto &stations = plumes[index].stations;
@@ -3527,7 +3702,7 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
                     outward += dot(cross(stations[i].tangent, stations[i].axis), lane.points[i].outward);
                 profile.reversed = outward < 0.f;
                 if (ltype != FeatureKind::braid_lobe && ltype != FeatureKind::updo_coil)
-                    profile.tail = plume_tail(lane, plumes[index], full, mm);
+                    profile.tail = plume_tail(lane, plumes[index], full, mm, a.cranial.skull_radius);
             }
         }
     }
@@ -3575,8 +3750,9 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
             c.feature = lane.feature;
             c.source_component = lane.component;
             c.foreground_tier = type == FeatureKind::bang ? MTG_TIER_FRINGE : lateral ? MTG_TIER_CHEEK : MTG_TIER_BODY;
-            if (type == FeatureKind::braid_lobe) {
-                c.braid_bundle = lane.feature;
+            const auto plait = depth_profiles[lane_row].plait;
+            if (plait >= 0 || (!draft.tracked_plaits && type == FeatureKind::braid_lobe)) {
+                c.braid_bundle = plait >= 0 ? plait : lane.feature;
                 c.updo_region = MTG_UPDO_PLAIT;
             } else if (type == FeatureKind::updo_coil) {
                 c.updo_region = MTG_UPDO_COIL;
@@ -3606,11 +3782,19 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
             c.feather_tip = rand(3) < (halo ? .72f : .22f);
             c.scalp_route = std::uint32_t(lane_row);
             c.stem_routed = stem_lanes[lane_row];
+            const bool relief = f.relief_lobe(lane.component);
             if (!plume.empty())
                 c.plume_width_axis = plume.front().axis;
+            else if (relief) {
+                // Carry the actual width direction from the lobe entrance.
+                // This selects ribbon tolerances in the spline fit and the
+                // transported, component-limited frame for child dispersion.
+                const auto &entry = sections[lane_row].front();
+                c.plume_width_axis = unit(entry.frame.offset(entry.lateral));
+            }
             const float depth = !legacy_mix && !plume.empty() ? std::lerp(.25f, .98f, plume_depth) :
                 lane.posterior ? .24f : std::min(.98f, .25f + .20f * c.layer + .14f * rand(4));
-            const float width = (rand(5) * 2 - 1) * mm *
+            const float width = (rand(5) * 2 - 1) * mm * (relief ? .35f : 1.f) *
                                 (type == FeatureKind::thin_wisp
                                      ? .41f
                                      : (f.has_updo_bun && (type == FeatureKind::sheet || type == FeatureKind::posterior)
@@ -3623,7 +3807,9 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
             const auto &tail = depth_profile.tail;
             const bool free_plume = !legacy_mix && tail.locks && c.updo_region < 0;
             float tip_width = width_u, tip_depth = section_depth;
-            if (free_plume) {
+            if (free_plume && tail.locks == 1) {
+                end = tail.end - tail.stagger * rand(8);
+            } else if (free_plume) {
                 // Neighboring fibers share a swept sub-lock, not a random
                 // per-point displacement. The longest ridge is off center;
                 // its flanks and deeper fibers peel away at different lengths.
@@ -3666,8 +3852,11 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
                     // Start inside the cranial attachment, then converge to
                     // the actual cross-section. No reset at the gather exit.
                     const float open = std::lerp(.80f, 1.f, smooth(v / .085f));
-                    const float taper = !free_plume && plume_envelope.taper_from < 1.f ?
-                        std::lerp(1.f, .28f, smooth((v - plume_envelope.taper_from) / (1.f - plume_envelope.taper_from))) : 1.f;
+                    float taper = 1.f;
+                    if (free_plume && tail.locks == 1)
+                        taper = std::lerp(1.f, tail.terminal_width, close);
+                    else if (!free_plume && plume_envelope.taper_from < 1.f)
+                        taper = std::lerp(1.f, .28f, smooth((v - plume_envelope.taper_from) / (1.f - plume_envelope.taper_from)));
                     p.position = p.position + mix(left, right, t) * (open * taper);
                 } else if (!guide) {
                     const auto &left = sections[lane_row][k0], &right = sections[lane_row][k0 + 1];
@@ -3679,7 +3868,7 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
                     const float slab = std::lerp(lane.depth[k0], lane.depth[k0 + 1], t);
                     const float inset = std::lerp(.92f, .60f, smooth((u - .55f) / .45f));
                     const float layer = available_solid_room(a, p.position, o.head_clearance_mm * mm,
-                        slab * (1 - depth) * inset * o.volume_loft);
+                        (relief ? std::min(slab, 1.5f * mm) : slab) * (1 - depth) * inset * o.volume_loft);
                     const float weave = width * (.88f + .12f * std::sin(phase + 4 * v)) * envelope;
                     const auto lateral = unit(mix(left.lateral, right.lateral, t));
                     const auto inward = unit(mix(left.outward, right.outward, t)) * -1.f;

@@ -1026,6 +1026,135 @@ void restore_exterior_profile(std::span<const DraftPoint> input, RootedFiber &fi
     exterior.back().volume_depth = input.back().volume_depth;
 }
 
+// A scalar per bank rather than an average of signed exterior tangents. A
+// concentrated exit of long rails is a sink; a loose sheet descends away
+// from its part. Never diffuse through the seam or across disconnected skin.
+FlowBasin launch_field(const SourceAnalysis &a, const FlowAndFeatures &f, const GroomDraft &d) {
+    const auto &skin = a.scalp.mesh;
+    const auto h = a.cranial.head_center;
+    const float r = a.cranial.skull_radius;
+    struct Sink {
+        Vec3f sum;
+        float square{};
+        unsigned count{};
+    };
+    std::array<Sink, 2> ends{};
+    for (const auto &c : std::span(d.curves).first(d.guide_curve_count)) {
+        if (!c.points.count || c.stem_routed)
+            continue;
+        const auto path = std::span(d.points).subspan(c.points.first, c.points.count);
+        const auto tip = path.back().sample.position - h;
+        if (tip.z > -1.65f * r || std::abs(tip.y) < .45f * r)
+            continue;
+        // Last near-cranial witness before the hanging section, not its curl.
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            const auto q = it->sample.position - h;
+            if (q.z < -.18f * r || length(q) > 1.55f * r || q.y * tip.y <= 0.f)
+                continue;
+            auto &end = ends[tip.y > 0.f];
+            end.sum = end.sum + q;
+            end.square += dot(q, q);
+            ++end.count;
+            break;
+        }
+    }
+    for (auto &end : ends) {
+        end.sum = end.sum * (1.f / std::max(1u, end.count));
+        if (end.count < 12 || end.square / end.count - dot(end.sum, end.sum) > .19f * r * r)
+            end.count = 0;
+    }
+    const auto potential = [&](Vec3f p, bool positive) {
+        const auto q = p - h;
+        const auto &end = ends[positive];
+        const float bank = (positive ? 1.f : -1.f) * a.parting.distance(p);
+        if (end.count)
+            return .18f * bank - length(q - end.sum);
+        if (f.has_updo_bun)
+            return .30f * bank - length(p - f.updo_gather);
+        return bank - .25f * q.x - .65f * q.z;
+    };
+    FlowBasin field;
+    field.gradient.resize(skin.vertices.size());
+    for (const auto &t : skin.triangles) {
+        const auto p = skin.vertices[t[0]], q = skin.vertices[t[1]], v = skin.vertices[t[2]];
+        const auto normal = unit(cross(q - p, v - p));
+        // Area-weighted finite-element gradient. Evaluate both one-sided
+        // extensions on a triangle straddling the valley.
+        for (const auto k : t) {
+            const bool side = a.parting.distance(skin.vertices[k]) >= 0.f;
+            const float base = potential(p, side);
+            field.gradient[k] = field.gradient[k] + cross(v - p, normal) * (potential(q, side) - base) +
+                                cross(normal, q - p) * (potential(v, side) - base);
+        }
+    }
+    return field;
+}
+
+std::vector<float> plan_launches(const SourceAnalysis &a, const FlowAndFeatures &f, const GroomDraft &d,
+                                 const std::vector<std::vector<std::size_t>> &lanes,
+                                 std::vector<MasterStream> &streams) {
+    std::vector<float> offsets;
+    if (a.scalp.is_explicit)
+        return offsets;
+    offsets.resize(d.curves.size());
+    const auto field = launch_field(a, f, d);
+    const float mm = a.frame.canonical_mm(1.f), r = a.cranial.skull_radius;
+    FollicleGrid assigned(.75f * mm);
+    RailFamily family;
+    auto &order = family.order;
+    for (std::size_t i = 0; i < d.scalp_routes.size(); ++i) {
+        const auto &members = lanes[i];
+        if (members.empty())
+            continue;
+        const auto &row = d.curves[members.front()];
+        if (row.points.count < 2 || row.stem_routed || row.updo_region == MTG_UPDO_COIL ||
+            (row.braid_bundle >= 0 && f.relief_lobe(row.source_component)))
+            continue;
+        const auto path = std::span(d.points).subspan(row.points.first, row.points.count);
+        const auto &front = path.front().sample;
+        auto landing = local_scalp_pin(a, front, inset_core(a, front));
+        if (!landing && d.scalp_routes[i].pin.triangle >= 0)
+            landing = d.scalp_routes[i].pin;
+        if (!landing)
+            continue;
+        const auto p = scalp_pin_position(a.scalp, *landing), n = scalp_normal(a, *landing);
+        const auto slope = field.direction(a, *landing);
+        const auto arm = path[std::min<std::size_t>(4, path.size() - 1)].sample.position - front.position;
+        const auto measured = unit(tangent(arm, n));
+        auto &plan = family.launch;
+        plan = {};
+        plan.forward = unit(mix(slope, measured, dot(slope, measured) > .15f ? .42f : .16f));
+        plan.transverse = unit(cross(n, plan.forward));
+        // Reserve an upstream site in a deterministic order before workers
+        // can race for it. A proposal is never itself a coverage certificate.
+        const float lead = std::clamp(.65f * length(front.position - p) + .09f * r, .09f * r, .22f * r);
+        for (const float t : {1.f, .76f, 1.24f, .46f}) {
+            const auto seed = p - plan.forward * (lead * t);
+            const auto seat = region_pin(a, seed, .10f * r, {}, &*landing);
+            if (!seat)
+                continue;
+            const auto root = scalp_pin_position(a.scalp, *seat);
+            if (crosses_part(a, root, p) || !assigned.clear(root, .75f * mm) || !follicle_footprint(a, root))
+                continue;
+            assigned.add(root);
+            plan.seat = *seat;
+            break;
+        }
+        streams[i].launch = plan;
+        order.clear();
+        for (const auto k : members) {
+            const auto &c = d.curves[k];
+            const auto x = d.points[c.points.first + std::min(2u, c.points.count - 1)].sample.position;
+            order.emplace_back(dot(x - p, plan.transverse), k);
+        }
+        std::sort(order.begin(), order.end());
+        const float spacing = std::min(.62f * mm, .08f * r / float(order.size()));
+        for (std::size_t k = 0; k < order.size(); ++k)
+            offsets[order[k].second] = (float(k) - .5f * float(order.size() - 1)) * spacing;
+    }
+    return offsets;
+}
+
 void fit_root_masters(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                       const SolveOptions &o, const GroomDraft &d, const ExteriorLaneLimits &limits,
                       std::size_t bridge_offset, const std::vector<std::vector<std::size_t>> &lanes,
@@ -1056,7 +1185,7 @@ void fit_root_masters(const SourceAnalysis &a, const FlowAndFeatures &f, const G
                 c0_state[i] = 1u;
                 continue;
             }
-            auto pin = root_on_route(a, d.scalp_routes[i], exterior, candidate, profile, stream.fiber);
+            auto pin = root_on_route(a, d.scalp_routes[i], exterior, candidate, profile, stream.fiber, stream.launch);
             if (pin) {
                 compact_fiber(a, o, profile, stream.fiber);
                 stream.curve = candidate;
@@ -1131,13 +1260,13 @@ void fit_root_masters(const SourceAnalysis &a, const FlowAndFeatures &f, const G
                     if (i >= bridge_offset && candidate.pin.triangle < 0)
                         fallback = sr_cache.query(a, g, exterior.front().sample, profile.stem, false);
                     const auto &route = i < bridge_offset ? d.scalp_routes[i] : fallback;
-                    pin = root_on_route(a, route, exterior, candidate, profile, stream.fiber);
+                    pin = root_on_route(a, route, exterior, candidate, profile, stream.fiber, stream.launch);
                     if (pin)
                         compact_fiber(a, o, profile, stream.fiber);
                 }
                 if (!pin && i < bridge_offset) {
                     auto fallback = sr_cache.query(a, g, exterior.front().sample, profile.stem, true);
-                    pin = root_on_route(a, fallback, exterior, candidate, profile, stream.fiber);
+                    pin = root_on_route(a, fallback, exterior, candidate, profile, stream.fiber, stream.launch);
                     if (pin)
                         compact_fiber(a, o, profile, stream.fiber);
                     if (pin)
@@ -1247,7 +1376,7 @@ template <class StreamIndex>
 void fit_render_batches(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &o,
                         const GroomDraft &d, const ExteriorLaneLimits &limits, std::size_t n,
                         std::size_t bridge_offset, const std::vector<MasterStream> &streams,
-                        const StreamIndex &stream_of, std::vector<Batch> &batches) {
+                        const StreamIndex &stream_of, std::span<const float> offsets, std::vector<Batch> &batches) {
     std::vector<BatchFitStats> stats(batches.size());
     const auto fit_start = RootClock::now();
     parallel_ranges(batches.size(), o.thread_count, 1, [&](std::size_t begin, std::size_t end) {
@@ -1306,8 +1435,17 @@ void fit_render_batches(const SourceAnalysis &a, const FlowAndFeatures &f, const
                 const auto &route = stream.routed_channel ? *stream.routed_channel :
                     stream_id < bridge_offset ? d.scalp_routes[stream_id] : empty;
                 std::optional<ScalpPin> pin;
+                auto plan = stream.launch;
+                if (!offsets.empty())
+                    plan.offset = offsets[i];
+                if (length(plan.forward) > .5f && !stream.grafted) {
+                    plan.seat = stream.curve.pin;
+                    const auto along = stream.fiber.points[1].sample.position - stream.fiber.points[0].sample.position;
+                    const auto normal = scalp_normal(a, plan.seat);
+                    plan.forward = unit(plan.forward + unit(tangent(along, normal)) * .65f);
+                }
                 if (repair_stream(a, input, curve, limits, profile, exterior))
-                    pin = root_on_route(a, route, exterior, curve, profile, fiber);
+                    pin = root_on_route(a, route, exterior, curve, profile, fiber, plan);
                 if (pin)
                     compact_fiber(a, o, profile, fiber);
                 const bool transplant = !pin;
@@ -1323,7 +1461,7 @@ void fit_render_batches(const SourceAnalysis &a, const FlowAndFeatures &f, const
                         p.sample.position = p.sample.position + unit(cross(p.sample.outward, along)) * offset;
                         p.volume_depth = input.front().volume_depth;
                     }
-                    pin = root_on_route(a, route, exterior, curve, profile, fiber);
+                    pin = root_on_route(a, route, exterior, curve, profile, fiber, plan);
                     if (pin)
                         compact_fiber(a, o, profile, fiber);
                 }
@@ -1694,6 +1832,346 @@ void emit_rooted_groom(const SourceAnalysis &a, GroomDraft &d, std::size_t n,
 }
 } // namespace
 
+Vec3f geodesic_detail::FlowBasin::direction(const SourceAnalysis &a, ScalpPin pin) const {
+    const auto p = scalp_pin_position(a.scalp, pin), n = scalp_normal(a, pin);
+    const auto &t = a.scalp.mesh.triangles[pin.triangle];
+    const auto w = pin.barycentric;
+    const std::array<float, 3> weights{w.x, w.y, w.z};
+    Vec3f sum{};
+    for (unsigned j = 0; j < 3; ++j) {
+        const auto v = t[j];
+        if (a.parting.distance(a.scalp.mesh.vertices[v]) * a.parting.distance(p) >= 0.f)
+            sum = sum + unit(gradient[v]) * weights[j];
+    }
+    const auto slope = tangent(sum, n);
+    return a.parting.mode == MTG_PART_WHORL || length(slope) < .15f ? scalp_flow(a, p, n) : unit(slope);
+}
+
+// Compaction, grafts and sibling recovery can replace the whole launch after
+// fitting. Reconcile their *actual* pins in guide-first order. No changes to
+// an authored chart, collision head, or to the exterior handoff witness.
+void geodesic_detail::settle_launches(const SourceAnalysis &a, const FlowAndFeatures &f, GroomDraft &d) {
+    if (a.scalp.is_explicit)
+        return;
+    const auto field = launch_field(a, f, d);
+    const float mm = a.frame.canonical_mm(1.f), r = a.cranial.skull_radius;
+    FollicleGrid occupied(.52f * mm);
+    // Use the robust local bank vote as a data term. A tiny disconnected
+    // sheet cannot pull the field on the other bank across the valley.
+    std::vector<Vec3f> votes(2 * a.scalp.mesh.triangles.size());
+    for (const auto &c : std::span(d.curves).first(d.guide_curve_count)) {
+        if (c.pin.triangle < 0 || c.points.count < 3)
+            continue;
+        const auto p = std::span(d.points).subspan(c.points.first, c.points.count);
+        const auto x = p.front().sample.position;
+        const auto n = scalp_normal(a, c.pin);
+        const auto vote = tangent(unit(p[c.scalp_gather_end].sample.position - x), n);
+        const auto cell = 2 * c.pin.triangle + (a.parting.distance(x) >= 0.f);
+        votes[cell] = votes[cell] + vote;
+    }
+    // Penalise genuinely colliding launch directions, not converging
+    // channels on opposite sides of a tie or whorl. The grid contains only
+    // committed sites; candidate iteration never mutates a neighbor.
+    struct Neighbor {
+        Vec3f point, direction;
+        ComponentId component;
+        int tier, region, bundle;
+    };
+    std::unordered_map<Cell, std::vector<Neighbor>, CellHash> local;
+    const float pitch = 1.65f * mm;
+    std::vector<Vec3f> directions(d.guide_curve_count);
+    std::vector<Vec3f> trial, best;
+    for (std::size_t i = 0; i < d.curves.size(); ++i) {
+        auto &c = d.curves[i];
+        auto path = std::span(d.points).subspan(c.points.first, c.points.count);
+        const auto pos = [&](unsigned j) { return path[j].sample.position; };
+        const unsigned join = c.scalp_gather_end;
+        if (join < 2 || join + 1 >= path.size() || c.pin.triangle < 0 || c.authored_shell_entry)
+            continue;
+        const auto root = pos(0), n = scalp_normal(a, c.pin);
+        const auto launch = unit(pos(1) - root);
+        const auto slope = field.direction(a, c.pin);
+        const auto vote = votes[2 * c.pin.triangle + (a.parting.distance(root) >= 0.f)];
+        auto target = unit(slope + unit(tangent(vote, n)) * std::min(2.f, length(vote) * .48f));
+        const bool guide = i < d.guide_curve_count;
+        if (!guide && c.guide_curve_index >= 0 && unsigned(c.guide_curve_index) < d.guide_curve_count) {
+            const auto &master = d.curves[c.guide_curve_index];
+            const auto p = d.points[master.points.first].sample.position;
+            if (length(root - p) < .20f * r && !crosses_part(a, root, p) && c.braid_bundle == master.braid_bundle)
+                target = unit(target + tangent(directions[c.guide_curve_index], n) * .58f);
+        }
+        const auto last = std::min(unsigned(path.size() - 1), join + 4);
+        const auto run = unit(pos(last) - pos(join));
+        const auto along = unit(tangent(launch, n));
+        const float spacing = (guide ? .46f : .25f) * mm;
+        const bool crowded = !occupied.clear(root, spacing);
+        const auto opposition = [&](Vec3f x, Vec3f dir, Vec3f normal) {
+            const auto v = tangent(dir, normal);
+            if (length(v) < .24f)
+                return 0.f;
+            const auto key = cell_at(x, 1.f / pitch);
+            float penalty = 0.f;
+            for (int l = -1; l <= 1; ++l)
+                for (int m = -1; m <= 1; ++m)
+                    for (int k = -1; k <= 1; ++k) {
+                        const auto it = local.find({key.x + k, key.y + m, key.z + l});
+                        if (it == local.end())
+                            continue;
+                        for (const auto &other : it->second) {
+                            if (other.component != c.source_component || other.tier != c.foreground_tier ||
+                                other.region != c.updo_region || other.bundle != c.braid_bundle)
+                                continue;
+                            const float angle = dot(unit(v), other.direction);
+                            if (angle >= -.24f || length(x - other.point) > pitch || crosses_part(a, x, other.point))
+                                continue;
+                            penalty = std::max(penalty, -.24f - angle);
+                        }
+                    }
+            return penalty;
+        };
+        const auto commit = [&] {
+            occupied.add(pos(0));
+            auto &cell = local[cell_at(pos(0), 1.f / pitch)];
+            const auto v = tangent(unit(pos(1) - pos(0)), scalp_normal(a, c.pin));
+            if (length(v) >= .24f && cell.size() < 24)
+                cell.push_back({pos(0), unit(v), c.source_component, c.foreground_tier, c.updo_region, c.braid_bundle});
+        };
+        const auto conflict = opposition(root, launch, n);
+        float worst = 1.f, bend = 0.f;
+        Vec3f limiting = run;
+        bool split = false;
+        for (unsigned j = 1; j <= last; ++j) {
+            const auto direction = unit(pos(j) - pos(j - 1));
+            if (dot(launch, direction) < worst) {
+                worst = dot(launch, direction);
+                limiting = direction;
+            }
+            if (j <= join + 1 && j > 1)
+                bend += length(direction - unit(pos(j - 1) - pos(j - 2)));
+            split |= j <= join + 2 && crosses_part(a, pos(j - 1), pos(j));
+        }
+        const bool jet = dot(launch, n) > .88f;
+        const bool oppose = dot(along, target) < .12f || conflict > 0.f;
+        if (guide)
+            directions[i] = launch;
+        if (!crowded && !split && !jet && !oppose && worst > .04f) {
+            commit();
+            continue;
+        }
+        // Minimise the worst handoff angle, not just the first joint. Extend
+        // the approach upstream along the bank rather than folding the tip.
+        const auto outgoing = unit(tangent(worst < .12f ? limiting : run, n));
+        const auto desired = unit(target * (oppose ? 1.25f : .70f) + outgoing * (worst < .04f ? 1.85f : .60f) +
+                                  along * (oppose ? .15f : .60f));
+        const auto axis = unit(cross(n, desired));
+        const auto shift = std::min(.14f * r, std::max(length(pos(join) - root) * .60f, 2.f * mm));
+        const auto score = [&](Vec3f dir, Vec3f normal, float minimum, bool crosses) {
+            return 3.f * std::max(0.f, .08f - minimum) +
+                   1.3f * std::max(0.f, .48f - dot(unit(tangent(dir, normal)), target)) +
+                   3.f * std::max(0.f, dot(dir, normal) - .82f) + (crosses ? 3.f : 0.f);
+        };
+        float cost = score(launch, n, worst, split) + 2.4f * conflict + (crowded ? .55f : 0.f);
+        auto pin = c.pin;
+        trial.resize(join + 1);
+        best.clear();
+        const float phase = random01(std::uint32_t(i)) * 6.2831853f;
+        const bool recapture = split && c.braid_bundle < 0 && c.updo_region < 0 && on_part(a, pos(join));
+        float arc = 0.f;
+        for (unsigned j = 1; j <= join; ++j)
+            arc += length(pos(j) - pos(j - 1));
+        for (unsigned k = 0; k < (recapture ? 21u : crowded || split || jet || worst < -.12f ? 13u : 6u); ++k) {
+            const float theta = phase + 2.399963f * k;
+            const auto jitter = (axis * std::cos(theta) + desired * std::sin(theta)) * (spacing * (1.2f + .65f * k));
+            Vec3f move = jitter;
+            if (k < 5) {
+                const float weight = std::array{1.f, .62f, .34f, .18f, .09f}[k];
+                move = (along * (oppose ? .48f : .16f) - desired) * (shift * weight);
+                if (split && on_part(a, root)) {
+                    const auto side = std::copysign(1.f, a.parting.distance(pos(join + 1)));
+                    move.y = side * std::max(.85f * mm, side * (a.parting.distance(root) + move.y)) -
+                             a.parting.distance(root);
+                }
+                if (crowded)
+                    move = move + jitter * .45f;
+            } else if (k < 10 && (split || jet || worst < -.12f)) {
+                // A deep emergence can only turn gradually. Re-seat upstream
+                // of its outgoing direction at several lateral positions.
+                const auto distance = std::min(.16f * r, .93f * length(pos(1) - root));
+                move = (outgoing * -.86f + axis * (.33f * (float(k) - 7.f))) * distance;
+                if (split) {
+                    const auto side = std::copysign(1.f, a.parting.distance(pos(join)));
+                    move.y = a.parting.at(root.x + move.x).y - root.y + side * (1.f + .75f * (k - 5)) * mm;
+                }
+            } else if (k >= 10) {
+                move = jitter * .35f;
+            }
+            if (k >= 13) {
+                // Move onto the exit bank, then search longitudinally for a
+                // recessed bed. At a curved seam a pure Y shift is not enough.
+                const auto exit = pos(join);
+                const float side = std::copysign(1.f, a.parting.distance(exit));
+                const float x = exit.x + (float((k - 13) % 4) - 2.5f) * .046f * r;
+                const auto knot = a.parting.at(x);
+                const auto y = knot.y + side * (k < 17 ? .014f : .042f) * r;
+                move = Vec3f{x, y, knot.z} - root;
+            }
+            const auto seat = region_pin(a, root + move, .045f * r, {}, &c.pin);
+            if (!seat)
+                continue;
+            const auto x = scalp_pin_position(a.scalp, *seat);
+            const auto delta = x - root;
+            if (length(delta) > (k >= 13 ? .30f : .18f) * r || aperture_zone(a, x) ||
+                (!split && crosses_part(a, root, x)) || !occupied.clear(x, k >= 10 ? .06f * mm : spacing))
+                continue;
+            const auto normal = scalp_normal(a, *seat);
+            if (dot(normal, n) < .78f)
+                continue;
+            trial[0] = x;
+            trial[join] = pos(join);
+            float station = 0.f;
+            for (unsigned j = 1; j < join; ++j) {
+                station += length(pos(j) - pos(j - 1));
+                const float u = station / std::max(arc, .01f * mm);
+                trial[j] = pos(j) + delta * (k >= 5 && k < 10 ? 1.f - u : (1.f - u) * (1.f - u));
+                if (k >= 13) {
+                    // Transport the original rise and arrest the lateral
+                    // advance at the crest, retaining the release tangent.
+                    trial[j] = pos(j) + delta * (1.f - u);
+                    trial[j] = trial[j] + normal * (std::sin(std::numbers::pi_v<float> * u) * 1.25f * mm);
+                }
+                if (split && on_part(a, trial[j])) {
+                    const float side = std::copysign(1.f, a.parting.distance(pos(join)));
+                    trial[j].y += side * std::clamp(.38f * mm - side * a.parting.distance(trial[j]), 0.f, .08f * r);
+                }
+            }
+            const auto dir = unit(trial[1] - x);
+            if (dot(dir, normal) < std::min(.07f, dot(launch, n) - .025f))
+                continue;
+            float minimum = 1.f, turning = 0.f;
+            bool valid = true, crosses = false;
+            for (unsigned j = 1; j <= last; ++j) {
+                const auto p = j <= join ? trial[j - 1] : pos(j - 1);
+                const auto q = j <= join ? trial[j] : pos(j);
+                if (j <= join &&
+                    (length(q - p) < .08f * mm || turn_cos(p, q, j < join ? trial[j + 1] : pos(j + 1)) < .747f)) {
+                    valid = false;
+                    break;
+                }
+                if (j <= join)
+                    turning += length(unit(q - p) - unit((j < join ? trial[j + 1] : pos(j + 1)) - q));
+                minimum = std::min(minimum, dot(dir, unit(q - p)));
+                crosses |= j <= join + 2 && crosses_part(a, p, q);
+            }
+            if (!valid || (crosses && !split) || (minimum < -.19f && minimum < worst - .015f))
+                continue;
+            if (turning > std::max(1.22f, bend + .045f) && minimum <= worst + .10f && (!split || crosses))
+                continue;
+            auto candidate = score(dir, normal, minimum, crosses) + .16f * length(delta) / shift +
+                             1.6f * std::max(0.f, turning - bend);
+            if (candidate < cost)
+                candidate += 2.4f * opposition(x, dir, normal);
+            if (candidate >= cost)
+                continue;
+            const auto roof = follicle_footprint(a, x);
+            if (!roof || (!c.thin_tier && isolated_thin_tier(a, x, *roof)))
+                continue;
+            if (a.explicit_head && !explicit_head_clear(a, x, path.front().radius + .055f * mm))
+                continue;
+            for (unsigned j = 1; j <= join && valid; ++j)
+                valid = cavity_clear(a, trial[j - 1], trial[j]) &&
+                        (!a.explicit_head ||
+                         (!open_barrier_crossed(a, trial[j - 1], trial[j]) &&
+                          explicit_head_clear(a, trial[j], path[j].radius + .055f * mm) &&
+                          explicit_head_clear(a, mix(trial[j - 1], trial[j], .5f), path[j].radius + .055f * mm))) &&
+                        (scalp_approach_supported(a, trial[j - 1], trial[j], false) ||
+                         (length(trial[j] - pos(j)) < 1.2f * mm && length(trial[j - 1] - pos(j - 1)) < 1.2f * mm &&
+                          !scalp_approach_supported(a, pos(j - 1), pos(j), false)));
+            if (!valid)
+                continue;
+            pin = *seat;
+            cost = candidate;
+            best = trial;
+            if (cost < .10f)
+                break;
+        }
+        // A projected spoke can collapse to a rim or an already saturated
+        // cell. Search the actual chart disc at increasing radius, keeping
+        // the first fixed control and all later witnesses intact. This also
+        // handles grafted lanes whose deep shaft has no local roof.
+        if (best.empty() && crowded) {
+            const float limit = std::min(.46f * length(pos(1) - root), 8.f * mm);
+            for (unsigned k = 0; k < 112; ++k) {
+                const float theta = phase + 2.399963f * k;
+                const auto seed = hash32(std::uint32_t(i) ^ (k * 0x9e3779b9u));
+                const float width = k < 16 ? std::min(limit, spacing * (1.f + 1.2f * k))
+                                           : std::sqrt(random01(seed)) * (k < 32 ? limit : std::min(limit, 1.18f * mm));
+                const float separation = k < 16 ? .76f * spacing : k < 32 ? .26f * spacing : .028f * mm;
+                const auto x = root + (axis * std::cos(theta) + desired * std::sin(theta)) * width;
+                auto seat = pin_to_scalp(a.scalp, x, .05f * r);
+                if (k >= 44 && k < 80) {
+                    // Walk inward on the same simplex if a rim clamp or a
+                    // very narrow supported sector defeats radial samples.
+                    const float t = std::sqrt(random01(seed + 1)), u = random01(seed + 2);
+                    const Vec3f bary{1.f - t, t * u, t * (1.f - u)};
+                    const auto to = scalp_pin_position(a.scalp, {c.pin.triangle, bary});
+                    const float scale = std::min(1.f, std::min(limit, width) / std::max(.01f * mm, length(to - root)));
+                    const auto w = mix(c.pin.barycentric, bary, scale);
+                    seat = ScalpPin{c.pin.triangle, w, scalp_pin_uv(a.scalp, c.pin.triangle, w)};
+                }
+                if (k >= 80) {
+                    const float radius = std::min(limit, 3.5f * mm) * std::sqrt(random01(seed + 1));
+                    const auto dir = unit(tangent(pos(1) - root, n));
+                    seat = pin_to_scalp(a.scalp,
+                                        root + (dir * std::cos(theta) + cross(n, dir) * std::sin(theta)) * radius);
+                }
+                if (!seat)
+                    continue;
+                const auto y = scalp_pin_position(a.scalp, *seat);
+                if (length(y - root) > limit || !occupied.clear(y, separation) || crosses_part(a, root, y) ||
+                    (!split && crosses_part(a, y, pos(1))) || (aperture_zone(a, y) && !aperture_zone(a, root)) ||
+                    turn_cos(y, pos(1), pos(2)) < .745f || !cavity_clear(a, y, pos(1)) ||
+                    (a.explicit_head &&
+                     (open_barrier_crossed(a, y, pos(1)) ||
+                      !explicit_head_clear(a, y, path.front().radius + .055f * mm) ||
+                      !explicit_head_clear(a, mix(y, pos(1), .5f), path.front().radius + .055f * mm))))
+                    continue;
+                const auto dir = unit(pos(1) - y);
+                if (dot(dir, scalp_normal(a, *seat)) < std::min(.04f, dot(launch, n) - .02f) ||
+                    (k < 16 && opposition(y, dir, scalp_normal(a, *seat)) > .14f) ||
+                    dot(dir, limiting) < std::min(-.16f, worst - .025f) || !follicle_footprint(a, y) ||
+                    (!scalp_approach_supported(a, y, pos(1), false) &&
+                     (length(y - root) > 1.2f * mm || scalp_approach_supported(a, root, pos(1), false))))
+                    continue;
+                best.resize(join);
+                best[0] = y;
+                for (unsigned j = 1; j < join; ++j)
+                    best[j] = pos(j);
+                pin = *seat;
+                break;
+            }
+        }
+        if (!best.empty()) {
+            c.pin = pin;
+            path.front().sample.outward = scalp_normal(a, pin);
+            for (unsigned j = 0; j < join; ++j)
+                path[j].sample.position = best[j];
+            // Reparameterise only the prefix; preserve the donor's bind
+            // station at the gather and every measured exterior station.
+            arc = 0.f;
+            for (unsigned j = 1; j <= join; ++j)
+                arc += length(pos(j) - pos(j - 1));
+            float station = 0.f;
+            for (unsigned j = 1; j < join; ++j) {
+                station += length(pos(j) - pos(j - 1));
+                path[j].stream_u = path[join].stream_u * (station / arc);
+            }
+            if (guide)
+                directions[i] = unit(best[1] - best[0]);
+        }
+        commit();
+    }
+}
+
 void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                 const SolveOptions &o, GroomDraft &d) {
     const auto limits = exterior_lane_limits(a);
@@ -1706,16 +2184,18 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
         return curve.kind == CurveKind::crown_bridge ? bridge_offset + std::size_t(curve.guide_curve_index) :
             std::size_t(curve.scalp_route);
     };
+    std::vector<float> offsets;
     std::vector<MasterStream> streams(bridge_offset + d.guide_curve_count);
     {
         std::vector<std::vector<std::size_t>> lanes(streams.size());
         for (std::size_t i = 0; i < n; ++i)
             lanes[stream_of(d.curves[i])].push_back(i);
+        offsets = plan_launches(a, f, d, lanes, streams);
         fit_root_masters(a, f, g, o, d, limits, bridge_offset, lanes, streams);
     }
     compact_exterior_candidates(d, streams, stream_of);
     std::vector<Batch> batches((render_candidates + batch_size - 1) / batch_size);
-    fit_render_batches(a, f, o, d, limits, n, bridge_offset, streams, stream_of, batches);
+    fit_render_batches(a, f, o, d, limits, n, bridge_offset, streams, stream_of, offsets, batches);
     const auto budget = std::size_t(o.render_budget());
     const float mm = a.frame.canonical_mm(1);
     const auto refill_start = RootClock::now();
@@ -1806,9 +2286,9 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
     FollicleGrid fill_roots(spacing);
     RootedFiber fiber;
     const bool closed_head = a.explicit_head && a.explicit_head->closed_oriented;
-    auto live_guides = a.scalp.is_explicit ? std::count_if(streams.begin(), streams.end(), [](const auto &stream) {
+    auto live_guides = std::count_if(streams.begin(), streams.end(), [](const auto &stream) {
         return !stream.exterior.empty() && !stream.fiber.points.empty();
-    }) : 0;
+    });
     const auto undercoat_goal = std::max((closed_head || a.scalp.is_explicit) ? std::min(budget / 5u, std::size_t(12800)) :
         std::min(budget / 13u, std::size_t(4600)), budget - std::min(viable, budget));
     // As the measured outer lanes return, reserve less of their budget for
@@ -1852,8 +2332,11 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
                 }
         // A sparse patch needs a local guide of its own. Do not tie its
         // undercoat to a distant guide that steers a different scalp patch.
-        const bool make_guide = match.authored_loft && live_guides < o.max_macro_locks &&
-                                (id == streams.size() || best > .45f * guide_pitch);
+        const auto q = root - a.cranial.head_center;
+        const bool rear_gap = !a.scalp.is_explicit && !a.explicit_head && q.x < 0.f &&
+            q.z < .40f * a.cranial.skull_radius && (id == streams.size() || best > .34f * guide_pitch);
+        const bool make_guide = live_guides < o.max_macro_locks && (rear_gap ||
+            (match.authored_loft && (id == streams.size() || best > .45f * guide_pitch)));
         if (id == streams.size() && !make_guide)
             return;
         const auto variation = random01(match.id);
@@ -1907,7 +2390,7 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
         undercoat.curves.push_back(curve);
         root_diagnostics.head_bed_curves += match.head_bed;
         root_diagnostics.authored_loft_curves += match.authored_loft;
-        root_diagnostics.authored_loft_guides += make_guide;
+        root_diagnostics.authored_loft_guides += make_guide && match.authored_loft;
         fill_roots.add(scalp_pin_position(a.scalp, *pin));
         d.thin_shell_curves += match.seat.thickness < 4.2f * mm;
     };

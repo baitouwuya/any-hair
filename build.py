@@ -40,6 +40,7 @@ SOURCES = (
     'precision_edits',
     'precision_curve_refiner',
     'precision_postpass',
+    'macro_guides',
     'gpu_surface_accel_d3d11',
     'structural_evidence',
     'card_geometry',

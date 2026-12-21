@@ -46,7 +46,8 @@ FiberProfile geodesic_detail::fiber_profile(const SourceAnalysis &a, const FlowA
         (q.z > .94f * r && length(q) > 1.20f * r);
     const float mm = a.frame.canonical_mm(1);
     const bool stem = curve.stem_routed || kind(flow, curve.feature) == FeatureKind::ahoge;
-    const bool ascending = stem || curve.updo_region == MTG_UPDO_COIL;
+    const bool ascending = stem || curve.updo_region == MTG_UPDO_COIL ||
+                           (curve.braid_bundle >= 0 && flow.relief_lobe(curve.source_component));
     const bool scalp_fill = curve.kind == CurveKind::crown_bridge;
     return sculpted || stem ? FiberProfile{.04f, .25f * mm, 3.5f * mm, ascending, stem, scalp_fill}
                            : FiberProfile{.24f, .45f * mm, 6.5f * mm, ascending, stem, scalp_fill};
@@ -227,10 +228,52 @@ bool condition_knots(const SourceAnalysis &a, std::vector<DraftPoint> &points,
 
 } // namespace
 
+// Reject a returning *arm*, never a curl by accumulated turn. Require an
+// excursion on the upper cap followed by sustained loss of reach. The cut
+// is a measured station; no chord is introduced across the open interior.
+std::size_t geodesic_detail::crown_return_end(const SourceAnalysis &a, const DraftCurve &c,
+                                              std::span<const DraftPoint> path) {
+    const auto count = path.size();
+    if (count < 7 || c.updo_region > MTG_UPDO_CAP || c.braid_bundle >= 0 || c.authored_shell_entry || c.thin_tier ||
+        length(c.plume_width_axis) > .5f || a.scalp.is_explicit || a.explicit_head)
+        return count;
+    const auto root = path.front().sample.position;
+    const auto r = a.cranial.skull_radius;
+    const float floor = a.cranial.head_center.z - .04f * r;
+    const auto chord = length(path.back().sample.position - root);
+    float arc = 0.f, peak = 0.f, retreat = 0.f;
+    std::size_t apex = 0;
+    for (std::size_t k = 1; k < count; ++k) {
+        const auto p = path[k].sample.position;
+        if (p.z < floor || length(p - a.cranial.head_center) > 2.65f * r)
+            return count;
+        const float span = length(p - path[k - 1].sample.position);
+        arc += span;
+        const auto reach = length(p - root);
+        if (reach > peak) {
+            peak = reach;
+            apex = k;
+            retreat = 0.f;
+        } else {
+            retreat += span;
+        }
+    }
+    // The cap intentionally climbs back toward a mount. Only open a
+    // separated descending arm after it has given up most of that climb.
+    if (c.updo_region == MTG_UPDO_CAP && (chord > .29f * arc || peak < .65f * r ||
+                                          path[apex].sample.position.z - path.back().sample.position.z < .25f * r))
+        return count;
+    if (peak < .34f * r || arc < 1.05f * r || chord > .45f * arc || apex < 3 || apex + 2 >= count ||
+        retreat < .22f * arc || peak - chord < std::max(.095f * r, .10f * peak))
+        return count;
+    // Keep the bend at the crest, but stop as it starts heading back into
+    // the incoming bank. A crest can have several almost equidistant samples.
+    return apex + 1;
+}
+
 bool geodesic_detail::repair_stream(const SourceAnalysis &a, std::span<const DraftPoint> input, const DraftCurve &curve,
                    const ExteriorLaneLimits &limits, const FiberProfile &profile, std::vector<DraftPoint> &output) {
-    const bool keep_shape = profile.stem ||
-                           curve.updo_region == MTG_UPDO_COIL || curve.updo_region == MTG_UPDO_CAP;
+    const bool keep_shape = profile.ascending_feature || curve.updo_region == MTG_UPDO_CAP;
     const auto range = keep_shape ? ExteriorLaneRange{0, input.size(), false} :
                                     exterior_lane_range(limits, input, curve.pin.triangle >= 0);
     auto sample_at = [&](std::size_t j) {
@@ -280,8 +323,37 @@ bool geodesic_detail::repair_stream(const SourceAnalysis &a, std::span<const Dra
                 return false;
         }
     }
-    return output.size() >= 2 && length(output.back().sample.position - sample_at(range.count - 1).sample.position) <=
-        profile.repair_reach && condition_knots(a, output, profile, !profile.scalp_fill);
+    if (output.size() < 2 || length(output.back().sample.position - sample_at(range.count - 1).sample.position) >
+        profile.repair_reach || !condition_knots(a, output, profile, !profile.scalp_fill))
+        return false;
+    // The lining of a mounted piece can intersect the offset cap fibers at
+    // a crossing. Reseat only obstructed spans against their own source
+    // faces, fading over neighboring stations. fit_fiber still certifies the
+    // adjusted curve against the cavity, the scalp and the source envelope.
+    if (curve.updo_region == MTG_UPDO_CAP && !profile.scalp_fill && !a.scalp.is_explicit && !a.explicit_head) {
+        const float window = 20.f * mm;
+        for (std::size_t j = 1; j < output.size(); ++j) {
+            const auto p = output[j - 1].sample.position, q = output[j].sample.position;
+            if (!crosses_cavity(a, p, q))
+                continue;
+            const auto mid = mix(p, q, .5f);
+            for (auto &pt : output) {
+                auto &sample = pt.sample;
+                const float weight = smooth(1.f - length(sample.position - mid) / window);
+                if (weight == 0.f || sample.support.face < 0)
+                    continue;
+                const float depth = dot(position(a, sample.support) - sample.position, sample.outward);
+                sample.position = sample.position + sample.outward * (weight * std::clamp(depth + .9f * mm, 0.f, 3.f * mm));
+            }
+        }
+    }
+    const auto end = curve.updo_region < 0 ? crown_return_end(a, curve, output) : output.size();
+    if (end < output.size()) {
+        const float tip = output.back().radius;
+        output.resize(end);
+        output.back().radius = tip;
+    }
+    return true;
 }
 
 namespace {
@@ -509,7 +581,8 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
         const auto right = j + 1 < n ? (jets[j + 1].position - p) * (1.f / chord[j + 1]) : Vec3f{};
         auto tangent = unit(left + right);
         if (!j)
-            tangent = unit(right + normal * .50f);
+            tangent = unit(right + normal * (profile.ascending_feature || a.scalp.is_explicit || a.explicit_head ? .50f :
+                std::clamp(.26f - dot(right, normal), 0.f, .32f)));
         jets[j].tangent = tangent * (tight ? .32f : .83f);
         if (j && j + 1 < n) {
             const auto turn = right - left;
@@ -952,7 +1025,7 @@ bool grow_rooted(const SourceAnalysis &a, const DraftCurve &curve, ScalpPin pin,
     }
     if (!channel && travel > 2.5f * mm) {
         const auto up = unit(root - h), down = unit(target - h);
-        const float peak = std::min(.38f * travel, loft);
+        const float peak = std::min((profile.ascending_feature || a.scalp.is_explicit || a.explicit_head ? .38f : .17f) * travel, loft);
         const float end_height = core.empty() ? std::clamp(dot(front.sample.position - target,
                                                                scalp_normal(a, landing)), 0.f, .13f * r) : 0.f;
         for (float u : {.28f, .62f}) {
@@ -1229,7 +1302,8 @@ std::optional<ScalpPin> part_takeoff(const SourceAnalysis &a, const DraftCurve &
         return {};
     const auto &front = exterior.front();
     const float bank_side = curve.pin.triangle >= 0 ? std::copysign(1.f, part.distance(root)) : side;
-    const float launch_tilt = std::lerp(.11f, .32f, curve.flyaway_key);
+    const float launch_tilt = a.scalp.is_explicit || a.explicit_head ? std::lerp(.11f, .32f, curve.flyaway_key) :
+        std::lerp(.34f, .46f, curve.flyaway_key);
     const float min_span = std::min(30.f * mm, .30f * r);
     const float max_span = std::min(56.f * mm, .73f * r);
     thread_local std::vector<DraftPoint> knots;
@@ -1280,7 +1354,7 @@ std::optional<ScalpPin> part_takeoff(const SourceAnalysis &a, const DraftCurve &
 
 std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, const ScalpRoute &route,
                                      std::span<const DraftPoint> exterior, const DraftCurve &curve,
-                                     const FiberProfile &profile, RootedFiber &fiber) {
+                                     const FiberProfile &profile, RootedFiber &fiber, const LaunchPlan &plan) {
     const ExteriorTailGuard tail_guard(exterior);
     const auto front = exterior.front().sample.position;
     const float radius = a.cranial.skull_radius;
@@ -1306,6 +1380,43 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
             return route.pin;
         return {};
     }
+    // A cap-mounted lobe should emerge along its own tangent. Landing at
+    // the opposite end via the component potential makes a visible hairpin
+    // over the lobe. Try a short, buried lead-in on the local bed first;
+    // grow_rooted still certifies the complete approach and measured rail.
+    const bool mounted = curve.braid_bundle >= 0 && profile.ascending_feature;
+    const bool cap = curve.updo_region == MTG_UPDO_CAP && curve.pin.triangle < 0 &&
+                     length(front - a.cranial.head_center) < 1.55f * radius;
+    if ((mounted || cap) && !a.scalp.is_explicit) {
+        const auto along = unit(exterior[std::min<std::size_t>(4, exterior.size() - 1)].sample.position - front);
+        const auto up = unit(front - a.cranial.head_center);
+        const auto side = unit(cross(up, along));
+        for (float scale : {1.f, .45f, 0.f}) {
+            const float lead = (.20f + .07f * curve.density_key) * radius * scale;
+            const auto seed = front - along * lead + side * ((curve.flyaway_key - .5f) * .06f * radius);
+            const auto pin = pin_to_scalp(a.scalp, seed, 1.18f * radius);
+            if (!pin)
+                continue;
+            const auto root = scalp_pin_position(a.scalp, *pin);
+            const auto normal = scalp_normal(a, *pin);
+            const auto delta = front - root;
+            const float span = length(delta);
+            if (cap && (span > .55f * radius || dot(delta, along) < -.12f * span || crosses_part(a, root, front)))
+                continue;
+            if (dot(delta, normal) < .02f * span)
+                continue;
+            const auto bend = mix(root, front, .74f) - along * (.28f * lead);
+            if (grow_rooted(a, curve, *pin, *pin, std::array{bend}, exterior, profile, fiber, true))
+                return pin;
+            // Curve a longer approach along the fitted head instead of
+            // cutting a chord across an unsupported pocket behind the lock.
+            const auto center = a.cranial.head_center;
+            const auto bow = center + unit(mix(root, front, .5f) - center) *
+                                          (.5f * (length(root - center) + length(front - center)));
+            if (grow_rooted(a, curve, *pin, *pin, std::array{bow, bend}, exterior, profile, fiber, true))
+                return pin;
+        }
+    }
     if (const auto pin = part_takeoff(a, curve, exterior, profile, fiber))
         return pin;
     // A short rail ending on the crown is a broken patch of a lock. Its
@@ -1315,7 +1426,7 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
         return {};
     if (curve.pin.triangle >= 0) {
         auto landing = a.scalp.is_explicit ? region_pin(a, front, authored_roof_reach * radius, {}, &curve.pin)
-                                          : radial_pin(a, unit(front - a.cranial.head_center), &curve.pin);
+                                           : radial_pin(a, unit(front - a.cranial.head_center), &curve.pin);
         if (!landing && !a.scalp.is_explicit)
             landing = pin_to_scalp(a.scalp, front);
         if (landing && (grow_rooted(a, curve, curve.pin, *landing, {}, exterior, profile, fiber) ||
@@ -1323,32 +1434,70 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
             return curve.pin;
         return {};
     }
-    auto attempt = [&](ScalpPin landing, Vec3f forward, float reach, std::span<const Vec3f> core)
-        -> std::optional<ScalpPin> {
+    auto attempt = [&](ScalpPin landing, Vec3f forward, float reach,
+                       std::span<const Vec3f> core) -> std::optional<ScalpPin> {
         const auto p = scalp_pin_position(a.scalp, landing);
         const auto n = scalp_normal(a, landing);
+        const auto axis = unit(tangent(plan.forward, n));
         auto along = unit(tangent(forward, n));
-        const auto flow = scalp_flow(a, p, n);
         if (length(along) < .5f)
-            along = flow;
-        const auto lateral = unit(cross(n, along));
-        const float scatter = (2.f * curve.flyaway_key - 1.f);
-        const float lead = .58f + .88f * curve.density_key;
-        // Search both sides of the preferred tributary while holding the part
-        // and cavity boundaries. Narrowing is a last resort near a hairline.
-        for (float scale : {1.f, .58f, -.45f, 0.f}) {
-            const auto seed = p - along * (scale * lead * reach) + lateral * (scale * scatter * .80f * reach);
+            along = scalp_flow(a, p, n);
+        const bool family = !profile.ascending_feature && length(axis) > .5f;
+        const auto lateral = family ? plan.transverse : unit(cross(n, along));
+        const auto scatter = family ? plan.offset : (2.f * curve.flyaway_key - 1.f) * .80f * reach;
+        const auto lead = family ? .91f : .58f + .88f * curve.density_key;
+        const auto run = unit(exterior[std::min<std::size_t>(4, exterior.size() - 1)].sample.position - front);
+        // Rank actual certified fits, not just pins. The cache is scoped to
+        // this same exterior; each trial owns independent prefix controls.
+        std::optional<ScalpPin> best;
+        float cost = INFINITY;
+        RootedFiber trial;
+        unsigned successes = 0;
+        for (unsigned k = 0; k < 5; ++k) {
+            const bool planned = k == 0;
+            if (planned && (!family || plan.seat.triangle < 0))
+                continue;
+            const float scale = std::array{1.f, 1.f, .58f, .25f, 0.f}[k];
+            const auto dir = family && k == 1 ? unit(axis + along * .55f) : along;
+            const auto base = planned ? scalp_pin_position(a.scalp, plan.seat) : p - dir * (scale * lead * reach);
+            if (planned && length(base - p) > .37f * radius)
+                continue;
+            const auto seed = base + lateral * (scale * scatter);
             const auto pin = region_pin(a, seed, std::min(.13f * radius, reach), {}, &landing);
-            if (pin && grow_rooted(a, curve, *pin, landing, core, exterior, profile, fiber))
-                return pin;
+            if (!pin || !grow_rooted(a, curve, *pin, landing, core, exterior, profile, trial))
+                continue;
+            const auto &points = trial.points;
+            const auto root = points[0].sample.position;
+            const auto launch = unit(points[1].sample.position - root);
+            const auto normal = scalp_normal(a, *pin);
+            float worst = dot(launch, run), turn = 0.f;
+            unsigned crossings = 0;
+            for (unsigned j = 1; j < points.size() && j <= trial.gather + 4; ++j) {
+                const auto x = points[j - 1].sample.position, y = points[j].sample.position;
+                worst = std::min(worst, dot(unit(y - x), launch));
+                if (j > 1)
+                    turn += length(unit(y - x) - unit(x - points[j - 2].sample.position));
+                crossings += crosses_part(a, x, y);
+            }
+            const float score = 4.f * crossings + 2.8f * std::max(0.f, .15f - worst) +
+                                .9f * std::max(0.f, turn - 1.15f) +
+                                (family ? .65f * (1.f - dot(axis, unit(tangent(launch, normal)))) : 0.f) +
+                                2.f * std::max(0.f, dot(launch, normal) - .74f) + (planned ? 0.f : .18f);
+            if (score < cost) {
+                cost = score;
+                best = pin;
+                std::swap(fiber, trial);
+            }
+            if (!family || cost < .18f || ++successes == 2)
+                break;
         }
-        return {};
+        return best;
     };
-    // Use the local projection before following the interior channel. Spread
-    // neighboring follicles along the scalp without moving the emergence.
     const auto inset = inset_core(a, exterior.front().sample);
     if (const auto direct = local_scalp_pin(a, exterior.front().sample, inset);
         direct && (!a.scalp.is_explicit || cranial_follicle(a, scalp_pin_position(a.scalp, *direct)))) {
+        // The direct projection is the exit witness. The plan's seat is the
+        // upstream follicle: grow_rooted must trace between those stations.
         if (const auto pin = attempt(*direct, heading, .15f * radius, {}))
             return pin;
         if (grow_rooted(a, curve, *direct, *direct, {}, exterior, profile, fiber, true))
@@ -1360,6 +1509,44 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
         return {};
     const auto takeoff = route.core.front();
     const auto rail = std::span(route.core).subspan(1);
+    // A cap rail can start beyond the actual hairline. Its shortest graph
+    // path then runs from the crown down the same bank that the rail climbs.
+    // Seat it at the first reachable upstream bed instead of going out and
+    // back. Keep the entire downstream arm, including its throat witness.
+    const bool bank = !a.scalp.is_explicit && !profile.ascending_feature && curve.braid_bundle < 0 &&
+                      length(front - a.cranial.head_center) < 1.55f * radius &&
+                      (cap || dot(front - takeoff, heading) < 0.f);
+    if (bank && length(front - takeoff) > .32f * radius) {
+        const auto initial = length(takeoff - front);
+        for (std::size_t j = 1; j + 2 < exterior.size(); ++j) {
+            const auto &seat = exterior[j].sample;
+            if (length(takeoff - seat.position) > initial - .10f * radius)
+                continue;
+            const auto pin = local_scalp_pin(a, seat, inset_core(a, seat));
+            if (!pin)
+                continue;
+            const auto root = scalp_pin_position(a.scalp, *pin);
+            const auto along = unit(exterior[j + 2].sample.position - seat.position);
+            if (length(seat.position - root) > .45f * radius || dot(seat.position - root, along) < -.05f * radius)
+                continue;
+            if (grow_rooted(a, curve, *pin, *pin, {}, exterior.subspan(j), profile, fiber, true))
+                return pin;
+        }
+    }
+    // A graph connection can go around the blind end of a tube and
+    // approach a proximal exterior fragment from below. Such a connection
+    // cannot supply a forward graft. Let the contact solver use a donor
+    // on the incoming wall instead, before this prefix propagates to peers.
+    if (!a.scalp.is_explicit && !profile.ascending_feature && !cap && rail.size() > 2) {
+        const auto head = a.cranial.head_center;
+        const auto start = length(front - head);
+        const auto up = unit(a.cranial.crown_center - head);
+        const auto departure = exterior[std::min<std::size_t>(3, exterior.size() - 1)].sample.position - front;
+        for (const auto p : rail)
+            if (length(p - head) > std::max(1.65f * radius, start + .35f * radius) &&
+                dot(front - p, up) > .40f * radius && dot(front - p, departure) < 0.f)
+                return {};
+    }
     auto reach = std::lerp(.21f, .39f, curve.density_key) * radius;
     // First try a shorter arch into a compatible witness along the measured
     // route. Retain the full channel when a tight fold blocks that shortcut.
@@ -3696,29 +3883,35 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
     const float mm = a.frame.canonical_mm(1.f), r = a.cranial.skull_radius;
     const float pitch = 15.f * mm;
     struct Site { std::size_t stream; unsigned station; Vec3f position, heading; };
-    for (unsigned sweep = 0; sweep < 2; ++sweep) {
+    // Propagate successful fits through successive supported plait contacts.
+    // Only newly rooted donors can improve an unresolved lane on the next pass.
+    std::vector<unsigned char> frontier(streams.size());
+    for (std::size_t sweep = 0; sweep < 2 || (d.tracked_plaits && sweep < streams.size()); ++sweep) {
         std::unordered_map<Cell, std::vector<Site>, CellHash> field;
         for (std::size_t i = 0; i < streams.size(); ++i) {
             const auto &donor = streams[i];
-            if (donor.curve.pin.triangle < 0 || donor.curve.stem_routed ||
+            if ((sweep >= 2 && (!frontier[i] || donor.curve.braid_bundle < 0)) ||
+                donor.curve.pin.triangle < 0 || donor.curve.stem_routed ||
                 donor.curve.updo_region == MTG_UPDO_COIL)
                 continue;
             const auto &points = donor.fiber.points;
             for (unsigned j = donor.fiber.gather + 1; j < points.size(); ++j) {
                 const auto p = points[j].sample.position;
-                if (p.z > head.z + .23f * r)
+                if (p.z > head.z + .23f * r && !f.relief_lobe(donor.curve.source_component))
                     continue;
                 const auto dir = unit(p - points[j - 1].sample.position);
                 // The lateral plait bands miss the center of the back. Add
                 // descending posterior rails, not midline bangs or crossflow.
                 const bool posterior = a.scalp.is_explicit && p.x < head.x - .35f * r && dir.z < -.35f;
-                if (!posterior && std::abs(p.y - head.y) < .47f * r)
+                const bool tracked = d.tracked_plaits && donor.curve.braid_bundle >= 0;
+                if (!posterior && !tracked && std::abs(p.y - head.y) < .47f * r)
                     continue;
                 field[cell_at(p, 1.f / pitch)].push_back({i, j, p, dir});
             }
         }
         if (field.empty())
             return;
+        std::fill(frontier.begin(), frontier.end(), 0);
         // The lookup owns its immutable stations and refers only to streams
         // that were already valid at the beginning of this sweep.
         parallel_ranges(streams.size(), o.thread_count, 12, [&](std::size_t first, std::size_t last) {
@@ -3732,10 +3925,13 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                     if (attempted >= 4)
                         break;
                     const auto &curve = d.curves[row];
-                    if (curve.stem_routed || curve.updo_region == MTG_UPDO_COIL || curve.pin.triangle >= 0)
+                    if ((sweep >= 2 && curve.braid_bundle < 0) || curve.stem_routed ||
+                        curve.updo_region == MTG_UPDO_COIL || curve.pin.triangle >= 0)
                         continue;
                     const auto input = std::span(d.points).subspan(curve.points.first, curve.points.count);
-                    if (input.size() < 5 || (!a.scalp.is_explicit && input.back().sample.position.z > head.z - .93f * r))
+                    const bool plait = d.tracked_plaits && curve.braid_bundle >= 0;
+                    if (input.size() < 5 || (!plait && !a.scalp.is_explicit &&
+                        input.back().sample.position.z > head.z - .93f * r))
                         continue;
                     ++attempted;
                     const auto profile = fiber_profile(a, f, curve, input);
@@ -3759,6 +3955,10 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                                     if (near == field.end())
                                         continue;
                                     for (const auto &site : near->second) {
+                                        const auto other = streams[site.stream].curve.braid_bundle;
+                                        if (d.tracked_plaits && other != curve.braid_bundle &&
+                                            (other >= 0 || f.relief_lobe(curve.source_component)))
+                                            continue;
                                         const auto delta = p - site.position;
                                         const float gap = length(delta);
                                         const float align = dot(advance, site.heading);
@@ -3786,6 +3986,15 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                         const auto &donor = streams[site.stream];
                         const auto &seat = exterior[choice.local].sample;
                         const auto &launch = donor.fiber.points[site.station].sample;
+                        // A tangent match at contact does not license a return
+                        // to an earlier station of the same descending trunk.
+                        if (plait && !f.relief_lobe(curve.source_component)) {
+                            const auto tip = exterior.back().sample.position;
+                            const auto up = unit(a.cranial.crown_center - head);
+                            if (dot(tip - launch.position, up) > .16f * r &&
+                                length(tip - head) + .12f * r < length(launch.position - head))
+                                continue;
+                        }
                         if (!fiber_edit_span(a, launch, seat, false, false) &&
                             (crosses_cavity(a, launch.position, seat.position) ||
                              !source_span_supported(a, launch.position, seat.position, 3.1f * mm)))
@@ -3805,7 +4014,8 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                         stream.curve.scalp_gather_end = fiber.gather;
                         stream.curve.authored_shell_entry = fiber.authored_shell_entry;
                         stream.exterior = exterior;
-                        // Both sweeps consume geometry only. fit_root_masters
+                        frontier[i] = 1;
+                        // Sweeps consume geometry only. fit_root_masters
                         // restores the recipient profile before binding once.
                         stream.grafted = true;
                         break;

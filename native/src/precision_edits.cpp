@@ -649,7 +649,7 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
         for (auto i = first; i < last; ++i) {
             const auto &c = d.curves[i];
             const auto path = path_of(unsigned(i));
-            if (c.stem_routed || c.braid_bundle >= 0 || path.size() < 4 ||
+            if (c.stem_routed || c.braid_bundle >= 0 || c.updo_region == MTG_UPDO_CAP || path.size() < 4 ||
                 path.back().sample.position.z < roof_floor || path.front().sample.position.z < roof_floor)
                 continue;
             float extent = 0.f;
@@ -728,13 +728,18 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
             }
             auto dir = unit(pin - center);
             const float side = std::copysign(1.f, part(pin));
-            const bool part_bank = bank_weight(pin) > .015f;
+            // A refill on a gathered cap terminates at the tie, not at a
+            // dangling lock on the far side of the crown.
+            auto shell = support[face].shell;
+            if (shell.ref.face < 0)
+                continue;
+            const bool pulled = f.has_updo_bun && allows_ascending_tip(a, f, f.feature_by_face[shell.ref.face], pin);
+            const bool part_bank = !pulled && bank_weight(pin) > .015f;
             const float phase = random(key + 4);
             const float depth = std::lerp(.20f, .65f, random(key + 5));
             const float root_radius = std::min(o.root_radius_mm, .40f) * mm * std::lerp(.82f, 1.12f, phase);
             const float tip_radius = std::min(root_radius, o.tip_radius_mm * mm);
             const float extension = .86f + .36f * random(key + 6);
-            auto shell = support[face].shell;
             if (valley_seed) {
                 // Start the transition at the measured shoulder and connect
                 // it to a downstream lock while heading out of the part.
@@ -776,8 +781,18 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
                 const auto fan = unit(down * .7f + radial - dir * dot(radial, dir));
                 if (length(field) < .5f)
                     field = fan;
-                const float bank = part_weight * (1.f - ease((float(j) - 2.f) / 9.f));
-                field = unit(mix(field, away, bank * .84f));
+                if (pulled) {
+                    const auto delta = f.updo_gather - p;
+                    const auto pull = delta - dir * dot(delta, dir);
+                    if (length(pull) < .16f * radius)
+                        break;
+                    if (dot(field, pull) < 0.f)
+                        field = field * -1.f;
+                    field = unit(mix(field, unit(pull), .68f));
+                } else {
+                    const float bank = part_weight * (1.f - ease((float(j) - 2.f) / 9.f));
+                    field = unit(mix(field, away, bank * .84f));
+                }
                 if (dot(field, forward) < -.14f)
                     field = unit(mix(forward, field, .30f));
                 forward = unit(field * .44f + (forward - dir * dot(forward, dir)) * .56f);
@@ -788,6 +803,8 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
                 if (foot && within_part(foot->position) && part(foot->position) * side < 0.f)
                     break;  // Graft along the last supported bank station below.
                 if (!foot) {
+                    if (pulled)
+                        break;
                     // Leave the cap at a measured temple or nape and let
                     // the undercoat drape into the lower lock. Near-edge
                     // follicles can use this same route from their own pin.
@@ -894,7 +911,7 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
             // supported handoff exists. Search back through the last few cap
             // stations if the trim boundary arrived before the uncut lock.
             bool grafted = false;
-            for (unsigned retry = 0; out.points.size() >= 3 && retry < 4; ++retry) {
+            for (unsigned retry = 0; !pulled && out.points.size() >= 3 && retry < 4; ++retry) {
                 const auto seat = out.points.back();
                 const auto heading = unit(seat.sample.position - out.points[out.points.size() - 2].sample.position);
                 if (downstream.graft(out.points, seat, heading, side > 0.f, depth, root_radius)) {
@@ -905,7 +922,7 @@ void bridge_crown_gaps(const SourceAnalysis &a, const FlowAndFeatures &f, const 
                     break;
                 out.points.pop_back();
             }
-            if (!grafted && !out.points.empty() &&
+            if (!pulled && !grafted && !out.points.empty() &&
                 out.points.back().sample.position.z > center.z + .35f * radius) {
                 out.points.clear();
                 continue;
@@ -2009,7 +2026,9 @@ bool release_compact_crest(const SourceAnalysis &a, const DraftCurve &curve, std
 
 bool round_terminal_crest(const SourceAnalysis &a, const DraftCurve &curve, std::span<const DraftPoint> path,
                            unsigned join, float mm, std::vector<DraftPoint> &out) {
-    if (path.size() < join + 6 || !curve.stem_routed)
+    // Measured plumes already release together in the transported cut.
+    // Re-clipping at each fiber's apex reopens that tapered silhouette.
+    if (path.size() < join + 6 || !curve.stem_routed || length(curve.plume_width_axis) > .5f)
         return false;
     const auto pos = [&](unsigned j) { return path[j].sample.position; };
     const auto head = a.cranial.head_center;

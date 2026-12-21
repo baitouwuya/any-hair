@@ -18,6 +18,7 @@ SOURCES = (
     "precision_edits",
     "precision_curve_refiner",
     "precision_postpass",
+    "macro_guides",
     "facial_hair",
     "structural_evidence",
     "card_geometry",

@@ -567,6 +567,83 @@ class BlenderTests(unittest.TestCase):
         bpy.context.view_layer.update()
         return source, head, open_head, scalp, group.name, top_count, config
 
+    def test_penetrating_forehead_preserves_shell_coverage_and_pins(self):
+        from dataclasses import replace
+        from mathutils import Vector
+        from mathutils.bvhtree import BVHTree
+        from test_facial_groom import evaluated_cubic
+
+        source, head, *_, config = self._explicit_native_fixture()
+        config = replace(config, strand_count=1500, points_per_strand=24)
+        skin = BVHTree.FromObject(head, bpy.context.evaluated_depsgraph_get())
+        center, radii = np.array([0., 0., .15]), np.array([.097, .086, .106])
+        axis = np.array([0., -.53, .85])
+        axis /= np.linalg.norm(axis)
+
+        def directions(points):
+            delta = (points - center) / radii
+            return delta / np.linalg.norm(delta, axis=1, keepdims=True)
+
+        def inside(point):
+            hit, normal, _, _ = skin.find_nearest(point)
+            return (Vector(point) - hit).dot(normal) < -1.e-6
+
+        # Dent only the outer half of the closed, lined shell. Leave the
+        # inward-facing lining in place even where it already intersects skin.
+        mesh = source.data
+        vertices = abi._read(mesh.vertices, 'co', 3, np.float32)
+        shell = vertices[:len(vertices) // 2]
+        direction = directions(shell)
+        t = np.clip((direction @ axis - .54) / .24, 0., 1.)[:, None]
+        shell += (center + direction * (radii - .012) - shell) * (t * t * (3. - 2. * t))
+        self.assertGreater(sum(map(inside, shell)), len(shell) // 3)
+        mesh.vertices.foreach_set('co', vertices.ravel())
+        mesh.update()
+        bpy.context.view_layer.update()
+        mesh.calc_loop_triangles()
+
+        with abi.solve(bpy.context, source, head, config) as out:
+            n, guides = out.curve_count, out.stats.guide_curve_count
+            stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            self.assertTrue(stats['explicit_head_closed'])
+            self.assertEqual(out.stats.input_triangle_count, len(mesh.loop_triangles))
+            self.assertEqual(out.stats.degenerate_triangle_count, 0)
+            self.assertEqual(n - guides, config.strand_count)
+            self.assertGreater(guides, 0)
+            self.assertGreater(stats['surface_trace_count'], 0)
+            xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+            offsets = abi._view(out.curves.offsets, n + 1).ravel()
+            joins = abi._view(out.curves.scalp_gather_end, n).ravel()
+            counts = np.diff(offsets)
+            self.assertGreaterEqual(counts.min(), 4)
+            self.assertTrue(np.isfinite(xyz).all())
+            self.assertTrue(np.all((joins > 0) & (joins < counts)))
+            # Budget refill elsewhere can hide a bald patch. Count distinct
+            # render fibers emerging in the fully indented cap, not their roots.
+            entry = directions(xyz[(offsets[:-1] + joins)[guides:]])
+            self.assertGreater(np.mean(entry @ axis > .78), .10)
+
+            scalp = out.scalp
+            faces = abi._view(out.curves.root_triangle, n).ravel()
+            bary = abi._view(out.curves.root_barycentric, n, 3)
+            self.assertTrue(np.all((faces >= 0) & (faces < scalp.triangle_count)))
+            self.assertTrue(np.all(bary >= -1.e-6))
+            np.testing.assert_allclose(bary.sum(axis=1), 1., atol=1.e-6)
+            triangles = abi._view(scalp.triangle_indices, scalp.triangle_count, 3)
+            bed = abi._view(scalp.positions_xyz, scalp.vertex_count, 3)
+            pins = np.einsum('ij,ijk->ik', bary, bed[triangles[faces]])
+            np.testing.assert_allclose(xyz[offsets[:-1]], pins, atol=1.e-6)
+
+            # A single inside sample on the endpoint-clamped cubic counts
+            # against the entire curve (guides and fibers alike).
+            penetrating = 0
+            for count in np.unique(counts):
+                starts = offsets[:-1][counts == count]
+                controls = xyz[starts[:, None] + np.arange(count)]
+                curves = evaluated_cubic(controls, samples=4 * (count - 3) + 1)
+                penetrating += sum(any(map(inside, curve)) for curve in curves)
+            self.assertLess(penetrating / n, .01)
+
     def test_direct_binding_native_modes(self):
         from tempfile import TemporaryDirectory
         from any_hair.core import generate_volumetric_groom
@@ -1116,6 +1193,469 @@ class BlenderTests(unittest.TestCase):
             self.assertGreater(np.count_nonzero(distal & (canonical[:, 1] < -.25)), 50)
             roots = abi._view(out.curves.root_triangle, out.curve_count).ravel()[rows]
             self.assertTrue(np.all(roots >= 0))
+
+    @staticmethod
+    def _gather_metrics(out, stats):
+        # Work in skull radii, on native controls before any Blender finish.
+        offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+        xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+        joins = abi._view(out.curves.scalp_gather_end, out.curve_count).ravel()
+        starts, ends = offsets[:-1], offsets[1:] - 1
+        counts = np.diff(offsets)
+        local = np.arange(len(xyz)) - np.repeat(starts, counts)
+        steps = np.diff(xyz, axis=0, append=xyz[-1:])
+        steps[ends] = 0.
+        lengths = np.linalg.norm(steps, axis=1)
+        tangents = steps / np.maximum(lengths[:, None], 1e-12)
+        cosines = np.einsum('ij,ij->i', tangents, np.roll(tangents, -1, axis=0))
+        turns = np.degrees(np.arccos(np.clip(cosines, -1., 1.)))
+        turns[ends] = turns[ends - 1] = 0.  # No angles between different strands.
+        prefix = np.add.reduceat(np.where(local < np.repeat(joins + 2, counts), turns, 0.), starts)
+        radius = stats['skull_radius_world']
+        reach = np.linalg.norm(xyz - stats['cranial_center_world'], axis=1) / radius
+        peak = np.maximum.reduceat(reach, starts)
+        arc = np.add.reduceat(lengths, starts) / radius
+        chord = np.linalg.norm(xyz[ends] - xyz[starts], axis=1) / radius
+        strong = (chord < .45 * arc) & (np.add.reduceat(turns, starts) >= 230.)
+        return prefix, peak, reach[ends], arc, strong
+
+    def test_macro_budget_on_tiny_groom_is_thread_deterministic(self):
+        from test_front_auto_bvh4 import MTG_FRONT_POS_X, _make_wig_mesh, _solve_raw
+
+        mesh = _make_wig_mesh()
+        lib = abi.load_library()
+        options = dict(front_axis=MTG_FRONT_POS_X, strand_count=64, points_per_curve=16)
+        serial = _solve_raw(lib, *mesh, thread_count=1, **options)
+        parallel = _solve_raw(lib, *mesh, thread_count=4, **options)
+        self.assertEqual(serial['render_curve_count'], 64)
+        self.assertTrue(0 < serial['guide_curve_count'] < 32)
+        for field in ('points', 'root_triangles', 'offsets'):
+            np.testing.assert_array_equal(serial[field], parallel[field], err_msg=field)
+
+    @staticmethod
+    def _macro_contacts(points, offsets):
+        """Independent adaptive cubic chord audit, in world mm (not CV proximity)."""
+        from mathutils.kdtree import KDTree
+        from test_facial_groom import evaluated_cubic
+
+        counts = np.diff(offsets)
+        pieces, owners = [], []
+        for count in np.unique(counts):
+            rows = np.flatnonzero(counts == count)
+            controls = points[offsets[rows, None] + np.arange(count)].astype(float) * 1000.
+            # Recover exact Bezier pieces using two interior cubic evaluations.
+            samples = evaluated_cubic(controls, samples=3 * (count - 3) + 1)
+            a, b, c, d = (samples[:, i:i+3*(count-3):3] for i in range(4))
+            u, v = (27*b - 8*a - d) / 6, (27*c - a - 8*d) / 6
+            pieces.append(np.stack([a, (2*u-v)/3, (2*v-u)/3, d], axis=2).reshape(-1, 4, 3))
+            owners.append(np.repeat(rows, count - 3))
+        pieces, owners = np.concatenate(pieces), np.concatenate(owners)
+        chords, ids = [], []
+        while len(pieces):
+            a, b, c, d = pieces.transpose(1, 0, 2)
+            delta = (d - a) / 3
+            split = ((np.linalg.norm(delta, axis=1) > 2.5) |
+                     (np.linalg.norm(b - a - delta, axis=1) > .035) |
+                     (np.linalg.norm(c - d + delta, axis=1) > .035))
+            chords.append(pieces[~split, ::3])
+            ids.append(owners[~split])
+            a, b, c, d = pieces[split].transpose(1, 0, 2)
+            ab, bc, cd = (a+b)/2, (b+c)/2, (c+d)/2
+            left, right = (ab+bc)/2, (bc+cd)/2
+            mid = (left+right)/2
+            pieces = np.concatenate([np.stack([a, ab, left, mid], axis=1), np.stack([mid, right, cd, d], axis=1)])
+            owners = np.tile(owners[split], 2)
+        a, b = np.concatenate(chords).transpose(1, 0, 2)
+        owner = np.concatenate(ids)
+        size = np.linalg.norm(b-a, axis=1)
+        unit = (b-a) / size[:, None]
+        centers = (a+b)/2
+        tree = KDTree(len(a))
+        for i, p in enumerate(centers):
+            tree.insert(p, i)
+        tree.balance()
+        # Each half-chord is at most 3.75 mm; exact finite-segment closest
+        # points below distinguish a true 1.5 mm contact from a box overlap.
+        def dot(x, y):
+            return np.einsum('ij,ij->i', x, y)
+
+        pairs = set()
+        for start in range(0, len(a), 4096):
+            near = [(i, j) for i in range(start, min(start + 4096, len(a)))
+                    for _, j, _ in tree.find_range(centers[i], 9.001) if j < i and owner[i] != owner[j]]
+            if not near:
+                continue
+            i, j = np.asarray(near).T
+            cos = dot(unit[i], unit[j])
+            mask = (cos <= 0.) & (cos >= np.cos(np.deg2rad(140.)))
+            i, j, cos = i[mask], j[mask], cos[mask]
+            delta = a[i] - a[j]
+            x, y = dot(delta, unit[i]), dot(delta, unit[j])
+            s = np.clip((cos*y - x) / (1 - cos*cos), 0., size[i])
+            t = np.clip(y + cos*s, 0., size[j])
+            s = np.clip(cos*t - x, 0., size[i])
+            gap = np.linalg.norm(delta + s[:, None]*unit[i] - t[:, None]*unit[j], axis=1)
+            pairs.update(tuple(sorted((owner[l], owner[r]))) for l, r in zip(i[gap <= 1.5], j[gap <= 1.5]))
+        return len(pairs)
+
+    @staticmethod
+    def _macro_drive(points, offsets, split, donor):
+        """All 64k actual assignments, at 25 equal-arc stations on evaluated splines."""
+        from test_facial_groom import evaluated_cubic
+
+        counts = np.diff(offsets)
+        tracks = np.empty((len(counts), 25, 3), np.float32)
+        for count in np.unique(counts):
+            rows = np.flatnonzero(counts == count)
+            basis = evaluated_cubic(np.eye(count)[None], samples=4 * (count - 3) + 1)[0]
+            for start in range(0, len(rows), 1024):
+                ix = rows[start:start+1024]
+                p = basis @ points[offsets[ix, None] + np.arange(count)]
+                lengths = np.cumsum(np.linalg.norm(np.diff(p, axis=1), axis=2), axis=1)
+                arc = np.column_stack([np.zeros(len(ix)), lengths / lengths[:, -1:]])
+                row = np.arange(len(ix))[:, None]
+                target = np.linspace(0., 1., 25)
+                j = np.searchsorted((arc + 2*row).ravel(), target + 2*row) - row * arc.shape[1] - 1
+                j = j.clip(0, arc.shape[1] - 2)
+                t = (target - arc[row, j]) / np.maximum(arc[row, j+1] - arc[row, j], 1.e-15)
+                tracks[ix] = p[row, j] + (p[row, j+1] - p[row, j]) * t[..., None]
+        tangents = np.diff(tracks, axis=1)
+        tangents /= np.linalg.norm(tangents, axis=2, keepdims=True)
+        master = donor[split:]
+        cos = np.einsum('ijk,ijk->ij', tangents[split:], tangents[master])
+        degrees = np.rad2deg(np.arccos(cos.clip(-1., 1.))).mean(axis=1)
+        gap = np.linalg.norm(tracks[split:] - tracks[master], axis=2).mean(axis=1) * 1000.
+        return np.percentile(degrees, [50, 90]), np.percentile(gap, [50, 90])
+
+
+    def test_native_guide_families(self):
+        """Audit both ABI populations, before GN finish or export guide reduction."""
+        from any_hair.core import GroomConfig
+        from mathutils.kdtree import KDTree
+
+        def unit(v):
+            return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1.e-12)
+
+        def dot(a, b):
+            return np.einsum('...i,...i->...', a, b)
+
+        def audit(name, out):
+            stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            head = np.asarray(stats['cranial_center_world'])
+            radius = stats['skull_radius_world']
+            split = out.stats.guide_curve_count
+            self.assertEqual(out.curve_count - split, 64000)
+            offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+            points = abi._view(out.points.positions_xyz, out.point_count, 3)
+            starts, ends = offsets[:-1], offsets[1:] - 1
+            counts = np.diff(offsets)
+
+            def column(key):
+                return abi._view(getattr(out.curves, key), out.curve_count).ravel()
+
+            join = column('scalp_gather_end')
+            self.assertTrue(np.all((join >= 2) & (join <= np.minimum(8, counts - 2))))
+            donor = column('guide_curve_index')
+            np.testing.assert_array_equal(donor[:split], np.arange(split))
+            self.assertTrue(np.all((donor >= 0) & (donor < split)))
+            np.testing.assert_array_equal(column('lock_id'), column('lock_id')[donor])
+            bind = abi._view(out.points.xpbd_bind_u, out.point_count).ravel()
+            delta = np.diff(bind)
+            delta[ends[:-1]] = 1.
+            self.assertTrue(np.all(delta > 0.))
+            self.assertTrue(np.all(bind[starts] == 0.) and np.all(bind[ends] == 1.))
+            root = points[starts]
+            triangles = column('root_triangle')
+            self.assertTrue(np.all((triangles >= 0) & (triangles < out.scalp.triangle_count)))
+            vertices = abi._view(out.scalp.positions_xyz, out.scalp.vertex_count, 3)
+            faces = abi._view(out.scalp.triangle_indices, out.scalp.triangle_count, 3)
+            tri = vertices[faces[triangles]]
+            weights = abi._view(out.curves.root_barycentric, out.curve_count, 3)
+            np.testing.assert_allclose(root, np.einsum('ij,ijk->ik', weights, tri), rtol=0., atol=1.e-6)
+            normal = unit(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]))
+            normal *= np.sign(dot(normal, root - head))[:, None]
+            edge = np.diff(points, axis=0, append=points[-1:])
+            edge[ends] = 0.
+            tangent = unit(edge)
+            cosine = dot(tangent, np.roll(tangent, -1, axis=0))
+            cosine[ends] = cosine[ends - 1] = 1.
+            self.assertGreater(float(cosine.min()), np.cos(np.pi / 4))
+            launch = tangent[starts]
+            projected = launch - normal * dot(launch, normal)[:, None]
+            usable = np.linalg.norm(projected, axis=1) > .25
+            projected = unit(projected)
+            spike = (dot(launch, normal) > .95) & (dot(points[starts + join] - root, normal) > .15 * radius)
+            # Four actual exterior edges, never the next curve's first edge.
+            window = np.minimum((starts + join)[:, None] + np.arange(4), ends[:, None])
+            reversal = np.min(dot(launch[:, None], tangent[window]), axis=1) < -.2
+            arc = np.add.reduceat(np.linalg.norm(edge, axis=1), starts)
+            turn = np.add.reduceat(np.arccos(np.clip(cosine, -1., 1.)), starts)
+            high = np.minimum.reduceat(points[:, 2], starts) > head[2]
+            hairpin = high & (column('updo_region') < 0) & (turn >= np.deg2rad(160.)) & (
+                np.linalg.norm(points[ends] - root, axis=1) < .40 * arc)
+            uv = abi._view(out.scalp.vertex_uv, out.scalp.vertex_count, 2)
+            root_uv = abi._view(out.curves.root_uv, out.curve_count, 2)
+            np.testing.assert_allclose(root_uv, np.einsum('ij,ijk->ik', weights, uv[faces[triangles]]), atol=1.e-6)
+            clump = abi._view(out.points.clump_offset_xyz, out.point_count, 3)
+            allowance = abi._view(out.points.finish_allowance, out.point_count).ravel()
+            self.assertTrue(np.all(np.linalg.norm(clump, axis=1) <= .46 * allowance + 1.e-7))
+            self.assertTrue(np.any(clump[offsets[split]:] != 0.))
+            np.testing.assert_array_equal(clump[starts], 0.)
+            # P0: exclude intentional coils and require an actual distal
+            # excursion. A tightly rolled end alone is not a closed return.
+            reach = np.linalg.norm(points - head, axis=1)
+            peak = np.maximum.reduceat(reach, starts)
+            extent = np.maximum.reduceat(np.linalg.norm(points - np.repeat(root, counts, axis=0), axis=1), starts)
+            span = np.linalg.norm(points[ends] - root, axis=1)
+            closed = ((column('updo_region') != 1) & (arc > 1.8 * radius) & (span < .25 * arc) &
+                      (turn >= np.pi) & (extent > .35 * arc) & (span < .45 * extent))
+            self.assertFalse(np.any(closed & (peak > 2.2 * radius)))
+            self.assertTrue(580 <= split <= 610, split)
+            self.assertTrue(np.all((counts[:split] >= 14) & (counts[:split] <= 24)))
+            self.assertLessEqual(np.median(counts[:split]), 16)
+            self.assertEqual(len(np.unique(donor[split:])), split, 'Unoccupied motion master')
+            self.assertLessEqual(out.stats.macro_lock_count, 768)
+            self.assertEqual(np.unique(root[:split], axis=0).shape[0], split)
+            self.assertFalse(spike[:split].any())
+            pitch = dot(normal[:split], launch[:split])
+            self.assertTrue(np.all((pitch >= np.sin(np.deg2rad(15))) & (pitch <= np.sin(np.deg2rad(50)))))
+            chord = np.linalg.norm(points[ends[:split]] - root[:split], axis=1)
+            self.assertFalse(np.any((chord < .40 * arc[:split]) & (turn[:split] >= np.deg2rad(160.)) &
+                                    (column('updo_region')[:split] != 1)))
+            # A soft bend distributed over several stations can still turn
+            # the whole guide back on itself. Only the coil may wrap freely.
+            self.assertFalse(np.any((chord < .45 * arc[:split]) & (turn[:split] >= np.deg2rad(270.)) &
+                                    (column('updo_region')[:split] != 1)))
+            for i in range(split):
+                at = starts[i]
+                self.assertLess(np.sum(np.arccos(cosine[at:at+join[i]+2].clip(-1., 1.))), np.deg2rad(110.))
+                self.assertGreaterEqual((tangent[at:at+join[i]+4] @ launch[i]).min(), -.2)
+            self.assertEqual(self._macro_contacts(points, offsets[:split+1]), 0)
+
+            # The four benchmark meshes face +X after applying the GLB transform.
+            # Infer the cap's lateral axis independently of the native partition.
+            part = np.asarray(stats['crown_parting_world'])
+            side = unit(np.cross(vertices.astype(float).mean(0) - head, [1., 0., 0.]))
+
+            def bank(p):
+                return p @ side >= np.interp(p[..., 0], part[:, 0], part @ side)
+
+            labels = np.column_stack([bank(root), column('updo_region'), column('braid_bundle'), column('foreground_tier')])
+            np.testing.assert_array_equal(labels, labels[donor])
+            from test_facial_groom import evaluated_cubic
+            for count in np.unique(counts[:split]):
+                rows = np.flatnonzero(counts[:split] == count)
+                controls = points[starts[rows, None] + np.arange(count)].astype(float)
+                q = evaluated_cubic(controls, samples=18*(count-3)+1)
+                self.assertFalse(np.any((bank(q) != labels[rows, 0, None]) &
+                                        (np.linalg.norm(q - head, axis=2) < 1.32 * radius)))
+            if name == 'Blue_Hair_No_Headband_P2':
+                self.assertEqual(stats['macro_throats'], 0)
+                self.assertEqual(stats['forward_gathers'], 0)
+            else:
+                self.assertGreater(stats['forward_gathers'], 0)
+            if name in ('Blue_Hair_No_Headband_P2', 'Blonde_Twintails_P2'):
+                self.assertFalse(np.any(column('braid_bundle') >= 0))
+            else:
+                self.assertGreaterEqual(len(np.unique(column('braid_bundle')[:split])), 3)
+            if name == 'Bun_Braid_P2':
+                self.assertGreaterEqual(np.count_nonzero(column('updo_region')[:split] == 1), 10)
+            angle, gap = self._macro_drive(points, offsets, split, donor)
+            self.assertTrue(np.all(angle < [14., 34.]), angle)
+            self.assertTrue(np.all(gap < [30., 60.]), gap)
+            print(f'{name}: {split} guides, 64k drive median/P90: {angle} deg, {gap} mm', flush=True)
+            # Compare like-for-like neighbors, not opposite banks or stacked
+            # plaits. Use a fixed physical radius and count unordered pairs.
+            domain = list(zip(triangles, column('source_component'), column('foreground_tier'),
+                              column('updo_region'), column('braid_bundle')))
+            for lo, hi in ((0, split), (split, out.curve_count)):
+                rows = slice(lo, hi)
+                with self.subTest(population='guides' if not lo else 'render'):
+                    self.assertLess(np.mean(reversal[rows]), .016)
+                    self.assertLess(np.mean(spike[rows]), .022 if lo else .015)
+                    self.assertLess(np.mean(hairpin[rows]), .002)
+                    _, multiplicity = np.unique(root[rows], axis=0, return_counts=True)
+                    self.assertLess(1. - len(multiplicity) / (hi - lo), .002)
+                    self.assertLess(int(multiplicity.max()), 12)
+                    tree = KDTree(hi - lo)
+                    for i in range(lo, hi):
+                        tree.insert(root[i], i)
+                    tree.balance()
+                    if not lo:
+                        # A Poisson set has few (often zero) pairs at 2 mm.
+                        # Require separation *and* exhaust the wider 6 mm chart
+                        # neighborhood across triangles, with zero opposition.
+                        close = [(i, j, gap) for i in range(split) for _, j, gap in tree.find_range(root[i], .006) if i < j]
+                        self.assertGreater(min(gap for _, _, gap in close), .015 * radius)
+                        same = [(i, j) for i, j, _ in close if np.array_equal(labels[i], labels[j])]
+                        self.assertGreater(len(same), 20)
+                        self.assertFalse(any(dot(projected[i], projected[j]) < -.5 for i, j in same))
+                        if name == 'Blonde_Twintails_P2':
+                            cap = vertices[faces].mean(1) - head
+                            rear = cap[(cap[:, 0] < 0) & (cap[:, 2] < .35 * radius)]
+                            distances = [1000 * tree.find(p + head)[2] for p in rear]
+                            self.assertLessEqual(np.percentile(distances, 90), 30.)
+                        continue
+                    pairs = set()
+                    for i in range(lo, hi):
+                        if usable[i]:
+                            for _, k, gap in tree.find_n(root[i], 11):
+                                if .00001 <= gap <= .002 and usable[k] and domain[i] == domain[k]:
+                                    pairs.add((min(i, k), max(i, k)))
+                    self.assertGreater(len(pairs), 500)
+                    opposed = sum(dot(projected[i], projected[k]) < -.5 for i, k in pairs)
+                    self.assertLess(opposed / len(pairs), .009)
+
+        for name in ('Bun_Braid_P2', 'Blonde_Twintails_P2', 'p2_ex08', 'Blue_Hair_No_Headband_P2'):
+            with self.subTest(sample=name):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                bpy.ops.import_scene.gltf(filepath=str(ROOT / f'web/public/samples/{name}.glb'))
+                source, = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
+                bpy.context.view_layer.objects.active = source
+                source.select_set(True)
+                bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+                with abi.solve(bpy.context, source, None, GroomConfig(), rebase=True) as out:
+                    audit(name, out)
+
+    def test_twintail_launch_and_distal_direction(self):
+        from any_hair.core import GroomConfig
+
+        bpy.ops.import_scene.gltf(filepath=str(ROOT / 'web/public/samples/Blonde_Twintails_P2.glb'))
+        source, = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
+        config = GroomConfig(auto_budget=False, strand_count=12000, points_per_strand=32)
+        with abi.solve(bpy.context, source, None, config) as out:
+            stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            prefix, peak, tips, _, strong = self._gather_metrics(out, stats)
+            bundles = abi._view(out.curves.braid_bundle, out.curve_count).ravel()
+            self.assertTrue(np.all(bundles < 0))
+            split = out.stats.guide_curve_count
+            self.assertEqual(out.curve_count - split, config.strand_count)
+            for rows in (slice(0, split), slice(split, None)):
+                self.assertLess(np.mean(prefix[rows] >= 120.), .015)
+                # A rolled free end is not a return up the trunk. Require a
+                # closed path, a distal excursion and a large loss of reach.
+                self.assertFalse(np.any((strong & (peak > 2.2) & (peak - tips > .40))[rows]))
+                self.assertGreater(np.mean(tips[rows] > 4.), .20)
+
+            # The off-center tuft must survive as a measured raised lock,
+            # not just a few divergent sheet ends below the crest.
+            offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+            xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+            z = xyz[:, 2] - stats['cranial_center_world'][2]
+            high = np.maximum.reduceat(z, offsets[:-1]) > 1.45 * stats['skull_radius_world']
+            rows = np.flatnonzero(high[split:]) + split
+            self.assertGreater(len(rows), 40)
+            ends = offsets[rows + 1] - 1
+            tip = xyz[ends]
+            spread = np.linalg.norm(tip - np.median(tip, axis=0), axis=1) / stats['groom_mm_world']
+            self.assertLess(np.percentile(spread, 90), 2.5)
+            room = abi._view(out.points.finish_allowance, out.point_count).ravel()
+            self.assertLess(np.percentile(room[ends - 1], 95), .6 * stats['groom_mm_world'])
+
+    def _assert_gathered_sheet(self, source, stats, xyz, offsets, split, bundles, region):
+        """Probe visible shell, not the plait in front of it or a fitted sphere."""
+        from mathutils.bvhtree import BVHTree
+        from mathutils.kdtree import KDTree
+
+        mm = stats['groom_mm_world']
+        head = np.asarray(stats['cranial_center_world'])
+        radius = stats['skull_radius_world'] / mm
+        mesh = abi.MeshSnapshot(bpy.context.evaluated_depsgraph_get(), source)
+        vertices = abi._view(mesh.data.positions_xyz, mesh.data.vertex_count, 3)
+        faces = abi._view(mesh.data.triangle_indices, mesh.data.triangle_count, 3)
+        shell = BVHTree.FromPolygons(((vertices - head) / mm).tolist(), faces.tolist(), all_triangles=True)
+
+        # Subdivide render segments, including the approach but not jumps
+        # across offsets. No motion guide, coil or braid can fill a hole here.
+        p = (xyz - head) / mm
+        edge = np.diff(p, axis=0, append=p[-1:])
+        edge[offsets[1:] - 1] = 0.
+        length = np.linalg.norm(edge, axis=1)
+        rows = np.repeat(np.arange(len(region)), np.diff(offsets))
+        near = (np.abs(p[:, 0]) < radius) & (p[:, 1] > -.6 * radius) & (p[:, 2] > -1.3 * radius)
+        ids = np.flatnonzero(near & (rows >= split) & (bundles[rows] < 0) & (region[rows] <= 0) & (length > 0))
+        counts = np.ceil(length[ids] / .75).astype(int)
+        segments = np.repeat(ids, counts)
+        u = (np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts) + .5) / np.repeat(counts, counts)
+        tree = KDTree(len(segments))
+        for point, k in zip(p[segments] + edge[segments] * u[:, None], segments):
+            tree.insert(point, int(k))
+        tree.balance()
+
+        # +X is anterior in this fixture. A high density of returning arcs
+        # can pass unsigned tangent or proximity checks despite a visible split.
+        az, el = np.radians([78., 16.])
+        side = np.array([np.cos(az) * np.cos(el), np.sin(az) * np.cos(el), np.sin(el)])
+        for patch, xs, ys, minimum in (
+            ('temple', (-.50, .16), (-.29, .54), .90),
+            ('below plait', (-.69, -.20), (-.93, -.61), .70),
+            ('crown', (0., .61), (-.36, .25), .95),
+        ):
+            with self.subTest(patch=patch):
+                top = patch == 'crown'
+                eye = np.array([0., 0., 1.]) if top else side
+                gaps, directions, agreement = [], {}, []
+                for i, x in enumerate(np.linspace(*xs, 27)):
+                    for j, y in enumerate(np.linspace(*ys, 25)):
+                        target = np.array([x, y, 1.15] if top else [x, 1., y]) * radius
+                        hit, normal, _, _ = shell.ray_cast(target + eye * (3 * radius), -eye)
+                        if hit is None or np.dot(normal, eye) < .45:
+                            continue
+                        depth = hit.z / radius if top else hit.y / radius
+                        if not (1.04 < depth < 1.20 if top else .76 < depth < 1.17):
+                            continue  # Occluding lobe, wisp or background.
+                        _, k, gap = tree.find(hit)
+                        gaps.append(gap)
+                        tangent = directions[i, j] = edge[k] / length[k]
+                        for neighbor in ((i - 1, j), (i, j - 1)):
+                            if neighbor in directions:
+                                agreement.append(tangent @ directions[neighbor])
+                self.assertGreater(len(gaps), 400)
+                self.assertGreater(np.mean(np.asarray(gaps) < 2.), minimum)
+                self.assertGreater(np.mean(agreement), .80)
+                self.assertLess(np.mean([v[0] for v in directions.values()]), -.60)
+
+    def test_mounted_plait_keeps_its_own_lobes_and_finish_envelope(self):
+        from any_hair.core import GroomConfig
+
+        bpy.ops.import_scene.gltf(filepath=str(ROOT / 'web/public/samples/Bun_Braid_P2.glb'))
+        source, = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
+        config = GroomConfig(auto_budget=False, strand_count=12000, points_per_strand=32)
+        with abi.solve(bpy.context, source, None, config) as out:
+            stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
+            xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+            bundles = abi._view(out.curves.braid_bundle, out.curve_count).ravel()
+            components = abi._view(out.curves.source_component, out.curve_count).ravel()
+            room = abi._view(out.points.finish_allowance, out.point_count).ravel()
+            tips = xyz[offsets[1:] - 1] - np.asarray(stats['cranial_center_world'])
+            reach = np.linalg.norm(tips, axis=1) / stats['skull_radius_world']
+            # Identify the mount by extent, never by a face ID, side or orientation.
+            rows = np.arange(out.stats.guide_curve_count, out.curve_count)
+            groups = [rows[bundles[rows] == b] for b in np.unique(bundles[rows]) if b >= 0]
+            self.assertEqual(len(groups), 2)
+            mount, tail = sorted(groups, key=lambda group: np.median(reach[group]))
+            self.assertLess(np.percentile(reach[mount], 95), 1.65)
+            self.assertGreater(np.percentile(reach[tail], 95), 3.)
+            self.assertGreater(len(mount), 100)
+            self.assertGreaterEqual(len(np.unique(components[mount])), 10)
+            # Classification alone is insufficient: loose-sheet children wash
+            # across a plait even if their parents carry a braid label.
+            spread = np.maximum.reduceat(room, offsets[:-1])[mount] / stats['groom_mm_world']
+            self.assertGreater(np.median(spread), 0.)
+            self.assertLess(np.percentile(spread, 95), .25)
+
+            # ABI 101: CAP is 0, COIL is 1. Only count paths confined to
+            # the scalp dome; turns in a plait or the bun are intentional.
+            region = abi._view(out.curves.updo_region, out.curve_count).ravel()
+            prefix, peak, _, arc, _ = self._gather_metrics(out, stats)
+            cap = (region == 0) & (peak < 1.6)
+            split = out.stats.guide_curve_count
+            self._assert_gathered_sheet(source, stats, xyz, offsets, split, bundles, region)
+            for rows in (slice(0, split), slice(split, None)):
+                self.assertGreater(np.mean(cap[rows]), .10)
+                self.assertLess(np.mean((cap & (arc > 3.5))[rows]), .006)
+                self.assertLess(np.mean(prefix[rows] >= 130.), .018)
 
     def test_raised_ribbon_keeps_its_cross_section_and_axis(self):
         from any_hair.core import GroomConfig

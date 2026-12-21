@@ -502,7 +502,22 @@ struct FlowAndFeatures {
     Vec3f updo_center{};
     float updo_coil_reach{};
     bool has_updo_bun{};
+    bool retain_braid_graph{}; // Card analysis: retain local IDs even when the graph is empty.
     BraidGraph braids;
+    // Logical plaits can span many cut features and manifold components.
+    std::vector<FaceId> plait_by_face; // Stable witness face or -1; empty without evidence.
+    // Signed longitudinal axis of a segmented relief lobe, by manifold component.
+    std::vector<Vec3f> relief_axes;
+    [[nodiscard]] bool relief_lobe(ComponentId id) const noexcept {
+        if (id < 0 || std::size_t(id) >= relief_axes.size())
+            return false;
+        const auto v = relief_axes[id];
+        return v.x != 0.f || v.y != 0.f || v.z != 0.f;
+    }
+    // High anterior sheet still feeds the tie; the lower fringe does not.
+    [[nodiscard]] bool gather_domain(Vec3f q, float r) const noexcept {
+        return has_updo_bun && (q.x < .42f * r || (q.z > .88f * r && q.x < .72f * r)) && q.z > -1.32f * r;
+    }
     NeuralFlowUsage neural_usage;
 };
 
@@ -653,7 +668,7 @@ struct DraftCurve {
     std::uint8_t feather_tip{};
     bool stem_routed{};
     bool thin_tier{};
-    Vec3f plume_width_axis{}; // Measured lateral axis at the stem exit, zero for ordinary lanes.
+    Vec3f plume_width_axis{}; // Measured lateral at a stem or relief-lobe entrance; zero for ordinary lanes.
     std::uint32_t scalp_gather_end{}; // Local index of the departure from the scalp gather.
     std::uint32_t scalp_route{}; // Lane route, shared by fibers with the same exterior patch.
     std::uint32_t authored_shell_entry{}; // First measured shell station of a certified gap bridge, or zero.
@@ -777,6 +792,8 @@ struct PostpassProfile {
     double ahoge_ms{}, bang_rim_ms{}, crown_bridge_ms{}, root_groom_ms{};
     double rooted_refinement_ms{}, cleanup_ms{};
     std::size_t candidates_synthesized{}, candidates_surviving_rooting{};
+    double macro_guides_ms{};
+    std::size_t macro_throats{}, forward_gathers{};
 };
 
 struct GroomDraft {
@@ -792,6 +809,7 @@ struct GroomDraft {
     std::uint32_t undercoat_curves{};
     std::uint32_t thin_shell_curves{};
     std::uint32_t unresolved_sampling_curves{};
+    bool tracked_plaits{}; // Groom-only section tracking; cards retain the original local feature IDs.
     PostpassProfile postpass;
 };
 
@@ -874,6 +892,12 @@ void bridge_crown_gaps(const SourceAnalysis&, const FlowAndFeatures&, const Solv
 // Refine rooted rest geometry while preserving curve order, lock IDs and scalp pins.
 [[nodiscard]] double refine_rooted_curves(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicField&,
     const SolveOptions&, GroomDraft&);
+
+// Head hair only, after all dense lane and follower edits. Reuse the exact
+// clamped spline and swept-radius tests used by the rooted refinement pass.
+[[nodiscard]] std::array<Vec3f, 4> guide_bezier_span(std::span<const DraftPoint>, unsigned span);
+[[nodiscard]] bool guide_tube_clear(const SourceAnalysis&, const DraftCurve&, std::span<DraftPoint>);
+void synthesize_macro_guides(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&, GroomDraft&);
 
 // Flat owning arrays to back the C views. Final-stage pack writes native float
 // and int32 SoA directly. No reinterpretation of vector structs as float[3*N].

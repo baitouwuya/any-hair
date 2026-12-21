@@ -15,6 +15,7 @@ add_library(any_hair_core SHARED
     src/precision_edits.cpp
     src/precision_curve_refiner.cpp
     src/precision_postpass.cpp
+    src/macro_guides.cpp
     src/gpu_surface_accel_d3d11.cpp
     src/card_geometry.cpp
     src/structural_evidence.cpp

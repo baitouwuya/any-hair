@@ -2,6 +2,7 @@
 #include <utility>
 
 #include "precision_internal.hpp"
+#include "geodesic_internal.hpp"
 #include "explicit_root_support.hpp"
 
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
@@ -790,6 +791,36 @@ AuthoredClearance clear_authored_tube(const SourceAnalysis &a, const DraftCurve 
 }
 } // namespace
 
+std::array<Vec3f, 4> guide_bezier_span(std::span<const DraftPoint> path, unsigned span) {
+    const auto b = spline_span(path, span);
+    return {b[0].center, b[1].center, b[2].center, b[3].center};
+}
+
+bool guide_tube_clear(const SourceAnalysis &a, const DraftCurve &curve, std::span<DraftPoint> path) {
+    if (a.scalp.is_explicit && (!cranial_follicle(a, path.front().sample.position) ||
+        !supported_lower_launch(a, path.first(curve.scalp_gather_end + 1))))
+        return false;
+    // Never commit a moved or shortened trial: its pin, launch, turn and
+    // conflict certificates were computed for the unmodified spline.
+    if (a.scalp.is_explicit || (a.explicit_head && !a.explicit_head->closed_oriented)) {
+        std::vector<Vec3f> offsets;
+        std::vector<unsigned> votes;
+        std::vector<LaunchState> checkpoints;
+        unsigned kept{};
+        return clear_authored_tube(a, curve, path, offsets, votes, checkpoints, kept).result == TubeClearance::clear;
+    }
+    if (a.explicit_head) {
+        const float padding = a.frame.canonical_mm(.055);
+        if (!explicit_head_clear(a, path.front().sample.position, path.front().radius + padding))
+            return false;
+        SpanContact hit;
+        for (unsigned i = 0; i + 3 < path.size(); ++i)
+            if (!certify_span(a, spline_span(path, i), padding, 0.f, 1.f, 9, hit))
+                return false;
+    }
+    return true;
+}
+
 void append_refinement_stats(std::ostream &json, const SourceAnalysis &a) {
     json << ",\"rejected_render_curves\":" << refine_diagnostics.rejected_render;
     if (a.scalp.is_explicit)
@@ -880,12 +911,117 @@ struct RootedRefinement {
     bool polish_residual_angles(std::span<const DraftPoint>, unsigned, std::vector<DraftPoint> &, unsigned &, bool) const;
     void refine_silhouettes();
     void resolve_sampling();
+    void align_families();
     void reseat_and_pack();
     void clear_and_compact();
 };
 
+// Interior geodesics and grafts can give hundreds of distal lanes the exact
+// same proximal rail. Spread only that common trunk, using the observed shell
+// of its own plait. Work before spline fitting so the usual bending, sampling
+// and final collision checks still apply to every redistributed trajectory.
+void spread_plait_trunks(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &o, GroomDraft &d) {
+    if (!d.tracked_plaits)
+        return;
+    const float r = a.cranial.skull_radius, pitch = .055f * r;
+    std::unordered_map<CellKey, unsigned, CellHasher> density;
+    const auto cell = [&](Vec3f p, FaceId plait) {
+        auto key = cell_at(p, pitch, false);
+        key.bank = plait;
+        return key;
+    };
+    for (const auto &c : std::span(d.curves).first(d.guide_curve_count)) {
+        // A mounted lobe already spans its own measured surface. It has no
+        // hanging trunk to spread onto the neighboring bank of the weave.
+        if (c.braid_bundle < 0 || f.relief_lobe(c.source_component))
+            continue;
+        const auto path = std::span(d.points).subspan(c.points.first, c.points.count);
+        auto previous = cell(path[c.scalp_gather_end].sample.position, c.braid_bundle);
+        for (auto j = c.scalp_gather_end + 1; j < path.size(); ++j) {
+            const auto key = cell(path[j].sample.position, c.braid_bundle);
+            if (key != previous)
+                ++density[key];
+            previous = key;
+        }
+    }
+    const auto &counts = std::as_const(density);
+    parallel_ranges(d.curves.size(), o.thread_count, 32, [&](auto first, auto last) {
+        std::vector<Vec3f> offset, scratch;
+        for (auto i = first; i < last; ++i) {
+            const auto &c = d.curves[i];
+            if (c.braid_bundle < 0 || f.relief_lobe(c.source_component) || c.authored_shell_entry || c.stem_routed)
+                continue;
+            const auto path = std::span(d.points).subspan(c.points.first, c.points.count);
+            const auto &guide = d.curves[c.guide_curve_index];
+            const auto phase = 2.f * std::numbers::pi_v<float> *
+                (guide.flyaway_key + .05f * (c.flyaway_key - guide.flyaway_key));
+            // One transverse offset per guide. Projection onto the local
+            // shell supplies the lobe shape; never impose a helix or handedness.
+            const auto axis = unit(path.back().sample.position - path[c.scalp_gather_end].sample.position);
+            const auto u = unit(cross(axis, std::abs(axis.x) < .8f ? Vec3f{1, 0, 0} : Vec3f{0, 1, 0}));
+            const auto shift = (u * std::cos(phase) + cross(axis, u) * std::sin(phase)) *
+                (r * (.035f + .115f * guide.density_key));
+            const SurfaceFilter own{{}, -1.f, invalid_id, c.braid_bundle, f.plait_by_face};
+            const auto start = c.scalp_gather_end + 1;
+            offset.assign(path.size(), {});
+            bool shared = false;
+            for (auto j = start; j + 1 < path.size(); ++j) {
+                const auto p = path[j].sample.position;
+                const auto it = counts.find(cell(p, c.braid_bundle));
+                if (it == counts.end() || it->second < 10)
+                    continue;
+                const auto wall = nearest_exterior(a, p + shift, .12f * r, own);
+                if (!wall || length(wall->position - p) > .27f * r || crosses_cavity(a, p, wall->position))
+                    continue;
+                const auto seat = wall->position - wall->normal * (.012f * r);
+                const float taper = ease((1.f - path[j].stream_u) / .26f);
+                offset[j] = (seat - p) * (taper * ease(float(it->second - 9) / 32.f));
+                shared = true;
+            }
+            if (!shared)
+                continue;
+            scratch = offset;
+            for (int pass = 0; pass < 6; ++pass) {
+                for (auto j = start; j + 1 < path.size(); ++j)
+                    scratch[j] = mix(offset[j], mix(offset[j - 1], offset[j + 1], .5f), .65f);
+                scratch.swap(offset);
+            }
+            // Bound the offset gradient from both fixed ends. This preserves
+            // forward motion even across very short remeshed hinge segments.
+            const auto limit = [&](std::size_t j, std::size_t k) {
+                const auto delta = offset[j] - offset[k];
+                const float cap = .31f * length(path[j].sample.position - path[k].sample.position);
+                if (length(delta) > cap)
+                    offset[j] = offset[k] + unit(delta) * cap;
+            };
+            for (auto j = start; j + 1 < path.size(); ++j)
+                limit(j, j - 1);
+            for (auto j = path.size() - 1; j > start; --j)
+                limit(j - 1, j);
+            for (auto j = start; j + 1 < path.size(); ++j) {
+                auto &sample = path[j].sample;
+                const auto from = path[j - 1].sample.position, to = path[j + 1].sample.position;
+                if (length(offset[j]) < .002f * r)
+                    continue;
+                const auto q = sample.position + offset[j];
+                const auto wall = nearest_exterior(a, q, .065f * r, own);
+                if (!wall)
+                    continue;
+                const auto move = wall->position - q;
+                const auto seated = q + move * std::max(0.f, 1.f - .018f * r / std::max(wall->distance, 1e-8f));
+                if (open_head_edit_blocked(a, seated) || crosses_cavity(a, sample.position, seated) ||
+                    crosses_part(a, sample.position, seated) || !scalp_approach_supported(a, from, seated) ||
+                    !scalp_approach_supported(a, seated, to))
+                    continue;
+                sample = {seated, wall->normal, wall->ref};
+            }
+        }
+    });
+}
+
 void RootedRefinement::fit_and_comb() {
     const auto prepare_start = PostpassClock::now();
+    spread_plait_trunks(a, f, o, d);
 #if defined(MTG_USE_TBB)
     oneapi::tbb::task_arena arena(o.thread_count ? int(o.thread_count) : oneapi::tbb::task_arena::automatic);
 #endif
@@ -988,7 +1124,7 @@ void RootedRefinement::fit_and_comb() {
             const float radius = a.cranial.skull_radius;
             const auto tip = path.back().sample.position;
             const float crown_floor = a.cranial.head_center.z + .40f * radius;
-            if (!raised_curve(f, c) && c.braid_bundle < 0 && c.updo_region != MTG_UPDO_COIL && tip.z > crown_floor) {
+            if (!raised_curve(f, c) && c.braid_bundle < 0 && c.updo_region < 0 && tip.z > crown_floor) {
                 float arc = 0.f;
                 for (unsigned j = 1; j < path.size(); ++j)
                     arc += length(path[j].sample.position - path[j - 1].sample.position);
@@ -1046,7 +1182,11 @@ void RootedRefinement::fit_and_comb() {
                 }
             }
             out.spacing_dependent = true;
-            out.joins[i - first] = refine.run(c, path, spacing, reference[i], out.points);
+            // Preserve the short lift and turn at each interlock, not only
+            // the endpoints of a chord spanning the entire lobe.
+            const float pitch = c.braid_bundle >= 0 && f.relief_lobe(c.source_component)
+                ? std::min(spacing, 5.f * mm) : spacing;
+            out.joins[i - first] = refine.run(c, path, pitch, reference[i], out.points);
             out.spans[i - first] = {std::uint32_t(offset), std::uint32_t(out.points.size() - offset)};
         }
     };
@@ -1957,6 +2097,145 @@ bool RootedRefinement::polish_residual_angles(std::span<const DraftPoint> src, u
     return true;
 }
 
+// Enforcing a per-joint angle bound alone allows a succession of opposite
+// bends when the envelope seats adjacent controls on different facets. Fair
+// the approach and its tangent as one nonuniform string. Hold the follicle
+// and the measured shaft fixed, and stay in the local support corridor.
+bool fair_launch(const SourceAnalysis &a, std::span<const DraftPoint> path, unsigned join,
+                 float mm, std::vector<DraftPoint> &trial) {
+    if (path.size() < 4)
+        return false;
+    const unsigned end = std::min(join + 4, unsigned(path.size() - 1));
+    const auto bend = [end](std::span<const DraftPoint> points) {
+        float sum = 0.f;
+        for (unsigned j = 1; j < end; ++j)
+            sum += turning(points[j].sample.position - points[j - 1].sample.position,
+                           points[j + 1].sample.position - points[j].sample.position);
+        return sum;
+    };
+    const float initial = bend(path);
+    if (initial < 1.45f)
+        return false;
+    trial.assign(path.begin(), path.end());
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        for (unsigned k = 1; k < end; ++k) {
+            const auto j = pass % 2 ? end - k : k;
+            const auto l = trial[j - 1].sample.position, r = trial[j + 1].sample.position;
+            auto &p = trial[j].sample.position;
+            const float left = length(p - l), right = length(r - p);
+            if (std::min(left, right) < .05f * mm)
+                continue;
+            const auto seat = path[j].sample.position;
+            const auto shift = mix(p, mix(l, r, left / (left + right)), .52f) - seat;
+            const float reach = (j <= join ? 6.f : 3.5f) * mm;
+            const auto q = seat + shift * std::min(1.f, reach / std::max(length(shift), .01f * mm));
+            if (length(q - p) < .01f * mm || length(q - l) < (j > join ? 2.01f : .1f) * mm ||
+                length(q - r) < (j >= join ? 2.01f : .1f) * mm)
+                continue;
+            p = q;
+        }
+    }
+    // Include the first fixed hinge. A line search can also move an
+    // otherwise safe segment across a fold, so certify the actual trial.
+    const auto error = sampling_fault(path, join, mm, 1, end + 1).error;
+    const auto strain = curve_residual(path, join, mm);
+    for (int retry = 0; retry < 5; ++retry) {
+        if (sampling_fault(trial, join, mm, 1, end + 1).error <= error &&
+            curve_residual(trial, join, mm) <= strain) {
+            if (bend(trial) + .05f >= initial)
+                return false;
+            bool clear = true;
+            for (unsigned j = 1; j <= end && clear; ++j) {
+                const auto l = trial[j - 1].sample.position, q = trial[j].sample.position;
+                const auto seat = path[j].sample.position;
+                clear = !crosses_cavity(a, l, q) && !open_head_edit_blocked(a, q) &&
+                        !crosses_part(a, seat, q) && !crosses_cavity(a, seat, q);
+            }
+            if (clear)
+                return true;
+        }
+        for (unsigned j = 1; j < end; ++j)
+            trial[j].sample.position = mix(path[j].sample.position, trial[j].sample.position, .5f);
+    }
+    return false;
+}
+
+// Even a successful upstream seat may increase accumulated bending at the
+// handoff. Re-fair this window at fixed pins after occupancy is settled;
+// never accept a gain that trades a reversal for a spike or crosses a bank.
+void finish_launch_windows(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &o, GroomDraft &d) {
+    if (a.scalp.is_explicit)
+        return;
+    const auto mm = a.frame.canonical_mm(1.f);
+    parallel_ranges(d.curves.size(), o.thread_count, 128, [&](auto first, auto last) {
+        std::vector<DraftPoint> trial;
+        for (auto i = first; i < last; ++i) {
+            const auto &c = d.curves[i];
+            if (c.braid_bundle >= 0 || c.updo_region == MTG_UPDO_COIL || c.thin_tier || c.authored_shell_entry ||
+                c.pin.triangle < 0 || length(c.plume_width_axis) > .5f ||
+                (c.feature >= 0 && f.features[c.feature].kind == FeatureKind::ahoge))
+                continue;
+            const auto join = c.scalp_gather_end;
+            const auto path = std::span(d.points).subspan(c.points.first, c.points.count);
+            const auto end = std::min(join + 4, unsigned(path.size() - 1));
+            const auto launch = unit(path[1].sample.position - path[0].sample.position);
+            const auto n = geodesic_detail::scalp_normal(a, c.pin);
+            const auto energy = [&](std::span<const DraftPoint> p) {
+                float bend = 0.f, minimum = 1.f;
+                const auto initial = unit(p[1].sample.position - p[0].sample.position);
+                auto previous = initial;
+                for (unsigned j = 2; j <= end; ++j) {
+                    const auto next = unit(p[j].sample.position - p[j - 1].sample.position);
+                    bend += length(next - previous) * (j <= join + 3 ? 1.f : .45f);
+                    minimum = std::min(minimum, dot(initial, next));
+                    previous = next;
+                }
+                return std::pair{bend, minimum};
+            };
+            const auto [bend, minimum] = energy(path);
+            if (bend < 1.33f)
+                continue;
+            trial.assign(path.begin(), path.end());
+            // Relax individual supported hinges. At a tie, one immovable
+            // throat witness must not veto fairing the whole upstream bank.
+            for (unsigned pass = 0; pass < 4; ++pass) {
+                for (unsigned k = 1; k < end; ++k) {
+                    const auto j = pass % 2 ? end - k : k;
+                    const auto l = trial[j - 1].sample.position, r = trial[j + 1].sample.position;
+                    auto &p = trial[j].sample.position;
+                    const auto seat = path[j].sample.position;
+                    const float left = length(p - l), right = length(r - p);
+                    const auto delta = mix(p, mix(l, r, left / (left + right)), .45f) - seat;
+                    const auto limit = (j < join ? 3.2f : 1.85f) * mm;
+                    const auto x = seat + unit(delta) * std::min(limit, length(delta));
+                    if (length(x - p) < .02f * mm || length(x - l) < (j > join ? 2.01f : .08f) * mm ||
+                        length(r - x) < (j >= join ? 2.01f : .08f) * mm || crosses_part(a, p, x) ||
+                        crosses_cavity(a, p, x) || open_head_edit_blocked(a, x) ||
+                        (a.explicit_head && !explicit_head_clear(a, x, trial[j].radius + .055f * mm)))
+                        continue;
+                    const auto safe = [&](Vec3f from, Vec3f to, unsigned edge) {
+                        if (crosses_cavity(a, from, to) || crosses_part(a, from, to) ||
+                            (a.explicit_head && !explicit_head_clear(a, mix(from, to, .5f), trial[j].radius + .055f * mm)))
+                            return false;
+                        return edge <= join ? scalp_approach_supported(a, from, to, false)
+                                            : exterior_edit_supported(a, from, to, mm);
+                    };
+                    if (safe(l, x, j) && safe(x, r, j + 1))
+                        p = x;
+                }
+            }
+            const auto dir = unit(trial[1].sample.position - trial[0].sample.position);
+            const auto [next, worst] = energy(trial);
+            if (next >= bend - .035f || worst < std::min(-.14f, minimum) || dot(dir, launch) < .85f ||
+                dot(dir, n) < std::min(.06f, dot(launch, n)) || dot(dir, n) > std::max(.91f, dot(launch, n)) ||
+                sampling_fault(trial, join, mm, 1, end + 1).error > 0.f ||
+                curve_residual(trial, join, mm) > std::max(1.f, curve_residual(path, join, mm)))
+                continue;
+            std::copy_n(trial.begin()+1,end-1,path.begin()+1);
+        }
+    });
+}
+
 void RootedRefinement::refine_silhouettes() {
     // Keep inboard movement local to the unsupported span. Resolve its
     // chord and turning constraints at the same time as its shell contact.
@@ -2334,7 +2613,10 @@ void RootedRefinement::refine_silhouettes() {
                     span = extras[i].path;
                 }
             }
-            if (curve.updo_region == MTG_UPDO_COIL || curve.updo_region == MTG_UPDO_CAP)
+            // The observed distal turn belongs to the weave or tassel. Loose
+            // hem shortening would undo the tracked rail after envelope fitting.
+            if ((d.tracked_plaits && curve.braid_bundle >= 0) || curve.updo_region == MTG_UPDO_COIL ||
+                curve.updo_region == MTG_UPDO_CAP)
                 continue;
             if (!raised && !paired_tails && !has_plait && curve.braid_bundle < 0 && curve.updo_region < 0 &&
                 continue_distal_tip(a, f, curve, span, new_join, mm, repaired)) {
@@ -2412,6 +2694,41 @@ void RootedRefinement::resolve_sampling() {
             auto &extra = extras[i];
             auto path = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
             unsigned join = extra.path.empty() ? fitted_join(i) : extra.join;
+            const auto &curve = d.curves[i];
+            if (!a.scalp.is_explicit && !curve.thin_tier && curve.kind != CurveKind::conformal_undercoat &&
+                !raised_curve(f, curve) && !f.relief_lobe(curve.source_component) &&
+                fair_launch(a, path, join, mm, polished)) {
+                extra.path.swap(polished);
+                extra.join = join;
+                path = extra.path;
+            }
+            if (join > max_gather_controls && !a.scalp.is_explicit && !a.explicit_head) {
+                // A dense recovery span may carry more interior witnesses
+                // than the bind prefix permits. Remove only redundant ones.
+                polished.assign(path.begin(), path.end());
+                while (join > max_gather_controls) {
+                    float best = .745f;
+                    unsigned drop = 0;
+                    const auto at = [&](unsigned k) { return polished[k].sample.position; };
+                    for (unsigned k = 1; k < join; ++k) {
+                        const float angle =
+                            std::min(k > 1 ? geodesic_detail::turn_cos(at(k - 2), at(k - 1), at(k + 1)) : 1.f,
+                                     geodesic_detail::turn_cos(at(k - 1), at(k + 1), at(k + 2)));
+                        if (angle > best && !crosses_part(a, at(k - 1), at(k + 1)) &&
+                            scalp_approach_supported(a, at(k - 1), at(k + 1))) {
+                            best = angle;
+                            drop = k;
+                        }
+                    }
+                    if (!drop)
+                        break;
+                    polished.erase(polished.begin() + drop);
+                    --join;
+                }
+                extra.join = join;
+                extra.path.swap(polished);
+                path = extra.path;
+            }
             if (sampling_fault(path, join, mm).error == 0.f)
                 continue;
             const auto solve = [&](std::span<const DraftPoint> candidate, unsigned departure) {
@@ -2427,7 +2744,8 @@ void RootedRefinement::resolve_sampling() {
                         return false;
                 }
                 // Recovery from the dense rooted rail still has to fit the Auto control budget.
-                if (!a.scalp.is_explicit && finished.size() > max_curve_controls)
+                if (!a.scalp.is_explicit && (finished.size() > max_curve_controls ||
+                    (!a.explicit_head && departure > max_gather_controls)))
                     return false;
                 extra.path.swap(finished);
                 extra.join = departure;
@@ -2435,7 +2753,6 @@ void RootedRefinement::resolve_sampling() {
             };
             if (solve(path, join))
                 continue;
-            const auto &curve = d.curves[i];
             if (!extra.path.empty() && solve(fitted_path(i), fitted_join(i)))
                 continue;
             // The pre-edit rooted span has the same pin and authored lock.
@@ -2679,6 +2996,195 @@ void RootedRefinement::resolve_sampling() {
     }
 }
 
+// Snapshot the continued guide rails. Neither the CSR spans nor the guide
+// field are changed while proposals are scored. A crossed pair separates in
+// depth; averaging two opposed tangents would instead collapse the ribbon.
+void RootedRefinement::align_families() {
+    if (a.scalp.is_explicit)
+        return;
+    const auto guides = d.guide_curve_count;
+    const float pitch = 4.f * mm;
+    struct Edge {
+        unsigned row, j;
+        Vec3f mid, dir;
+    };
+    std::unordered_map<CellKey, std::vector<Edge>, CellHasher> field;
+    const auto bank = [&](Vec3f p) { return a.parting.split() && a.parting.distance(p) > 0.f; };
+    const auto editable = [&](const DraftCurve &c) {
+        return !keep_authored_path(c) && !c.thin_tier && c.braid_bundle < 0 && c.updo_region <= MTG_UPDO_CAP &&
+               !raised_curve(f, c) && length(c.plume_width_axis) < .5f;
+    };
+    for (unsigned i = 0; i < guides; ++i) {
+        if (!editable(d.curves[i]))
+            continue;
+        const auto p = final_path(i);
+        for (unsigned j = final_join(i); j + 1 < p.size(); ++j) {
+            const auto x = p[j].sample.position, y = p[j + 1].sample.position;
+            const auto mid = mix(x, y, .5f);
+            if (!crown_sheet_zone(a, mid))
+                continue;
+            auto &cell = field[cell_at(mid, pitch, bank(mid))];
+            if (cell.size() < 24)
+                cell.push_back({i, j, mid, unit(y - x)});
+        }
+    }
+    struct Correction {
+        std::vector<Vec3f> motion;
+        std::size_t keep{};
+    };
+    std::vector<Correction> corrections(guides);
+    const auto &snapshot = std::as_const(field);
+    const auto accept = [&](std::span<const DraftPoint> path, unsigned join, const std::vector<Vec3f> &motion,
+                            std::vector<DraftPoint> &trial) {
+        trial.assign(path.begin(), path.end());
+        for (unsigned j = join + 1; j < path.size(); ++j) {
+            const auto x = path[j].sample.position;
+            const auto y = x + motion[j];
+            const auto from = trial[j - 1].sample.position;
+            if (length(motion[j]) + length(motion[j - 1]) < .001f * mm)
+                continue;
+            const float gap = length(y - from);
+            if (gap < 2.f * mm || gap > 26.f * mm || crosses_part(a, x, y) || crosses_part(a, from, y) ||
+                crosses_cavity(a, from, y) || open_head_edit_blocked(a, y) ||
+                (a.explicit_head &&
+                 (!explicit_head_clear(a, y, trial[j].radius + .055f * mm) ||
+                  !explicit_head_clear(a, mix(from, y, .5f), trial[j].radius + .055f * mm))) ||
+                !exterior_edit_supported(a, from, y, mm, false))
+                return false;
+            trial[j].sample.position = y;
+        }
+        for (unsigned j = join; j + 1 < trial.size(); ++j)
+            if (geodesic_detail::turn_cos(trial[j - 1].sample.position, trial[j].sample.position,
+                                          trial[j + 1].sample.position) < .7432f)
+                return false;
+        return curve_residual(trial, join, mm) <= std::max(1.f, curve_residual(path, join, mm) + .004f);
+    };
+    parallel_ranges(guides, o.thread_count, 64, [&](auto first, auto last) {
+        std::vector<DraftPoint> trial;
+        std::vector<Vec3f> delta;
+        for (auto i = first; i < last; ++i) {
+            const auto &c = d.curves[i];
+            const auto p = final_path(i);
+            const auto join = final_join(i);
+            auto &edit = corrections[i];
+            edit.keep = geodesic_detail::crown_return_end(a, c, p);
+            if (!editable(c) || join < 1)
+                continue;
+            delta.assign(p.size(), {});
+            bool changed = false;
+            for (unsigned j = join + 1; j + 1 < p.size(); ++j) {
+                const auto x = p[j].sample.position, y = p[j + 1].sample.position;
+                const auto mid = mix(x, y, .5f);
+                if (!crown_sheet_zone(a, mid))
+                    continue;
+                const auto it = snapshot.find(cell_at(mid, pitch, bank(mid)));
+                if (it == snapshot.end())
+                    continue;
+                const auto dir = unit(y - x), normal = p[j].sample.outward;
+                const auto side = unit(cross(normal, dir));
+                Vec3f push{};
+                for (const auto &edge : it->second) {
+                    const auto &peer = d.curves[edge.row];
+                    if (edge.row == i || peer.foreground_tier != c.foreground_tier || peer.updo_region != c.updo_region)
+                        continue;
+                    const float alignment = dot(dir, edge.dir);
+                    const auto offset = mid - edge.mid;
+                    const auto other = final_path(edge.row);
+                    if (alignment < .1f && alignment > -.86f) {
+                        const auto axis = unit(cross(dir, edge.dir));
+                        const float depth = dot(offset, axis);
+                        const float along = dot(offset, dir - edge.dir * alignment) / (1.f - alignment * alignment);
+                        const float across = dot(offset, edge.dir) - along * alignment;
+                        if (std::abs(depth) < .85f * mm && std::abs(along) < .55f * length(y - x) &&
+                            std::abs(across) <
+                                .55f * length(other[edge.j + 1].sample.position - other[edge.j].sample.position))
+                            push = push + axis * std::copysign(.85f * mm - std::abs(depth), depth);
+                    } else if (alignment > .7f && peer.source_component == c.source_component) {
+                        const auto before = p[j - 1].sample.position - other[edge.j - 1].sample.position;
+                        if (dot(before, side) * dot(offset, side) < 0.f && length(before) < pitch)
+                            push = push + side * std::clamp(dot(before - offset, side), -mm, mm);
+                    }
+                }
+                if (length(push) < .04f * mm)
+                    continue;
+                push = unit(push) * std::min(.65f * mm, .65f * length(push));
+                for (unsigned k = std::max(join + 1, j - 1); k <= j + 2 && k + 1 < p.size(); ++k)
+                    delta[k] = delta[k] + push * (k == j || k == j + 1 ? .82f : .32f);
+                changed = true;
+            }
+            if (changed) {
+                for (auto &move : delta)
+                    move = unit(move) * std::min(.82f * mm, length(move));
+                if (accept(p, join, delta, trial))
+                    edit.motion = delta;
+            }
+        }
+    });
+    // The original master span remains readable until its last follower is
+    // processed. Transport at homologous bind stations only in the same bank.
+    const auto apply = [&](std::size_t i, bool guide, std::vector<DraftPoint> &trial, std::vector<Vec3f> &motion) {
+        const auto &c = d.curves[i];
+        const auto master = unsigned(c.guide_curve_index);
+        const auto p = final_path(i);
+        const auto join = final_join(i);
+        const auto &edit = corrections[master];
+        const auto end = guide ? edit.keep : geodesic_detail::crown_return_end(a, c, p);
+        bool moved = false;
+        if (!edit.motion.empty() && editable(c) && join > 0) {
+            if (guide) {
+                trial.assign(p.begin(), p.end());
+                for (unsigned j = join + 1; j + 1 < p.size(); ++j)
+                    trial[j].sample.position = trial[j].sample.position + edit.motion[j];
+                moved = true;
+            } else {
+                const auto donor = final_path(master);
+                motion.assign(p.size(), {});
+                unsigned k = 1;
+                for (unsigned j = join + 1; j + 1 < p.size(); ++j) {
+                    while (k + 1 < donor.size() && donor[k].stream_u < p[j].stream_u)
+                        ++k;
+                    const float u = std::clamp((p[j].stream_u - donor[k - 1].stream_u) /
+                                                   std::max(1e-8f, donor[k].stream_u - donor[k - 1].stream_u),
+                                               0.f, 1.f);
+                    const auto station = mix(donor[k - 1].sample.position, donor[k].sample.position, u);
+                    if (length(p[j].sample.position - station) < 8.f * mm &&
+                        bank(station) == bank(p[j].sample.position)) {
+                        motion[j] = mix(edit.motion[k - 1], edit.motion[k], u);
+                        moved |= length(motion[j]) > .001f * mm;
+                    }
+                }
+                moved = moved && accept(p, join, motion, trial);
+            }
+        }
+        const bool cut = end >= std::max(4u, join + 2) && end < p.size();
+        if (!cut && !moved)
+            return;
+        if (!moved)
+            trial.assign(p.begin(), p.end());
+        if (cut) {
+            trial[end - 1].radius = p.back().radius;
+            trial.resize(end);
+            // The gather is the common guide/follower station. Only the
+            // surviving exterior interval should consume the freed range.
+            const float entry = trial[join].stream_u;
+            const float span = trial.back().stream_u - entry;
+            for (std::size_t j = join + 1; j < end; ++j)
+                trial[j].stream_u = std::lerp(entry, 1.f, (trial[j].stream_u - entry) / span);
+            trial.back().stream_u = 1.f;
+        }
+        extras[i].join = join;
+        extras[i].path.swap(trial);
+    };
+    for (const bool guide : {false, true}) {
+        parallel_ranges(guide ? guides : count - guides, o.thread_count, 128, [&](auto first, auto last) {
+            std::vector<DraftPoint> trial;
+            std::vector<Vec3f> motion;
+            for (auto i = first; i < last; ++i)
+                apply(guide ? i : i + guides, guide, trial, motion);
+        });
+    }
+}
+
 void RootedRefinement::reseat_and_pack() {
     // Retain local coverage where a recessed shell patch falls between the
     // refined lanes. Move a few nearby filaments through that measured patch
@@ -2695,24 +3201,29 @@ void RootedRefinement::reseat_and_pack() {
             (a.parting.split() ? std::abs(a.parting.distance(p)) < .32f * r : std::abs(q.y) < .30f);
     };
     std::unordered_map<CellKey, std::vector<SeamStation>, CellHasher> shafts;
+    const float relief_pitch = 3.6f * mm;
+    const auto relief = [&](ComponentId component) {
+        return !a.scalp.is_explicit && !a.explicit_head && f.relief_lobe(component);
+    };
     for (std::size_t i = d.guide_curve_count; i < count; ++i) {
         const auto &curve = d.curves[i];
-        if (keep_authored_path(curve) || curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_COIL ||
+        const bool mounted = curve.braid_bundle >= 0 && relief(curve.source_component);
+        if (keep_authored_path(curve) || (curve.braid_bundle >= 0 && !mounted) || curve.updo_region == MTG_UPDO_COIL ||
             curve.thin_tier || raised_curve(f, curve))
             continue;
         const auto path = final_path(i);
         for (unsigned j = final_join(i) + 1; j + 1 < path.size(); ++j) {
             const auto x = path[j].sample.position, y = path[j + 1].sample.position;
             const auto q = relative(mix(x, y, .5f));
-            if (!rear(q) && !crown_seam(mix(x, y, .5f), q))
+            if (!mounted && !rear(q) && !crown_seam(mix(x, y, .5f), q))
                 continue;
             const auto stations = std::max(1u, unsigned(std::ceil(length(y - x) / (2.2f * mm))));
             for (unsigned step = 0; step <= stations; ++step) {
                 const auto t = float(step) / stations;
                 const auto at = mix(x, y, t);
-                auto &cell = shafts[cell_at(at, pitch, false)];
+                auto &cell = shafts[cell_at(at, mounted ? relief_pitch : pitch, mounted)];
                 // Keep a spatially varied set of neighbors even in dense cells.
-                if (cell.size() < 48) {
+                if (cell.size() < (mounted ? 96u : 48u)) {
                     cell.push_back({std::uint32_t(i), j, at, t});
                 } else {
                     // Rotate the bounded sample through the occupied cell.
@@ -2732,19 +3243,35 @@ void RootedRefinement::reseat_and_pack() {
     std::array<std::size_t, 2> stitched{};
     std::vector<std::uint32_t> visited(count);
     std::uint32_t sample_id = 0;
-    for (const auto &sample : a.exterior_cloud.samples) {
+    // Small relief components are poorly represented by the global shell
+    // cloud. Include their outward face centers in the same coverage pass.
+    std::vector<SurfaceSample> relief_samples;
+    if (!a.explicit_head && !a.scalp.is_explicit && !f.relief_axes.empty()) {
+        for (std::size_t k=0; k<a.faces.size(); ++k) {
+            const auto &face = a.faces[k];
+            if (!relief(face.component) || face.classification != FaceClass::exterior)
+                continue;
+            const SurfaceRef ref{FaceId(k),{1.f/3,1.f/3,1.f/3}};
+            const auto x = geodesic_detail::position(a,ref);
+            if (dot(unit(relative(x)),face.normal) > .2f)
+                relief_samples.push_back({x,face.normal,ref});
+        }
+    }
+    for (std::size_t k=0; k<relief_samples.size()+a.exterior_cloud.samples.size(); ++k) {
+        const auto &sample = k < relief_samples.size() ? relief_samples[k] : a.exterior_cloud.samples[k-relief_samples.size()];
         if (stitched[0] >= max_reseat && stitched[1] >= max_reseat)
             break;
         const auto q = relative(sample.position);
+        const auto component = a.faces[sample.ref.face].component;
+        const bool mounted = relief(component) && dot(unit(q),sample.normal) > .2f;
         const bool back = rear(q) && sample.normal.x < -.35f;
-        if (stitched[back] >= max_reseat || (!back && (!crown_seam(sample.position, q) || sample.normal.z < .27f)) ||
+        if (stitched[back] >= max_reseat || (!mounted && !back && (!crown_seam(sample.position, q) || sample.normal.z < .27f)) ||
             aperture_zone(a, sample.position))
             continue;
         const auto tile = cell_at(sample.position, shell_pitch, false);
         if (const auto seen = filled.find(tile); seen != filled.end() && seen->second >= 12)
             continue;
-        const auto cell = cell_at(sample.position, pitch, false);
-        const auto component = a.faces[sample.ref.face].component;
+        const auto cell = cell_at(sample.position, mounted ? relief_pitch : pitch, mounted);
         const auto target = sample.position - sample.normal * (.24f * mm);
         std::vector<std::pair<float, SeamStation>> neighbors;
         unsigned covered = 0;
@@ -2752,7 +3279,7 @@ void RootedRefinement::reseat_and_pack() {
         for (int z = -1; z <= 1; ++z)
             for (int y = -1; y <= 1; ++y)
                 for (int x = -1; x <= 1; ++x) {
-                    const auto found = shafts.find({cell.x + x, cell.y + y, cell.z + z, false});
+                    const auto found = shafts.find({cell.x + x, cell.y + y, cell.z + z, mounted});
                     if (found == shafts.end())
                         continue;
                     for (const auto &site : found->second) {
@@ -2764,7 +3291,7 @@ void RootedRefinement::reseat_and_pack() {
                         const auto t = std::clamp(dot(target - left, chord) / std::max(1e-20f, dot(chord, chord)), 0.f, 1.f);
                         const auto on_edge = left + chord * t;
                         const auto gap = length(target - on_edge);
-                        if (gap < .94f * mm) {
+                        if (gap < (mounted ? 1.42f : .94f) * mm) {
                             if (visited[site.row] != sample_id) {
                                 ++covered;
                                 visited[site.row] = sample_id;
@@ -2773,7 +3300,7 @@ void RootedRefinement::reseat_and_pack() {
                         }
                         if (gap > (back ? 8.4f : 6.1f) * mm)
                             continue;
-                        if (dot(path[site.edge].sample.outward, sample.normal) < .43f ||
+                        if (dot(path[site.edge].sample.outward, sample.normal) < (mounted ? -.05f : .43f) ||
                             (back && std::abs(path[site.edge + 1].sample.position.z - path[site.edge].sample.position.z) <
                                 .33f * length(path[site.edge + 1].sample.position - path[site.edge].sample.position)))
                             continue;
@@ -2781,7 +3308,7 @@ void RootedRefinement::reseat_and_pack() {
                                                SeamStation{site.row, site.edge, on_edge, t});
                     }
                 }
-        if (covered >= 8 || neighbors.empty())
+        if (covered >= (mounted ? 2u : 8u) || neighbors.empty())
             continue;
         std::stable_sort(neighbors.begin(), neighbors.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
         unsigned accepted = 0;
@@ -2794,10 +3321,14 @@ void RootedRefinement::reseat_and_pack() {
             arc.set(path);
             const float station = std::lerp(arc.distance[site.edge], arc.distance[site.edge + 1], site.t);
             const float width = std::min({35.f * mm, station - arc.distance[join], arc.distance.back() - station + 4.f * mm});
-            if (width < 10.f * mm)
+            if (width < (mounted ? 4.f : 10.f) * mm)
                 continue;
             const auto phase = d.curves[site.row].density_key;
-            const auto shift = target - site.position + sample.normal * (std::lerp(-.23f, .26f, phase) * mm);
+            auto shift = target - site.position + sample.normal * (std::lerp(-.23f, .26f, phase) * mm);
+            // Never graft across a lobe. Transport the same-component rail
+            // by at most one sampling interval, keeping its throat fixed.
+            if (mounted)
+                shift = unit(shift)*std::min(2.15f*mm,length(shift));
             seam.assign(path.begin(), path.end());
             unsigned first = unsigned(seam.size()), last = 0;
             bool valid = true;
@@ -2831,7 +3362,7 @@ void RootedRefinement::reseat_and_pack() {
             extras[site.row].join = join;
             reseated[site.row] = true;
             ++stitched[back];
-            if (++accepted >= 12 - covered || stitched[back] >= max_reseat)
+            if (++accepted >= (mounted ? 2u : 12u) - covered || stitched[back] >= max_reseat)
                 break;
         }
         if (accepted)
@@ -2987,7 +3518,10 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     work.resolve_sampling();
     refine_diagnostics.sampling_ms = refine_elapsed(stage);
     stage = PostpassClock::now();
+    work.align_families();
     work.reseat_and_pack();
+    geodesic_detail::settle_launches(a, f, d);
+    finish_launch_windows(a, f, o, d);
     refine_diagnostics.reseat_pack_ms = refine_elapsed(stage);
     work.clear_and_compact();
     return work.crown_ms;

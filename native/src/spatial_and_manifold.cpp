@@ -3562,6 +3562,85 @@ SurfaceCloud sample_shell(const SourceAnalysis &s, unsigned threads) {
     }
     return make_cloud(std::move(samples), threads);
 }
+
+// Work on welded positions before cutting the exterior graph. A lined cap
+// can have both skins inside the head, even among faces classified exterior.
+bool clear_penetrating_shell(SourceAnalysis &s, const TriangleBvh &raw, const SolveOptions &o) {
+    const auto &head = *s.explicit_head;
+    const auto &weld = s.topology.welded_vertex;
+    auto &vertices = s.mesh.vertices;
+    const auto &triangles = s.mesh.triangles;
+    // Link all incident corners, including UV splits and non-manifold fans.
+    std::vector<HalfEdgeId> first(vertices.size(), invalid_id), next(s.topology.twin.size());
+    for (HalfEdgeId h = 0; h < HalfEdgeId(next.size()); ++h) {
+        const auto v = weld[triangles[h / 3][h % 3]];
+        next[h] = first[v];
+        first[v] = h;
+    }
+    std::vector<Vec3f> offset(vertices.size());
+    const float margin = s.frame.canonical_mm(o.head_clearance_mm + o.root_radius_mm);
+    const float eps = s.frame.canonical_mm(.001f);
+    parallel(vertices.size(), o.thread_count, [&](std::size_t i) {
+        const auto p = vertices[i];
+        if (first[i] < 0 || !reliable_head_inside(head, p).value_or(false))
+            return;
+        Vec3f normal{};
+        for (auto h = first[i]; h >= 0; h = next[h]) {
+            const auto &face = s.faces[h / 3];
+            if (face.classification != FaceClass::exterior)
+                return;
+            normal = normal + face.normal * face.twice_area;
+        }
+        const auto hit = nearest(head.mesh, head.bvh, p, inf, [](FaceId) { return true; });
+        if (!hit || dot(hit->position - p, hit->normal) <= eps || dot(normal, hit->normal) <= 0.f)
+            return;
+        // Don't pull a buried wall through the outer skin. Both BVHs still
+        // describe the original geometry throughout this parallel query.
+        if (ray_cast(s.mesh, raw, p + hit->normal * eps, hit->normal, inf))
+            return;
+        // Remove the full depth but fade the extra clearance to zero at
+        // contact, without nudging a single outside neighbour.
+        const float t = saturate(hit->distance / std::max(margin, eps));
+        offset[i] = hit->position - p + hit->normal * (margin * t * t * (3.f - 2.f * t));
+    });
+
+    // Steep folds can project onto the same head facet. Pin unsafe moves
+    // and recheck their incident faces. Each weld can be withdrawn only once.
+    const auto moved = [&](VertexId v) { return dot(offset[v], offset[v]) > 0.f; };
+    const auto target = [&](VertexId v) { return vertices[v] + offset[weld[v]]; };
+    std::vector<VertexId> pending;
+    for (VertexId v = 0; v < VertexId(vertices.size()); ++v)
+        if (moved(v))
+            pending.push_back(v);
+    if (pending.empty())
+        return false;
+    while (!pending.empty()) {
+        const auto v = pending.back();
+        pending.pop_back();
+        for (auto h = first[v]; h >= 0; h = next[h]) {
+            const auto f = h / 3;
+            const auto [a, b, c] = triangles[f];
+            const auto area = cross(target(b) - target(a), target(c) - target(a));
+            if (dot(area, s.faces[f].normal) > 1e-16f)
+                continue;
+            for (auto corner : triangles[f]) {
+                const auto id = weld[corner];
+                if (moved(id)) {
+                    offset[id] = {};
+                    pending.push_back(id);
+                }
+            }
+        }
+    }
+    bool changed = false;
+    for (VertexId v = 0; v < VertexId(vertices.size()); ++v) {
+        if (moved(weld[v])) {
+            vertices[v] = target(v);
+            changed = true;
+        }
+    }
+    return changed;
+}
 } // namespace
 
 SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, const SolveOptions &o,
@@ -3583,39 +3662,19 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
             for (auto &end : strip.ends)
                 end = s.frame.canonical_direction(end);
     }
-    fit_head(s, raw);
-    auto &frame = s.frame;
-    frame.groom_meters_per_canonical_unit = frame.meters_per_world_unit * frame.world_units_per_canonical_unit;
-    if (o.meters_per_world_unit == 1.0 && s.cranial.skull_radius * frame.groom_meters_per_canonical_unit > .110)
-        frame.groom_meters_per_canonical_unit = .095 / s.cranial.skull_radius;
-    auto groups = components(s);
-    if (s.strips.empty()) {
-        classify(source, s, o, raw, groups);
-        classify_aperture(source, s, raw, o);
-    }
-    std::array<unsigned, 6> counts{};
-    for (const auto &f : s.faces)
-        ++counts[static_cast<unsigned>(f.classification)];
-    if (!counts[0])
-        throw SolveError(MTG_NO_GROOM, "The source has no exterior hair triangles");
-    for (std::size_t i = 0; i < s.topology.twin.size(); ++i) {
-        auto twin = s.topology.twin[i];
-        if (twin >= 0 && (s.faces[i / 3].classification != FaceClass::exterior ||
-                          s.faces[twin / 3].classification != FaceClass::exterior))
-            s.topology.twin[i] = -1;
-    }
-    if (counts[0] == ids.size())
-        s.exterior_bvh = std::move(raw);
-    else {
-        components(s);
-        s.exterior_bvh = filtered_tree(
-            raw, s.mesh, [&](FaceId f) { return s.faces[f].classification == FaceClass::exterior; });
-        s.cavity_barrier_bvh = filtered_tree(raw, s.mesh, [&](FaceId f) {
-            auto c = s.faces[f].classification;
-            return c == FaceClass::cavity || c == FaceClass::neck_plug || c == FaceClass::mannequin;
-        });
-        raw = {};
-    }
+    const auto classify_shell = [&] {
+        fit_head(s, raw);
+        auto &frame = s.frame;
+        frame.groom_meters_per_canonical_unit = frame.meters_per_world_unit * frame.world_units_per_canonical_unit;
+        if (o.meters_per_world_unit == 1.0 && s.cranial.skull_radius * frame.groom_meters_per_canonical_unit > .110)
+            frame.groom_meters_per_canonical_unit = .095 / s.cranial.skull_radius;
+        auto groups = components(s);
+        if (s.strips.empty()) {
+            classify(source, s, o, raw, groups);
+            classify_aperture(source, s, raw, o);
+        }
+    };
+    classify_shell();
     if (head) {
         auto stage = HeadClock::now();
         MeshBarrier h;
@@ -3658,6 +3717,39 @@ SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, cons
         } else if (scalp) {
             throw SolveError(MTG_INVALID_ARGUMENT, "Explicit head has no usable collision triangles");
         }
+    }
+    if (s.explicit_head && s.explicit_head->closed_oriented && s.strips.empty() &&
+        clear_penetrating_shell(s, raw, o)) {
+        // Face ids, welds and twins are unchanged. Refresh geometric data
+        // before classification can remove any exterior graph edges.
+        raw = {};
+        ids = measure_faces(s.mesh, s.faces, o.thread_count);
+        raw = make_bvh(s.mesh, ids, o.thread_count);
+        s.cavity = {};
+        classify_shell();
+    }
+    std::array<unsigned, 6> counts{};
+    for (const auto &f : s.faces)
+        ++counts[static_cast<unsigned>(f.classification)];
+    if (!counts[0])
+        throw SolveError(MTG_NO_GROOM, "The source has no exterior hair triangles");
+    for (std::size_t i = 0; i < s.topology.twin.size(); ++i) {
+        auto twin = s.topology.twin[i];
+        if (twin >= 0 && (s.faces[i / 3].classification != FaceClass::exterior ||
+                          s.faces[twin / 3].classification != FaceClass::exterior))
+            s.topology.twin[i] = -1;
+    }
+    if (counts[0] == ids.size())
+        s.exterior_bvh = std::move(raw);
+    else {
+        components(s);
+        s.exterior_bvh = filtered_tree(
+            raw, s.mesh, [&](FaceId f) { return s.faces[f].classification == FaceClass::exterior; });
+        s.cavity_barrier_bvh = filtered_tree(raw, s.mesh, [&](FaceId f) {
+            auto c = s.faces[f].classification;
+            return c == FaceClass::cavity || c == FaceClass::neck_plug || c == FaceClass::mannequin;
+        });
+        raw = {};
     }
     if (!s.strips.empty()) {
         // A card already has a measured emitting surface and longitudinal

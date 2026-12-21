@@ -495,8 +495,8 @@ void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveO
     auto normals = vertex_normals(s, options.thread_count);
     const float r = s.cranial.skull_radius;
     const auto pulls_to_bun = [&](Vec3f p) {
-        return out.has_updo_bun && p.x < s.cranial.head_center.x + .42f * r &&
-               p.z > s.cranial.head_center.z - 1.32f * r && norm(p - out.updo_gather) > .36f * r;
+        const auto q = p - s.cranial.head_center;
+        return out.gather_domain(q, r) && norm(p - out.updo_gather) > .36f * r;
     };
     out.flow.resize(s.faces.size());
     parallel(s.faces.size(), options.thread_count, [&](std::size_t i) {
@@ -797,7 +797,13 @@ void find_raised_stems(const SourceAnalysis &s, const std::vector<Piece> &pieces
         if (face.classification != FaceClass::exterior || !candidates[face.component])
             continue;
         const auto p = center(s.mesh, f);
-        if (p.z > roof + .13f * r || std::hypot(p.x - center0.x, p.y - center0.y) > .89f * r)
+        // A short, isolated crest can sit on a thick forelock rather than
+        // directly on the fitted scalp. Require the whole piece above the
+        // roof shoulder, and keep the supported approach test below.
+        const auto span = pieces[face.component].box.max - pieces[face.component].box.min;
+        const bool compact = !out.retain_braid_graph && !s.scalp.is_explicit && !out.has_updo_bun && span.z > .48f * r &&
+            std::max(span.x, span.y) < .80f * r && pieces[face.component].box.min.z > roof - .16f * r;
+        if (p.z > roof + .13f * r || std::hypot(p.x - center0.x, p.y - center0.y) > (compact ? 1.05f : .89f) * r)
             continue;
         const auto pin = flow_scalp_pin(s, p, {}, (s.scalp.is_explicit ? authored_roof_reach : .23f) * r);
         if (!pin)
@@ -805,7 +811,7 @@ void find_raised_stems(const SourceAnalysis &s, const std::vector<Piece> &pieces
         const auto root = scalp_pin_position(s.scalp, *pin);
         const float gap = norm(p - root);
         const float cost = gap + .13f * norm(p - s.cranial.crown_center);
-        if (cost < score[face.component] && ((gap < .23f * r && scalp_approach_supported(s, root, p)) ||
+        if (cost < score[face.component] && ((gap < (compact ? .38f : .23f) * r && scalp_approach_supported(s, root, p)) ||
             (s.scalp.is_explicit && authored_root_entry_supported(s, *pin, {p, face.normal, {f, centroid_weights}})))) {
             out.raised_stems[face.component] = f;
             score[face.component] = cost;
@@ -950,12 +956,121 @@ struct Islands {
         parent[j] = i;
     }
 };
+struct BranchSection {
+    Aabb bounds = empty_bounds();
+    Vec3f sum{};
+    float area{}, plus{}, minus{}, alignment{};
+    float normal_xx{}, normal_xy{}, normal_yy{};
+    unsigned count{};
+    int station{};
+    FaceId anchor{invalid_id};
+};
+
+// The detector observes a weave only at certain stations. Follow each measured
+// lumen through the intervening necks and the free tuft. Keep this identity
+// separate from face cuts: a contact is not permission to cross a surface seam.
+void track_plaits(const SourceAnalysis &s, const std::vector<BranchSection> &sections,
+                  const std::vector<unsigned> &order,
+                  const std::vector<unsigned char> &braid, const std::vector<int> &band, float r,
+                  std::vector<FaceId> &by_face) {
+    struct Track {
+        FaceId anchor;
+        Vec3f center, step;
+        float radius;
+        int station;
+    };
+    std::vector<Track> tracks;
+    std::vector<FaceId> owner(sections.size(), invalid_id);
+    std::vector<Vec3f> axis(sections.size());
+    std::vector<float> envelope(sections.size());
+    auto distance = [](Vec3f a, Vec3f b) { return std::hypot(a.x - b.x, a.y - b.y); };
+    for (auto first = order.rbegin(); first != order.rend();) {
+        const int station = sections[*first].station;
+        auto last = first;
+        while (last != order.rend() && sections[*last].station == station)
+            ++last;
+        std::erase_if(tracks, [&](const Track &t) { return t.station - station > 1; });
+        for (auto it = first; it != last; ++it) {
+            if (!braid[*it])
+                continue;
+            const auto &sec = sections[*it];
+            const auto width = sec.bounds.max - sec.bounds.min;
+            const auto radius = .5f * std::max(width.x, width.y);
+            auto closest = tracks.end();
+            float best = INFINITY;
+            for (auto t = tracks.begin(); t != tracks.end(); ++t) {
+                const auto gap = distance(t->center + t->step, sec.sum);
+                if (gap < best && gap < .5f * (radius + t->radius) + .12f * r) {
+                    best = gap;
+                    closest = t;
+                }
+            }
+            if (closest == tracks.end()) {
+                tracks.push_back({sec.anchor, sec.sum, {}, radius, station});
+                closest = tracks.end() - 1;
+            }
+            owner[*it] = closest->anchor;
+        }
+        for (auto &t : tracks) {
+            Vec3f sum{};
+            float area = 0.f;
+            const auto predicted = t.center + t.step;
+            const float reach = std::clamp(t.radius + .19f * r, .35f * r, .85f * r);
+            // A disconnected lobe can rotate from one side of the cord to the
+            // other. Estimate the axis from area, not the number of fragments.
+            for (auto it = first; it != last; ++it) {
+                const auto &sec = sections[*it];
+                const auto width = sec.bounds.max - sec.bounds.min;
+                if (owner[*it] != t.anchor && (std::max(width.x, width.y) > 2.6f * reach ||
+                    distance(predicted, sec.sum) > reach))
+                    continue;
+                const float weight = sec.area * (owner[*it] == t.anchor ? 4.f : 1.f);
+                sum = sum + sec.sum * weight;
+                area += weight;
+            }
+            if (area <= 0.f)
+                continue;
+            const auto next = sum * (1.f / area);
+            if (distance(next, t.center) > .32f * r)
+                continue;
+            t.step = t.step * .5f + (next - t.center) * .5f;
+            t.center = next;
+            t.station = station;
+        }
+        for (auto it = first; it != last; ++it) {
+            if (braid[*it])
+                continue;
+            const auto &sec = sections[*it];
+            const auto width = sec.bounds.max - sec.bounds.min;
+            float best = INFINITY;
+            for (const auto &t : tracks) {
+                const float reach = std::clamp(t.radius + .22f * r, .37f * r, .85f * r);
+                const auto gap = distance(t.center, sec.sum);
+                if (t.station == station && gap < best && gap < reach && std::max(width.x, width.y) < 2.6f * reach) {
+                    best = gap;
+                    owner[*it] = t.anchor;
+                    axis[*it] = t.center;
+                    envelope[*it] = reach;
+                }
+            }
+        }
+        first = last;
+    }
+    by_face.resize(band.size(), invalid_id);
+    for (std::size_t i = 0; i < band.size(); ++i)
+        if (band[i] >= 0) {
+            const auto id = band[i];
+            if (braid[id] || (owner[id] >= 0 && distance(center(s.mesh, FaceId(i)), axis[id]) < envelope[id]))
+                by_face[i] = owner[id];
+        }
+}
+
 // A tail attached to the crown can share its native component with the entire wig.
 // Cut the component into narrow transverse bands and measure only the connected
 // cross-section inside each band. Z bands capture hanging lobes and Y bands
 // capture lateral whiskers and temple loops which can be almost horizontal.
 void classify_branches(const SourceAnalysis &s, const FlowAndFeatures &flow, unsigned threads, bool lateral,
-                       std::vector<FeatureKind> &kind, BraidGraph *evidence) {
+                       std::vector<FeatureKind> &kind, BraidGraph *evidence, std::vector<FaceId> *plaits = nullptr) {
     const auto n = s.faces.size();
     const float r = s.cranial.skull_radius, band_width = .12f * r;
     constexpr int absent = std::numeric_limits<int>::min();
@@ -981,16 +1096,7 @@ void classify_branches(const SourceAnalysis &s, const FlowAndFeatures &flow, uns
                 if (g > f && band[f] == band[g])
                     connected.join(f, g);
             }
-    struct Section {
-        Aabb bounds = empty_bounds();
-        Vec3f sum{};
-        float area{}, plus{}, minus{}, alignment{};
-        float normal_xx{}, normal_xy{}, normal_yy{};
-        unsigned count{};
-        int station{};
-        FaceId anchor{invalid_id};
-    };
-    std::vector<Section> sections;
+    std::vector<BranchSection> sections;
     std::vector<int> ids(n, -1);
     for (int f = 0; f < static_cast<int>(n); ++f)
         if (band[f] != absent) {
@@ -1186,17 +1292,20 @@ void classify_branches(const SourceAnalysis &s, const FlowAndFeatures &flow, uns
         // On a single rear plait, the three lanes join at successive
         // expanded sections and split at the narrow necks. Run along the
         // widest connected lumen and count these repeated area peaks.
-        if (flow.has_updo_bun) {
+        // Non-bun radial chains supplement continuous tracking only. They
+        // are not counter-winding graph witnesses, nor new card feature IDs.
+        std::vector<unsigned char> extended;
+        if (flow.has_updo_bun || plaits) {
             std::map<int, std::vector<unsigned>> rear_sections;
             for (const auto id : order) {
                 const auto p = sections[id].sum - s.cranial.head_center;
-                if (tubular[id] && p.x < -.65f * r && p.z < .37f * r)
+                if (tubular[id] && (flow.has_updo_bun ? p.x < -.65f * r : p.z < 0.f) && p.z < .37f * r)
                     rear_sections[sections[id].station].push_back(id);
             }
             std::vector<unsigned char> matched(sections.size());
             for (const auto begin : order) {
                 const auto rel = sections[begin].sum - s.cranial.head_center;
-                if (!tubular[begin] || matched[begin] || rel.x > -.65f * r || rel.z > -.39f * r)
+                if (!tubular[begin] || matched[begin] || (flow.has_updo_bun && rel.x > -.65f * r) || rel.z > -.39f * r)
                     continue;
                 std::vector<unsigned> chain{begin};
                 for (;;) {
@@ -1234,10 +1343,17 @@ void classify_branches(const SourceAnalysis &s, const FlowAndFeatures &flow, uns
                             peaks.push_back(u);
                     }
                 }
+                // Without a measured bun, require independent inward seams
+                // and opposing helices, not just the bulges of a loose curl.
+                if (!flow.has_updo_bun && std::ranges::count_if(chain, [&](auto u) { return lobed[u]; }) < 4)
+                    continue;
                 if (bulges >= 3) {
+                    if (evidence && !flow.has_updo_bun && extended.empty())
+                        extended = braid;
+                    auto &mask = extended.empty() ? braid : extended;
                     for (const auto u : chain)
-                        braid[u] = matched[u] = true;
-                    if (evidence) {
+                        mask[u] = matched[u] = true;
+                    if (evidence && flow.has_updo_bun) {
                         for (auto u : peaks)
                             measured_lobes[u] |= braid_radial_peak;
                         for (std::size_t i = 1; i < chain.size(); ++i)
@@ -1247,7 +1363,10 @@ void classify_branches(const SourceAnalysis &s, const FlowAndFeatures &flow, uns
             }
         }
 
-        if (evidence && std::ranges::any_of(braid, [](auto found) { return found != 0; })) {
+        const bool detected = std::ranges::any_of(braid, [](auto found) { return found != 0; });
+        if (plaits && (detected || !extended.empty()))
+            track_plaits(s, sections, order, extended.empty() ? braid : extended, band, r, *plaits);
+        if (detected && evidence) {
             // Canonical Z bands represent descending plaits. Keep equal-band
             // nodes ordered by first native face, independent of thread count.
             std::vector<std::uint32_t> selected;
@@ -1316,6 +1435,164 @@ void classify_branches(const SourceAnalysis &s, const FlowAndFeatures &flow, uns
         }
     });
 }
+// A relief braid can be a chain of separate, tapered solids. A world-space
+// slice sees only isolated wisps here. Measure each solid in its own frame,
+// then look for the repeated skew contacts of the two banks of a chevron.
+void classify_relief_plaits(const SourceAnalysis &s, const std::vector<Piece> &pieces,
+                            FlowAndFeatures &out, std::vector<FeatureKind> &kind) {
+    struct Lobe {
+        ComponentId component;
+        Vec3f centroid, axis;
+        float width, span;
+        std::vector<int> neighbors;
+    };
+    const float r = s.cranial.skull_radius;
+    constexpr int min_lobes = 5;
+    if (pieces.size() < min_lobes)
+        return;
+    std::vector<std::vector<FaceId>> faces(pieces.size());
+    for (FaceId i = 0; i < FaceId(s.faces.size()); ++i) {
+        const auto &face = s.faces[i];
+        if (face.classification != FaceClass::exterior)
+            continue;
+        const auto &piece = pieces[face.component];
+        if (piece.area >= .05 * r * r && piece.area <= 3.5 * r * r)
+            faces[face.component].push_back(i);
+    }
+    std::vector<Lobe> lobes;
+    for (ComponentId id = 0; id < ComponentId(pieces.size()); ++id) {
+        const auto &patch = faces[id];
+        if (patch.size() < 24)
+            continue;
+        const float mass = float(pieces[id].area);
+        Vec3f mean{};
+        float tracked = 0.f;
+        bool reserved = false;
+        for (auto i : patch) {
+            mean = mean + center(s.mesh, i) * s.faces[i].twice_area;
+            if (!out.plait_by_face.empty() && out.plait_by_face[i] >= 0)
+                tracked += s.faces[i].twice_area;
+            reserved |= kind[i] == FeatureKind::braid_lobe || raised_region(s, out, i) >= 0;
+        }
+        mean = mean * (1.f / mass);
+        const auto radial = mean - s.cranial.head_center;
+        if (reserved || tracked > .55f * mass || norm(radial) > 1.65f * r || norm(radial) < .75f * r)
+            continue;
+        // Area covariance, not the longest AABB dimension or the tessellation
+        // density. Start power iteration at an observed extremum of the patch.
+        Vec3f axis{}, row_x{}, row_y{}, row_z{};
+        for (auto i : patch) {
+            const auto d = center(s.mesh, i) - mean;
+            const auto w = d * (s.faces[i].twice_area / mass);
+            row_x = row_x + w * d.x;
+            row_y = row_y + w * d.y;
+            row_z = row_z + w * d.z;
+            if (dot(d, d) > dot(axis, axis))
+                axis = d;
+        }
+        for (int k = 0; k < 6; ++k)
+            axis = unit(row_x * axis.x + row_y * axis.y + row_z * axis.z);
+        if (norm(axis) < .5f || std::abs(dot(axis, unit(radial))) > .60f)
+            continue;
+        const auto u = unit(cross(radial, axis)), v = cross(axis, u);
+        float lo = 0.f, hi = 0.f, uu = 0.f, uv = 0.f, vv = 0.f, spread = 0.f;
+        for (auto i : patch) {
+            const auto &face = s.faces[i];
+            const auto d = project(center(s.mesh, i) - mean, axis);
+            const float x = dot(face.normal, u), y = dot(face.normal, v), w = face.twice_area / mass;
+            spread += dot(d, d) * w;
+            uu += x * x * w;
+            uv += x * y * w;
+            vv += y * y * w;
+            for (auto vertex : s.mesh.triangles[i]) {
+                const float along = dot(s.mesh.vertices[vertex] - mean, axis);
+                lo = std::min(lo, along);
+                hi = std::max(hi, along);
+            }
+        }
+        // Require two substantial transverse normal directions. A bent card,
+        // or a thin decorative line crossing a lock, is not a plump lobe.
+        const float width = 2.f * std::sqrt(spread), span = hi - lo;
+        if (uu + vv < .80f || uu + vv - std::hypot(uu - vv, 2.f * uv) < .50f ||
+            width < .06f * r || width > .35f * r || span < 2.f * width || span > 8.f * width || span > 1.4f * r)
+            continue;
+        lobes.push_back({id, mean, axis, width, span, {}});
+    }
+    if (lobes.size() < min_lobes)
+        return;
+    Islands chains(lobes.size());
+    for (int i = 0; i < int(lobes.size()); ++i) {
+        auto &a = lobes[i];
+        for (int j = 0; j < i; ++j) {
+            auto &b = lobes[j];
+            const float width = std::min(a.width, b.width);
+            if (std::max(a.width, b.width) > 1.85f * width || std::abs(dot(a.axis, b.axis)) < .42f ||
+                norm(a.centroid - b.centroid) > .65f * (a.span + b.span))
+                continue;
+            const SurfaceFilter other{{}, -1.f, b.component};
+            if (!std::ranges::any_of(faces[a.component], [&](FaceId face) {
+                    return has_exterior_within(s, center(s.mesh, face), .22f * width, other);
+                }))
+                continue;
+            a.neighbors.push_back(j);
+            b.neighbors.push_back(i);
+            chains.join(i, j);
+        }
+    }
+    // At a weave junction the same lobe meets two successive, roughly
+    // parallel lobes of the other bank. Neither a fan nor one crossing suffices.
+    std::vector<int> junctions(lobes.size()), start(lobes.size(), -1);
+    const auto crown = [&](int i) { return norm(lobes[i].centroid - s.cranial.crown_center); };
+    for (int i = 0; i < int(lobes.size()); ++i) {
+        const auto &lobe = lobes[i];
+        const int group = chains.root(i);
+        if (start[group] < 0 || crown(i) < crown(start[group]))
+            start[group] = i;
+        const auto station = [&](int j) { return dot(lobes[j].centroid - lobe.centroid, lobe.axis); };
+        const auto skew = [&](int j) { return std::abs(dot(lobe.axis, lobes[j].axis)) < .91f; };
+        junctions[group] += std::ranges::any_of(lobe.neighbors, [&](int j) {
+            if (!skew(j) || station(j) >= 0.f)
+                return false;
+            return std::ranges::any_of(lobe.neighbors, [&](int k) {
+                return skew(k) && station(k) > 0.f && station(k) - station(j) > lobe.width &&
+                       std::abs(dot(lobes[j].axis, lobes[k].axis)) > .90f;
+            });
+        });
+    }
+    for (int group = 0; group < int(lobes.size()); ++group) {
+        if (junctions[group] < 3 || chains.parent[group] > -min_lobes)
+            continue;
+        if (out.plait_by_face.empty())
+            out.plait_by_face.assign(s.faces.size(), invalid_id);
+        out.relief_axes.resize(pieces.size());
+        const auto &first = lobes[start[group]];
+        const auto anchor = faces[first.component].front();
+        Vec3f forward{};
+        for (int j : first.neighbors)
+            forward = forward + (lobes[j].centroid - first.centroid);
+        // Propagate polarity along the arc, even where it levels or turns up.
+        std::vector<int> pending;
+        const auto orient = [&](int i, Vec3f heading) {
+            const auto &lobe = lobes[i];
+            auto &axis = out.relief_axes[lobe.component];
+            if (norm(axis) > .5f)
+                return;
+            axis = dot(lobe.axis, heading) < 0.f ? lobe.axis * -1.f : lobe.axis;
+            pending.push_back(i);
+            for (auto face : faces[lobe.component]) {
+                kind[face] = FeatureKind::braid_lobe;
+                out.plait_by_face[face] = anchor;
+            }
+        };
+        orient(start[group], forward);
+        for (std::size_t k = 0; k < pending.size(); ++k) {
+            const auto &lobe = lobes[pending[k]];
+            for (auto j : lobe.neighbors)
+                orient(j, out.relief_axes[lobe.component]);
+        }
+    }
+}
+
 struct RegionSamples {
     FaceId top{-1}, bottom{-1};
     float high{}, low{};
@@ -1326,7 +1603,7 @@ struct SegmentResult {
     int island_count{};
 };
 SegmentResult segment(const SourceAnalysis &s, const SolveOptions &options, FlowAndFeatures &out,
-                      const std::vector<Piece> &pieces, bool retain_braid_graph) {
+                      const std::vector<Piece> &pieces) {
     const auto count = s.faces.size();
     std::vector<FeatureKind> kind(count), smooth(count);
     parallel(count, options.thread_count, [&](std::size_t i) {
@@ -1335,8 +1612,10 @@ SegmentResult segment(const SourceAnalysis &s, const SolveOptions &options, Flow
             kind[i] = classify_feature(center(s.mesh, static_cast<int>(i)), f.normal, out.flow[i],
                                        pieces[f.component], s, out);
     });
-    classify_branches(s, out, options.thread_count, false, kind, retain_braid_graph ? &out.braids : nullptr);
+    classify_branches(s, out, options.thread_count, false, kind, out.retain_braid_graph ? &out.braids : nullptr,
+                      &out.plait_by_face);
     classify_branches(s, out, options.thread_count, true, kind, nullptr);
+    classify_relief_plaits(s, pieces, out, kind);
     parallel(count, options.thread_count, [&](std::size_t i) {
         auto pick = kind[i];
         std::array<FeatureKind, 3> nb{pick, pick, pick};
@@ -1694,7 +1973,10 @@ bool allows_ascending_tip(const SourceAnalysis &a, const FlowAndFeatures &f, Fea
         return false;
     const auto q = midpoint - a.cranial.head_center;
     const float r = a.cranial.skull_radius;
-    return q.x < .24f * r && q.z > -1.09f * r && norm(q) < 1.76f * r;
+    // A displaced tie pulls the opposite bank over the crown. Do not
+    // extend that launch down the far fringe and back up the same track.
+    const bool far_bank = q.y * (f.updo_gather.y - a.cranial.head_center.y) < 0.f && std::abs(q.y) > .42f * r;
+    return f.gather_domain(q, r) && (!far_bank || q.x < .24f * r) && q.z > -1.09f * r && norm(q) < 1.76f * r;
 }
 
 namespace {
@@ -1751,12 +2033,13 @@ FlowAndFeatures build_flow_and_features(const MeshView &input, const SourceAnaly
                                         const SolveOptions &options, MtgSolveStats &stats, bool retain_braid_graph,
                                         const MtgNeuralFlowPriorV1 *prior) {
     FlowAndFeatures out;
+    out.retain_braid_graph = retain_braid_graph;
     detect_updo_bun(analysis, out);
     initialize_flow(analysis, input, options, out, prior);
     const auto pieces = describe_pieces(analysis, out);
     find_raised_stems(analysis, pieces, out);
     find_connected_crests(analysis, out);
-    auto segmentation = segment(analysis, options, out, pieces, retain_braid_graph);
+    auto segmentation = segment(analysis, options, out, pieces);
     std::vector<bool> rooted(static_cast<std::size_t>(segmentation.island_count));
     emit_seeds(analysis, segmentation, out, rooted);
     link_islands(analysis, segmentation, out, rooted);

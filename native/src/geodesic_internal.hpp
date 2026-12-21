@@ -159,11 +159,28 @@ struct RootedFiber {
     std::uint32_t authored_shell_entry{};
 };
 
+// Solve-local only. Sample the potential on the binding chart, not the
+// (often disconnected) exterior or the motion-lock clustering domain.
+struct FlowBasin {
+    std::vector<Vec3f> gradient;
+    Vec3f direction(const SourceAnalysis &, ScalpPin) const;
+};
+struct LaunchPlan {
+    ScalpPin seat;
+    Vec3f forward, transverse;
+    float offset{};
+};
+struct RailFamily {
+    LaunchPlan launch;
+    std::vector<std::pair<float, std::size_t>> order;
+};
+
 struct MasterStream {
     DraftCurve curve;
     RootedFiber fiber;
     std::vector<DraftPoint> exterior;
     std::optional<ScalpRoute> routed_channel;
+    LaunchPlan launch;
     bool grafted{};
 };
 
@@ -206,7 +223,10 @@ bool repair_stream(const SourceAnalysis &a, std::span<const DraftPoint> input, c
                    const ExteriorLaneLimits &limits, const FiberProfile &profile, std::vector<DraftPoint> &output);
 std::optional<ScalpPin> root_on_route(const SourceAnalysis &a, const ScalpRoute &route,
                                      std::span<const DraftPoint> exterior, const DraftCurve &curve,
-                                     const FiberProfile &profile, RootedFiber &fiber);
+                                     const FiberProfile &profile, RootedFiber &fiber,
+                                     const LaunchPlan &plan = {});
+std::size_t crown_return_end(const SourceAnalysis &, const DraftCurve &, std::span<const DraftPoint>);
+void settle_launches(const SourceAnalysis &, const FlowAndFeatures &, GroomDraft &);
 void compact_fiber(const SourceAnalysis &a, const SolveOptions &o, const FiberProfile &profile,
                    RootedFiber &fiber);
 bool offset_rooted_master(const SourceAnalysis &a, const RootedFiber &master, const DraftCurve &curve,

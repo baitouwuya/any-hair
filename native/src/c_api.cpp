@@ -1164,6 +1164,10 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
          << ',' << a.frame.world_position(a.cranial.head_center).y
          << ',' << a.frame.world_position(a.cranial.head_center).z << ']'
          << ",\"fringe_depth_world\":" << a.frame.world_length(a.cavity.aperture_x);
+    if (a.strips.empty())
+        json << ",\"macro_guides_ms\":" << draft.postpass.macro_guides_ms
+             << ",\"macro_throats\":" << draft.postpass.macro_throats
+             << ",\"forward_gathers\":" << draft.postpass.forward_gathers;
     append_head_stats(json, a);
     json << ",\"head_barrier_mode\":\"" << (!a.explicit_head ? "none" :
         (a.explicit_head->closed_oriented ? "closed" : "open_surface")) << '"';
@@ -1358,6 +1362,12 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     double crown_flow_ms{};
     CardWitnesses card_witnesses;
     auto draft = refine_draft(structure, o, Cards ? &card_witnesses : nullptr, crown_flow_ms);
+    if constexpr (!Cards) { // Strips returned above; Cards v2 calls refine_draft directly.
+        const auto start = Clock::now();
+        synthesize_macro_guides(structure.analysis.source, structure.analysis.flow, o, draft);
+        draft.postpass.macro_guides_ms = elapsed(start);
+        structure.stats.postpass_ms += draft.postpass.macro_guides_ms;
+    }
     finish(mesh, structure.analysis.source, structure.analysis.flow, o, draft, card_witnesses,
            structure.stats, structure.dijkstra_ms, structure.tracing_ms, crown_flow_ms, path_count, refill_count);
 }
