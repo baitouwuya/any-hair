@@ -588,14 +588,26 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     dye = g.node("ShaderNodeAttribute", -950, 425, "Spatial and lock-tip dye coordinate")
     dye.attribute_name = "ombre_factor"
     factor = dye.outputs["Fac"] if "ombre_factor" in groom_obj.data.attributes else info.outputs["Intercept"]
-    bsdf = g.node("ShaderNodeBsdfHairPrincipled", 435, 180, "Chiang")
-    bsdf.model = "CHIANG"
+    bsdf_model = getattr(config, "hair_bsdf_model", "CHIANG")
+    if bsdf_model not in {"CHIANG", "HUANG"}:
+        raise ValueError(f"Unknown hair BSDF model: {bsdf_model}")
+    bsdf = g.node("ShaderNodeBsdfHairPrincipled", 435, 180, bsdf_model.title())
+    try:
+        bsdf.model = bsdf_model
+    except (AttributeError, TypeError, ValueError):
+        bsdf.model = "CHIANG"
     bsdf.parametrization = "MELANIN" if mode == "MELANIN" else "COLOR"
     strand_random = info.outputs["Random"]
     for name, value in (("Roughness", config.roughness), ("Radial Roughness", config.radial_roughness),
                         ("Coat", config.coat), ("IOR", 1.55),
                         ("Random Roughness", min(.14, .28 * config.color_variation))):
-        bsdf.inputs[name].default_value = value
+        if name in bsdf.inputs:
+            bsdf.inputs[name].default_value = value
+    if getattr(bsdf, "model", "CHIANG") == "HUANG":
+        if "Aspect Ratio" in bsdf.inputs:
+            bsdf.inputs["Aspect Ratio"].default_value = 0.85
+        if "Reflection" in bsdf.inputs:
+            bsdf.inputs["Reflection"].default_value = max(0.35, min(1.0, 0.72 + 0.28 * config.coat))
     g.set(bsdf.inputs["Random"], strand_random)
 
     if mode == "MELANIN":
@@ -906,6 +918,8 @@ def build_or_update_hair_material(groom_obj, config: GroomConfig) -> bpy.types.M
     g.set(g.node("ShaderNodeOutputMaterial", 795, 180).inputs["Surface"],
           bsdf.outputs[0])
     groom_obj.color = material.diffuse_color
+    if not facial and groom_obj.get(_GROOM):
+        ensure_matte_scalp(groom_obj, feathered_root_cap=bool(getattr(config, "under_scalp_root_cap", False)))
     return material
 
 
@@ -998,7 +1012,57 @@ def attach_scalp_shrinkwrap(scalp_obj, head_obj, offset_mm=.5) -> None:
     mod.offset = offset_mm * mm_world / scale
 
 
-def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = None):
+def _compute_root_cap_edge_fade(mesh) -> np.ndarray:
+    """Compute smoothstep alpha fade (0 at open hairline perimeter, 1 inside crown)."""
+    import heapq
+    n_verts = len(mesh.vertices)
+    if n_verts == 0:
+        return np.zeros(0, dtype=np.float32)
+    coords = np.empty((n_verts, 3), dtype=np.float32)
+    mesh.vertices.foreach_get("co", coords.ravel())
+    edge_counts: dict[tuple[int, int], int] = {}
+    for poly in mesh.polygons:
+        verts = poly.vertices
+        m = len(verts)
+        for i in range(m):
+            a, b = int(verts[i]), int(verts[(i + 1) % m])
+            key = (a, b) if a < b else (b, a)
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(n_verts)]
+    boundary: set[int] = set()
+    for (a, b), count in edge_counts.items():
+        length = float(np.linalg.norm(coords[a] - coords[b]))
+        adj[a].append((b, length))
+        adj[b].append((a, length))
+        if count == 1:
+            boundary.add(a)
+            boundary.add(b)
+    if not boundary:
+        return np.ones(n_verts, dtype=np.float32)
+    dist = np.full(n_verts, np.inf, dtype=np.float64)
+    heap: list[tuple[float, int]] = []
+    for v in boundary:
+        dist[v] = 0.0
+        heapq.heappush(heap, (0.0, v))
+    while heap:
+        d, u = heapq.heappop(heap)
+        if d > dist[u]:
+            continue
+        for v, w in adj[u]:
+            nd = d + w
+            if nd < dist[v]:
+                dist[v] = nd
+                heapq.heappush(heap, (nd, v))
+    finite = dist[np.isfinite(dist)]
+    span = float(np.linalg.norm(coords.max(axis=0) - coords.min(axis=0)))
+    feather_width = max(1e-4, min(0.28 * span, float(finite.max()) * 0.55 if finite.size else 1e-4))
+    t = np.clip(np.where(np.isfinite(dist), dist, feather_width) / feather_width, 0.0, 1.0)
+    # Standard Hermite smoothstep: strictly 0 on the hairline boundary, 1 inside the crown.
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = None,
+                       feathered_root_cap: bool | None = None):
     """Render the same surface mesh that owns the UV attachment."""
     scalp = groom.data.surface
     if scalp is None or scalp.type != 'MESH' or not scalp.get(_SCALP):
@@ -1006,10 +1070,18 @@ def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = Non
     if groom.get(GROOM_MODE_KEY) == 'FACIAL':
         scalp.hide_viewport = scalp.hide_render = True
         return
-    if not scalp.data.materials:
-        material = bpy.data.materials.new(_SCALP_MATERIAL)
-        if created is not None:
-            created.append((bpy.data.materials, material))
+    fitted_head = scalp.get("any_hair_fitted_head") is not None
+    use_feathered = bool(feathered_root_cap) and fitted_head
+    needs_material = not scalp.data.materials
+    prev_feathered = bool(scalp.get("any_hair_feathered_root_cap", False))
+    if needs_material or (feathered_root_cap is not None and prev_feathered != use_feathered):
+        if needs_material:
+            material = bpy.data.materials.new(_SCALP_MATERIAL)
+            if created is not None:
+                created.append((bpy.data.materials, material))
+            scalp.data.materials.append(material)
+        else:
+            material = scalp.data.materials[0]
         hair_mat = next((mat for mat in groom.data.materials if mat is not None), None)
         rgb = hair_mat.diffuse_color[:3] if hair_mat else (0.10, 0.055, 0.036)
         # The displayed swatch can be a saturated UI placeholder on a textured
@@ -1020,14 +1092,25 @@ def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = Non
         color = (*(value * (.72 + .28 * channel / peak) for channel in rgb), 1.0)
         material.diffuse_color = color
         material.use_nodes = True
-        shader = next(node for node in material.node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+        tree = material.node_tree
+        tree.nodes.clear()
+        g = _Graph(tree)
+        shader = g.node("ShaderNodeBsdfPrincipled", 120, 0, "Matte Scalp")
         shader.inputs['Base Color'].default_value = color
         shader.inputs['Roughness'].default_value = .92
         shader.inputs['Specular IOR Level'].default_value = .08
-        scalp.data.materials.append(material)
+        if use_feathered:
+            fade = _compute_root_cap_edge_fade(scalp.data)
+            native_bridge._attribute(scalp.data, "root_cap_edge_fade", "POINT", "FLOAT", fade)
+            attr = g.node("ShaderNodeAttribute", -360, -140, "Hairline edge fade")
+            attr.attribute_name = "root_cap_edge_fade"
+            alpha = g.math("MULTIPLY", -120, -140, attr.outputs["Fac"], .88)
+            g.set(shader.inputs['Alpha'], alpha)
+        g.set(g.node("ShaderNodeOutputMaterial", 420, 0).inputs["Surface"], shader.outputs["BSDF"])
         scalp.data.polygons.foreach_set('use_smooth', [True] * len(scalp.data.polygons))
+        scalp["any_hair_feathered_root_cap"] = use_feathered
     if render_visible is None:
-        render_visible = scalp.get("any_hair_fitted_head") is None
+        render_visible = (not fitted_head) or bool(scalp.get("any_hair_feathered_root_cap", False))
     scalp.hide_render = not bool(render_visible)
 
 
@@ -1153,6 +1236,12 @@ def setup_studio_lighting(context, target_obj) -> str:
     wg.set(wg.node("ShaderNodeOutputWorld", 140, 120).inputs["Surface"], wmix.outputs[0])
     scene.render.engine = "CYCLES"
     scene.render.film_transparent = False
+    if hasattr(scene, "cycles"):
+        # Multi-scatter hair (especially blonde/pastel) needs sufficient bounce depth
+        # so Cycles Chiang/Huang TT/TRT lobes do not starve into chalky grey.
+        scene.cycles.max_bounces = max(int(scene.cycles.max_bounces), 24)
+        scene.cycles.transmission_bounces = max(int(scene.cycles.transmission_bounces), 24)
+        scene.cycles.transparent_max_bounces = max(int(scene.cycles.transparent_max_bounces), 24)
     if hasattr(scene, "cycles_curves"):
         scene.cycles_curves.shape = "THICK"
     scene.view_settings.view_transform = "AgX"
@@ -1489,7 +1578,9 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
             _facial_finish(groom, config, created)
         else:
             if snapshot is None:
-                ensure_matte_scalp(groom, created, render_visible=(head_obj is None))
+                feathered = bool(getattr(config, "under_scalp_root_cap", False))
+                ensure_matte_scalp(groom, created, render_visible=(head_obj is None or feathered),
+                                   feathered_root_cap=feathered)
             mm_world = stats.get('groom_mm_world', stats.get('skull_radius_world', .095) / 95.)
             _modifiers(groom, config, scale, created, launch_distance=8. * mm_world)
         if snapshot is None:

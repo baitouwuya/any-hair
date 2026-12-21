@@ -281,9 +281,12 @@ class VIEW3D_PT_any_hair_shader(bpy.types.Panel):
 
         if s.shader_mode != "KEEP":
             col = layout.column(align=True)
+            col.prop(s, "hair_bsdf_model")
             col.prop(s, "roughness")
             col.prop(s, "radial_roughness")
             col.prop(s, "coat")
+            if s.groom_mode == "HEAD_HAIR":
+                col.prop(s, "under_scalp_root_cap")
             layout.operator("any_hair.update_shader", icon="MATERIAL")
 
 

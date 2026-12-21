@@ -122,6 +122,8 @@ class GroomConfig:
 
     # --- Hair Shader / Material Parameters (linear RGB; root_color also feeds native fallback) ---
     shader_mode: str = "SOURCE_TEXTURE"  # SOURCE_TEXTURE, SAPPHIRE_BLUE, GOLDEN_CHAMPAGNE, CUSTOM_GRADIENT, MELANIN, KEEP
+    hair_bsdf_model: str = "CHIANG"  # CHIANG | HUANG (Cycles Principled Hair BSDF model)
+    under_scalp_root_cap: bool = False  # Feathered matte under-scalp root cap for fitted-head grooms
     root_color: tuple[float, float, float] = (0.0033, 0.0024, 0.0027)
     mid_color: tuple[float, float, float] = (0.0145, 0.0068, 0.0068)
     tip_color: tuple[float, float, float] = (0.680, 0.295, 0.038)
@@ -237,6 +239,7 @@ LOOKDEV_SCOPE = {
                      "hair_root_shadow", "hair_color_contrast",
                      "hair_saturation", "hair_lock_variation", "facial_crevice_shadow", "facial_color_contrast",
                      "facial_lock_variation"), _SHADER),
-    **dict.fromkeys(("ombre_start", "ombre_softness", "color_variation", "melanin", "melanin_redness"), ("blender_shader",)),
+    **dict.fromkeys(("ombre_start", "ombre_softness", "color_variation", "melanin", "melanin_redness",
+                     "hair_bsdf_model", "under_scalp_root_cap"), ("blender_shader",)),
     "hide_source_mesh": (), "collection_name": (),  # scene organization only
 }

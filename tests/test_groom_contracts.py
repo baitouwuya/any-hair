@@ -76,6 +76,8 @@ MATERIAL_FIELDS = frozenset({
     "facial_color_contrast",
     "facial_lock_variation",
     "shader_mode",
+    "hair_bsdf_model",
+    "under_scalp_root_cap",
     "root_color",
     "mid_color",
     "tip_color",
@@ -860,6 +862,58 @@ class BlenderGroomProcessingTests(unittest.TestCase):
         np.testing.assert_allclose(points[0], path, atol=1.e-7, rtol=0.)
         np.testing.assert_allclose(points[1:, :2, 2], 0., atol=1.e-7, rtol=0.)
         self.assertTrue(np.all(points[1:, 2:, 2] < -1.e-4))
+
+    def test_huang_bsdf_model_feathered_root_cap_and_cycles_bounces(self):
+        from any_hair.core import groom_setup as setup
+
+        # 1. Verify HUANG Principled Hair BSDF selection and socket wiring.
+        data = bpy.data.hair_curves.new('HuangCurves')
+        data.add_curves([4])
+        data.set_types(type='POLY')
+        pts = np.array([[0, 0, 0], [0, 0, .02], [0, 0, .04], [0, 0, .06]], np.float32)
+        data.position_data.foreach_set('vector', pts.ravel())
+        groom = bpy.data.objects.new('HuangGroom', data)
+        groom[setup._GROOM] = True
+        bpy.context.collection.objects.link(groom)
+
+        # Build a tiny open 3x3 proxy scalp grid attached to a fitted head marker.
+        verts = [(x * .02, y * .02, 0.0) for y in range(4) for x in range(4)]
+        faces = [(y * 4 + x, y * 4 + x + 1, (y + 1) * 4 + x + 1, (y + 1) * 4 + x)
+                 for y in range(3) for x in range(3)]
+        smesh = bpy.data.meshes.new('ProxyScalp')
+        smesh.from_pydata(verts, [], faces)
+        smesh.update()
+        scalp = bpy.data.objects.new('ProxyScalp', smesh)
+        scalp['is_groom_scalp'] = True
+        scalp['any_hair_fitted_head'] = groom
+        bpy.context.collection.objects.link(scalp)
+        data.surface = scalp
+
+        mat = setup.build_or_update_hair_material(
+            groom, GroomConfig(shader_mode='MELANIN', hair_bsdf_model='HUANG', under_scalp_root_cap=True)
+        )
+        bsdf = next(n for n in mat.node_tree.nodes if n.type == 'BSDF_HAIR_PRINCIPLED')
+        self.assertEqual(bsdf.model, 'HUANG')
+        self.assertAlmostEqual(bsdf.inputs['Aspect Ratio'].default_value, 0.85, places=4)
+        self.assertFalse(scalp.hide_render)
+        self.assertIn('root_cap_edge_fade', scalp.data.attributes)
+        fade = abi._read(scalp.data.attributes['root_cap_edge_fade'].data, 'value', 1, np.float32).ravel()
+        # Perimeter vertices must be strictly transparent (0.0); interior vertices must be opaque (>0.8).
+        self.assertAlmostEqual(float(fade[0]), 0.0, places=5)
+        self.assertGreater(float(fade[5]), 0.8)
+
+        # Toggling under_scalp_root_cap off restores hidden fitted-head proxy scalp.
+        setup.build_or_update_hair_material(
+            groom, GroomConfig(shader_mode='MELANIN', hair_bsdf_model='CHIANG', under_scalp_root_cap=False)
+        )
+        self.assertTrue(scalp.hide_render)
+
+        # 2. Verify studio preview raises Cycles multi-bounce floor for light hair.
+        bpy.context.scene.cycles.max_bounces = 6
+        bpy.context.scene.cycles.transmission_bounces = 4
+        setup.setup_studio_lighting(bpy.context, groom)
+        self.assertGreaterEqual(bpy.context.scene.cycles.max_bounces, 24)
+        self.assertGreaterEqual(bpy.context.scene.cycles.transmission_bounces, 24)
 
 
 if __name__ == "__main__":

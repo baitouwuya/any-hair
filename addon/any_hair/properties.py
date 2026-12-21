@@ -411,6 +411,20 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         ],
         default=GroomConfig.shader_mode,
     )
+    hair_bsdf_model: EnumProperty(
+        name="Cycles 毛发光学模型",
+        description="选择 Cycles Principled Hair BSDF 光学散射模型（HUANG 可显著减弱深发与胡须的冷白塑料高光）",
+        items=[
+            ("CHIANG", "Chiang (默认通用)", "经典圆柱毛发散射模型，兼容全场景与柔和光照"),
+            ("HUANG", "Huang (写实椭圆截面)", "椭圆截面物理散射模型，深发与胡须高光更自然、减少冷白塑料感"),
+        ],
+        default=GroomConfig.hair_bsdf_model,
+    )
+    under_scalp_root_cap: BoolProperty(
+        name="羽化哑光发根底盖",
+        description="绑定真实头模时，在发际线内侧渲染边缘平滑渐隐 (alpha→0) 的哑光发根底盖，消除分缝与稀疏发际线透出亮头皮",
+        default=GroomConfig.under_scalp_root_cap,
+    )
     root_color: FloatVectorProperty(
         name="发根颜色",
         subtype="COLOR",
@@ -662,6 +676,8 @@ class AnyHairSettings(bpy.types.PropertyGroup):
             gn_clump_factor=float(self.gn_clump_factor),
             gn_flyaway_strength=float(self.gn_flyaway_strength),
             shader_mode=self.shader_mode,
+            hair_bsdf_model=self.hair_bsdf_model,
+            under_scalp_root_cap=bool(self.under_scalp_root_cap),
             root_color=tuple(float(c) for c in self.root_color),
             mid_color=tuple(float(c) for c in self.mid_color),
             tip_color=tuple(float(c) for c in self.tip_color),
