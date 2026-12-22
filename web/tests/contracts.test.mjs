@@ -234,7 +234,7 @@ for (const is64 of [false, true]) {
     const hooks = registerHooks({
       resolve(url, context, next) {
         if (!url.startsWith(base)) return next(url, context);
-        assert.match(url, /v=cards_v2_xpbd_20261220$/);
+        assert.match(url, /v=v1_3_1_20261222$/);
         return { shortCircuit: true, url: 'data:text/javascript,export default opts => self.factory(opts)' };
       },
     });
@@ -315,7 +315,7 @@ for (const is64 of [false, true]) {
     };
     t.after(() => { hooks.deregister(); delete globalThis.self; });
     await import(`../src/solver.worker.ts?cards-${is64}`);
-    assert.equal(messages[0].tag, 'cards_v2_xpbd_20261220');
+    assert.equal(messages[0].tag, 'v1_3_1_20261222');
     floats.set([1, 2, 3], streams.positions / 4);
     floats.set([0.2, 0.8], streams.uvs / 4);
     indices.set([0, 1, 2], streams.indices / 4);
