@@ -103,6 +103,11 @@ async function bootstrap() {
   const bentoModules = Array.from(document.querySelectorAll<HTMLElement>('.bento-module[data-module]'));
 
   const setModuleExpanded = (mod: HTMLElement, expanded: boolean) => {
+    if (!expanded && mod === bottomSolverModule) {
+      mod.classList.remove('mode-morphing', 'tab-enter-right', 'tab-enter-left');
+      const body = mod.querySelector<HTMLElement>('.bento-body');
+      if (body) body.style.height = '';
+    }
     mod.classList.toggle('expanded', expanded);
     mod.classList.toggle('collapsed', !expanded);
     const trigger = mod.querySelector<HTMLButtonElement>('.bento-trigger');
@@ -1394,7 +1399,73 @@ async function bootstrap() {
     if (forward.selectedOptions[0]?.disabled) forward.value = '0';
   };
   syncAxes();
-  const syncModeControls = () => { app.dataset.groomMode = groomMode.value; };
+  const groomModeTabsWrap = document.querySelector<HTMLElement>('.groom-mode-tabs');
+  const groomModeTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-groom-tab]'));
+  let lastGroomTabIndex = Math.max(0, groomModeTabs.findIndex((tab) => tab.dataset.groomTab === groomMode.value));
+  let modeMorphTimer = 0;
+  let tabEnterTimer = 0;
+  const syncModeControls = (animate = false) => {
+    const body = bottomSolverModule?.querySelector<HTMLElement>('.bento-body') ?? null;
+    const shouldMorph = animate && Boolean(bottomSolverModule?.classList.contains('expanded') && body);
+    const fromHeight = shouldMorph && body ? body.getBoundingClientRect().height : 0;
+    if (shouldMorph && body && bottomSolverModule) {
+      window.clearTimeout(modeMorphTimer);
+      body.style.height = '';
+      bottomSolverModule.classList.remove('mode-morphing');
+    }
+
+    const nextIndex = Math.max(0, groomModeTabs.findIndex((tab) => tab.dataset.groomTab === groomMode.value));
+    const direction = nextIndex >= lastGroomTabIndex ? 'right' : 'left';
+    lastGroomTabIndex = nextIndex;
+
+    app.dataset.groomMode = groomMode.value;
+    if (groomModeTabsWrap) {
+      groomModeTabsWrap.style.setProperty('--tab-index', String(nextIndex));
+    }
+    for (const tab of groomModeTabs) {
+      const selected = tab.dataset.groomTab === groomMode.value;
+      tab.classList.toggle('active', selected);
+      tab.setAttribute('aria-selected', String(selected));
+    }
+
+    if (shouldMorph && body && bottomSolverModule) {
+      const toHeight = body.getBoundingClientRect().height;
+      if (Math.abs(toHeight - fromHeight) > 1) {
+        body.style.height = `${fromHeight}px`;
+        void body.offsetHeight;
+        bottomSolverModule.classList.add('mode-morphing');
+        body.style.height = `${toHeight}px`;
+        const finishMorph = () => {
+          window.clearTimeout(modeMorphTimer);
+          bottomSolverModule.classList.remove('mode-morphing');
+          body.style.height = '';
+          body.removeEventListener('transitionend', onEnd);
+        };
+        const onEnd = (ev: TransitionEvent) => {
+          if (ev.target === body && ev.propertyName === 'height') finishMorph();
+        };
+        body.addEventListener('transitionend', onEnd);
+        modeMorphTimer = window.setTimeout(finishMorph, 400);
+      }
+
+      window.clearTimeout(tabEnterTimer);
+      bottomSolverModule.classList.remove('tab-enter-right', 'tab-enter-left');
+      void bottomSolverModule.offsetWidth;
+      bottomSolverModule.classList.add(direction === 'right' ? 'tab-enter-right' : 'tab-enter-left');
+      tabEnterTimer = window.setTimeout(() => {
+        bottomSolverModule.classList.remove('tab-enter-right', 'tab-enter-left');
+      }, 340);
+    }
+  };
+  for (const tab of groomModeTabs) {
+    tab.addEventListener('click', () => {
+      if (bottomSolverModule?.classList.contains('is-solving')) return;
+      const next = tab.dataset.groomTab;
+      if (!next || groomMode.value === next) return;
+      groomMode.value = next;
+      groomMode.dispatchEvent(new Event('change'));
+    });
+  }
   const syncCardsBudget = () => {
     $('val-cards-budget').textContent = cardsBudget.valueAsNumber.toLocaleString();
     for (const btn of cardPresets) {
@@ -1439,9 +1510,9 @@ async function bootstrap() {
     solverSettingsPending = false;
     btnSolve.disabled = !sourceMesh;
     if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
-    syncModeControls();
-    syncPreviewMode();
     syncPartPicker();
+    syncModeControls(true);
+    syncPreviewMode();
     syncSolverSummary();
     syncExportSummary();
     setDockSolveLabel(null);

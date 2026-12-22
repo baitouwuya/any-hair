@@ -539,18 +539,30 @@
       </div>
     </div>
 
-    <!-- Bottom Single Bento Box: Solve Hair (Click to expand parameters, then confirm generation) -->
+    <!-- Bottom Horizontal Mode Dock: Direct Groom Mode Tabs + Wide Bento Parameter Drawer -->
     <nav class="spatial-dock" aria-label="Hair Solver Controls">
       <section id="bottom-solver-module" class="bento-module bento-bottom collapsed" data-slot="bottom" data-side="bottom" data-module="solver">
+        <select id="sel-groom-mode" class="sr-only" tabindex="-1" aria-hidden="true">
+          <option value="head" data-i18n="facial.head">头发</option>
+          <option value="facial" data-i18n="facial.beard">胡须 / 面部毛发</option>
+          <option value="cards" data-i18n="cards.mode">发片 (Beta)</option>
+        </select>
         <div class="bento-body">
-          <div class="bento-grid">
-            <div class="bento-tile span-2 field compact mode-field">
-              <label for="sel-groom-mode" data-i18n="facial.mode">梳理模式</label>
-              <select id="sel-groom-mode">
-                <option value="head" data-i18n="facial.head">头发</option>
-                <option value="facial" data-i18n="facial.beard">胡须 / 面部毛发</option>
-                <option value="cards" data-i18n="cards.mode">发片 (Beta)</option>
-              </select>
+          <div class="bento-grid solver-wide-grid">
+            <div class="bento-tile span-2 solver-mode-header">
+              <div class="groom-mode-tabs" role="tablist" data-i18n-aria="facial.mode" aria-label="梳理模式" style="--tab-index: 0">
+                <span class="groom-mode-pill" aria-hidden="true"></span>
+                <button type="button" class="groom-mode-tab active" role="tab" aria-selected="true" data-groom-tab="head">
+                  <span data-i18n="mode.tabHead">头发</span>
+                </button>
+                <button type="button" class="groom-mode-tab" role="tab" aria-selected="false" data-groom-tab="facial">
+                  <span data-i18n="mode.tabFacial">胡须</span>
+                </button>
+                <button type="button" class="groom-mode-tab" role="tab" aria-selected="false" data-groom-tab="cards">
+                  <span data-i18n="mode.tabCards">发片</span>
+                  <span class="groom-tab-badge">Beta</span>
+                </button>
+              </div>
             </div>
             <div id="part-picker" class="bento-tile span-2 field compact hidden">
               <label for="sel-source-part" data-i18n="facial.source">毛发来源部件</label>
@@ -561,7 +573,7 @@
                 <div id="collision-options"></div>
               </details>
             </div>
-            <div id="cards-settings" class="bento-tile span-2 cards-only">
+            <div id="cards-settings" class="bento-tile cards-only solver-col-left">
               <p class="cards-beta" data-i18n="cards.beta">Beta · 发片与贴图支持 GLB / PNG 导出</p>
               <div class="field-2col">
                 <div class="field compact">
@@ -591,7 +603,7 @@
               </div>
             </div>
             <div id="facial-settings" class="bento-tile span-2 facial-only">
-              <div class="field compact span-2 hidden" id="skin-picker">
+              <div class="field compact span-full hidden" id="skin-picker">
                 <label for="sel-base-part" data-i18n="facial.base">生长皮肤（可选）</label>
                 <select id="sel-base-part"></select>
               </div>
@@ -689,7 +701,7 @@
                 <label for="facial-feather" data-i18n="facial.feather">边缘羽化</label>
                 <input id="facial-feather" type="number" min="0" max="1" step="0.01" value="0.8" required />
               </div>
-              <details id="facial-lookdev" class="facial-lookdev" open>
+              <details id="facial-lookdev" class="facial-lookdev span-full" open>
                 <summary data-i18n="facial.lookdev">实时胡须微调</summary>
                 <div class="facial-lookdev-grid">
                   <label><span data-i18n="facial.tipTaper">发梢收尖</span><input id="facial-look-tip" type="range" min="0" max="1" step="0.01" value="0.50"></label>
@@ -700,7 +712,7 @@
                 </div>
               </details>
             </div>
-            <div class="bento-tile span-2 head-only">
+            <div id="head-style-tile" class="bento-tile head-only solver-col-left">
               <div class="field compact">
                 <label for="hair-style" data-i18n="hair.style">头发风格预设</label>
                 <select id="hair-style">
@@ -739,7 +751,7 @@
                 </div>
               </div>
             </div>
-            <div class="bento-tile span-2 head-only">
+            <div class="bento-tile head-only solver-spec-tile">
               <div class="tile-head">
                 <span class="tile-label" data-i18n="solver.spec">WASM C++20 规格</span>
               </div>
@@ -748,20 +760,18 @@
                 <button class="btn btn-preset" data-preset="standard" data-i18n="solver.presetStd">标准 42k</button>
                 <button class="btn btn-preset" data-preset="hero" data-i18n="solver.presetHero">影视 64k</button>
               </div>
-            </div>
-            <div class="bento-tile head-only">
-              <div class="field compact">
-                <label><span data-i18n="solver.strands">发丝</span> <span id="val-strands">20000</span></label>
-                <input id="inp-strands" type="range" min="4000" max="64000" step="2000" value="20000" />
+              <div class="field-2col" style="margin-top:8px;">
+                <div class="field compact">
+                  <label><span data-i18n="solver.strands">发丝</span> <span id="val-strands">20000</span></label>
+                  <input id="inp-strands" type="range" min="4000" max="64000" step="2000" value="20000" />
+                </div>
+                <div class="field compact">
+                  <label><span data-i18n="solver.points">点数</span> <span id="val-points">24</span></label>
+                  <input id="inp-points" type="range" min="12" max="32" step="2" value="24" />
+                </div>
               </div>
             </div>
-            <div class="bento-tile head-only">
-              <div class="field compact">
-                <label><span data-i18n="solver.points">点数</span> <span id="val-points">24</span></label>
-                <input id="inp-points" type="range" min="12" max="32" step="2" value="24" />
-              </div>
-            </div>
-            <div class="bento-tile span-2">
+            <div class="bento-tile solver-shared-tile">
               <div class="field-2col head-or-cards">
                 <div class="field compact">
                   <label data-i18n="solver.front">正脸朝向</label>
@@ -809,7 +819,7 @@
                 <input id="inp-loft" type="range" min="0.4" max="1.8" step="0.05" value="1.0" />
               </div>
             </div>
-            <div class="bento-tile span-2 tile-plain">
+            <div class="bento-tile span-2 tile-plain solver-action-tile">
               <button id="btn-solve" class="btn btn-accent btn-full" data-i18n="solver.confirm" disabled>
                 确认生成毛发
               </button>

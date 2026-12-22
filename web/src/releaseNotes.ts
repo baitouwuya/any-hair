@@ -11,7 +11,7 @@ export const CORE_VERSION = '1.3.0';
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.21-0200';
+export const WEB_VERSION = '2026.12.22-1445';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -182,12 +182,12 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已升级至 v1.3.0：正式上线 Beta 版发片流程（WASM/WebGPU 求解、XPBD 物理与 .glb 导出）',
+    summary: '优化解算便当盒 UI：顶部横向三模式标签切换、宽幅双栏排布与弹性滑动过渡动效',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated to v1.3.0: Beta Hair Cards pipeline with WASM/WebGPU shading, XPBD physics & .glb export',
+    summary: 'Refined Solver Bento UI: top horizontal 3-mode tabs, wide 2-column layout & smooth spring transitions',
     closeAria: 'Dismiss web update notice',
   },
 };
