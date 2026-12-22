@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 from types import ModuleType
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 __all__ = ["CliError", "ExitCode", "__version__", "import_addon_core"]
 
 _PACKAGE_DIR = Path(__file__).resolve().parent

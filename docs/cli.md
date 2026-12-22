@@ -6,14 +6,14 @@ Runs **100% standalone** (zero Blender required) against the AnyHair C++20 nativ
 
 ## Installation
 
-Download the v1.3.0 wheel for your platform from GitHub Releases and install it with Python 3.10+.
+Download the v1.3.1 wheel for your platform from GitHub Releases and install it with Python 3.10+.
 
 ```bash
 # macOS 13+ on Apple Silicon
-python3 -m pip install ./anyhair-1.3.0-py3-none-macosx_13_0_arm64.whl
+python3 -m pip install ./anyhair-1.3.1-py3-none-macosx_13_0_arm64.whl
 
 # Windows x64
-py -m pip install ./anyhair-1.3.0-py3-none-win_amd64.whl
+py -m pip install ./anyhair-1.3.1-py3-none-win_amd64.whl
 ```
 
 On Macs where `/usr/bin/python3` is Python 3.9, use Python 3.10+ for the CLI. Blender 5.3 also bundles Python with NumPy at `/Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13`.

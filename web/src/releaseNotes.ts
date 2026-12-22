@@ -4,7 +4,7 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.3.0';
+export const CORE_VERSION = '1.3.1';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
@@ -114,27 +114,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次重大升级正式上线 Beta 版发片流程（Hair Cards Beta），同步升级原生 C++20/WASM 求解器与发片物理预览：',
+    subtitle: '本次小版本重点强化发丝求解质量、Blender 写实材质与 Web 端工作台交互，同步升级独立 WebGPU XPBD 物理包：',
     items: [
       {
+        badge: '导发',
+        title: '稀疏工作流级主引导线（Macro Master Guides）与编发/束口升级',
+        desc: '自动合成 ~580–605 根 C² 平滑主引导线并保持 64k 渲染发丝精确主从绑定；修复双马花辫、贴头浮雕麻花辫、头皮回环、束口折返、颞部暗坑与开放/闭合头骨穿模。',
+      },
+      {
+        badge: '材质',
+        title: 'Blender 新增 Huang 头发着色模型与羽化哑光头皮底盖',
+        desc: '支持 Principled Hair BSDF 的 CHIANG / HUANG 切换与高光平衡、可选测地羽化防露头皮底盖，以及 Cycles 24 弹射高透射预览。',
+      },
+      {
+        badge: '交互',
+        title: 'Web 端全新横向模式栏（头发 / 胡须 / 发片 Beta）与液体动效',
+        desc: '底部控制栏升级为 GPU 弹性滑动胶囊切换与便当盒高度液体伸缩动效，并抽离独立物理包 @baitouwuya/webgpu-xpbd。',
+      },
+      {
         badge: '发片',
-        title: '新增发片头发模式（Hair Cards · Beta）与 glTF (.glb) 一键导出',
-        desc: '浏览器端集成原生 C++20/WASM 发片管线（支持写实 Groom-to-Cards 与二次元 Anime 风格）、程序化多通道图集烘焙、实时发片着色与 .glb / 独立图集 PNG 导出。',
-      },
-      {
-        badge: '物理',
-        title: '发片 XPBD 实时甩头动效与共享着色控件',
-        desc: '发片与发丝共享统一 XPBD 物理驱动与 Bento 实时调参面板，支持在 WebGPU 视口直接预览发片动态响应与透明混合效果。',
-      },
-      {
-        badge: '求解',
-        title: '开放头顶防秃优化与发片网格转立体毛发增强',
-        desc: '修复开放式头顶区域过度剔除与发缝偏置问题，改进发片源网格逆向生成立体发丝的生根与聚簇质量。',
-      },
-      {
-        badge: '生态',
-        title: '同步 Blender / CLI 共享预设与原生 MCP Server',
-        desc: '桌面端同步推出统一预设体系、独立 CLI 发片支持及 MCP 服务（anyhair-mcp），打通 AI 代理自动化毛发与发片管线。',
+        title: '继续保留 Beta 发片模式、共享预设与 MCP 生态',
+        desc: '原生 C++20/WASM 发片求解与 .glb/PNG 导出持续迭代中，桌面端同步内置清洁版发丝可用性评测工具与 anyhair-mcp 服务。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -147,27 +147,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'This release introduces the Beta Hair Cards pipeline across WebGPU/WASM, Blender, and CLI alongside major solver & MCP upgrades:',
+    subtitle: 'This update upgrades strand solver quality (Macro Master Guides, braid/gather/seam & head-clearance fixes), Blender Lookdev, and the WebGPU Studio dock:',
     items: [
       {
+        badge: 'GUIDES',
+        title: 'Studio-Grade Macro Master Guides & Braid / Gather / Seam Fixes',
+        desc: 'Synthesizes ~580–605 C2 master guides with exact 64k master-slave bindings, fixes twin/mounted braids, scalp loops, temple pockets, braid-wall seams, splayed ahoge, and head pre-clearance.',
+      },
+      {
+        badge: 'LOOKDEV',
+        title: 'Huang Hair BSDF Model & Feathered Under-Scalp Matte Root Cap',
+        desc: 'Adds CHIANG / HUANG hair shading selector with specular tuning, optional geodesic-feathered root cap to prevent scalp show-through, and a 24-bounce Cycles preview floor.',
+      },
+      {
+        badge: 'WEB UI',
+        title: 'Animated Horizontal Mode Dock & Modular @baitouwuya/webgpu-xpbd',
+        desc: 'Replaces the dropdown with an elastic GPU pill switcher (Head / Facial / Hair Cards Beta) and fluid drawer morphing, backed by the standalone @baitouwuya/webgpu-xpbd solver package.',
+      },
+      {
         badge: 'CARDS',
-        title: 'Hair Cards Mode (Beta) with Real-Time WebGPU Shading & glTF Export',
-        desc: 'Native C++20/WASM hair-card solver supporting Realistic (Groom-to-Cards) and Anime styles, multi-plane atlas baking, and one-click .glb + standalone PNG atlas export.',
-      },
-      {
-        badge: 'XPBD',
-        title: 'Real-Time Hair Cards XPBD Physics & Shared Look-Dev Controls',
-        desc: 'Unified XPBD head-shake dynamics and shared Bento look-dev controls let you inspect card motion, alpha blending, and flow maps live in WebGPU.',
-      },
-      {
-        badge: 'SOLVER',
-        title: 'Open-Head Crown Coverage & Hair-Card-to-Strand Rooting Fixes',
-        desc: 'Eliminates open-head crown bald-spot rejection and parting bias, and improves strand rooting & geodesic clumping when converting hair-card source meshes.',
-      },
-      {
-        badge: 'MCP',
-        title: 'Shared Addon/CLI Presets & Native MCP Server (anyhair-mcp)',
-        desc: 'Desktop releases now bundle shared presets across Blender & CLI plus a built-in MCP server for agent-driven hair and hair-card automation.',
+        title: 'Beta Hair Cards Pipeline, Shared Presets & Usability Evaluator',
+        desc: 'Continues shipping Beta Hair Cards (.glb + atlas PNG export) alongside shared Addon/CLI presets, anyhair-mcp, and a clean-room strand usability evaluator.',
       },
     ],
     noticeLabel: 'Note',
@@ -182,12 +182,12 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: '优化解算便当盒 UI：顶部横向三模式标签切换、宽幅双栏排布与弹性滑动过渡动效',
+    summary: 'Web 端已升级至 v1.3.1：稀疏主引导线与编发/接缝/防穿模求解升级，全新横向模式栏与独立 WebGPU XPBD 包',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Refined Solver Bento UI: top horizontal 3-mode tabs, wide 2-column layout & smooth spring transitions',
+    summary: 'Web updated to v1.3.1: Macro Master Guides, braid/seam/head-clearance solver fixes, animated mode dock & @baitouwuya/webgpu-xpbd',
     closeAria: 'Dismiss web update notice',
   },
 };
