@@ -572,42 +572,208 @@ test('synthesized scalp is a closed, outward-facing 95% ellipsoid with analytic 
   assert.ok([...edges.values()].every(n => n === 2));
 });
 
-test('Cards XPBD shares the solver ABI, resets pose before draw and clears fitted data for strands', async t => {
+// Use the renderer's real pipeline setup and the installed solver. Only the WebGPU device and DOM are fake.
+async function motionPreview(t) {
   const { WebGPUGroomRenderer } = await rendererModule();
-  const renderer = Object.create(WebGPUGroomRenderer.prototype);
-  const commands = [];
-  const pass = { setPipeline: p => commands.push(p.name), setBindGroup: (i, g) => assert.equal(g, renderer.cardsGpu.xpbdBindGroup),
-    dispatchWorkgroups: n => commands.push(n), end() {} };
-  const encoder = { beginComputePass: () => pass, finish: () => 'submit' };
-  const device = { createBindGroup: desc => desc, createCommandEncoder: () => encoder,
-    queue: { submit: ([x]) => commands.push(x), writeBuffer() {} } };
-  const identity = { toArray: (array, i) => array.set([0, 0, 0, 1], i) };
-  Object.assign(renderer, { device, xpbdStepPipeline: { name: 'step', getBindGroupLayout: () => 'xpbd' },
-    guidePosePipeline: { name: 'pose' }, xpbdUniformBuf: {}, xpbdUboRaw: new ArrayBuffer(192),
-    xpbdParams: { damping: 0.12, stiffness: 0.5, wind: 1 }, headPivot: new Vector3(10, 20, 30),
-    headForward: new Vector3(0, -1, 0), headRotation: identity, prevHeadRotation: identity,
-    headMove: new Vector3(), prevHeadMove: new Vector3(), orbitAccel: new Vector3() });
-  const original = globalThis.GPUBufferUsage;
-  globalThis.GPUBufferUsage = { STORAGE: 128, COPY_DST: 8 };
-  t.after(() => { if (original) globalThis.GPUBufferUsage = original; else delete globalThis.GPUBufferUsage; });
-  const alloc = ({ size }) => ({ size, getMappedRange: () => new ArrayBuffer(size), unmap() {} });
-  const data = { xpbdGuideCount: 33, xpbdGuides: new Float32Array(33 * 16 * 8), xpbdSkinBinds: new Float32Array(8 * 123) };
-  const gpu = renderer.cardsGpu = { ...renderer.stageMotion(data, alloc), xpbdGuideCount: 33, headRadius: 3,
-    worldUnitsPerMeter: 100, collider: { headCenter: [10, 20, 30], headRadii: [2, 3, 4], neckCenterXY: [9, 21],
+  const globals = {
+    window: new EventTarget(), document: new EventTarget(),
+    GPUShaderStage: { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 }, GPUColorWrite: { ALL: 15 },
+    GPUBufferUsage: { COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128 },
+    GPUTextureUsage: { COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 },
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => { if (old) Object.defineProperty(globalThis, key, old); else delete globalThis[key]; });
+    globalThis[key] = value;
+  }
+  const commands = [], resources = [], scopes = [], solverGroups = [];
+  const resource = desc => {
+    const r = { ...desc, destroyed: 0, destroy() { this.destroyed++; } };
+    resources.push(r);
+    return r;
+  };
+  const pipeline = ({ layout, compute }) => ({ name: compute?.entryPoint, getBindGroupLayout: i => layout.bindGroupLayouts[i] });
+  const names = { xpbd_step: 'step', build_guide_pose: 'pose' };
+  let solverLayout;
+  const device = {
+    limits: { maxComputeWorkgroupSizeX: 256, maxComputeInvocationsPerWorkgroup: 256,
+      maxComputeWorkgroupStorageSize: 16384, maxStorageBuffersPerShaderStage: 8, maxUniformBufferBindingSize: 65536,
+      maxBufferSize: 2 ** 28, maxStorageBufferBindingSize: 2 ** 27, maxComputeWorkgroupsPerDimension: 65535 },
+    createShaderModule: desc => ({ ...desc, getCompilationInfo: async () => ({ messages: [] }) }),
+    createBindGroupLayout: desc => desc, createPipelineLayout: desc => desc, createSampler: () => ({}),
+    createRenderPipeline: pipeline, createComputePipeline: pipeline,
+    async createComputePipelineAsync(desc) {
+      const p = pipeline(desc);
+      assert.ok(names[p.name] && desc.compute.module.code.includes('fn ' + p.name));
+      solverLayout = p.getBindGroupLayout(0);
+      return p;
+    },
+    pushErrorScope: filter => scopes.push(filter),
+    popErrorScope: async () => scopes.pop() === device.errorScope ? { message: 'allocation error' } : null,
+    createBuffer: desc => resource({ ...desc, getMappedRange() { return this.data = new ArrayBuffer(this.size); }, unmap() {} }),
+    createTexture: desc => resource({ ...desc, createView: () => ({}) }),
+    createBindGroup(desc) {
+      if (desc.layout === solverLayout) solverGroups.push(desc);
+      if (desc.layout === device.failLayout) throw new Error('bind group failed');
+      return desc;
+    },
+    createCommandEncoder: () => ({
+      beginComputePass() {
+        let pipeline;
+        return {
+          setPipeline(p) { pipeline = p; commands.push(names[p.name] ?? p.name); },
+          setBindGroup(i, group) {
+            assert.equal(group.layout, pipeline.getBindGroupLayout(i));
+            if (names[pipeline.name]) {
+              const active = renderer.groomGpu ?? renderer.cardsGpu;
+              assert.equal(group.entries[3].resource.buffer, active.rig.poseBuffer);
+            }
+          },
+          dispatchWorkgroups: n => commands.push(n), end() {},
+        };
+      },
+      beginRenderPass({ colorAttachments }) {
+        commands.push(colorAttachments.length ? 'render' : 'shadow');
+        return { setPipeline() {}, setVertexBuffer() {}, setIndexBuffer() {}, setBindGroup() {},
+          setBlendConstant() {}, drawIndexed() {}, draw() {}, end() {} };
+      },
+      finish: () => 'submit',
+    }),
+    queue: {
+      submit([x]) { assert.equal(scopes.length, 0); commands.push(x); },
+      writeBuffer(buffer, offset, data) { assert.equal(offset, 0); buffer.data = data.slice(0); },
+      writeTexture() {},
+    },
+  };
+  const renderer = new WebGPUGroomRenderer(Object.assign(new EventTarget(), { clientWidth: 512, clientHeight: 512 }));
+  renderer.setPaused(true); // drive frames manually
+  renderer.device = device;
+  await renderer.createPipelines();
+  resources.length = 0; // track only per-preview allocations
+  renderer.updateXpbd({ enabled: true, inertia: 1, damping: 0.12, stiffness: 0.5, wind: 1 });
+  const draw = (ms, skipAnim = false) => {
+    commands.length = 0;
+    renderer.renderSceneAtCurrentCamera(ms, skipAnim, { width: 512, height: 512, msaaView: {}, depthView: {}, resolveView: {} });
+    return commands.splice(0);
+  };
+  return { renderer, device, draw, commands, resources, solverGroups, scopes };
+}
+
+function motionData() {
+  const xpbdGuides = new Float32Array(33 * 16 * 8);
+  for (let i = 0; i < 33 * 16; ++i) {
+    const k = i % 16;
+    xpbdGuides.set([Math.floor(i / 16), 0, -k, k ? 1 : 0, k < 15 ? 1 : 0, k, k ? 0 : 1, 0], i * 8);
+  }
+  const packed = { xpbdGuideCount: 33, xpbdGuides, xpbdSkinBinds: new Float32Array(123 * 8) };
+  const mesh = makeCardsFixture();
+  const cards = { ...mesh, ...packed, stats: { ...mesh.stats, vertexCount: 123 }, frame: { frontAxis: 4 }, groomMmWorld: 0.1,
+    collider: { headCenter: [10, 20, 30], skullRadius: 3, headRadii: [2, 3, 4], neckCenterXY: [9, 21],
       neckZBottom: 23, neckZTop: 28, neckBottomRadiiXY: [1, 2], neckTopRadiiXY: [2, 3] } };
-  assert.deepEqual(gpu.xpbdBindGroup.entries.map(e => [e.binding, e.resource.buffer]),
-    [[0, renderer.xpbdUniformBuf], [1, gpu.guideRestBuf], [2, gpu.guideStateBuf], [3, gpu.guidePoseBuf]]);
-  assert.equal(gpu.guidePoseBuf.size, 33 * 17 * 32);
+  for (const key of ['positions', 'normals', 'tangents', 'uvs', 'colors']) {
+    cards[key] = new Float32Array(mesh[key].length * 41);
+    cards[key].set(mesh[key]);
+  }
+  const groom = { facial: false, frontAxis: 4, headCenter: [10, 20, 30], headRadius: 3, stats: { groom_mm_world: 0.1 },
+    referenceColor: [0.2, 0.2, 0.2], tipRadiusWorld: 0.01, scalpPositions: mesh.positions, scalpVertexCount: 3,
+    scalpIndices: new Int32Array(mesh.indices), scalpTriangleCount: 1,
+    gpu: { ...packed, pointCount: 123, curveCount: 1, stripIndexCount: 4, stripIndices: new Uint32Array([0, 1, 2, 3]),
+      parentPts: new Float32Array(123 * 16), shadePts: new Float32Array(123 * 12), links: new Uint32Array(123 * 4),
+      curvesMeta: new Float32Array([0, 0, 0, 123]), guideLines: new Float32Array(), densityIndexCounts: new Uint32Array(101).fill(4) } };
+  return { cards, groom };
+}
+
+test('Cards XPBD shares the solver ABI, resets pose before draw and clears fitted data for strands', async t => {
+  const { renderer, draw, commands, resources, solverGroups } = await motionPreview(t);
+  const { cards, groom } = motionData();
+  assert.equal(await renderer.setCards(cards), true);
+  const gpu = renderer.cardsGpu;
+  const bindings = solverGroups[0];
+  assert.deepEqual(bindings.layout.entries.map(e => [e.binding, e.buffer.type]),
+    [[0, 'uniform'], [1, 'read-only-storage'], [2, 'storage'], [3, 'storage']]);
+  const [ubo, rest, state, pose] = resources.filter(r => r.usage & (GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE));
+  assert.deepEqual(bindings.entries.map(e => [e.binding, e.resource.buffer]), [[0, ubo], [1, rest], [2, state], [3, pose]]);
+  assert.equal(ubo.size, 192);
+  assert.equal(rest.size, 33 * 16 * 32);
+  assert.equal(state.size, rest.size);
+  assert.deepEqual(new Float32Array(rest.data), cards.xpbdGuides);
+  assert.equal(pose, gpu.rig.poseBuffer);
+  assert.equal(pose.size, 33 * 17 * 32);
   assert.equal(gpu.skinBindBuf.size, 123 * 32);
-  renderer.dispatchXpbdResetAndFinish(false);
+  assert.equal(gpu.bindGroup.entries[3].resource.buffer, gpu.skinBindBuf);
+  assert.equal(gpu.bindGroup.entries[4].resource.buffer, pose);
   assert.deepEqual(commands, ['step', 2, 'pose', 2, 'submit']);
-  const u = new Float32Array(renderer.xpbdUboRaw);
-  assert.deepEqual([...u.slice(36)], [2, 3, 4, 1, -1, 1, -7, -2, 1, 2, 2, 3]);
-  renderer.writeXpbdUbo({ ...gpu, collider: undefined }, 12, false);
-  assert.ok(u.slice(36).every(x => x === 0));
-  const rigid = renderer.stageMotion({ ...data, xpbdGuideCount: 0, xpbdGuides: new Float32Array() }, alloc);
-  assert.equal(rigid.guideRestBuf.size, 32);
-  assert.equal(rigid.guidePoseBuf.size, 32);
+  assert.deepEqual([...new Float32Array(ubo.data).slice(36)], [2, 3, 4, 1, -1, 1, -7, -2, 1, 2, 2, 3]);
+  assert.deepEqual(draw(100), ['step', 2, 'pose', 2, 'shadow', 'render', 'submit']);
+  assert.deepEqual(draw(110, true), ['render', 'submit']);
+
+  const cardResources = resources.slice();
+  assert.equal(await renderer.setGroom(groom, () => true), true);
+  assert.ok(cardResources.every(r => r.destroyed === 1));
+  const strands = renderer.groomGpu;
+  const strandUbo = solverGroups[1].entries[0].resource.buffer;
+  assert.notEqual(strandUbo, ubo);
+  assert.ok(new Float32Array(strandUbo.data).slice(36).every(x => x === 0));
+  assert.equal(strands.evalBindGroup.entries[7].resource.buffer, strands.skinBindBuf);
+  assert.equal(strands.evalBindGroup.entries[8].resource.buffer, strands.rig.poseBuffer);
+  assert.deepEqual(commands, ['step', 2, 'prepare_parent', 1, 'blur_pass', 1, 'blur_pass', 1, 'eval_children', 1, 'submit']);
+  const finishReady = () => new Float32Array(renderer.finishUniformBuf0.data)[9];
+  assert.equal(finishReady(), 0);
+  assert.deepEqual(draw(200).filter(x => typeof x === 'string'), ['step', 'pose', 'eval_children', 'shadow',
+    'clear_voxels', 'splat_strands', 'blur_x', 'blur_y', 'blur_z', 'bake_ao', 'render', 'submit']);
+  assert.equal(finishReady(), 1);
+  assert.equal(new Uint32Array(strandUbo.data)[1], 12);
+  assert.ok(new Float32Array(strandUbo.data).slice(36).every(x => x === 0));
+  assert.deepEqual(draw(210), ['step', 2, 'pose', 2, 'eval_children', 1, 'render', 'submit']);
+  renderer.resetXpbd();
+  assert.equal(finishReady(), 0);
+
+  const rigid = { ...cards, xpbdGuideCount: 0, xpbdGuides: new Float32Array(), collider: null };
+  assert.equal(await renderer.setCards(rigid), true);
+  assert.equal(solverGroups.at(-1).entries[1].resource.buffer.size, 32);
+  assert.equal(renderer.cardsGpu.rig.poseBuffer.size, 32);
+  renderer.triggerHeadShake();
+  assert.deepEqual(draw(300), ['shadow', 'render', 'submit']);
+  assert.ok(renderer.shakeTime > 0);
+
+  // A rigid facial patch may face vertically and must bypass both guide animation and strand AO.
+  const facial = { ...groom, facial: true, frontAxis: 5, frameScale: 0.1,
+    gpu: { ...groom.gpu, xpbdGuideCount: 0, xpbdGuides: new Float32Array() } };
+  assert.equal(await renderer.setGroom(facial, () => true), true);
+  assert.deepEqual(commands, ['eval_facial', 1, 'submit']);
+  renderer.triggerHeadShake();
+  assert.deepEqual(draw(400), ['shadow', 'render', 'submit']);
+  renderer.clearGroom();
+  assert.equal(await renderer.setCards(rigid), true);
+  renderer.dispose();
+  renderer.dispose();
+  assert.ok(resources.every(r => r.destroyed === 1));
+});
+
+test('XPBD preview rollback retires only staged resources on failure, stale results and disposal', async t => {
+  const { renderer, device, resources, scopes, draw } = await motionPreview(t);
+  const { cards, groom } = motionData();
+  await renderer.setCards(cards);
+  const active = renderer.cardsGpu;
+  const original = resources.splice(0);
+  device.failLayout = renderer.cardsBgl; // throw after the rig and skin buffer have both been created
+  await assert.rejects(renderer.setCards(cards), /bind group failed/);
+  device.failLayout = null;
+  device.errorScope = 'out-of-memory';
+  await assert.rejects(renderer.setCards(cards), /WebGPU Cards allocation failed: allocation error/);
+  await assert.rejects(renderer.setGroom(groom, () => true), /WebGPU preview allocation failed: allocation error/);
+  device.errorScope = null;
+  assert.equal(await renderer.setCards(cards, () => false), false);
+  assert.equal(await renderer.setGroom(groom, () => false), false);
+  assert.equal(renderer.cardsGpu, active);
+  assert.ok(original.every(r => !r.destroyed));
+  assert.deepEqual(draw(100), ['step', 2, 'pose', 2, 'shadow', 'render', 'submit']);
+  assert.ok(resources.every(r => r.destroyed === 1));
+  const pending = renderer.setGroom(groom, () => true);
+  assert.deepEqual(scopes, []);
+  renderer.dispose();
+  assert.equal(await pending, false);
+  assert.ok([...original, ...resources].every(r => r.destroyed === 1));
 });
 
 test('multi-node GLB retains independently selectable hair and collision spans after rotation', async () => {

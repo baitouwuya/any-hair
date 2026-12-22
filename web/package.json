@@ -11,6 +11,7 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },
   "dependencies": {
+    "@baitouwuya/webgpu-xpbd": "file:vendor/baitouwuya-webgpu-xpbd-0.1.0.tgz",
     "three": "^0.174.0"
   },
   "devDependencies": {

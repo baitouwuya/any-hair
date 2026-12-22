@@ -1,3 +1,6 @@
+import type { FittedCollider, PackedGuides, PackedSkin } from '@baitouwuya/webgpu-xpbd/abi';
+export type { XpbdParams } from '@baitouwuya/webgpu-xpbd/abi';
+
 export type MeshWarningKind = 'hair_cards' | 'open_sheets' | 'low_poly' | 'full_body' | null;
 
 export interface MeshDiagnostics {
@@ -153,18 +156,9 @@ export interface CardsStats {
 }
 
 /** Fitted in world XYZ. Neck is absent when neckZTop <= neckZBottom. */
-export interface CardsCollider {
-  headCenter: [number, number, number];
-  headRadii: [number, number, number];
-  neckCenterXY: [number, number];
-  neckTopRadiiXY: [number, number];
-  neckBottomRadiiXY: [number, number];
-  neckZBottom: number;
-  neckZTop: number;
-  skullRadius: number;
-}
+export type CardsCollider = FittedCollider;
 
-export interface CardsBuffers {
+export interface CardsBuffers extends PackedGuides, PackedSkin {
   /** World space in the source frame (+Z up in Studio). */
   positions: Float32Array;    // XYZ
   normals: Float32Array;      // XYZ
@@ -173,9 +167,6 @@ export interface CardsBuffers {
   colors: Float32Array;       // scene-linear RGBA tint, A=1
   indices: Uint32Array;       // CCW triangle-list triples, no restart index
   atlasPlanes: CardsAtlasPlane[];
-  xpbdGuideCount: number;     // zero for an entirely rigid mesh
-  xpbdGuides: Float32Array;   // 16 GuideRestParticle stations * 8 floats per guide
-  xpbdSkinBinds: Float32Array; // 8 floats per packed vertex, including UV/handedness splits
   collider: CardsCollider | null;
   frame: { origin: [number, number, number]; scale: number; frontAxis: number };
   metersPerWorldUnit: number;
@@ -250,20 +241,12 @@ export interface ShaderParams extends HeadHairShading {
   showGuides: boolean;
 }
 
-export interface XpbdParams {
-  enabled: boolean;
-  inertia: number;       // 0.0..2.5 (default 1.15)
-  stiffness: number;     // 0.0..1.0 (default 0.68)
-  damping: number;       // 0.01..0.30 (default 0.055)
-  wind: number;          // 0.0..1.5 (default 0.0)
-}
-
 export interface PreviewBudget {
   maxPoints: number;
   maxPackedBytes: number;
 }
 
-export interface GpuPrepacked {
+export interface GpuPrepacked extends PackedGuides, PackedSkin {
   pointCount: number;
   curveCount: number;
   stripIndexCount: number;
@@ -281,12 +264,6 @@ export interface GpuPrepacked {
   densityIndexCounts: Uint32Array;
   /** guide preview line-list positions (3 floats per vertex) */
   guideLines: Float32Array;
-  /** number of fine lock 16-particle XPBD guides */
-  xpbdGuideCount: number;
-  /** 16 particles * 8 floats per fine lock guide */
-  xpbdGuides: Float32Array;
-  /** 8 floats per parent point for parallel-transport XPBD skinning */
-  xpbdSkinBinds: Float32Array;
 }
 
 export interface SolveStats extends Record<string, unknown> {

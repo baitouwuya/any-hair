@@ -1,3 +1,4 @@
+import { GUIDE_BYTES, GUIDE_FLOATS, MAX_GUIDES, PHYSICS_LAYOUT, SKIN_BYTES, SKIN_FLOATS } from '@baitouwuya/webgpu-xpbd/abi';
 import type {
   CardsAtlasPlane, CardsBuffers, CardsDoneResponse, CardsWorkerRequest, GpuPrepacked, GroomWithPreview,
   PreviewBudget, SolveParams, SolveStats, SolverHeadPayload, SolverMeshPayload, ThreadMode,
@@ -117,9 +118,6 @@ const EXPECTED_WASM_ABI = 101; // MTG_ABI_VERSION in mesh_to_groom_c_api.h
 class WasmAbiMismatchError extends Error {}
 
 const WASM_BUILD_TAG = 'cards_v2_xpbd_20261220';
-const XPBD_GUIDE_BUDGET = 1800;
-const XPBD_GUIDE_FLOATS = 16 * 8;
-const XPBD_BIND_FLOATS = 8;
 const DEFAULT_PREVIEW_BUDGET: PreviewBudget = { maxPoints: 1_800_000, maxPackedBytes: 384 * 1024 * 1024 };
 interface WasmAsset {
   readonly file: string;
@@ -318,7 +316,7 @@ function packPreview(mod: MtgWasmModule, session: WasmPtr, params: SolveParams, 
     if (status !== 0) throw new Error('WASM preview budget is too small to pack the groom.');
   } else {
     // Older wasm32 builds are safe when the raw groom and worst-case aux data already fit.
-    const maxAuxBytes = 101 * 4 + 1800 * 16 * 32 + 1600 * 46 * 24;
+    const maxAuxBytes = 101 * 4 + MAX_GUIDES * GUIDE_BYTES + 1600 * 46 * 24;
     if (rawPoints > maxPoints || rawPoints * 192 + maxAuxBytes > maxPackedBytes) {
       throw new Error('This preview exceeds the legacy WASM budget. Rebuild the module with python build_wasm.py.');
     }
@@ -427,7 +425,7 @@ function solveCards(mod: MtgWasmModule, request: CardsWorkerRequest, threadCount
       throw new Error('Unsupported Cards v2 style or material returned by WASM');
     }
     const xpbdGuideCount = scalar('xpbd_guide_count');
-    if (!u32(xpbdGuideCount) || xpbdGuideCount > XPBD_GUIDE_BUDGET) {
+    if (!u32(xpbdGuideCount) || xpbdGuideCount > MAX_GUIDES) {
       throw new Error('Invalid Cards v2 XPBD guide count');
     }
     const c = floats('collider_params', 16);
@@ -457,8 +455,8 @@ function solveCards(mod: MtgWasmModule, request: CardsWorkerRequest, threadCount
       colors: floats('colors', vertexCount * 4),
       indices: sliceWords(mod.HEAPU32, api._mtg_wasm_cards_indices(session), 0, indexCount), atlasPlanes,
       xpbdGuideCount,
-      xpbdGuides: floats('xpbd_guides', xpbdGuideCount * XPBD_GUIDE_FLOATS),
-      xpbdSkinBinds: floats('xpbd_skin_binds', vertexCount * XPBD_BIND_FLOATS),
+      xpbdGuides: floats('xpbd_guides', xpbdGuideCount * GUIDE_FLOATS),
+      xpbdSkinBinds: floats('xpbd_skin_binds', vertexCount * SKIN_FLOATS),
       collider: c[15] === 0 ? null : {
         headCenter: [c[0], c[1], c[2]], skullRadius: c[3], headRadii: [c[4], c[5], c[6]], neckZBottom: c[7],
         neckCenterXY: [c[8], c[9]], neckTopRadiiXY: [c[10], c[11]], neckBottomRadiiXY: [c[12], c[13]], neckZTop: c[14],
@@ -499,7 +497,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) =>
     if (facial && typeof mod._mtg_wasm_solve_facial !== 'function') {
       throw new Error('Facial solver unavailable in this WASM bundle. Rebuild with python build_wasm.py and refresh.');
     }
-    if (mod._mtg_wasm_gpu_physics_layout?.() !== 1) {
+    if (mod._mtg_wasm_gpu_physics_layout?.() !== PHYSICS_LAYOUT) {
       throw new Error('WebGPU groom packing mismatch. Rebuild the WASM module with python build_wasm.py.');
     }
 
@@ -596,9 +594,12 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) =>
       const stripIndexCount = mod._mtg_wasm_gpu_strip_index_count(session);
       const guideLineFloats = mod._mtg_wasm_gpu_guide_line_floats(session);
       const xpbdGuideCount = mod._mtg_wasm_gpu_xpbd_guide_count(session);
+      if (!u32(xpbdGuideCount) || xpbdGuideCount > MAX_GUIDES) {
+        throw new Error('Invalid groom XPBD guide count');
+      }
 
-      const packedBytes = gpuPtCount * 160 + gpuCurveCount * 16 + stripIndexCount * 4 +
-        101 * 4 + guideLineFloats * 4 + xpbdGuideCount * XPBD_GUIDE_FLOATS * 4;
+      const packedBytes = gpuPtCount * (64 + 48 + 16 + SKIN_BYTES) + gpuCurveCount * 16 + stripIndexCount * 4 +
+        101 * 4 + guideLineFloats * 4 + xpbdGuideCount * GUIDE_BYTES;
       if (gpuPtCount > previewBudget.maxPoints || packedBytes > previewBudget.maxPackedBytes) {
         throw new Error('WASM returned a preview that exceeds the requested budget.');
       }
@@ -615,8 +616,8 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) =>
         densityIndexCounts: sliceWords(mod.HEAPU32, mod._mtg_wasm_gpu_density_counts(session), 0, 101),
         guideLines: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_guide_lines(session), 0, guideLineFloats),
         xpbdGuideCount,
-        xpbdGuides: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_guides(session), 0, xpbdGuideCount * XPBD_GUIDE_FLOATS),
-        xpbdSkinBinds: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_skin_binds(session), 0, gpuPtCount * XPBD_BIND_FLOATS),
+        xpbdGuides: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_guides(session), 0, xpbdGuideCount * GUIDE_FLOATS),
+        xpbdSkinBinds: sliceWords(mod.HEAPF32, mod._mtg_wasm_gpu_xpbd_skin_binds(session), 0, gpuPtCount * SKIN_FLOATS),
       };
 
       const guideOffsets = new Int32Array(guideCount + 1);

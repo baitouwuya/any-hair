@@ -1,3 +1,8 @@
+import {
+  createGuideSolver, DEFAULT_XPBD_PARAMS, GUIDE_BYTES, GUIDE_GROUP_SIZE, normalizeXpbdParams,
+  POSE_BYTES, SKIN_BYTES, STATION_BYTES,
+  type GuideRig, type GuideSolver, type GuideSpace, type HeadMotionSample, type PackedGuides, type PackedSkin,
+} from '@baitouwuya/webgpu-xpbd';
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { GpuDeviceSnapshot } from './diagnostics';
 import { getLang } from './i18n';
@@ -8,7 +13,6 @@ import hairCardsWgsl from './shaders/hairCards.wgsl?raw';
 import hairWgsl from './shaders/hair.wgsl?raw';
 import meshWgsl from './shaders/mesh.wgsl?raw';
 import shadowWgsl from './shaders/shadow.wgsl?raw';
-import xpbdWgsl from './shaders/xpbd.wgsl?raw';
 import type { CardsBuffers, FinishParams, GroomWithPreview, LoadedMesh, PreviewBudget, ShaderParams, SolverHeadPayload, XpbdParams } from './types';
 
 const MAX_CHILDREN = 5;
@@ -18,8 +22,6 @@ const LINK_BYTES = 16;
 const CURVE_BYTES = 16;
 const FINISH_WORK_BYTES = 48;
 const EVAL_POINT_BYTES = 16;
-const SKIN_BIND_BYTES = 32;
-const GUIDE_STATION_BYTES = 32;
 const DENSITY_BUCKETS = 101;
 
 function densityBucket(density: number): number {
@@ -33,13 +35,8 @@ const SHADOW_MAP_SIZE = 2048;
 const AO_GRID_SIZE = 64;
 const AO_VOXEL_COUNT = AO_GRID_SIZE * AO_GRID_SIZE * AO_GRID_SIZE;
 const AO_UNIFORM_BYTES = 64;
-const GUIDE_KNOTS = 16;
-const GUIDE_GROUP_SIZE = 32;
-const SIM_STEP = 1 / 720; // V046.1: 24 substeps per 30 Hz source frame
-const MAX_SIM_STEPS = 16;
 const SHAKE_DURATION = 179 / 30;
 const FINISH_UNIFORM_BYTES = 112; // original 96 bytes + head shape vec4
-const XPBD_UNIFORM_BYTES = 192; // 9 shared vec4s + 3 fitted collider vec4s
 
 const ALPHA_REF = Math.ceil(0.35 * 255);
 const linear = Float32Array.from({ length: 256 }, (_, i) => {
@@ -340,21 +337,35 @@ interface MeshGpu {
   texturedBindGroup?: GPUBindGroup;
 }
 
-// One rest/state/pose ABI for dense strands and packed card vertices.
+// Roll back the entire preview if staging throws, a GPU scope fails or a newer request wins.
+// Track the rig as one owner: its borrowed pose buffer must never be destroyed separately.
+class PreviewStage {
+  private readonly resources: (GPUBuffer | GPUTexture | GuideRig)[] = [];
+  readonly allocate: (desc: GPUBufferDescriptor) => GPUBuffer;
+
+  constructor(device: GPUDevice) {
+    this.allocate = desc => this.track(device.createBuffer(desc));
+  }
+
+  track<T extends GPUBuffer | GPUTexture | GuideRig>(resource: T): T {
+    this.resources.push(resource);
+    return resource;
+  }
+
+  rollback(): void {
+    while (this.resources.length) this.resources.pop()!.destroy();
+  }
+}
+
 interface MotionGpu {
-  xpbdGuideCount: number;
-  guideRestBuf: GPUBuffer;
-  guideStateBuf: GPUBuffer;
-  guidePoseBuf: GPUBuffer;
+  rig: GuideRig;
   skinBindBuf: GPUBuffer;
-  xpbdBindGroup: GPUBindGroup;
   frontDir: [number, number, number];
   headCenter: [number, number, number];
   headRadius: number;
   worldUnitsPerMeter: number;
   boundsCenter: [number, number, number];
   boundsRadius: number;
-  collider?: CardsBuffers['collider'];
 }
 
 interface GroomGpu extends MotionGpu {
@@ -436,9 +447,7 @@ export class WebGPUGroomRenderer {
   private facialEvalPipeline!: GPUComputePipeline;
   private finishUniformBuf0!: GPUBuffer;
   private finishUniformBuf1!: GPUBuffer;
-  private xpbdStepPipeline!: GPUComputePipeline;
-  private guidePosePipeline!: GPUComputePipeline;
-  private xpbdUniformBuf!: GPUBuffer;
+  private guideSolver!: GuideSolver;
 
   private hairPipeline!: GPURenderPipeline;
   private hairUniformBuf!: GPUBuffer;
@@ -513,6 +522,7 @@ export class WebGPUGroomRenderer {
   private solveVisProgress = 0;
   private solveVisStartMs = 0;
   private groomGpu: GroomGpu | null = null;
+  private groomRevision = 0;
 
   // Pre-allocated zero-GC scratch arrays for 60–120 FPS render loop
   private projMat = new Float32Array(16);
@@ -526,19 +536,19 @@ export class WebGPUGroomRenderer {
   private meshUboArr = new Float32Array(36);
   private finishUboRaw0 = new ArrayBuffer(FINISH_UNIFORM_BYTES);
   private finishUboRaw1 = new ArrayBuffer(FINISH_UNIFORM_BYTES);
-  private xpbdUboRaw = new ArrayBuffer(XPBD_UNIFORM_BYTES);
+  private readonly headSample = {
+    rotation: new Float32Array(4), translation: new Float32Array(3), orbitAccel: new Float32Array(3),
+  };
   private headMatrix = new Matrix4();
   private headMatrixInverse = new Matrix4();
   private headMatrixRaw = new Float32Array(16);
   private headMeshVp = new Float32Array(16);
   private headLightVp = new Float32Array(16);
   private headRotation = new Quaternion();
-  private prevHeadRotation = new Quaternion();
   private yawRotation = new Quaternion();
   private bowRotation = new Quaternion();
   private rollRotation = new Quaternion();
   private headMove = new Vector3();
-  private prevHeadMove = new Vector3();
   private headPivot = new Vector3();
   private headForward = new Vector3();
   private headSide = new Vector3();
@@ -549,20 +559,10 @@ export class WebGPUGroomRenderer {
   private scratchVec = new Vector3();
   private lastLightFrustumDepth = 2.0;
 
-  private xpbdParams: XpbdParams = {
-    enabled: true,
-    inertia: 1.0,
-    stiffness: 0.50,
-    damping: 0.140,
-    wind: 0.0,
-  };
-  private lastSimTimeMs = 0;
-  private simAccumulator = 0;
+  private xpbdParams: XpbdParams = { ...DEFAULT_XPBD_PARAMS };
   private shakeTime = SHAKE_DURATION;
-  private settleTime = 0;
   private orbitAccel = new Vector3();
   private orbitAccelTarget = new Vector3();
-  private guidePoseReady = false;
   private lastSimShadowMs = 0;
 
   private finishParams: FinishParams = {
@@ -652,11 +652,11 @@ export class WebGPUGroomRenderer {
           cancelAnimationFrame(this.rafId);
           this.rafId = 0;
         }
-        this.lastSimTimeMs = 0;
+        (this.groomGpu ?? this.cardsGpu)?.rig.resetClock();
         this.lastCamFrameMs = 0;
         this.isIdle = true;
       } else if (!this.paused) {
-        this.lastSimTimeMs = 0;
+        (this.groomGpu ?? this.cardsGpu)?.rig.resetClock();
         this.lastCamFrameMs = 0;
         this.markActive(800);
       }
@@ -868,8 +868,8 @@ export class WebGPUGroomRenderer {
     const hairModule = this.device.createShaderModule({ label: 'hair.wgsl', code: hairWgsl });
     const meshModule = this.device.createShaderModule({ label: 'mesh.wgsl', code: meshWgsl });
     const shadowModule = this.device.createShaderModule({ label: 'shadow.wgsl', code: shadowWgsl });
-    const xpbdModule = this.device.createShaderModule({ label: 'xpbd.wgsl', code: xpbdWgsl });
-    await Promise.all([
+    [this.guideSolver] = await Promise.all([
+      createGuideSolver(this.device),
       this.checkShader('backdrop.wgsl', backdropModule),
       this.checkShader('finish.wgsl', finishModule),
       this.checkShader('hairAo.wgsl', hairAoModule),
@@ -877,7 +877,6 @@ export class WebGPUGroomRenderer {
       this.checkShader('hairCards.wgsl', cardsModule),
       this.checkShader('mesh.wgsl', meshModule),
       this.checkShader('shadow.wgsl', shadowModule),
-      this.checkShader('xpbd.wgsl', xpbdModule),
     ]);
 
     // 1024x1024 directional depth shadow texture (cached in VRAM between light/finish updates)
@@ -943,28 +942,6 @@ export class WebGPUGroomRenderer {
     this.scalpShadowBindGroup = this.device.createBindGroup({
       layout: scalpShadowBgl,
       entries: [{ binding: 0, resource: { buffer: this.scalpShadowUniformBuf } }],
-    });
-
-    const xpbdBgl = this.device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', minBindingSize: XPBD_UNIFORM_BYTES } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-      ],
-    });
-    const xpbdLayout = this.device.createPipelineLayout({ bindGroupLayouts: [xpbdBgl] });
-    this.xpbdStepPipeline = this.device.createComputePipeline({
-      layout: xpbdLayout,
-      compute: { module: xpbdModule, entryPoint: 'xpbd_step' },
-    });
-    this.guidePosePipeline = this.device.createComputePipeline({
-      layout: xpbdLayout,
-      compute: { module: xpbdModule, entryPoint: 'build_guide_pose' },
-    });
-    this.xpbdUniformBuf = this.device.createBuffer({
-      size: XPBD_UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     // Compute pipelines for GN Finish (prepare + 2x blur + pre-bake eval_children with XPBD skinning)
@@ -1332,6 +1309,7 @@ export class WebGPUGroomRenderer {
   }
 
   clearGroom(): void {
+    this.groomRevision++;
     if (!this.groomGpu) return;
     this.destroyGroomGpu(this.groomGpu);
     this.groomGpu = null;
@@ -1420,34 +1398,14 @@ export class WebGPUGroomRenderer {
     this.markActive();
   }
 
-  private stageMotion(gp: Pick<CardsBuffers, 'xpbdGuides' | 'xpbdSkinBinds' | 'xpbdGuideCount'>,
-    allocate: (descriptor: GPUBufferDescriptor) => GPUBuffer) {
-    const guideStateBytes = Math.max(GUIDE_STATION_BYTES, gp.xpbdGuides.byteLength);
-    const guidePoseBytes = Math.max(1, gp.xpbdGuideCount * (GUIDE_KNOTS + 1)) * GUIDE_STATION_BYTES;
-    const storage = (size: number) => allocate({ size, usage: GPUBufferUsage.STORAGE });
-    const upload = (data: ArrayBufferView, usage: GPUBufferUsageFlags, minBytes: number) =>
-      this.createBufferFromData(data, usage, minBytes, allocate);
-    const guideRestBuf = upload(gp.xpbdGuides, GPUBufferUsage.STORAGE, GUIDE_STATION_BYTES);
-    const guideStateBuf = storage(guideStateBytes);
-    const guidePoseBuf = storage(guidePoseBytes);
-    const skinBindBuf = upload(gp.xpbdSkinBinds, GPUBufferUsage.STORAGE, SKIN_BIND_BYTES);
-    const xpbdBindGroup = this.device.createBindGroup({
-      layout: this.xpbdStepPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.xpbdUniformBuf } },
-        { binding: 1, resource: { buffer: guideRestBuf } },
-        { binding: 2, resource: { buffer: guideStateBuf } },
-        { binding: 3, resource: { buffer: guidePoseBuf } },
-      ],
-    });
-
-    return { guideRestBuf, guideStateBuf, guidePoseBuf, skinBindBuf, xpbdBindGroup };
+  private stageMotion(input: PackedGuides & PackedSkin, space: GuideSpace, stage: PreviewStage) {
+    const rig = stage.track(this.guideSolver.createRig(input, space));
+    const skinBindBuf = this.createBufferFromData(input.xpbdSkinBinds, GPUBufferUsage.STORAGE, SKIN_BYTES, stage.allocate);
+    return { rig, skinBindBuf };
   }
 
   private destroyMotion(gpu: MotionGpu): void {
-    gpu.guideRestBuf.destroy();
-    gpu.guideStateBuf.destroy();
-    gpu.guidePoseBuf.destroy();
+    gpu.rig.destroy();
     gpu.skinBindBuf.destroy();
   }
 
@@ -1477,14 +1435,10 @@ export class WebGPUGroomRenderer {
     if (!cards) { this.clearCards(); return true; }
     const revision = ++this.cardsRevision;
     const device = this.device;
-    const buffers: GPUBuffer[] = [], textures: GPUTexture[] = [];
-    const allocate = (desc: GPUBufferDescriptor) => {
-      const buffer = device.createBuffer(desc);
-      buffers.push(buffer);
-      return buffer;
-    };
+    const stage = new PreviewStage(device);
+    const textures: GPUTexture[] = [];
     const upload = (data: ArrayBufferView, usage: GPUBufferUsageFlags) =>
-      this.createBufferFromData(data, usage, 16, allocate);
+      this.createBufferFromData(data, usage, 16, stage.allocate);
     const count = cards.stats.vertexCount;
     if (!count || !cards.indices.length || cards.indices.length % 3 || cards.positions.length !== count * 3 ||
         cards.normals.length !== count * 3 || cards.tangents.length !== count * 4 ||
@@ -1493,10 +1447,10 @@ export class WebGPUGroomRenderer {
     }
     const { xpbdGuideCount, xpbdGuides, xpbdSkinBinds, collider } = cards;
     const { maxBufferSize, maxStorageBufferBindingSize, maxComputeWorkgroupsPerDimension } = device.limits;
-    const poseBytes = xpbdGuideCount * (GUIDE_KNOTS + 1) * GUIDE_STATION_BYTES;
+    const poseBytes = Math.max(STATION_BYTES, xpbdGuideCount * POSE_BYTES);
     if (!Number.isInteger(xpbdGuideCount) || xpbdGuideCount < 0 ||
-        xpbdGuides.byteLength !== xpbdGuideCount * GUIDE_KNOTS * GUIDE_STATION_BYTES ||
-        xpbdSkinBinds.byteLength !== count * SKIN_BIND_BYTES ||
+        xpbdGuides.byteLength !== xpbdGuideCount * GUIDE_BYTES ||
+        xpbdSkinBinds.byteLength !== count * SKIN_BYTES ||
         Math.max(poseBytes, xpbdSkinBinds.byteLength) > Math.min(maxStorageBufferBindingSize, maxBufferSize) ||
         Math.ceil(xpbdGuideCount / GUIDE_GROUP_SIZE) > maxComputeWorkgroupsPerDimension) {
       throw new Error('Invalid or unsupported Cards v2 XPBD buffer layout.');
@@ -1535,7 +1489,7 @@ export class WebGPUGroomRenderer {
         const mipLevelCount = 1 + Math.floor(Math.log2(Math.max(width, height)));
         const texture = device.createTexture({ size: [width, height], format, mipLevelCount,
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-        textures.push(texture);
+        textures.push(stage.track(texture));
         const pixels = plane?.rgba8 ?? new Uint8Array(fallback);
         // writeTexture (unlike copyBufferToTexture) accepts an unpadded row, including 1×1.
         let mipLevel = 0;
@@ -1548,11 +1502,20 @@ export class WebGPUGroomRenderer {
       const albedo = putPlane(0x201, 'rgba8unorm-srgb', [255, 255, 255, 255]);
       const normal = putPlane(0x202, 'rgba8unorm', [128, 128, 255, 64]);
       const attr = putPlane(0x203, 'rgba8unorm', [0, 128, 128, 0]);
-      const motion = this.stageMotion(cards, allocate);
+      const boundsCenter: [number, number, number] = [0, 0, 0];
+      for (let k = 0; k < 3; k++) boundsCenter[k] = (bmin[k] + bmax[k]) * 0.5;
+      const boundsRadius = Math.max(1e-8, Math.hypot(bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]) * 0.54);
+      const frame = {
+        frontDir: frontAxisVector(cards.frame.frontAxis),
+        headCenter: collider?.headCenter ?? boundsCenter, headRadius: collider?.skullRadius ?? boundsRadius,
+        worldUnitsPerMeter: cards.groomMmWorld > 0 ? 1000 * cards.groomMmWorld
+          : cards.metersPerWorldUnit > 0 ? 1 / cards.metersPerWorldUnit : 1,
+      };
+      const motion = this.stageMotion(cards, collider ? { ...frame, collider } : frame, stage);
       const bindGroup = device.createBindGroup({ layout: this.cardsBgl, entries: [
         { binding: 0, resource: { buffer: this.cardsUniformBuf } }, { binding: 1, resource: this.cardsSampler },
         { binding: 2, resource: albedo }, { binding: 3, resource: { buffer: motion.skinBindBuf } },
-        { binding: 4, resource: { buffer: motion.guidePoseBuf } },
+        { binding: 4, resource: { buffer: motion.rig.poseBuffer } },
       ] });
       const shadingGroup = device.createBindGroup({ layout: this.cardsShadingBgl, entries: [
         { binding: 0, resource: normal }, { binding: 1, resource: attr }, { binding: 2, resource: this.shadowTextureView },
@@ -1567,19 +1530,13 @@ export class WebGPUGroomRenderer {
       }
       const triangles = indices.length / 3;
       const hasAlbedo = cards.atlasPlanes.some(p => p.semantic === 0x201);
-      const boundsCenter: [number, number, number] = [0, 0, 0];
-      for (let k = 0; k < 3; k++) boundsCenter[k] = (bmin[k] + bmax[k]) * 0.5;
-      const boundsRadius = Math.max(1e-8, Math.hypot(bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]) * 0.54);
       const fitted = !head && collider ? fittedScalp(collider) : null;
       const scalp = head ?? fitted;
-      next = { ...motion, xpbdGuideCount, collider, boundsCenter, boundsRadius, referenceColor,
-        headCenter: collider?.headCenter ?? boundsCenter, headRadius: collider?.skullRadius ?? boundsRadius,
-        worldUnitsPerMeter: cards.groomMmWorld > 0 ? 1000 * cards.groomMmWorld
-          : cards.metersPerWorldUnit > 0 ? 1 / cards.metersPerWorldUnit : 1,
+      next = { ...motion, ...frame, boundsCenter, boundsRadius, referenceColor,
         vertex: upload(vertices, GPUBufferUsage.VERTEX), index: upload(indices, GPUBufferUsage.INDEX),
         sortedIndex: upload(indices, GPUBufferUsage.INDEX), textures, bindGroup, shadingGroup,
         scalp: scalp ? this.uploadMeshGpu(scalp.positions, scalp.indices, referenceColor, fitted?.normals, upload) : null,
-        frontDir: frontAxisVector(cards.frame.frontAxis), indices, centers, order: new Uint32Array(triangles),
+        indices, centers, order: new Uint32Array(triangles),
         keys: new Uint16Array(triangles), bins: new Uint32Array(8192), sorted: new Uint32Array(indices.length), lastSortDir: [NaN, NaN, NaN],
         hasNormal: cards.atlasPlanes.some(p => p.semantic === 0x202),
         hasAttribute: cards.atlasPlanes.some(p => p.semantic === 0x203),
@@ -1600,10 +1557,7 @@ export class WebGPUGroomRenderer {
       this.cardsGpu = next;
       committed = true;
     } finally {
-      if (!committed) {
-        for (const buffer of buffers) buffer.destroy();
-        for (const texture of textures) texture.destroy();
-      }
+      if (!committed) stage.rollback();
     }
     this.solveVisActive = false;
     this.headPivot.fromArray(next.headCenter);
@@ -1656,18 +1610,14 @@ export class WebGPUGroomRenderer {
 
   async setGroom(groom: GroomWithPreview, isCurrent: () => boolean): Promise<boolean> {
     const device = this.device;
-    const stagedBuffers: GPUBuffer[] = [];
-    const allocate = (descriptor: GPUBufferDescriptor): GPUBuffer => {
-      const buffer = device.createBuffer(descriptor);
-      stagedBuffers.push(buffer);
-      return buffer;
-    };
+    const revision = ++this.groomRevision;
+    const stage = new PreviewStage(device);
     const filters = ['validation', 'out-of-memory', 'internal'] as const;
     for (const filter of filters) device.pushErrorScope(filter);
     let next: GroomGpu | undefined;
     let stagingError: unknown;
     try {
-      next = this.stageGroom(groom, allocate);
+      next = this.stageGroom(groom, stage);
     } catch (error) {
       stagingError = error;
     }
@@ -1675,7 +1625,7 @@ export class WebGPUGroomRenderer {
     try {
       // Pop synchronously so frame rendering cannot submit into these scopes.
       const errors = await Promise.all(filters.map(() => device.popErrorScope()));
-      if (!isCurrent()) return false;
+      if (revision !== this.groomRevision || !isCurrent()) return false;
       const error = errors.find((candidate) => candidate !== null);
       if (error) throw new Error(`WebGPU preview allocation failed: ${error.message}`);
       if (stagingError) throw stagingError;
@@ -1686,7 +1636,7 @@ export class WebGPUGroomRenderer {
       committed = true;
       if (previous) this.destroyGroomGpu(previous);
     } finally {
-      if (!committed) for (const buffer of stagedBuffers) buffer.destroy();
+      if (!committed) stage.rollback();
     }
 
     this.solveVisActive = false;
@@ -1718,7 +1668,7 @@ export class WebGPUGroomRenderer {
     return true;
   }
 
-  private stageGroom(groom: GroomWithPreview, allocate: (desc: GPUBufferDescriptor) => GPUBuffer): GroomGpu {
+  private stageGroom(groom: GroomWithPreview, stage: PreviewStage): GroomGpu {
     const gp = groom.gpu;
     const ptCount = gp.pointCount;
     const xpbdGuideCount = gp.xpbdGuideCount;
@@ -1728,10 +1678,10 @@ export class WebGPUGroomRenderer {
     const shadeBytes = ptCount * SHADE_POINT_BYTES;
     const linkBytes = ptCount * LINK_BYTES;
     const curveBytes = gp.curveCount * CURVE_BYTES;
-    const skinBytes = ptCount * SKIN_BIND_BYTES;
-    const guideBytes = xpbdGuideCount * GUIDE_KNOTS * GUIDE_STATION_BYTES;
-    const guideStateBytes = Math.max(GUIDE_STATION_BYTES, guideBytes);
-    const guidePoseBytes = Math.max(GUIDE_STATION_BYTES, xpbdGuideCount * (GUIDE_KNOTS + 1) * GUIDE_STATION_BYTES);
+    const skinBytes = ptCount * SKIN_BYTES;
+    const guideBytes = xpbdGuideCount * GUIDE_BYTES;
+    const guideStateBytes = Math.max(STATION_BYTES, guideBytes);
+    const guidePoseBytes = Math.max(STATION_BYTES, xpbdGuideCount * POSE_BYTES);
     const workBytes = groom.facial ? FINISH_WORK_BYTES : Math.max(FINISH_WORK_BYTES, ptCount * FINISH_WORK_BYTES);
     const maxChildrenSupported = Math.min(groom.facial ? 1 : MAX_CHILDREN,
       Math.floor(storageLimit / Math.max(EVAL_POINT_BYTES, ptCount * EVAL_POINT_BYTES)));
@@ -1754,7 +1704,7 @@ export class WebGPUGroomRenderer {
     const storageSizes = {
       parent: mappedBufferSize(parentBytes, PARENT_POINT_BYTES), shade: mappedBufferSize(shadeBytes, SHADE_POINT_BYTES),
       links: mappedBufferSize(linkBytes, LINK_BYTES), curves: mappedBufferSize(curveBytes, CURVE_BYTES),
-      skin: mappedBufferSize(skinBytes, SKIN_BIND_BYTES), guideRest: guideStateBytes,
+      skin: mappedBufferSize(skinBytes, SKIN_BYTES), guideRest: guideStateBytes,
       guideState: guideStateBytes, guidePose: guidePoseBytes, workA: workBytes, workB: workBytes, evaluated: evalBytes,
     };
     const otherSizes = {
@@ -1794,6 +1744,31 @@ export class WebGPUGroomRenderer {
     densityPointCounts.fill(ptCount, nextBucket);
     densityCurveCounts.fill(gp.curveCount, nextBucket);
 
+    // Compute tight world bounds for the shadow orthographic frustum (sampled stride for instant speed)
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    const pStride = groom.facial ? 1 : Math.max(1, Math.floor(ptCount / 8192));
+    for (let p = 0; p < ptCount; p += pStride) {
+      const b = p * 16;
+      const x = gp.parentPts[b], y = gp.parentPts[b + 1], z = gp.parentPts[b + 2];
+      if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z;
+      if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
+    }
+    const boundsCenter: [number, number, number] = [
+      ptCount ? (minX + maxX) * 0.5 : groom.headCenter[0],
+      ptCount ? (minY + maxY) * 0.5 : groom.headCenter[1],
+      ptCount ? (minZ + maxZ) * 0.5 : groom.headCenter[2],
+    ];
+    const boundsRadius = ptCount ? Math.max(groom.facial ? 1e-7 : 0.08, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54) : groom.headRadius;
+    const frame = {
+      frontDir: frontAxisVector(groom.frontAxis),
+      headCenter: groom.headCenter,
+      headRadius: groom.facial ? boundsRadius : groom.headRadius,
+      worldUnitsPerMeter: groom.facial ? 1000 * groom.frameScale
+        : typeof groom.stats.groom_mm_world === 'number' && groom.stats.groom_mm_world > 0
+          ? 1000 * groom.stats.groom_mm_world : 1,
+    };
+    const { allocate } = stage;
     const upload = (data: ArrayBufferView, usage: GPUBufferUsageFlags, minBytes = 16) =>
       this.createBufferFromData(data, usage, minBytes, allocate);
     const storage = (size: number) => allocate({ size, usage: GPUBufferUsage.STORAGE });
@@ -1802,7 +1777,7 @@ export class WebGPUGroomRenderer {
     const linksBuf = upload(gp.links, GPUBufferUsage.STORAGE, LINK_BYTES);
     const curvesBuf = upload(gp.curvesMeta, GPUBufferUsage.STORAGE, CURVE_BYTES);
     const stripIndexBuf = upload(gp.stripIndices, GPUBufferUsage.INDEX);
-    const { guideRestBuf, guideStateBuf, guidePoseBuf, skinBindBuf, xpbdBindGroup } = this.stageMotion(gp, allocate);
+    const { rig, skinBindBuf } = this.stageMotion(gp, frame, stage);
     const workBufA = storage(workBytes);
     const workBufB = storage(workBytes);
     const evalPtsBuf = storage(evalBytes);
@@ -1820,7 +1795,7 @@ export class WebGPUGroomRenderer {
           { binding: 5, resource: { buffer: curvesBuf } },
           { binding: 6, resource: { buffer: evalPtsBuf } },
           { binding: 7, resource: { buffer: skinBindBuf } },
-          { binding: 8, resource: { buffer: guidePoseBuf } },
+          { binding: 8, resource: { buffer: rig.poseBuffer } },
         ],
       });
 
@@ -1862,23 +1837,6 @@ export class WebGPUGroomRenderer {
       ],
     });
 
-    // Compute tight world bounds for the shadow orthographic frustum (sampled stride for instant speed)
-    let minX = Infinity, minY = Infinity, minZ = Infinity;
-    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-    const pStride = groom.facial ? 1 : Math.max(1, Math.floor(ptCount / 8192));
-    for (let p = 0; p < ptCount; p += pStride) {
-      const b = p * 16;
-      const x = gp.parentPts[b], y = gp.parentPts[b + 1], z = gp.parentPts[b + 2];
-      if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
-    }
-    const boundsCenter: [number, number, number] = [
-      ptCount ? (minX + maxX) * 0.5 : groom.headCenter[0],
-      ptCount ? (minY + maxY) * 0.5 : groom.headCenter[1],
-      ptCount ? (minZ + maxZ) * 0.5 : groom.headCenter[2],
-    ];
-    const boundsRadius = ptCount ? Math.max(groom.facial ? 1e-7 : 0.08, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54) : groom.headRadius;
-
     const guideLineBuf = upload(gp.guideLines, GPUBufferUsage.VERTEX);
     const scalp = this.uploadMeshGpu(groom.scalpPositions, groom.scalpIndices, groom.referenceColor, null, upload);
 
@@ -1899,12 +1857,8 @@ export class WebGPUGroomRenderer {
       workBufB,
       evalPtsBuf,
       stripIndexBuf,
-      xpbdGuideCount,
-      guideRestBuf,
-      guideStateBuf,
-      guidePoseBuf,
+      rig,
       skinBindBuf,
-      xpbdBindGroup,
       prepareBindGroup,
       blurBindGroupAtoB,
       blurBindGroupBtoA,
@@ -1915,12 +1869,7 @@ export class WebGPUGroomRenderer {
       scalp,
       guideLineBuf,
       guideVertexCount: gp.guideLines.length / 3,
-      frontDir: frontAxisVector(groom.frontAxis),
-      headCenter: groom.headCenter,
-      headRadius: groom.facial ? boundsRadius : groom.headRadius,
-      worldUnitsPerMeter: groom.facial ? 1000 * groom.frameScale
-        : typeof groom.stats.groom_mm_world === 'number' && groom.stats.groom_mm_world > 0
-          ? 1000 * groom.stats.groom_mm_world : 1,
+      ...frame,
       boundsCenter,
       boundsRadius,
       coreThreshold: groom.tipRadiusWorld * 0.01,
@@ -1935,41 +1884,37 @@ export class WebGPUGroomRenderer {
     return g.densityCurveCounts[densityBucket(this.finishParams.density)] * children;
   }
 
-  updateXpbd(params: XpbdParams): void {
+  updateXpbd(input: XpbdParams): void {
     const previous = this.xpbdParams;
-    this.xpbdParams = { ...params };
+    const params = normalizeXpbdParams(input);
+    this.xpbdParams = params;
     if (!params.enabled && previous.enabled) {
       this.resetXpbd();
     } else if (params.enabled && (!previous.enabled || params.wind !== previous.wind ||
         params.stiffness !== previous.stiffness || params.damping !== previous.damping)) {
-      this.settleTime = Math.max(this.settleTime, 3.0);
+      (this.groomGpu ?? this.cardsGpu)?.rig.wake(3);
       this.markActive();
     }
   }
 
   triggerHeadShake(): void {
-    if ((!this.groomGpu && !this.cardsGpu) || this.groomGpu?.facial || this.shakeTime < SHAKE_DURATION) return;
+    const preview = this.groomGpu ?? this.cardsGpu;
+    if (!preview || this.groomGpu?.facial || this.shakeTime < SHAKE_DURATION) return;
     this.xpbdParams.enabled = true;
     this.shakeTime = 0;
     this.orbitAccel.set(0, 0, 0);
     this.orbitAccelTarget.set(0, 0, 0);
-    this.settleTime = 6.5;
+    preview.rig.wake(6.5);
     this.markActive();
   }
 
   private resetMotion(): void {
     this.shakeTime = SHAKE_DURATION;
-    this.settleTime = 0;
     this.orbitAccel.set(0, 0, 0);
     this.orbitAccelTarget.set(0, 0, 0);
     this.headRotation.identity();
-    this.prevHeadRotation.identity();
     this.headMove.set(0, 0, 0);
-    this.prevHeadMove.set(0, 0, 0);
     this.updateHeadMatrix();
-    this.guidePoseReady = false;
-    this.lastSimTimeMs = 0;
-    this.simAccumulator = 0;
     this.lastSimShadowMs = 0;
   }
 
@@ -2032,7 +1977,7 @@ export class WebGPUGroomRenderer {
     f32[6] = this.finishParams.clump;
     f32[7] = this.finishParams.flyaways;
     f32[8] = g.coreThreshold;
-    f32[9] = this.guidePoseReady ? 1 : 0;
+    f32[9] = g.rig.poseReady ? 1 : 0;
     this.headRotation.toArray(f32, 12);
     this.headPivot.toArray(f32, 16);
     f32[19] = g.worldUnitsPerMeter;
@@ -2043,45 +1988,6 @@ export class WebGPUGroomRenderer {
     f32[26] = g.facial ? 1 : this.finishParams.rootRadiusRatio;
     f32[27] = g.facial ? 1 : this.finishParams.tipRadiusRatio;
     this.device.queue.writeBuffer(target, 0, raw);
-  }
-
-  private writeXpbdUbo(g: MotionGpu, steps: number, reset: boolean, extraDamp = 0): void {
-    const u32 = new Uint32Array(this.xpbdUboRaw);
-    const f32 = new Float32Array(this.xpbdUboRaw);
-    u32[0] = g.xpbdGuideCount;
-    u32[1] = steps;
-    u32[2] = reset ? 1 : 0;
-    f32[4] = SIM_STEP;
-    // Silky, heavy air + inter-fiber damping (~2.7/s at default 0.14) prevents undamped buzzing.
-    f32[5] = 1.8 + 6.5 * this.xpbdParams.damping;
-    f32[6] = 0.72 + 0.26 * this.xpbdParams.stiffness;
-    f32[7] = this.xpbdParams.wind;
-    this.headPivot.toArray(f32, 8);
-    f32[11] = g.headRadius;
-    this.headForward.toArray(f32, 12);
-    f32[15] = g.worldUnitsPerMeter;
-    this.prevHeadRotation.toArray(f32, 16);
-    this.headRotation.toArray(f32, 20);
-    this.prevHeadMove.toArray(f32, 24);
-    this.headMove.toArray(f32, 28);
-    f32[32] = this.orbitAccel.x;
-    f32[33] = this.orbitAccel.y;
-    f32[34] = this.orbitAccel.z;
-    f32[35] = extraDamp;
-    // Clear the fitted flag as well as the axes when returning to strands.
-    f32.fill(0, 36);
-    const c = g.collider;
-    if (c) {
-      f32.set(c.headRadii, 36);
-      f32[39] = 1;
-      f32[40] = c.neckCenterXY[0] - c.headCenter[0];
-      f32[41] = c.neckCenterXY[1] - c.headCenter[1];
-      f32[42] = c.neckZBottom - c.headCenter[2];
-      f32[43] = c.neckZTop - c.headCenter[2];
-      f32.set(c.neckBottomRadiiXY, 44);
-      f32.set(c.neckTopRadiiXY, 46);
-    }
-    this.device.queue.writeBuffer(this.xpbdUniformBuf, 0, this.xpbdUboRaw);
   }
 
   private encodeCompute(
@@ -2172,17 +2078,19 @@ export class WebGPUGroomRenderer {
     this.encodeCompute(enc, this.finishEvalPipeline, g.evalBindGroup, Math.ceil(g.densityCurveCounts[bucket] / 64));
   }
 
+  private sampleHead(): HeadMotionSample {
+    this.headRotation.toArray(this.headSample.rotation);
+    this.headMove.toArray(this.headSample.translation);
+    this.orbitAccel.toArray(this.headSample.orbitAccel);
+    return this.headSample;
+  }
+
   private dispatchXpbdResetAndFinish(includeParentBlur: boolean): void {
     const g = this.groomGpu ?? this.cardsGpu;
     if (!g) return;
     const enc = this.device.createCommandEncoder();
-    if (g.xpbdGuideCount > 0) {
-      this.writeXpbdUbo(g, 0, true);
-      const groups = Math.ceil(g.xpbdGuideCount / GUIDE_GROUP_SIZE);
-      this.encodeCompute(enc, this.xpbdStepPipeline, g.xpbdBindGroup, groups);
-      // The vertex shader consumes pose directly, including on the very first frame.
-      if (this.cardsGpu) this.encodeCompute(enc, this.guidePosePipeline, g.xpbdBindGroup, groups);
-    }
+    // Cards read pose directly on the first draw. Strands bypass pose in Finish until the first live step.
+    g.rig.encodeReset(enc, this.sampleHead(), !!this.cardsGpu, this.xpbdParams);
     if (this.groomGpu) this.encodeFinish(enc, this.groomGpu, includeParentBlur);
     this.device.queue.submit([enc.finish()]);
   }
@@ -2206,8 +2114,6 @@ export class WebGPUGroomRenderer {
   }
 
   private advanceHead(g: MotionGpu, dt: number): void {
-    this.prevHeadRotation.copy(this.headRotation);
-    this.prevHeadMove.copy(this.headMove);
     // Low-pass filter smooth camera-orbit inertial breeze without ever jerking the head mesh!
     const follow = 1 - Math.exp(-dt / 0.075);
     const targetDecay = Math.exp(-dt / 0.14);
@@ -2260,40 +2166,17 @@ export class WebGPUGroomRenderer {
   }
 
   private animateGroom(enc: GPUCommandEncoder, g: MotionGpu, now: number): void {
-    const previous = this.lastSimTimeMs;
-    this.lastSimTimeMs = now;
-    const wind = g.xpbdGuideCount > 0 && this.xpbdParams.wind > 0.005;
-    const shaking = this.shakeTime < SHAKE_DURATION;
-    if (!this.xpbdParams.enabled || (!wind && !shaking && this.settleTime <= 0)) {
-      this.simAccumulator = 0;
-      return;
-    }
-    this.activeUntil = Math.max(this.activeUntil, now + 200);
-    // Limit catch-up after a suspended tab or a long frame. Keep a fixed h so
-    // damping and compliances do not shift with display refresh rate.
-    const elapsed = previous > 0 ? Math.max(0, (now - previous) * 0.001) : 1 / 60;
-    this.simAccumulator = Math.min(this.simAccumulator + elapsed, SIM_STEP * MAX_SIM_STEPS);
-    const steps = Math.min(MAX_SIM_STEPS, Math.floor(this.simAccumulator / SIM_STEP + 1e-7));
-    if (steps === 0) return;
-    const dt = steps * SIM_STEP;
-    this.simAccumulator = Math.max(0, this.simAccumulator - dt);
-    this.advanceHead(g, dt);
-    if (!shaking && !wind) this.settleTime = Math.max(0, this.settleTime - dt);
-    const settlingFinished = !shaking && !wind && this.settleTime === 0;
-    // Gently glide residual velocity to zero during the final 1.2s of settle so hair never freezes abruptly.
-    const extraDamp = !shaking && !wind && this.settleTime < 1.2
-      ? 6.0 * smoother01(1 - this.settleTime / 1.2)
-      : 0;
-    if (g.xpbdGuideCount > 0) {
-      this.writeXpbdUbo(g, steps, false, extraDamp);
-      const groups = Math.ceil(g.xpbdGuideCount / GUIDE_GROUP_SIZE);
-      this.encodeCompute(enc, this.xpbdStepPipeline, g.xpbdBindGroup, groups);
-      this.encodeCompute(enc, this.guidePosePipeline, g.xpbdBindGroup, groups);
-      this.guidePoseReady = true;
-    }
+    const frame = g.rig.encodeFrame(enc, now, {
+      ...this.xpbdParams, shaking: this.shakeTime < SHAKE_DURATION,
+    }, dt => {
+      this.advanceHead(g, dt);
+      return this.sampleHead();
+    });
+    if (frame.active) this.activeUntil = Math.max(this.activeUntil, now + 200);
+    if (!frame.advanced) return;
     if (this.groomGpu) this.encodeFinish(enc, this.groomGpu, false);
     // Strands cache the expensive raster/AO for 40 ms. Card shadows follow every pose.
-    if (this.cardsGpu || settlingFinished || now - this.lastSimShadowMs >= 40) {
+    if (this.cardsGpu || frame.settled || now - this.lastSimShadowMs >= 40) {
       this.shadowDirty = true;
       this.aoDirty = true;
       this.lastSimShadowMs = now;
@@ -2625,7 +2508,7 @@ export class WebGPUGroomRenderer {
       u.set([ex, ey, ez, cards.worldUnitsPerMeter, lx, ly, lz, sp.mode,
         flx, fly, flz, sp.roughness, rlx, rly, rlz, sp.shadowStrength,
         look.alphaMode === 'blend' ? 0.35 : look.alphaCutoff, cards.hasNormal ? look.normalStrength : 0,
-        Number(!cards.opaque), cards.xpbdGuideCount,
+        Number(!cards.opaque), cards.rig.guideCount,
         Number(cards.anime), Number(cards.hasNormal), Number(cards.hasAttribute),
         this.lastLightFrustumDepth / Math.max(cards.headRadius, 1e-8)], 48);
       u.set(sp.rootColor, 72);
@@ -2966,7 +2849,8 @@ export class WebGPUGroomRenderer {
   }
 
   private feedOrbitHairInertia(dx: number, dy: number): void {
-    if ((!this.groomGpu && !this.cardsGpu) || !this.xpbdParams.enabled || this.shakeTime < SHAKE_DURATION) return;
+    const preview = this.groomGpu ?? this.cardsGpu;
+    if (!preview || !this.xpbdParams.enabled || this.shakeTime < SHAKE_DURATION) return;
     const speed = Math.hypot(dx, dy);
     if (speed > 2.5 && this.xpbdParams.inertia > 0.01) {
       const inertia = this.xpbdParams.inertia;
@@ -2979,7 +2863,7 @@ export class WebGPUGroomRenderer {
         Math.max(-9.0, Math.min(9.0, this.orbitAccelTarget.y + rightY * impulse)),
         0,
       );
-      this.settleTime = Math.max(this.settleTime, 4.5);
+      preview.rig.wake(4.5);
     }
   }
 
@@ -3135,6 +3019,8 @@ export class WebGPUGroomRenderer {
   }
 
   dispose(): void {
-    cancelAnimationFrame(this.rafId);
+    this.setPaused(true);
+    this.clearGroom();
+    this.clearCards();
   }
 }
