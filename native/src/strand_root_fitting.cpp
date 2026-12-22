@@ -1384,9 +1384,16 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
     // the opposite end via the component potential makes a visible hairpin
     // over the lobe. Try a short, buried lead-in on the local bed first;
     // grow_rooted still certifies the complete approach and measured rail.
+    const auto front_relative = front - a.cranial.head_center;
     const bool mounted = curve.braid_bundle >= 0 && profile.ascending_feature;
-    const bool cap = curve.updo_region == MTG_UPDO_CAP && curve.pin.triangle < 0 &&
-                     length(front - a.cranial.head_center) < 1.55f * radius;
+    // Cap and fringe rails at a high crown junction need a short local bed
+    // lead-in. The old pin.triangle < 0 guard sent measured cap/bang rails
+    // through the distant radial takeoff, exposing the seam behind a lobe or
+    // the temple bangs. Stems are handled above and never enter this branch.
+    const bool cap = (curve.updo_region == MTG_UPDO_CAP ||
+                      (curve.foreground_tier == MTG_TIER_FRINGE && front_relative.z > .45f * radius &&
+                       std::hypot(front_relative.x, front_relative.y) < 1.30f * radius)) &&
+                     length(front_relative) < 1.55f * radius;
     if ((mounted || cap) && !a.scalp.is_explicit) {
         const auto along = unit(exterior[std::min<std::size_t>(4, exterior.size() - 1)].sample.position - front);
         const auto up = unit(front - a.cranial.head_center);

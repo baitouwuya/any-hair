@@ -1353,6 +1353,51 @@ class BlenderTests(unittest.TestCase):
             def column(key):
                 return abi._view(getattr(out.curves, key), out.curve_count).ravel()
 
+            def short_ascending_returns(lo, hi):
+                # A visible defect is a short, unclassified render return that
+                # rises out of the scalp seam instead of joining the parietal flow.
+                flags = column('updo_region'), column('braid_bundle')
+                found = 0
+                for row in range(split, out.curve_count):
+                    path = points[starts[row]:ends[row] + 1]
+                    if not np.any(np.all((path >= lo) & (path <= hi), axis=1)):
+                        continue
+                    root, tip = path[0], path[-1]
+                    if not (np.all(root >= lo) and np.all(root <= hi) and
+                            np.all(tip >= lo) and np.all(tip <= hi)):
+                        continue
+                    length = np.linalg.norm(np.diff(path, axis=0), axis=1).sum()
+                    direction = (tip - root) / max(np.linalg.norm(tip - root), 1.e-12)
+                    if (length <= .035 and direction[2] > .70 and direction[0] < -.20 and
+                            flags[0][row] < 0 and flags[1][row] < 0):
+                        found += 1
+                return found
+
+            def seam_surface_holes(lo, hi):
+                # Use the source mesh vertices as a deterministic fine surface
+                # witness. Every witness must be within 10 mm of a solved
+                # strand station; this catches a literal open seam hole without
+                # depending on a renderer or HairInfo shader.
+                mesh_vertices = np.asarray([source.matrix_world @ v.co for v in source.data.vertices],
+                                           dtype=np.float32)
+                witness = mesh_vertices[np.all((mesh_vertices >= lo) & (mesh_vertices <= hi), axis=1)]
+                self.assertGreater(len(witness), 0)
+                nearest = np.sqrt(((witness[:, None, :] - points[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
+                return np.percentile(nearest * 1000., [90., 100.])
+
+            if name == 'Bun_Braid_P2':
+                bun_lo, bun_hi = np.array([.0402, -.2037, .2543]), np.array([.1249, .1902, .3588])
+                self.assertEqual(short_ascending_returns(bun_lo, bun_hi), 0)
+                hole_p90, hole_max = seam_surface_holes(bun_lo, bun_hi)
+                self.assertLessEqual(hole_p90, 7.5, (hole_p90, hole_max))
+                self.assertLessEqual(hole_max, 10.0, (hole_p90, hole_max))
+            elif name == 'Blonde_Twintails_P2':
+                twin_lo, twin_hi = np.array([.10, .07, .28]), np.array([.17, .12, .35])
+                self.assertEqual(short_ascending_returns(twin_lo, twin_hi), 0)
+                hole_p90, hole_max = seam_surface_holes(twin_lo, twin_hi)
+                self.assertLessEqual(hole_p90, 5.0, (hole_p90, hole_max))
+                self.assertLessEqual(hole_max, 8.0, (hole_p90, hole_max))
+
             join = column('scalp_gather_end')
             self.assertTrue(np.all((join >= 2) & (join <= np.minimum(8, counts - 2))))
             donor = column('guide_curve_index')

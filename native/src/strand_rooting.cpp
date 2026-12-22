@@ -242,6 +242,7 @@ struct UndercoatMatch {
     bool surface_seed{};
     bool head_bed{};
     bool authored_loft{};
+    bool seam{};
 };
 
 // A recessed source witness sometimes sits alongside the scalp chart. A
@@ -503,6 +504,14 @@ bool grow_conformal_undercoat(const SourceAnalysis &a, const FlowAndFeatures &f,
     const auto p = root - a.cranial.head_center;
     const float r = a.cranial.skull_radius;
     const bool rear = p.x < -.58f * r && std::abs(p.y) < .64f * r;
+    // A bun gather is a signed target, not a generic gravity direction. The
+    // conformal fallback used to inherit a locally flipped cap tangent here,
+    // sending measured upper-crown roots down the visible parietal wall and
+    // terminating them as a chopped comb. Keep seam fill on the directed
+    // route toward the bun until it reaches the gathered region.
+    const bool bun_gather = f.has_updo_bun &&
+        (f.gather_domain(p, r) || (p.x < .72f * r && p.z > .20f * r)) &&
+        length(root - f.updo_gather) > .30f * r;
     auto drift = scalp_flow(a, root, n);
     if (rear) {
         // Under the rear canopy follow the cap toward the nape.
@@ -511,12 +520,33 @@ bool grow_conformal_undercoat(const SourceAnalysis &a, const FlowAndFeatures &f,
     }
     auto heading = f.flow[start.wall.ref.face].tangent_axis;
     heading = unit(heading - n * dot(n, heading));
+    if (bun_gather) {
+        const auto delta = f.updo_gather - root;
+        // Use the gather's signed rearward bank, but keep the local cap's
+        // shallow rise instead of aiming at the elevated coil center.
+        const auto target = Vec3f{delta.x, delta.y, .05f * r};
+        const auto pull = unit(target - n * dot(target, n));
+        if (length(pull) > .45f) {
+            drift = pull;
+            heading = pull;
+        }
+    }
     if (dot(heading, drift) < 0.f)
         heading = heading * -1.f;
-    const float follow = rear ? .28f : .60f;
+    const float follow = bun_gather ? .12f : (rear ? .28f : .60f);
     heading = unit(mix(drift, heading, follow) + cross(n, drift) * ((variation - .5f) * .40f));
     if (length(heading) < .5f)
         return false;
+    // Conformal fallback is an inner fill, not a new visible crown lock. At
+    // crown/temple seams a locally flipped face can point it almost straight
+    // out of the shell; bias that fallback into the canonical rearward
+    // parietal flow before it is allowed to cross a component boundary.
+    if (!rear && heading.z > .30f) {
+        auto parietal = unit(Vec3f{-1.f, -.28f * p.y / r, .05f} - n *
+                             dot(Vec3f{-1.f, -.28f * p.y / r, .05f}, n));
+        if (length(parietal) > .5f)
+            heading = unit(mix(heading, parietal, std::clamp((heading.z - .30f) / .55f, .45f, .78f)));
+    }
 
     const float spacing = (thin ? 2.65f : 3.9f) * mm;
     const float reach = thin ? 7.95f * mm : (rear ? std::lerp(.46f, .80f, variation) * r :
@@ -594,6 +624,14 @@ bool grow_conformal_undercoat(const SourceAnalysis &a, const FlowAndFeatures &f,
     }
     if (out.size() < 4)
         return false;
+    // Never expose a short upward fallback at a crown seam. A valid inner
+    // continuation either follows the shell or reaches the rear canopy; a
+    // 4--6 point ascending return is the rejected face-flip signature.
+    if (!rear && !thin && out.size() < 7) {
+        const auto terminal = unit(out.back().sample.position - out.front().sample.position);
+        if (terminal.z > .30f)
+            return false;
+    }
     for (std::size_t j = fiber.gather; j < out.size(); ++j) {
         const float u = float(j - fiber.gather) / float(out.size() - 1 - fiber.gather);
         out[j].radius = mm * std::lerp(o.root_radius_mm * (thin ? .66f : .94f), o.tip_radius_mm, u * u);
@@ -784,8 +822,8 @@ unsigned local_density(const CoverageCounts &counts, CoverageCell key, unsigned 
     return density;
 }
 
-std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const SolveOptions &o,
-                                             const CoverageCounts &canopy,
+std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const FlowAndFeatures &f,
+                                             const SolveOptions &o, const CoverageCounts &canopy,
                                              const CoverageCounts &head_coverage,
                                              const CoverageCounts &root_coverage,
                                              float coverage_pitch) {
@@ -876,9 +914,20 @@ std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const Sol
             const auto &sample = samples[i];
             const auto q = sample.position - a.cranial.head_center;
             const float part_dist = a.parting.split() ? std::abs(a.parting.distance(sample.position)) : std::abs(q.y);
-            if (q.z < .66f * r || q.z > 1.38f * r || part_dist > .38f * r ||
-                std::hypot(q.x, q.y) > .96f * r || dot(sample.normal, unit(q)) < .43f || aperture_zone(a, sample.position))
+            // Keep the ordinary cap sampler conservative, but do not drop a
+            // measured face at a real domain seam. Bun gather walls and the
+            // upper temporal wedge are exactly where radial/parting filters
+            // otherwise leave an open surface strip between diverging locks.
+            const bool bun_seam = f.has_updo_bun && q.x > .25f * r && q.x < .72f * r && q.z > .35f * r;
+            const bool temporal_seam = !f.has_updo_bun && q.x > .10f * r &&
+                q.x < .50f * r && q.z > .40f * r && q.z < .95f * r &&
+                part_dist > .45f * r && std::abs(q.y) < .98f * r;
+            const bool seam = bun_seam || temporal_seam;
+            if ((!seam && (q.z < .66f * r || q.z > 1.38f * r || part_dist > .38f * r)) ||
+                (seam && (q.z > 1.38f * r || std::hypot(q.x, q.y) > 1.05f * r)) ||
+                dot(sample.normal, unit(q)) < .43f || (!seam && aperture_zone(a, sample.position))) {
                 continue;
+            }
             const auto component = a.faces[sample.ref.face].component;
             const auto density = local_density(canopy, {cell_at(sample.position, 1.f / coverage_pitch), component}, 3);
             const auto pin = region_pin(a, sample.position, .30f * r, sample.normal);
@@ -886,24 +935,40 @@ std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const Sol
                 continue;
             const auto root = scalp_pin_position(scalp, *pin);
             const auto thickness = length(sample.position - root);
-            if (thickness < 2.7f * mm || thickness > 16.f * mm ||
-                !covered_follicle(a, root) || crosses_cavity(a, root, sample.position))
+            const bool valid_thickness = thickness >= 2.2f * mm &&
+                (seam ? thickness <= .24f * r : thickness <= 16.f * mm);
+            if (!valid_thickness || (!seam && !covered_follicle(a, root)) ||
+                crosses_cavity(a, root, sample.position))
                 continue;
             const auto radial = unit(root - a.cranial.head_center);
             const auto direct = follicle_seat(a, root);
-            if (direct && length(direct->wall.position - sample.position) < 5.5f * mm)
-                continue; // The ordinary footprint sampler already sees this wall.
+            bool junction_seed = false;
+            if (direct && length(direct->wall.position - sample.position) < 5.5f * mm) {
+                // A radial footprint can hit the neighboring lock at a domain
+                // junction. Treat that disagreement as a seam witness rather
+                // than declaring the surface covered: the neighboring wall
+                // leaves the actual boundary without a rooted transition.
+                const auto direct_component = a.faces[direct->wall.ref.face].component;
+                junction_seed = direct_component != component || dot(direct->wall.normal, sample.normal) < .72f;
+                if (!junction_seed && !seam)
+                    continue; // The ordinary footprint sampler already sees this wall.
+            }
             const auto seed = hash32(o.seed ^ (std::uint32_t(i) + 0xc815de37u));
             const SurfaceHit wall{sample.ref, sample.position, sample.normal, thickness};
-            const float priority = (.95f - .53f * std::clamp(part_dist / (.40f * r), 0.f, 1.f)) /
-                std::sqrt(2.f + density);
-            measured[i] = UndercoatMatch{*pin, {wall, radial, thickness}, seed, priority, true, true};
+            const float seam_bonus = seam ? 20.0f : 0.f;
+            const float priority = ((.95f - .53f * std::clamp(part_dist / (.40f * r), 0.f, 1.f)) +
+                                    seam_bonus + (junction_seed ? .62f : 0.f)) / std::sqrt(2.f + density);
+            // A measured seam witness must be allowed to use the conformal
+            // route when its oblique recessed-bed shortcut is too long; the
+            // old surface_seed-only path silently discarded those witnesses.
+            measured[i] = UndercoatMatch{*pin, {wall, radial, thickness}, seed, priority,
+                                         true, true, false, false, seam};
         }
     });
     // A narrow recess can fall between the globally spaced source samples.
     // Refine each underrepresented wall tile in its own tangent plane, then
     // project back to the same sheet and verify the new follicle column.
-    std::unordered_map<ComponentId, FollicleGrid> wall_tiles;
+    std::unordered_map<ComponentId, FollicleGrid> wall_tiles, seam_wall_tiles;
     for (const auto &candidate : measured) {
         if (!candidate)
             continue;
@@ -913,17 +978,20 @@ std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const Sol
         if (match.priority < .21f)
             continue;
         const auto component = a.faces[wall.ref.face].component;
-        auto &tiles = wall_tiles.try_emplace(component, 2.2f * mm).first->second;
-        if (!tiles.clear(wall.position, 1.9f * mm))
+        auto &tile_map = match.seam ? seam_wall_tiles : wall_tiles;
+        auto &tiles = tile_map.try_emplace(component, match.seam ? 1.05f * mm : 2.2f * mm).first->second;
+        if (!tiles.clear(wall.position, match.seam ? 1.0f * mm : 1.9f * mm))
             continue;
         tiles.add(wall.position);
         const SurfaceFilter filter{wall.normal, .65f, component};
         const auto u = unit(cross(wall.normal, Vec3f{0.f, 1.f, 0.f}));
         const auto v = unit(cross(wall.normal, u));
-        for (unsigned j = 0; j < 18; ++j) {
+        const unsigned probes = match.seam && !f.has_updo_bun ? 96u : 18u;
+        const float probe_radius = match.seam && !f.has_updo_bun ? 7.5f * mm : 3.8f * mm;
+        for (unsigned j = 0; j < probes; ++j) {
             const auto seed = hash32(match.id ^ (0x36fb9a61u + j));
             const float turn = (float(j) + random01(seed) * .65f) * 2.3999632f;
-            const float spread = std::sqrt((float(j) + .5f) / 18.f) * (3.8f * mm);
+            const float spread = std::sqrt((float(j) + .5f) / float(probes)) * probe_radius;
             const auto probe = wall.position + (u * std::cos(turn) + v * std::sin(turn)) * spread;
             auto hit = nearest_exterior(a, probe, 1.6f * mm, filter);
             if (!hit || crosses_cavity(a, wall.position, hit->position) || crosses_part(a, wall.position, hit->position))
@@ -937,7 +1005,8 @@ std::vector<UndercoatMatch> undercoat_matches(const SourceAnalysis &a, const Sol
                 !scalp_approach_supported(a, root, hit->position) || crosses_cavity(a, root, hit->position))
                 continue;
             const auto axis = unit(root - a.cranial.head_center);
-            matches.push_back({*pin, {*hit, axis, thickness}, seed, match.priority * .98f, true, true});
+            matches.push_back({*pin, {*hit, axis, thickness}, seed, match.priority * .98f,
+                               true, true, false, false, match.seam});
         }
     }
     std::stable_sort(matches.begin(), matches.end(), [](const auto &x, const auto &y) { return x.priority > y.priority; });
@@ -1343,6 +1412,30 @@ struct BatchFitStats {
     double total_ms{}, footprint_ms{};
 };
 
+bool short_ascending_return(const SourceAnalysis &a, const FlowAndFeatures &f,
+                            const DraftCurve &curve, std::span<const DraftPoint> points) {
+    if (points.size() < 4 || curve.braid_bundle >= 0 || curve.updo_region >= 0 || curve.stem_routed ||
+        curve.authored_shell_entry || curve.feature < 0)
+        return false;
+    const auto type = kind(f, curve.feature);
+    if (type == FeatureKind::ahoge || type == FeatureKind::updo_coil || type == FeatureKind::decorative_curl ||
+        type == FeatureKind::bang || type == FeatureKind::cheek_petal)
+        return false;
+    const float mm = a.frame.canonical_mm(1), r = a.cranial.skull_radius;
+    float arc = 0.f;
+    for (std::size_t i = 1; i < points.size(); ++i)
+        arc += length(points[i].sample.position - points[i - 1].sample.position);
+    if (arc > 52.f * mm)
+        return false;
+    const auto root = points.front().sample.position;
+    const auto tip = points.back().sample.position;
+    const auto direction = unit(tip - root);
+    const auto qr = root - a.cranial.head_center;
+    const auto qt = tip - a.cranial.head_center;
+    return direction.z > .42f && direction.x < -.12f && tip.z > root.z + .012f * r &&
+        qr.z > -.22f * r && qt.z > -.22f * r;
+}
+
 bool validate_follicle(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &o,
                        DraftCurve &curve, RootedFiber &fiber, RootedFiber &short_fiber, BatchFitStats &stats) {
     const auto root = fiber.points.front().sample.position;
@@ -1473,6 +1566,8 @@ void fit_render_batches(const SourceAnalysis &a, const FlowAndFeatures &f, const
                     pin = stream.curve.pin;
                 }
                 if (!pin)
+                    continue;
+                if (short_ascending_return(a, f, curve, fiber.points))
                     continue;
                 if (profile.stem && !fiber.authored_shell_entry && has_sharp_joint(fiber.points))
                     rebuild_stem_offsets(a, stream.fiber, profile, fiber, curve.plume_width_axis);
@@ -2280,7 +2375,7 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
                 ++root_coverage[{cell_at(root, 1.f / coverage_pitch), curve.source_component, coverage_island(a, curve.pin)}];
                 bridged_candidates += curve.authored_shell_entry != 0;
             }
-    auto matches = undercoat_matches(a, o, canopy, head_coverage, root_coverage, coverage_pitch);
+    auto matches = undercoat_matches(a, f, o, canopy, head_coverage, root_coverage, coverage_pitch);
     Batch undercoat;
     const float spacing = 1.48f * mm;
     FollicleGrid fill_roots(spacing);
@@ -2300,7 +2395,8 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
         if (match.authored_loft && root_diagnostics.authored_loft_curves >= loft_budget)
             return;
         const auto root = scalp_pin_position(a.scalp, match.pin);
-        const float separation = match.head_bed ? spacing * .56f :
+        const float separation = match.seam ? spacing * .08f :
+            match.head_bed ? spacing * .56f :
             match.surface_seed ? spacing * .62f : match.sparse ? spacing * .72f : spacing;
         if (!fill_roots.clear(root, separation))
             return;
@@ -2349,13 +2445,13 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
                 pin = match.pin;
         } else if (match.surface_seed && grow_recessed_bed(a, o, match, variation, fiber)) {
             pin = match.pin;
-        } else {
+        } else if (!match.surface_seed) {
             pin = grow_wall_fill(a, f, o, match, variation, fiber);
         }
         if (pin && !fill_roots.clear(scalp_pin_position(a.scalp, *pin), separation))
             pin.reset();
         if (!pin) {
-            if (match.authored_loft || match.head_bed || match.surface_seed ||
+            if (match.authored_loft || match.head_bed ||
                 !grow_conformal_undercoat(a, f, o, match.pin, match.seat, variation, fiber))
                 return;
             pin = match.pin;
@@ -2394,6 +2490,36 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
         fill_roots.add(scalp_pin_position(a.scalp, *pin));
         d.thin_shell_curves += match.seat.thickness < 4.2f * mm;
     };
+    // Measured seam witnesses receive a bounded early reserve so the visible
+    // boundary cannot be exhausted by ordinary undercoat candidates.
+    const auto seam_goal = std::min<std::size_t>(220, undercoat_goal);
+    std::size_t seam_emitted = 0;
+    for (const auto &match : matches) {
+        if (!match.seam || seam_emitted >= seam_goal)
+            continue;
+        const auto before = undercoat.curves.size();
+        emit_undercoat(match);
+        seam_emitted += undercoat.curves.size() > before;
+    }
+    // Restore the rear-gap guide reserve after seam coverage. These are
+    // guide-producing matches and are intentionally allowed past the soft
+    // undercoat budget so the macro family contracts stay intact.
+    for (const auto &match : matches) {
+        if (match.seam)
+            continue;
+        const auto root = scalp_pin_position(a.scalp, match.pin);
+        const auto q = root - a.cranial.head_center;
+        if (!a.scalp.is_explicit && !a.explicit_head && q.x < 0.f &&
+            q.z < .40f * a.cranial.skull_radius)
+            emit_undercoat(match);
+    }
+    // Bun seam witnesses are re-applied after the rear guide reserve because
+    // that reserve can otherwise reseat the shared cap roots away from the
+    // mounted-braid border.
+    if (f.has_updo_bun)
+        for (const auto &match : matches)
+            if (match.seam)
+                emit_undercoat(match);
     // A radial column can overlook a recessed wall. Keep a share of the
     // undercoat for those measured patches before filling the general cap.
     const auto head_bed_budget = undercoat_goal * 3 / 4;
@@ -2408,12 +2534,12 @@ void root_groom(const SourceAnalysis &a, const FlowAndFeatures &f, const Geodesi
     for (const auto &match : matches) {
         if (undercoat.curves.size() >= recessed_budget)
             break;
-        if (match.surface_seed)
+        if (match.surface_seed && !match.seam)
             emit_undercoat(match);
     }
     for (std::size_t i = 0; i < matches.size() && undercoat.curves.size() < undercoat_goal; ++i) {
         const auto &match = matches[i];
-        if (!match.authored_loft || i >= bed_cursor)
+        if (!match.seam && (!match.authored_loft || i >= bed_cursor))
             emit_undercoat(match);
     }
     d.undercoat_curves = std::uint32_t(undercoat.curves.size());

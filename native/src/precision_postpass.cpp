@@ -3239,7 +3239,7 @@ void RootedRefinement::reseat_and_pack() {
     std::unordered_map<CellKey, unsigned, CellHasher> filled;
     std::vector<DraftPoint> seam;
     const auto shell_pitch = 1.8f * mm;
-    const auto max_reseat = std::min(std::size_t(1050), (count - d.guide_curve_count) / 48);
+    const auto max_reseat = std::min(std::size_t(1050), (count - d.guide_curve_count) / 24);
     std::array<std::size_t, 2> stitched{};
     std::vector<std::uint32_t> visited(count);
     std::uint32_t sample_id = 0;
@@ -3283,7 +3283,14 @@ void RootedRefinement::reseat_and_pack() {
                     if (found == shafts.end())
                         continue;
                     for (const auto &site : found->second) {
-                        if (reseated[site.row] || d.curves[site.row].source_component != component)
+                        if (reseated[site.row])
+                            continue;
+                        const bool cross_component = d.curves[site.row].source_component != component;
+                        // A lock boundary is allowed to borrow a nearby rail
+                        // only at a measured crown/relief seam. This closes
+                        // the exposed root strip without letting refill cross
+                        // the parting or an unrelated surface.
+                        if (cross_component && !mounted && !crown_seam(sample.position, q))
                             continue;
                         const auto path = final_path(site.row);
                         const auto left = path[site.edge].sample.position;
@@ -3350,7 +3357,9 @@ void RootedRefinement::reseat_and_pack() {
                 continue;
             for (unsigned j = first; j <= std::min(last + 1, unsigned(path.size() - 1)); ++j) {
                 const auto from = seam[j - 1].sample.position, to = seam[j].sample.position;
-                if (crosses_cavity(a, from, to) || !source_span_supported(a, from, to, 4.2f * mm, component) ||
+                const bool cross_component = d.curves[site.row].source_component != component;
+                if (crosses_cavity(a, from, to) ||
+                    !source_span_supported(a, from, to, 4.2f * mm, cross_component ? invalid_id : component) ||
                     open_head_edit_blocked(a, to)) {
                     valid = false;
                     break;
