@@ -360,10 +360,18 @@ def build_or_update_card_material(
     mat.use_nodes = True
     mat.use_backface_culling = False
     if hasattr(mat, "use_backface_culling_shadow"):
-        mat.use_backface_culling_shadow = False
+        # Cards are double-sided for the camera, but their inverted backfaces
+        # must not re-enter the EEVEE shadow map as black internal bands.
+        mat.use_backface_culling_shadow = not is_opaque_anime
     if hasattr(mat, "use_transparent_shadow"):
-        mat.use_transparent_shadow = not is_opaque_anime
+        # Cycles and EEVEE both require transparent shadows on alpha-masked
+        # hair cards; disabling it makes every card quad cast solid opaque
+        # black polygonal shadows onto overlapping cards behind it.
+        mat.use_transparent_shadow = True
     if hasattr(mat, "surface_render_method"):
+        # Always use DITHERED (depth-writing) in EEVEE Next so layered hair
+        # cards depth-sort properly instead of showing interior cards through
+        # front locks (which happens with unsorted BLENDED transparency).
         mat.surface_render_method = "DITHERED"
     else:
         mat.blend_method = "OPAQUE" if is_opaque_anime else "HASHED"
@@ -463,9 +471,9 @@ def build_or_update_card_material(
     bsdf = node("ShaderNodeBsdfPrincipled", "Dry-Silk | Primary Reflection", 400, 440)
     roughness = float(card_config.roughness)
     bsdf.inputs["Roughness"].default_value = roughness
-    bsdf.inputs["IOR"].default_value = 1.46
-    bsdf.inputs["Specular IOR Level"].default_value = 0.11
-    bsdf.inputs["Anisotropic"].default_value = 0.74
+    bsdf.inputs["IOR"].default_value = 1.55
+    bsdf.inputs["Specular IOR Level"].default_value = 0.48
+    bsdf.inputs["Anisotropic"].default_value = 0.82
     bsdf.inputs["Anisotropic Rotation"].default_value = 0.25
 
     uv = node("ShaderNodeUVMap", "UVMap", -1250, 160)
@@ -496,13 +504,13 @@ def build_or_update_card_material(
     links.new(base_color, bsdf.inputs["Base Color"])
 
     glint = node("ShaderNodeBsdfAnisotropic", "Dry-Silk | Secondary Reflection", 390, -80)
-    glint.inputs["Roughness"].default_value = max(roughness - 0.07, 0.24)
-    glint.inputs["Anisotropy"].default_value = 0.78
-    glint.inputs["Rotation"].default_value = 0.28
+    glint.inputs["Roughness"].default_value = max(roughness - 0.10, 0.20)
+    glint.inputs["Anisotropy"].default_value = 0.86
+    glint.inputs["Rotation"].default_value = 0.26
     warm = node("ShaderNodeMixRGB", "Warm Fiber Scatter", -100, 330)
     warm.blend_type = "MULTIPLY"
     warm.inputs[0].default_value = 1.0
-    warm.inputs[2].default_value = (1.0, 0.961, 0.912, 1.0)
+    warm.inputs[2].default_value = (1.0, 0.945, 0.885, 1.0)
     links.new(base_color, warm.inputs[1])
     links.new(warm.outputs[0], glint.inputs["Color"])
     scatter = node("ShaderNodeBsdfTranslucent", "Thin Fiber Transmission", 400, -410)
@@ -516,26 +524,28 @@ def build_or_update_card_material(
         links.new(b.outputs[0], mix.inputs[2])
         return mix
 
-    reflections = blend("Dry-Silk Reflection Lobes", 0.045, bsdf, glint, 690, 390)
-    fiber = blend("Warm Backscatter", 0.115, reflections, scatter, 910, 310)
+    reflections = blend("Dry-Silk Reflection Lobes", 0.18, bsdf, glint, 690, 390)
+    fiber = blend("Warm Backscatter", 0.30, reflections, scatter, 910, 310)
+    if "Sheen Weight" in bsdf.inputs:
+        bsdf.inputs["Sheen Weight"].default_value = 0.42
+    if "Sheen Roughness" in bsdf.inputs:
+        bsdf.inputs["Sheen Roughness"].default_value = 0.62
+    if "Sheen Tint" in bsdf.inputs and bsdf.inputs["Sheen Tint"].type == "RGBA":
+        links.new(base_color, bsdf.inputs["Sheen Tint"])
     if data_image is not None:
-        # Keep the inside of the hairstyle in shade, even with the weaker
-        # self-shadows used to light the exterior fibers.
+        # Keep the inside of the hairstyle in rich shade so outer highlights
+        # read with genuine 3D volumetric depth instead of flat chalky lift.
         face = node("ShaderNodeNewGeometry", "Surface Facing", 400, -670)
         shade = node("ShaderNodeMixRGB", "Darker Fiber Underside", -110, 560)
         shade.blend_type = "MULTIPLY"
-        shade.inputs[2].default_value = (0.72, 0.73, 0.76, 1.0)
+        # A backface is a modest underside tint, not a second opaque black
+        # surface. Keep inputs[1] connected to the unshaded base_color: the
+        # GLTF export path deliberately reads that invariant.
+        shade.inputs[2].default_value = (0.86, 0.88, 0.93, 1.0)
         links.new(face.outputs["Backfacing"], shade.inputs[0])
         links.new(base_color, shade.inputs[1])
         links.new(shade.outputs[0], bsdf.inputs["Base Color"])
         links.new(shade.outputs[0], warm.inputs[1])
-        lift = node("ShaderNodeEmission", "Fiber Shadow Lift", 670, -95)
-        lift.inputs["Strength"].default_value = 0.16
-        links.new(shade.outputs[0], lift.inputs["Color"])
-        lifted = node("ShaderNodeAddShader", "Dry-Silk + Shadow Lift", 1030, 320)
-        links.new(fiber.outputs[0], lifted.inputs[0])
-        links.new(lift.outputs[0], lifted.inputs[1])
-        fiber = lifted
 
     tangent = node("ShaderNodeTangent", "Fiber Axis | UVMap", -100, 50)
     tangent.direction_type = "UV_MAP"
@@ -549,7 +559,7 @@ def build_or_update_card_material(
             normal = node("ShaderNodeNormalMap", "Fiber Cross-Section + Signed Flow", -590, 100)
             normal.space = "TANGENT"
             normal.uv_map = _UV_NAME
-            normal.inputs["Strength"].default_value = float(card_config.normal_strength)
+            normal.inputs["Strength"].default_value = min(float(card_config.normal_strength), 0.38)
             links.new(tex_norm.outputs["Color"], normal.inputs["Color"])
             links.new(normal.outputs["Normal"], bsdf.inputs["Normal"])
             links.new(normal.outputs["Normal"], glint.inputs["Normal"])
@@ -568,16 +578,26 @@ def build_or_update_card_material(
             links.new(input_socket, n.inputs[0])
             return n.outputs[0]
 
-        links.new(remap(data_sep.outputs["Red"], "Individual Fiber Rotation", 0.105, 0.1975, -180),
+        links.new(remap(data_sep.outputs["Red"], "Individual Fiber Rotation", 0.085, 0.2075, -180),
                   bsdf.inputs["Anisotropic Rotation"])
-        links.new(remap(data_sep.outputs["Red"], "Secondary Fiber Rotation", 0.13, 0.215, -355),
+        links.new(remap(data_sep.outputs["Red"], "Secondary Fiber Rotation", 0.10, 0.22, -355),
                   glint.inputs["Rotation"])
-        links.new(remap(data_sep.outputs["Blue"], "Depth-Dependent Roughness", -0.13, roughness + 0.09, -530),
+        links.new(remap(data_sep.outputs["Blue"], "Depth-Dependent Roughness", -0.14, roughness + 0.06, -530),
                   bsdf.inputs["Roughness"])
-        links.new(remap(tex_data.outputs["Alpha"], "Micro-Occlusion of Specular", 0.092, 0.026, -705),
+        links.new(remap(tex_data.outputs["Alpha"], "Micro-Occlusion of Specular", 0.30, 0.24, -705),
                   bsdf.inputs["Specular IOR Level"])
-        links.new(remap(data_sep.outputs["Blue"], "Secondary Reflection by Depth", 0.031, 0.012, -880),
+        links.new(remap(data_sep.outputs["Blue"], "Secondary Reflection by Depth", 0.14, 0.10, -880),
                   reflections.inputs[0])
+        # Subtle crevice/depth AO darkening (0.72 -> 1.0) on Base Color so layered
+        # cards separate cleanly in 3D without washing out highlights.
+        depth_ao = node("ShaderNodeMixRGB", "Depth & Micro Crevice AO", 120, 560)
+        depth_ao.blend_type = "MULTIPLY"
+        depth_ao.inputs[0].default_value = 1.0
+        ao_val = remap(data_sep.outputs["Blue"], "Depth AO Range", 0.12, 0.86, -1040)
+        links.new(shade.outputs[0], depth_ao.inputs[1])
+        links.new(ao_val, depth_ao.inputs[2])
+        links.new(depth_ao.outputs[0], bsdf.inputs["Base Color"])
+        links.new(depth_ao.outputs[0], warm.inputs[1])
 
     coverage = tex_color.outputs["Alpha"]
     cutoff = float(card_config.alpha_cutoff)
@@ -594,8 +614,8 @@ def build_or_update_card_material(
             feather = node("ShaderNodeMapRange", "Feathered Mask Coverage", 650, -225)
             feather.interpolation_type = "SMOOTHERSTEP"
             feather.clamp = True
-            feather.inputs["From Min"].default_value = max(0.0, cutoff - 0.29)
-            feather.inputs["From Max"].default_value = min(1.0, cutoff + 0.19)
+            feather.inputs["From Min"].default_value = max(0.0, cutoff - 0.30)
+            feather.inputs["From Max"].default_value = min(1.0, cutoff + 0.30)
             links.new(coverage, feather.inputs["Value"])
             coverage = feather.outputs["Result"]
     transparent = node("ShaderNodeBsdfTransparent", "Between Fibers", 915, 15)
@@ -607,7 +627,7 @@ def build_or_update_card_material(
         # render engines. External atlases keep their existing shadow behavior.
         light_path = node("ShaderNodeLightPath", "Card Shadow Rays", 905, -310)
         soften = math_node("MULTIPLY", "Fiber Shadow Transmission", 1110, -240)
-        soften.inputs[1].default_value = 0.60
+        soften.inputs[1].default_value = 0.62
         links.new(light_path.outputs["Is Shadow Ray"], soften.inputs[0])
         shadows = blend("Partial Fiber Shadows", 0.0, silhouette, transparent, 1320, 230)
         links.new(soften.outputs[0], shadows.inputs[0])

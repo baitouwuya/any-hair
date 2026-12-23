@@ -28,6 +28,51 @@ float smooth(float x) {
     x = sat(x);
     return x * x * (3.f - 2.f * x);
 }
+Vec3f ribbon_perpendicular(Vec3f tangent, Vec3f normal) {
+    auto p = normal - tangent * dot(tangent, normal);
+    if (length(p) < 1e-5f)
+        p = cross(tangent, std::abs(tangent.z) < .8f ? Vec3f{0, 0, 1} : Vec3f{1, 0, 0});
+    return unit(p);
+}
+
+// Lock frames are a transported section, not independent face normals. A
+// low-gain outward correction keeps the ribbon on the measured shell while
+// Bishop transport prevents the alternating 180-degree roll seen on braid
+// helices and closed bun loops.
+void stabilize_ribbon_frames(ParsedRibbonLock &lock) {
+    auto &spine = lock.spine_pts;
+    if (spine.size() < 2)
+        return;
+    const auto tangent_at = [&](std::size_t i) {
+        if (!i) return unit(spine[1].position - spine[0].position);
+        if (i + 1 == spine.size()) return unit(spine[i].position - spine[i - 1].position);
+        return unit(spine[i + 1].position - spine[i - 1].position);
+    };
+    auto t = tangent_at(0);
+    auto n = ribbon_perpendicular(t, spine.front().normal);
+    auto b = unit(cross(t, n));
+    n = unit(cross(b, t));
+    spine.front().tangent = t;
+    spine.front().normal = n;
+    spine.front().binormal = b;
+    for (std::size_t i = 1; i < spine.size(); ++i) {
+        t = tangent_at(i);
+        const auto carried = transport_section(spine[i - 1].normal, spine[i - 1].tangent, t);
+        auto surface = ribbon_perpendicular(t, spine[i].normal);
+        if (dot(surface, carried) < 0.f)
+            surface = surface * -1.f;
+        n = unit(carried * .84f + surface * .16f);
+        b = unit(cross(t, n));
+        n = unit(cross(b, t));
+        if (dot(n, spine[i - 1].normal) < 0.f) {
+            n = n * -1.f;
+            b = b * -1.f;
+        }
+        spine[i].tangent = t;
+        spine[i].normal = n;
+        spine[i].binormal = b;
+    }
+}
 std::uint8_t unorm(float x) { return std::uint8_t(sat(x) * 255.f + .5f); }
 
 enum class Bundle { dense, body, hero, stray };
@@ -155,30 +200,31 @@ std::vector<Clump> clumps_for(const TileSpec &t, U32 key, int count) {
         const float center_pull = dense ? .12f : body ? .18f : hero ? .24f : .08f;
         const float tip_jitter = (noise(k + 2u) - .5f) * (stray ? .24f : .15f);
         const float tip_x = std::clamp(std::lerp(root_x, .5f, center_pull) + tip_jitter, .14f, .86f);
-        const float base_w = dense ? (.46f / float(count) + .042f)
-                             : body ? (.34f / float(count) + .022f)
-                             : hero ? (.22f / float(count) + .016f)
-                                    : .10f;
-        const float width = base_w * std::lerp(.82f, 1.22f, noise(k + 3u));
+        const float base_w = dense ? (.52f / float(count) + .050f)
+                             : body ? (.40f / float(count) + .030f)
+                             : hero ? (.26f / float(count) + .020f)
+                                    : .11f;
+        const float width = base_w * std::lerp(.86f, 1.20f, noise(k + 3u));
         const float sway_amp = global_sway_sign *
-                               (dense ? std::lerp(.014f, .032f, noise(k + 4u))
-                                      : body ? std::lerp(.024f, .052f, noise(k + 4u))
-                                      : hero ? std::lerp(.032f, .068f, noise(k + 4u))
-                                             : std::lerp(.045f, .092f, noise(k + 4u)));
+                               (dense ? std::lerp(.012f, .028f, noise(k + 4u))
+                                      : body ? std::lerp(.020f, .044f, noise(k + 4u))
+                                      : hero ? std::lerp(.028f, .058f, noise(k + 4u))
+                                             : std::lerp(.042f, .085f, noise(k + 4u)));
         const float sway_freq = std::lerp(.65f, 1.30f, noise(k + 5u));
         const float sway_phase = global_phase + (noise(k + 6u) - .5f) * 1.15f;
         // Staggered organic tip lengths: outer clumps slightly shorter for graceful feathered silhouette
+        // without erasing curled hair ends.
         const float edge_dist = std::abs(2.f * slot - 1.f);
-        const float end_max = dense ? .985f : body ? .982f : hero ? .978f : .974f;
-        const float end_drop = (dense ? .09f : body ? .15f : hero ? .18f : .11f) * edge_dist * edge_dist +
-                               (dense ? .075f : .115f) * noise(k + 7u);
-        const float end = std::clamp(end_max - end_drop, .70f, .988f);
-        const float pinch_v = dense ? std::lerp(.64f, .78f, noise(k + 8u))
-                              : body ? std::lerp(.54f, .70f, noise(k + 8u))
-                              : hero ? std::lerp(.46f, .64f, noise(k + 8u))
-                                     : .74f;
-        const float start = (dense ? .004f : .012f) + (dense ? .032f : .055f) * edge_dist * edge_dist +
-                            (dense ? .018f : .034f) * noise(k + 9u);
+        const float end_max = dense ? .992f : body ? .988f : hero ? .982f : .976f;
+        const float end_drop = (dense ? .055f : body ? .095f : hero ? .13f : .10f) * edge_dist * edge_dist +
+                               (dense ? .045f : .075f) * noise(k + 7u);
+        const float end = std::clamp(end_max - end_drop, .78f, .994f);
+        const float pinch_v = dense ? std::lerp(.70f, .84f, noise(k + 8u))
+                              : body ? std::lerp(.64f, .78f, noise(k + 8u))
+                              : hero ? std::lerp(.56f, .72f, noise(k + 8u))
+                                     : .76f;
+        const float start = (dense ? .001f : .004f) + (dense ? .014f : .026f) * edge_dist * edge_dist +
+                            (dense ? .008f : .016f) * noise(k + 9u);
         out.push_back({root_x, tip_x, width, sway_amp, sway_freq, sway_phase, start, end, pinch_v,
                        noise(k + 10u)});
     }
@@ -194,20 +240,21 @@ std::vector<Fiber> fibers_for(const TileSpec &t, U32 key, std::span<const Clump>
     std::vector<Fiber> result;
     result.reserve(std::size_t(count) + 64u);
 
-    // Soft deeper undercoat strands ONLY on dense base clumps (body/hero stay airy & see-through
-    // between individual strands so cards never look like solid opaque paper strips!).
-    if (dense) {
-        const int fill_per_clump = 14;
+    // Soft deeper undercoat strands on dense foundation and inner core of body clumps
+    // so roots/crowns never look moth-eaten while outer edges and hero/stray tiers stay airy.
+    if (dense || body) {
         for (int c = 0; c < groups; ++c) {
             const auto &cl = clumps[std::size_t(c)];
+            const int fill_per_clump = dense ? (10 + int(hash32(key ^ U32(c * 173 + 907)) % 5u))
+                                             : (5 + int(hash32(key ^ U32(c * 173 + 907)) % 3u));
             for (int j = 0; j < fill_per_clump; ++j) {
                 const U32 k = hash32(key ^ U32(c * 131 + j * 17 + 901));
                 const float u_lin = ((float(j) + .20f + .60f * noise(k)) / float(fill_per_clump)) * 2.f - 1.f;
-                const float local_u = u_lin * .82f;
+                const float local_u = u_lin * (dense ? .86f : .68f);
                 const float edge2 = local_u * local_u;
-                const float start = std::clamp(cl.start + .055f * edge2 + .030f * noise(k + 1u), 0.f, .20f);
-                const float end = std::clamp(cl.end - .22f * edge2 - .12f * noise(k + 2u), .46f, cl.end - .06f);
-                const float rad = .062f * cl.width * std::lerp(.78f, 1.18f, noise(k + 3u));
+                const float start = std::clamp(cl.start + (dense ? .018f : .028f) * edge2 + .015f * noise(k + 1u), 0.f, .10f);
+                const float end = std::clamp(cl.end - (dense ? .14f : .18f) * edge2 - .08f * noise(k + 2u), .58f, cl.end - .04f);
+                const float rad = (dense ? .068f : .050f) * cl.width * std::lerp(.82f, 1.18f, noise(k + 3u));
                 result.push_back({c,
                                   local_u,
                                   0.f,
@@ -220,8 +267,8 @@ std::vector<Fiber> fibers_for(const TileSpec &t, U32 key, std::span<const Clump>
                                   end,
                                   rad,
                                   noise(k + 9u),
-                                  std::lerp(-.22f, -.06f, noise(k + 10u)),
-                                  std::lerp(.04f, .22f, noise(k + 11u)),
+                                  std::lerp(-.20f, -.05f, noise(k + 10u)),
+                                  std::lerp(.04f, .20f, noise(k + 11u)),
                                   true,
                                   false});
             }
@@ -246,18 +293,17 @@ std::vector<Fiber> fibers_for(const TileSpec &t, U32 key, std::span<const Clump>
         const float wave_phase = tau * noise(k + 4u);
         const float frizz_amp = (dense ? .0022f : body ? .0038f : hero ? .0055f : .009f) * noise(k + 5u);
         const float frizz_freq = std::lerp(3.2f, 6.8f, noise(k + 6u));
-        // Staggered feathered roots (no horizontal ruler cutoff) and staggered silky feathered tips!
-        const float start = std::clamp(cl.start + (dense ? .045f : .065f) * edge2 + (dense ? .040f : .065f) * noise(k + 7u),
-                                       0.f, .20f);
-        const float long_wisp = noise(k + 13u) > .82f ? .06f : 0.f;
-        const float end = std::clamp(cl.end - (dense ? .14f : body ? .18f : hero ? .18f : .08f) * edge2 -
-                                         (stray ? .10f : .14f) * noise(k + 8u) + long_wisp,
-                                     start + .34f, .992f);
+        // Staggered feathered roots (no horizontal ruler cutoff) and rich tapered tips!
+        const float start = std::clamp(cl.start + (dense ? .020f : .032f) * edge2 + (dense ? .018f : .032f) * noise(k + 7u),
+                                       0.f, .12f);
+        const float long_wisp = noise(k + 13u) > .78f ? .06f : 0.f;
+        const float end = std::clamp(cl.end - (dense ? .085f : body ? .115f : hero ? .135f : .075f) * edge2 -
+                                         (stray ? .09f : .10f) * noise(k + 8u) + long_wisp,
+                                     start + .46f, .995f);
         const float r_jit = noise(k + 9u);
-        // Fine silky individual hair fibers (~2.0-3.2px diameter at 2K) with real see-through air
-        // between strands on body & hero cards — never solid masking tape!
-        const float radius = stray ? std::lerp(.95f, 1.65f, r_jit)
-                                   : (dense ? .0058f : body ? .0048f : .0044f) * std::lerp(.65f, 1.32f, r_jit);
+        // Silky individual hair fibers with lush body coverage and airy feathered breakup on hero/stray.
+        const float radius = stray ? std::lerp(.95f, 1.55f, r_jit)
+                                   : (dense ? .0064f : body ? .0048f : .0042f) * std::lerp(.70f, 1.32f, r_jit);
         const int id_idx = i / 2 + (i % 2) * ((count + 1) / 2);
         const float depth = crossing ? std::lerp(.76f, .99f, noise(k + 11u))
                                      : std::clamp(.20f + .66f * noise(k + 11u) + .14f * cl.depth_bias, .16f, .98f);
@@ -422,8 +468,11 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
     const bool stray = t.bundle == Bundle::stray;
     const U32 key = hash32(o.seed ^ (i * 0x9e3779b9u));
 
-    const int high = dense ? 240 : body ? 132 : hero ? 52 : 7;
-    const int low = dense ? 185 : body ? 88 : hero ? 32 : 3;
+    // Keep the atlas tiers clearly ordered (dense > body > hero > stray) while
+    // giving roots, body locks, and curled tips enough solid hair body so silhouettes
+    // never look moth-eaten or patchy.
+    const int high = dense ? 235 : body ? 155 : hero ? 68 : 9;
+    const int low = dense ? 195 : body ? 115 : hero ? 44 : 5;
     const int count = int(std::lround(std::lerp(float(high), float(low), t.rank)));
     // Deliberate archetype variety across tiles (2-4 layered silky locks with wispy gaps)
     const int groups = dense ? (2 + int(i % 3u))
@@ -447,12 +496,12 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
         const float v = sat(float(y - t.gy) / float(vh)); // Low V is root in append_card_v2_grid.
         std::fill(row.begin(), row.end(), Pixel{});
 
-        // Smooth feathered root fade-in & wispy side-edge falloff (zero rectangular band-aid roots!)
-        const float root_alpha = smooth(v / .14f);
-        const float root_ao = std::lerp(.62f, 1.f, smooth(v / .28f));
-        const float tip_soften = 1.f - .10f * smooth((v - .72f) / .28f);
-        const float macro_root_pinch = std::lerp(dense ? .78f : .68f, 1.f, smooth(v / .20f));
-        const float pinch_strength = dense ? .54f : body ? .62f : hero ? .66f : .35f;
+        // Smooth feathered root fade-in without erasing crown/temple coverage!
+        const float root_alpha = smooth(v / (dense ? .045f : body ? .068f : .090f));
+        const float root_ao = std::lerp(.70f, 1.f, smooth(v / .24f));
+        const float tip_soften = 1.f - .08f * smooth((v - .76f) / .24f);
+        const float macro_root_pinch = std::lerp(dense ? .90f : body ? .84f : .76f, 1.f, smooth(v / .14f));
+        const float pinch_strength = dense ? .46f : body ? .52f : hero ? .58f : .35f;
 
         for (const auto &f : fibers) {
             if (v < f.start || v > f.end)
@@ -492,12 +541,12 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
 
             const float center = float(t.gx) + float(uw) * std::clamp(strand_u, .025f, .975f);
 
-            // Smooth tip thickness taper (stays crisp & solid enough for MASK 0.5 without dotted aliasing!)
-            const float tip_thin = smooth((v - (f.end - .24f)) / .24f);
-            const float raw_r = stray ? std::max(.65f, f.radius * ref_px) * std::lerp(1.f, .42f, tip_thin)
-                                      : std::max(.62f, f.radius * float(uw)) *
-                                            std::lerp(1.f, f.undercoat ? .35f : .38f, tip_thin) *
-                                            std::lerp(.55f, 1.f, lead);
+            // Smooth tip thickness taper (stays crisp & solid enough for MASK 0.5 without erasing curled ends!)
+            const float tip_thin = smooth((v - (f.end - .20f)) / .20f);
+            const float raw_r = stray ? std::max(.70f, f.radius * ref_px) * std::lerp(1.f, .48f, tip_thin)
+                                      : std::max(.68f, f.radius * float(uw)) *
+                                            std::lerp(1.f, f.undercoat ? .42f : .48f, tip_thin) *
+                                            std::lerp(.65f, 1.f, lead);
             const float feather = f.undercoat ? std::max(1.2f, raw_r * .55f) : std::max(.85f, .85f * ref_px);
             const int lo = std::max(t.gx, int(std::floor(center - raw_r - feather)));
             const int hi = std::min(w - 1 - t.gx, int(std::ceil(center + raw_r + feather)));
@@ -556,13 +605,22 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
             // Soft wispy lateral falloff near card U edges so cards NEVER show straight polygon borders!
             const float u_tile = sat(float(x - t.gx) / float(uw));
             const float edge_dist = std::min(u_tile, 1.f - u_tile);
-            const float side_feather = stray ? 1.f : smooth(edge_dist / (dense ? .085f : .11f));
-            const float cov = sat(p.alpha * side_feather);
+            // Organic, asymmetric side envelopes hide card borders without turning the
+            // atlas into a rectangular mask.  The width changes gently along V so the
+            // feather never reads as a straight vertical cut.
+            const float side_base = dense ? .075f : body ? .105f : hero ? .125f : .15f;
+            const float side_wave = .92f + .08f * std::sin(tau * (.43f * v + .17f * float(i)) +
+                                                              .9f * std::sin(tau * v));
+            const float side_width = side_base * side_wave;
+            const float cov = sat(p.alpha * (stray ? 1.f : smooth(edge_dist / side_width)));
             const auto alpha = unorm(root_alpha * cov);
             const auto off = std::size_t((y + t.y0) * int(o.atlas_width) + t.x0 + x) * 4u;
 
             if (cov > .02f) {
-                const float inv_a = 1.f / cov;
+                // p.alpha is the accumulated fiber coverage.  Do not unpremultiply by
+                // the laterally feathered cov: doing so brightens edge RGB and bends
+                // normal/flow/depth data at every card border.
+                const float inv_a = 1.f / std::max(p.alpha, 1e-5f);
                 const auto tone = unorm(std::clamp(p.premul_tone * inv_a, .26f, 1.f));
                 const auto n = unit(Vec3f{p.premul_nx * inv_a, p.premul_ny * inv_a,
                                           std::max(.08f, p.premul_nz * inv_a)});
@@ -1341,10 +1399,9 @@ struct MotionBuild {
                         best = score;
                     }
                 }
-                if (guide.throat_index < 0)
+                if (guide.throat_index < 0 && departure.z >= -.32f)
                     guide.throat_index = int(guide.emergence_index);
-                if (guide.throat_index >= 0)
-                    guide.group_kind = AH_CARD_MOTION_TAIL;
+                guide.group_kind = AH_CARD_MOTION_TAIL;
             }
             const bool loose = guide.group_kind == AH_CARD_MOTION_LOOSE;
             const auto key = std::tuple{guide.group_kind, loose ? guide.component_id : 0, loose ? 0 : side};
@@ -2289,6 +2346,7 @@ ParsedRibbonLock align_ribbon_guide(const ParsedRibbonLock &lock, std::span<cons
             p.surface = f < .5f ? a->surface : b->surface;
         }
     }
+    stabilize_ribbon_frames(aligned);
     return aligned;
 }
 
@@ -2502,6 +2560,7 @@ ParsedRibbonLock sample_vroid_lock(const ParsedRibbonLock& lock, U32 count, cons
         spine.push_back(p);
     }
     for (auto& p : spine) p.arc_u = p.arc_s / spine.back().arc_s;
+    stabilize_ribbon_frames(emitted);
     return emitted;
 }
 
@@ -3119,15 +3178,238 @@ void build_parsed_ribbon_cards_v2(const CardV2Context &ctx, std::span<const Pars
 }
 #endif
 
-std::vector<std::vector<PathSample>> measured_plait_tracks(const StructuralAnalysis &analysis) {
-    std::vector<std::vector<PathSample>> result;
-    for (auto &track : plait_tracks(analysis, analysis.source.exterior_cloud, 64))
-        result.push_back(std::move(track.suffix));
-    return result;
+std::vector<PlaitAxis> measured_plait_axes(const StructuralAnalysis &analysis, const GroomDraft &draft) {
+    const auto &src = analysis.source;
+    const auto &flow = analysis.flow;
+    const auto &graph = flow.braids;
+    const float R = src.cranial.skull_radius;
+    std::vector<PlaitAxis> axes;
+    if (graph.sections.empty() || graph.section_by_face.empty())
+        return axes;
+
+    // A split lumen can have several nodes in a band. Union only axial links
+    // and measured logical ownership: a counter-winding pair is not a join.
+    std::vector<U32> parent(graph.sections.size());
+    std::iota(parent.begin(), parent.end(), 0u);
+    auto root = [&](U32 i) {
+        while (parent[i] != i)
+            i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    std::map<FaceId, U32> by_owner;
+    auto owner = [&](FaceId f) { return f < 0 || flow.plait_by_face.empty() ? invalid_id : flow.plait_by_face[f]; };
+    for (U32 i = 0; i < parent.size(); ++i) {
+        auto id = owner(graph.sections[i].anchor);
+        if (id >= 0)
+            parent[i] = by_owner.try_emplace(id, i).first->second;
+    }
+    for (auto edge : graph.links) {
+        if (edge.kind == BraidSectionLinkKind::counter_winding_pair)
+            continue;
+        auto a = root(edge.from), b = root(edge.to);
+        auto x = owner(graph.sections[a].anchor), y = owner(graph.sections[b].anchor);
+        if (x >= 0 && y >= 0 && x != y)
+            continue;
+        if (x < 0)
+            std::swap(a, b);
+        parent[b] = a;
+    }
+    struct Band {
+        std::vector<int> nodes;
+        std::vector<const SurfaceSample *> skin;
+        std::vector<Vec3f> fibers;
+    };
+    std::map<U32, std::map<int, Band, std::greater<>>> groups;
+    for (U32 i = 0; i < parent.size(); ++i)
+        groups[root(i)][graph.sections[i].band].nodes.push_back(int(i));
+    auto bin = [&](FaceId f) -> Band * {
+        if (f < 0)
+            return nullptr;
+        int id = graph.section_by_face[f];
+        return id < 0 ? nullptr : &groups[root(id)][graph.sections[id].band];
+    };
+    for (auto &q : src.exterior_cloud.samples)
+        if (auto *b = bin(q.ref.face))
+            b->skin.push_back(&q);
+    for (auto &c : std::span(draft.curves).subspan(draft.guide_curve_count))
+        for (auto &q : std::span(draft.points).subspan(c.points.first, c.points.count))
+            if (auto *b = bin(q.sample.support.face))
+                b->fibers.push_back(q.sample.position);
+    auto percentile = [](std::vector<float> &v, float p, float fallback) {
+        if (v.empty())
+            return fallback;
+        auto it = v.begin() + std::size_t(p * (v.size() - 1));
+        std::nth_element(v.begin(), it, v.end());
+        return *it;
+    };
+    for (auto &[id, bands] : groups) {
+        if (bands.size() < 3)
+            continue;
+        auto key = owner(graph.sections[id].anchor);
+        PlaitAxis axis{key >= 0 ? key : graph.sections[id].anchor, {}, {}};
+        auto &rail = axis.stations;
+        for (auto &[number, b] : bands) {
+            int index = b.nodes.front();
+            float largest = 0;
+            bool peak = false;
+            for (int j : b.nodes) {
+                auto &s = graph.sections[j];
+                auto e = s.bounds.max - s.bounds.min;
+                if (e.x * e.y > largest) {
+                    largest = e.x * e.y;
+                    index = j;
+                }
+                peak |= (s.lobe_evidence & braid_radial_peak) != 0;
+            }
+            const auto &s = graph.sections[index];
+            auto p = s.center;
+            std::vector<float> skin, fibers;
+            auto dist = [&](Vec3f v) { return std::hypot(v.x - p.x, v.y - p.y); };
+            for (auto q : b.skin)
+                skin.push_back(dist(q->position));
+            for (auto q : b.fibers)
+                if (dist(q) < .5f * R)
+                    fibers.push_back(dist(q));
+            float w = percentile(skin, .87f, .49f * std::sqrt(largest));
+            w = std::lerp(w, std::clamp(percentile(fibers, .85f, w), .8f * w, 1.2f * w), .24f);
+            rail.push_back(
+                {p, std::clamp(w, .05f * R, .47f * R), {s.anchor, {1.f / 3, 1.f / 3, 1.f / 3}}, index, peak});
+        }
+        axis.hem = rail.size() - 1;
+        // Follow the local cloud beyond the last graph band. Ownership is
+        // strong evidence, not a requirement at an unclassified tassel.
+        for (int i = 0; i < 48; ++i) {
+            const auto &last = rail.back();
+            auto predicted = last.center;
+            predicted.z -= .09f * R;
+            std::vector<const SurfaceSample *> sites;
+            Vec3f sum{};
+            float mass = 0;
+            visit_sites(src.exterior_cloud, predicted, std::clamp(last.radius * 1.75f, .20f * R, .43f * R),
+                        [&](U32, const SurfaceSample &q, Vec3f d, float d2) {
+                            auto other = owner(q.ref.face);
+                            if (std::abs(d.z) > .054f * R || (other >= 0 && other != axis.anchor))
+                                return;
+                            float w = (other == axis.anchor ? 2.f : 1.f) / (.035f + d2 / (R * R));
+                            sum = sum + q.position * w;
+                            mass += w;
+                            sites.push_back(&q);
+                        });
+            if (sites.size() < 4)
+                break;
+            auto next = sum * (1.f / mass);
+            next.z = predicted.z;
+            if (length(next - predicted) > .17f * R)
+                break;
+            std::vector<float> widths;
+            for (auto q : sites)
+                widths.push_back(length(q->position - next));
+            float w = std::clamp(percentile(widths, .85f, last.radius), .045f * R, last.radius * 1.3f);
+            rail.push_back({next, w, sites.front()->ref, invalid_id, false});
+        }
+        // Fair the axis separately from its scalloped radial envelope.
+        for (int pass = 0; pass < 3; ++pass) {
+            auto old = rail;
+            for (std::size_t i = 1; i + 1 < rail.size(); ++i)
+                rail[i].center = old[i].center * .5f + (old[i - 1].center + old[i + 1].center) * .25f;
+        }
+        axes.push_back(std::move(axis));
+    }
+    return axes;
 }
 
-void finish_realistic_motion(const CardV2Context &ctx, CardV2Geometry &out) {
+// Hero and halo share one public layer. Resolve the private atlas bands
+// here so the groom backend never has to duplicate tile layout arithmetic.
+U32 realistic_breakup_tile(const CardV2Context &ctx, U32 lock, bool stray) {
+    return choose_tile(ctx, AH_CARD_LAYER_BREAKUP, stray ? Tier::stray : Tier::hero, hash32(lock ^ ctx.options.seed));
+}
+
+void finish_realistic_motion(const CardV2Context &ctx, CardV2Geometry &out, std::span<const FaceId> plaits) {
     MotionBuild{ctx, out, {}}.finish();
+    // Preserve loose and gathered-tail grouping. A hanging plait is one cage
+    // even if its stations cross Y=0 or never enter a lateral tail domain.
+    // Merge any legacy-classified braid guide (whose plait id is unset) into
+    // the nearest active plait cage so one physical braid never splits into two cages.
+    const auto &source = ctx.analysis.source;
+    const auto &frame = source.frame;
+    const auto &cranial = source.cranial;
+    const auto tip_canon = [&](const AhCardsMotionGuide &g) {
+        const auto &pt = out.motion_points[g.first_point + g.point_count - 1];
+        return (frame.canonical_position({pt.position[0], pt.position[1], pt.position[2]}) -
+                cranial.head_center) * (1.f / cranial.skull_radius);
+    };
+    std::map<FaceId, std::pair<Vec3f, int>> plait_sums;
+    for (U32 id = 0; id < out.motion_guides.size(); ++id) {
+        if (plaits[id] >= 0) {
+            auto &acc = plait_sums[plaits[id]];
+            acc.first = acc.first + tip_canon(out.motion_guides[id]);
+            acc.second += 1;
+        }
+    }
+    std::vector<std::pair<FaceId, Vec3f>> plait_centers;
+    plait_centers.reserve(plait_sums.size());
+    for (const auto &[pid, acc] : plait_sums)
+        plait_centers.push_back({pid, acc.first * (1.f / float(std::max(1, acc.second)))});
+
+    // Collect rendered canonical sample points of every measured hanging plait
+    // so any coverage/fill card sitting directly on a hanging plait joins that
+    // plait's cage instead of staying LOOSE and pinning the braid via cross-carrier links.
+    struct PlaitSample {
+        FaceId pid;
+        Vec3f p;
+    };
+    std::vector<PlaitSample> plait_samples;
+    for (U32 id = 0; id < out.motion_guides.size(); ++id) {
+        if (plaits[id] < 0)
+            continue;
+        const auto &g = out.motion_guides[id];
+        for (U32 k = g.emergence_index; k < g.point_count; ++k) {
+            const auto &pt = out.motion_points[g.first_point + k];
+            plait_samples.push_back(
+                {plaits[id],
+                 (frame.canonical_position({pt.position[0], pt.position[1], pt.position[2]}) - cranial.head_center) *
+                     (1.f / cranial.skull_radius)});
+        }
+    }
+
+    std::map<std::pair<bool, U32>, U32> groups;
+    for (U32 id = 0; id < out.motion_guides.size(); ++id) {
+        auto &g = out.motion_guides[id];
+        FaceId plait_id = plaits[id];
+        if (plait_id < 0 && !plait_centers.empty()) {
+            const auto tip = tip_canon(g);
+            if (g.group_kind == AH_CARD_MOTION_BRAID) {
+                float best_d2 = std::numeric_limits<float>::infinity();
+                for (const auto &[pid, center] : plait_centers) {
+                    const float d2 = dot(tip - center, tip - center);
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        plait_id = pid;
+                    }
+                }
+            } else if (tip.z < -.73f && !plait_samples.empty()) {
+                float best_d2 = .52f * .52f;
+                for (const auto &ps : plait_samples) {
+                    const Vec3f diff = tip - ps.p;
+                    const float d2 = dot(diff, diff);
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        plait_id = ps.pid;
+                    }
+                }
+            }
+        }
+        const bool braid = plait_id >= 0;
+        if (braid) {
+            g.group_kind = AH_CARD_MOTION_BRAID;
+            g.throat_index = int(g.emergence_index);
+        }
+        const auto key = std::pair{braid, braid ? U32(plait_id) : g.motion_group_id};
+        g.motion_group_id = groups.try_emplace(key, U32(groups.size())).first->second;
+    }
+    for (auto &r : out.motion_rows)
+        r.motion_group_id = out.motion_guides[r.guide_id].motion_group_id;
+    out.motion.group_count = U32(groups.size());
 }
 } // namespace mtg
 #endif

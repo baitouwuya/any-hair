@@ -1653,7 +1653,8 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
         }
     } else {
         double crown_flow_ms{};
-        const auto draft = refine_draft(structure, o, nullptr, crown_flow_ms, true);
+        auto draft = refine_draft(structure, o, nullptr, crown_flow_ms, true);
+        synthesize_macro_guides(ctx.analysis.source, ctx.analysis.flow, o, draft);
         const auto points = bake_and_pack(mesh, ctx.analysis.source, ctx.analysis.flow, o, draft, structure.stats).points;
         build_realistic_cards_v2(ctx, draft, points, geometry);
         validate_card_v2_geometry(ctx, geometry);

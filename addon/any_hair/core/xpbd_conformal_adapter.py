@@ -1616,12 +1616,20 @@ class RealisticCardDynamics:
             mount[members] = pivot
             axis[members] = (0., 0., -1.)
             tip = self.ends[members] - 1
-            driver = tip[self.rest[tip, 2] < pivot[2] - .60]
+            if not tail:
+                # Segmented braid lobes terminate all along the plait; drive the
+                # pendulum from the distal tassel tips rather than mid-plait shingles.
+                tip_z = self.rest[tip, 2]
+                tassel_cut = min(pivot[2] - .60, float(np.quantile(tip_z, .20)))
+                driver = tip[tip_z <= tassel_cut]
+            else:
+                driver = tip[self.rest[tip, 2] < pivot[2] - .60]
             driver = driver if len(driver) else tip
             self.macro_chains.append(_CardBundleChain(pivot, np.median(self.rest[driver], axis=0)))
         reach = np.maximum(.12, np.einsum('ij,ij->i', self.rest[self.ends-1] - mount, axis))
         for members in self.bundles:
-            reach[members] = np.quantile(reach[members], .80)
+            q = .95 if guides['group_kind'][members[0]] == 2 else .80
+            reach[members] = np.quantile(reach[members], q)
         depth = np.einsum('ij,ij->i', self.row_center - mount[row_guide], axis[row_guide])
         offset = self.row_center - mount[row_guide] - depth[:, None] * axis[row_guide]
         transverse = np.zeros(len(guides))

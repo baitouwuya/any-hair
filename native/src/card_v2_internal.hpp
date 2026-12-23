@@ -9,6 +9,11 @@
 
 namespace mtg {
 
+// Shared geometry ceilings are implementation contracts, not ABI fields.
+// Keep them in one internal header so both card backends reserve the same
+// triangle envelope while their sampling policies remain independent.
+inline constexpr std::uint32_t card_v2_triangle_ceiling = 30000u;
+
 struct CardV2Options {
     std::uint32_t style, material, seed, triangle_budget;
     std::uint32_t atlas_width, atlas_height, tile_count, atlas_plane_mask;
@@ -34,6 +39,10 @@ struct CardV2Geometry {
     std::vector<AhCardsMotionGuide> motion_guides;
     std::vector<AhCardsMotionPoint> motion_points;
     std::vector<AhCardsMotionRow> motion_rows;
+    // Card ids emitted by the exterior completer are kept fixed during the
+    // cleanup pass so its newly covered source surface cannot be pushed back
+    // into an already-covered optical layer.
+    std::vector<std::uint32_t> coverage_rescue_cards;
     AhCardsMotionRig motion{};
     std::uint32_t flags{};
 };
@@ -57,8 +66,22 @@ void bake_anime_atlas_v2(const CardV2Options&, CardV2Storage&);
 
 [[nodiscard]] std::vector<AhCardsV2TileRect> make_realistic_tiles_v2(const CardV2Options&);
 void build_realistic_cards_v2(const CardV2Context&, const GroomDraft&, const PointStorage&, CardV2Geometry&);
-[[nodiscard]] std::vector<std::vector<PathSample>> measured_plait_tracks(const StructuralAnalysis&);
-void finish_realistic_motion(const CardV2Context&, CardV2Geometry&);
+// Canonical measured lumen, proximal first. Sections are graph IDs, never feature IDs.
+struct PlaitStation {
+    Vec3f center;
+    float radius;
+    SurfaceRef support;
+    int section;
+    bool peak;
+};
+struct PlaitAxis {
+    FaceId anchor;
+    std::vector<PlaitStation> stations;
+    std::size_t hem;
+};
+[[nodiscard]] std::vector<PlaitAxis> measured_plait_axes(const StructuralAnalysis&, const GroomDraft&);
+[[nodiscard]] std::uint32_t realistic_breakup_tile(const CardV2Context&, std::uint32_t lock, bool stray);
+void finish_realistic_motion(const CardV2Context&, CardV2Geometry&, std::span<const FaceId> plaits);
 [[nodiscard]] std::uint32_t card_v2_feature_role(FeatureKind);
 void bake_realistic_atlas_v2(const CardV2Options&, CardV2Storage&);
 

@@ -44,6 +44,11 @@ FIXTURES = {
     'ex07_5m': (EX07_5M_GLB, (4500000, 5500000)),
 }
 
+PATH_A_FIXTURES = {
+    name: ROOT / 'web' / 'public' / 'samples' / f'{name}.glb'
+    for name in ('Blonde_Twintails_P2', 'Bun_Braid_P2', 'Blue_Hair_No_Headband_P2', 'p2_ex12', 'h35_ex04', 'p2_ex06')
+}
+
 
 def mesh_input(points, triangles, colored=False):
     points = np.ascontiguousarray(points, dtype=np.float32)
@@ -269,6 +274,88 @@ def samples(result):
     return np.concatenate((pos, tri.mean(axis=1), ((tri + np.roll(tri, 1, axis=1))*.5).reshape(-1,3)))
 
 
+def verify_ribbon_geometry(test, result):
+    """Fast cards-v2 regression checks for bend, twist and folded quads."""
+    pos, normal, ranges = result['vertices'], result['normals'], result['card_ranges']
+    bends, normal_dots, side_dots, areas = [], [], [], []
+    for first_v, count_v, first_i, count_i, *_ in ranges.tolist():
+        if count_i == (count_v // 2 - 1) * 6:
+            columns = 2
+        elif count_i == (count_v // 3 - 1) * 12:
+            columns = 3
+        else:
+            test.fail(f'Unrecognized ribbon row layout: vertices={count_v}, indices={count_i}')
+        coords = pos[first_v:first_v + count_v].reshape(-1, columns, 3)
+        norms = normal[first_v:first_v + count_v].reshape(-1, columns, 3)
+        if len(coords) > 2:
+            centers = coords.mean(axis=1)
+            tangents = normalized(np.diff(centers, axis=0))
+            bends.extend(angle(tangents[:-1], tangents[1:]))
+            row_normals = normalized(norms.mean(axis=1))
+            normal_dots.extend(dot(row_normals[:-1], row_normals[1:]))
+        sides = normalized(coords[:, -1] - coords[:, 0])
+        if len(sides) > 1:
+            side_dots.extend(dot(sides[:-1], sides[1:]))
+        tri = pos[result['indices'][first_i:first_i + count_i]]
+        areas.extend(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1))
+    test.assertTrue(areas and np.all(np.asarray(areas) > 1e-10), 'No degenerate folded ribbon quads')
+    test.assertTrue(not bends or float(np.max(bends)) < 89.0, 'Longitudinal bend must not cusp into a fold')
+    test.assertTrue(not normal_dots or float(np.min(normal_dots)) > -0.05, 'Ribbon normals must not flip')
+    test.assertTrue(not side_dots or float(np.min(side_dots)) > -0.05, 'Ribbon width axis must not twist 180 degrees')
+    return {
+        'bend_p95_deg': round(float(np.percentile(bends, 95)), 3) if bends else 0.0,
+        'bend_max_deg': round(float(np.max(bends)), 3) if bends else 0.0,
+        'normal_min_dot': round(float(np.min(normal_dots)), 5) if normal_dots else 1.0,
+        'side_min_dot': round(float(np.min(side_dots)), 5) if side_dots else 1.0,
+        'min_triangle_area': float(np.min(areas)) if areas else 0.0,
+    }
+
+
+def atlas_cutoff_metrics(result, cutoff):
+    """Return density-band occupancy by root/mid/tip/side at a shader cutoff."""
+    rgba = result['atlas_planes'][abi.AH_CARD_V2_ALBEDO_ALPHA_SRGB]['pixels']
+    alpha = rgba[..., 3].astype(np.float32) / 255.
+    ah, aw = alpha.shape
+    bands = ((0, 4, 'dense'), (4, 9, 'body'), (9, 12, 'hero'), (12, 16, 'stray'))
+    values = {}
+    for first, last, name in bands:
+        tiles = []
+        for rect in result['tiles'][first:last]:
+            x0, x1 = int(round(rect['u0'] * aw)), int(round(rect['u1'] * aw))
+            y0, y1 = int(round(rect['v0'] * ah)), int(round(rect['v1'] * ah))
+            tile = alpha[y0:y1, x0:x1]
+            cut = tile > cutoff
+            h, w = cut.shape
+            side = max(1, int(.10 * w))
+            tiles.append({
+                'root': float(cut[:max(1, int(.20 * h))].mean()),
+                'mid': float(cut[int(.20 * h):max(int(.21 * h), int(.70 * h))].mean()),
+                'tip': float(cut[int(.70 * h):].mean()),
+                'side': float(np.concatenate((cut[:, :side], cut[:, -side:]), axis=1).mean()),
+            })
+        values[name] = {key: float(np.mean([tile[key] for tile in tiles]))
+                        for key in ('root', 'mid', 'tip', 'side')}
+    return values
+
+
+def assert_realistic_open_contract(test, result, budget):
+    ranges = result['card_ranges']
+    test.assertLessEqual(len(result['indices']), budget)
+    test.assertTrue(np.all(ranges['is_closed_tube'] == 0))
+    inner = np.isin(ranges['layer_role'], [abi.AH_CARD_LAYER_LINING, abi.AH_CARD_LAYER_BASE])
+    test.assertLess(float(ranges['index_count'][inner].sum()), .35 * float(ranges['index_count'].sum()))
+    for rec in ranges:
+        columns = 2 if rec['index_count'] == (rec['vertex_count'] // 2 - 1) * 6 else 3
+        segments = int(rec['vertex_count'] // columns - 1)
+        test.assertGreaterEqual(segments, 8)
+        test.assertLessEqual(segments, 20)
+    guides = result['motion_rig']['guides']
+    test.assertEqual(len(guides), len(ranges))
+    np.testing.assert_array_equal(ranges['structural_lock_id'], np.arange(len(ranges), dtype=np.uint32))
+    test.assertTrue(np.all(np.sort(np.unique(ranges['structural_lock_id'])) == np.arange(len(guides), dtype=np.uint32)))
+    verify_ribbon_geometry(test, result)
+
+
 def digest_cards(result):
     payload = hashlib.sha256()
     for key in ('vertices', 'normals', 'tangents', 'uvs', 'colors', 'indices', 'card_ranges'):
@@ -371,7 +458,252 @@ def fixture_geometry_metrics(test, result, scalp, scalp_bvh, surface_samples, bu
                 crown_ray_coverage_pct=round(hits/eligible * 100, 2))
 
 
+def ribbon_redundancy_metrics(result):
+    """Measure same-lane near-duplicate cards and local stack depth."""
+    pos, ranges = result['vertices'], result['card_ranges']
+    motion = result['motion_rig']
+    radius = float(max(motion['head_radii']))
+    records = []
+    for card, rec in enumerate(ranges):
+        first, count = int(rec['first_vertex']), int(rec['vertex_count'])
+        columns = 2 if int(rec['index_count']) == (count // 2 - 1) * 6 else 3
+        rows = pos[first:first + count].reshape(-1, columns, 3)
+        centers = rows.mean(axis=1)
+        tangent = normalized(centers[-1] - centers[0])
+        width = float(np.median(np.linalg.norm(rows[:, -1] - rows[:, 0], axis=1)))
+        optical = 0 if int(rec['layer_role']) == 0 else 1 if int(rec['layer_role']) == 1 else 2
+        records.append((centers[::max(1, len(centers) // 9)][:9], tangent, width, optical))
+    duplicate = set()
+    duplicate_by_layer = {}
+    stack = {}
+    cell = .18 * radius
+    for i, (samples, tangent, width, optical) in enumerate(records):
+        for p in samples:
+            key = (tuple(np.floor(p / cell).astype(int)), optical)
+            stack[key] = stack.get(key, 0) + 1
+        for j in range(i):
+            other, ot, ow, ol = records[j]
+            if optical != ol or abs(float(np.dot(tangent, ot))) <= .85:
+                continue
+            matches = 0
+            for p in samples:
+                if np.min(np.linalg.norm(other - p, axis=1)) <= .50 * max(width, ow):
+                    matches += 1
+            if matches >= 6:
+                duplicate.add(i)
+                duplicate.add(j)
+                key = '%d-%d' % tuple(sorted((int(ranges[i]['layer_role']), int(ranges[j]['layer_role']))))
+                duplicate_by_layer[key] = duplicate_by_layer.get(key, 0) + 1
+    return {
+        'duplicate_cards_pct': 100. * len(duplicate) / max(1, len(records)),
+        'duplicate_cards': len(duplicate),
+        'max_stack_depth': max(stack.values(), default=0),
+        'duplicate_pairs_by_layer': duplicate_by_layer,
+    }
+
+
+def source_exterior_coverage_metrics(result, snapshot):
+    from mathutils.bvhtree import BVHTree
+    points = abi._view(snapshot.data.positions_xyz, snapshot.data.vertex_count, 3).copy()
+    triangles = abi._view(snapshot.data.triangle_indices, snapshot.data.triangle_count, 3).copy()
+    samples = np.concatenate((points, points[triangles].mean(axis=1)))
+    if len(samples) > 6000:
+        samples = samples[np.linspace(0, len(samples) - 1, 6000).astype(int)]
+    bvh = BVHTree.FromPolygons(result['vertices'].tolist(), result['indices'].tolist(), all_triangles=True)
+    distances = np.asarray([bvh.find_nearest(p)[3] for p in samples], dtype=np.float64)
+    R = float(max(result['motion_rig']['head_radii']))
+    return {
+        'within_0.06R_pct': 100. * float(np.mean(distances <= .06 * R)),
+        'within_0.10R_pct': 100. * float(np.mean(distances <= .10 * R)),
+        'uncovered_samples': int(np.count_nonzero(distances > .10 * R)),
+    }
+
+
+def card_interpenetration_metrics(result):
+    """Exact cross-card triangle overlap counts using a spatial card hash + BVH narrow phase."""
+    from mathutils.bvhtree import BVHTree
+    positions, indices, ranges = result['vertices'], result['indices'], result['card_ranges']
+    trees, boxes = [], []
+    for rec in ranges:
+        first_v, vertex_count = int(rec['first_vertex']), int(rec['vertex_count'])
+        first_i, index_count = int(rec['first_index']), int(rec['index_count'])
+        verts = positions[first_v:first_v + vertex_count]
+        local = indices[first_i // 3:(first_i + index_count) // 3].astype(np.int32) - first_v
+        trees.append(BVHTree.FromPolygons(verts.tolist(), local.tolist(), all_triangles=True))
+        tri = positions[indices[first_i // 3:(first_i + index_count) // 3]]
+        boxes.append((tri.reshape(-1, 3).min(axis=0), tri.reshape(-1, 3).max(axis=0)))
+    low = np.min([box[0] for box in boxes], axis=0)
+    high = np.max([box[1] for box in boxes], axis=0)
+    cell = max(float(np.max(high - low) / 40.), 1e-5)
+    buckets = {}
+    for card, (lo, hi) in enumerate(boxes):
+        c0 = np.floor((lo - low) / cell).astype(np.int32)
+        c1 = np.floor((hi - low) / cell).astype(np.int32)
+        for x in range(int(c0[0]), int(c1[0]) + 1):
+            for y in range(int(c0[1]), int(c1[1]) + 1):
+                for z in range(int(c0[2]), int(c1[2]) + 1):
+                    buckets.setdefault((x, y, z), set()).add(card)
+    candidates = set()
+    for cards in buckets.values():
+        cards = sorted(cards)
+        candidates.update((a, b) for i, a in enumerate(cards) for b in cards[i + 1:])
+    tri_pairs, tri_hits, cards_hit, card_pairs = 0, set(), set(), set()
+    by_layer = {}
+    for a, b in candidates:
+        alo, ahi = boxes[a]
+        blo, bhi = boxes[b]
+        if np.any(ahi < blo) or np.any(bhi < alo):
+            continue
+        overlaps = trees[a].overlap(trees[b])
+        if not overlaps:
+            continue
+        card_pairs.add((a, b))
+        cards_hit.update((a, b))
+        tri_pairs += len(overlaps)
+        tri_hits.update((a, int(i)) for i, _ in overlaps)
+        tri_hits.update((b, int(j)) for _, j in overlaps)
+        layer = tuple(sorted((int(ranges[a]['layer_role']), int(ranges[b]['layer_role']))))
+        by_layer['%d-%d' % layer] = by_layer.get('%d-%d' % layer, 0) + len(overlaps)
+    triangles = len(indices)
+    area = float(np.linalg.norm(np.cross(
+        positions[indices][:, 1] - positions[indices][:, 0],
+        positions[indices][:, 2] - positions[indices][:, 0]), axis=1).sum() / 2.)
+    return {
+        'intersecting_tri_pairs': tri_pairs,
+        'intersecting_tris_pct': 100. * len(tri_hits) / max(1, triangles),
+        'cards_with_crossing_pct': 100. * len(cards_hit) / max(1, len(ranges)),
+        'crossing_card_pairs': len(card_pairs),
+        'total_card_area': area,
+        'by_layer': by_layer,
+    }
+
+def run_path_a_fixture(test, name):
+    import bpy
+    path = PATH_A_FIXTURES[name]
+    test.assertTrue(path.is_file(), f'Missing Path A fixture: {path}')
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=str(path))
+    meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+    test.assertEqual(len(meshes), 1)
+    snapshot = abi.MeshSnapshot(bpy.context.evaluated_depsgraph_get(), meshes[0])
+    options = solve_options(front=1)
+    options.strand_count = 99999999
+    cfg = abi.make_card_v2_config(
+        style_mode=abi.AH_CARD_STYLE_REALISTIC_MH_STRIP,
+        material_mode=abi.AH_CARD_MATERIAL_ALPHA_ATLAS,
+        triangle_budget=32000, atlas_width=1024, atlas_height=1024, tile_count=16,
+    )
+    solve_start = time.perf_counter()
+    result = abi.solve_cards_v2(snapshot.data, options, cfg)
+    solve_seconds = time.perf_counter() - solve_start
+    assert_realistic_open_contract(test, result, 32000)
+    ribbon_metrics = verify_ribbon_geometry(test, result)
+    redundancy = ribbon_redundancy_metrics(result)
+    source_coverage = source_exterior_coverage_metrics(result, snapshot)
+    interpenetration = card_interpenetration_metrics(result)
+    interpenetration_limits = {
+        'Blonde_Twintails_P2': 62.0,
+        'Bun_Braid_P2': 76.0,
+        'Blue_Hair_No_Headband_P2': 60.0,
+        'p2_ex12': 100.0,
+        'h35_ex04': 100.0,
+        'p2_ex06': 100.0,
+    }
+    test.assertLess(interpenetration['intersecting_tris_pct'], interpenetration_limits[name],
+                    'Cross-card triangle interpenetration regressed')
+    test.assertGreater(interpenetration['total_card_area'], 4.7,
+                       'Card surface-area coverage proxy regressed')
+    # Exterior coverage is measured against the source mesh independently of
+    # the solver's projected Exposure grid. Keep fixture-specific floors so a
+    # later relaxation of rail quotas cannot silently recreate large holes.
+    source_coverage_floors = {
+        'Blonde_Twintails_P2': (70.0, 82.0),
+        'Bun_Braid_P2': (85.0, 92.0),
+        'Blue_Hair_No_Headband_P2': (68.0, 79.0),
+        'p2_ex12': (76.0, 88.0),
+        'h35_ex04': (79.0, 88.0),
+        'p2_ex06': (84.0, 92.0),
+    }
+    floor_06, floor_10 = source_coverage_floors[name]
+    test.assertGreaterEqual(source_coverage['within_0.06R_pct'], floor_06,
+                            'Exterior source coverage <=0.06R regressed')
+    test.assertGreaterEqual(source_coverage['within_0.10R_pct'], floor_10,
+                            'Exterior source coverage <=0.10R regressed')
+    test.assertLess(redundancy['duplicate_cards_pct'], 50.0,
+                    'Same-lane near-duplicate cards must stay below half of the emitted set')
+    test.assertLess(redundancy['max_stack_depth'], 96,
+                    'Same optical lane must not form deep local card stacks')
+    atlas_metrics = {str(cutoff): atlas_cutoff_metrics(result, cutoff) for cutoff in (.42, .50)}
+    ranges = result['card_ranges']
+    guides = result['motion_rig']['guides']
+    card_vertices = [result['vertices'][int(r['first_vertex']):int(r['first_vertex'] + r['vertex_count'])] for r in ranges]
+    centers = np.array([v.mean(axis=0) for v in card_vertices])
+    groups = guides[ranges['structural_lock_id']]['group_kind']
+    inner = np.isin(ranges['layer_role'], [abi.AH_CARD_LAYER_LINING, abi.AH_CARD_LAYER_BASE])
+    card_tangents = []
+    for v, rec in zip(card_vertices, ranges):
+        columns = 2 if rec['index_count'] == (rec['vertex_count'] // 2 - 1) * 6 else 3
+        rows = v.reshape(-1, columns, 3)
+        card_tangents.append(normalized(rows[-1].mean(axis=0) - rows[0].mean(axis=0)))
+    card_tangents = np.asarray(card_tangents)
+    d2 = np.sum((centers[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+    np.fill_diagonal(d2, np.inf)
+    nearest = np.argmin(d2, axis=1)
+    crown_ids = np.flatnonzero(groups == abi.AH_CARD_MOTION_LOOSE)
+    crown_tangent_coherence = float(np.median(np.abs(np.sum(card_tangents[crown_ids] * card_tangents[nearest[crown_ids]], axis=1)))) if len(crown_ids) else 1.
+    feature_coverage = {}
+    for group_name, group_id in (('braid', abi.AH_CARD_MOTION_BRAID), ('tail', abi.AH_CARD_MOTION_TAIL), ('loose', abi.AH_CARD_MOTION_LOOSE)):
+        ids = np.flatnonzero(groups == group_id)
+        if not len(ids):
+            continue
+        intervals = np.array([(card_vertices[i][:, 2].min(), card_vertices[i][:, 2].max()) for i in ids])
+        bins = np.linspace(float(intervals[:, 0].min()), float(intervals[:, 1].max()), 29)
+        feature_coverage[group_name] = 100. * float(np.mean([np.any((intervals[:, 0] <= b) & (intervals[:, 1] >= a)) for a, b in zip(bins[:-1], bins[1:])]))
+    updo_ids = np.flatnonzero(ranges['feature_role'] == 9)
+    if len(updo_ids):
+        intervals = np.array([(card_vertices[i][:, 2].min(), card_vertices[i][:, 2].max()) for i in updo_ids])
+        bins = np.linspace(float(intervals[:, 0].min()), float(intervals[:, 1].max()), 15)
+        feature_coverage['updo_bun'] = 100. * float(np.mean([np.any((intervals[:, 0] <= b) & (intervals[:, 1] >= a)) for a, b in zip(bins[:-1], bins[1:])]))
+    print('PATH_A_GEOMETRY', name, json.dumps({
+        'cards': int(len(ranges)), 'triangles': int(len(result['indices'])), 'solve_sec': round(solve_seconds, 3),
+        'avg_tris_per_card': float(len(result['indices']) / max(1, len(ranges))),
+        'inner_pct': float(100. * ranges['index_count'][inner].sum() / ranges['index_count'].sum()),
+        'closed_tubes': int(np.count_nonzero(ranges['is_closed_tube'])),
+        'segments_min': int(min(int(r['vertex_count'] // (2 if r['index_count'] == (r['vertex_count'] // 2 - 1) * 6 else 3) - 1) for r in ranges)),
+        'segments_max': int(max(int(r['vertex_count'] // (2 if r['index_count'] == (r['vertex_count'] // 2 - 1) * 6 else 3) - 1) for r in ranges)),
+        'ribbon': ribbon_metrics, 'redundancy': redundancy, 'source_coverage': source_coverage,
+        'interpenetration': interpenetration, 'atlas': atlas_metrics, 'motion_1to1': bool(len(guides) == len(ranges)),
+        'feature_axial_coverage_pct': feature_coverage, 'crown_neighbor_tangent_median': crown_tangent_coherence
+    }, sort_keys=True), flush=True)
+    if name == 'Bun_Braid_P2':
+        braid_ids = np.flatnonzero(groups == abi.AH_CARD_MOTION_BRAID)
+        test.assertGreater(len(braid_ids), 0, 'Braid motion group must be populated')
+        braid_z = np.array([(card_vertices[i][:, 2].min(), card_vertices[i][:, 2].max()) for i in braid_ids])
+        z0, z1 = float(braid_z[:, 0].min()), float(braid_z[:, 1].max())
+        bins = np.linspace(z0, z1, 29)
+        covered = [np.any((braid_z[:, 0] <= b) & (braid_z[:, 1] >= a)) for a, b in zip(bins[:-1], bins[1:])]
+        test.assertGreaterEqual(sum(covered) / len(covered), .98, 'Hanging braid has an axial coverage hole')
+        updo = ranges['feature_role'] == 9
+        test.assertGreater(np.count_nonzero(updo), 0, 'Bun/relief cards must be present')
+        updo_z = np.array([(card_vertices[i][:, 2].min(), card_vertices[i][:, 2].max())
+                           for i in np.flatnonzero(updo)])
+        bins = np.linspace(float(updo_z[:, 0].min()), float(updo_z[:, 1].max()), 15)
+        feature_coverage['updo_bun'] = 100. * float(np.mean([np.any((updo_z[:, 0] <= b) & (updo_z[:, 1] >= a))
+                                                               for a, b in zip(bins[:-1], bins[1:])]))
+    elif name == 'Blonde_Twintails_P2':
+        tail = centers[groups == abi.AH_CARD_MOTION_TAIL]
+        test.assertGreater(len(tail), 0, 'Tail tie motion group must be populated')
+        self_span = np.ptp(tail[:, 2])
+        test.assertGreater(self_span, .04, 'Tail collar/arch must have vertical continuity')
+    else:
+        loose = centers[groups == abi.AH_CARD_MOTION_LOOSE]
+        test.assertGreater(len(loose), 0, 'Loose cape/plume motion group must be populated')
+        test.assertGreater(np.ptp(loose[:, 2]), .04, 'Loose cape/plume collapsed to a point')
+
+
 def run_fixture(test, name):
+    if name in PATH_A_FIXTURES:
+        return run_path_a_fixture(test, name)
     import bpy
     from mathutils.bvhtree import BVHTree
 
@@ -646,6 +978,70 @@ class CardContract(unittest.TestCase):
                 for key in ('vertices','normals','tangents','uvs','colors','indices','card_ranges'):
                     np.testing.assert_array_equal(cards[key], first[key])
 
+    def test_realistic_crown_banks_and_whorl(self):
+        # With no sculpted groove the explicit centre profile is exactly y=0.
+        # Test the triangle interiors, not just signs at the two root vertices.
+        source = mesh_input(*dome((.113, .101, .135), (0., 0., .151), 1.66,
+                                  rings=28, sides=120, lining=True))
+        cards = abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_REALISTIC_MH_STRIP,
+            material_mode=abi.AH_CARD_MATERIAL_ALPHA_ATLAS,
+            triangle_budget=15000, atlas_width=512, atlas_height=512, tile_count=16,
+            flags=abi.AH_CARD_V2_SKIP_ATLAS)
+        for mode in (1, 4):  # CENTRE, WHORL
+            with self.subTest(mode=mode):
+                options = solve_options(front=1)
+                options.parting_mode = mode
+                result = abi.solve_cards_v2(source, options, cards)
+                ranges = result['card_ranges']
+                self.assertLessEqual(len(result['indices']), 15000)
+                self.assertGreater(len(result['indices']), 12000)
+                inner = np.isin(ranges['layer_role'], [abi.AH_CARD_LAYER_LINING, abi.AH_CARD_LAYER_BASE])
+                self.assertLess(ranges['index_count'][inner].sum(), .35 * ranges['index_count'].sum())
+                self.assertEqual(len(result['motion_rig']['guides']), len(ranges))
+                pos = result['vertices'] - result['motion_rig']['head_center']
+                tri = pos[result['indices']]
+                roof = tri[tri[:, :, 2].min(axis=1) > .060]
+                a, b, c = roof[:, :, :2].transpose(1, 0, 2)
+                def cross2(u, v):
+                    return u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+                for y in (-.004, 0., .004):
+                    points = np.column_stack((np.linspace(-.036, .036, 25), np.full(25, y)))[:, None, :]
+                    sides = np.stack([cross2(q - p, points - p) for p, q in ((a, b), (b, c), (c, a))])
+                    covered = np.any((sides.min(axis=0) >= 0) | (sides.max(axis=0) <= 0), axis=1)
+                    if mode == 1 and y == 0.:
+                        self.assertFalse(covered.any(), 'The lining and both ribbon edges must clear the split')
+                    else:
+                        self.assertTrue(covered.all(), 'Both banks and the whorl need continuous support')
+
+    def test_realistic_open_ribbons_and_atlas_cutoffs(self):
+        source, head, _, _ = synthetic()
+        options = solve_options(head, front=1)
+        options.strand_count = 99999999
+        cfg = abi.make_card_v2_config(
+            style_mode=abi.AH_CARD_STYLE_REALISTIC_MH_STRIP,
+            material_mode=abi.AH_CARD_MATERIAL_ALPHA_ATLAS,
+            triangle_budget=32000, atlas_width=1024, atlas_height=1024, tile_count=16,
+        )
+        result = abi.solve_cards_v2(source, options, cfg)
+        assert_realistic_open_contract(self, result, 32000)
+        for cutoff in (.42, .50):
+            metrics = atlas_cutoff_metrics(result, cutoff)
+            print('CARDS_V2_ATLAS_CUTOFF', cutoff, json.dumps(metrics, sort_keys=True), flush=True)
+            dense, body, hero, stray = (metrics[name] for name in ('dense', 'body', 'hero', 'stray'))
+            self.assertGreater(dense['mid'], .65)
+            self.assertGreater(dense['mid'], body['mid'])
+            self.assertGreater(body['mid'], hero['mid'])
+            self.assertGreater(hero['mid'], stray['mid'])
+            for band in (dense, body, hero, stray):
+                self.assertGreater(band['root'], 0.)
+                self.assertGreater(band['tip'], 0.)
+                self.assertGreater(band['mid'], band['root'])
+                self.assertGreater(band['mid'], band['tip'])
+                self.assertLessEqual(band['side'], band['mid'])
+            self.assertGreater(stray['mid'], .01)
+            self.assertLess(stray['mid'], .22)
+
     def test_cards_v2_abi_layout_and_stage02_backends(self):
         header = (ROOT/'native/include/any_hair_cards_c_api.h').read_text(encoding='utf-8')
         self.assertRegex(header, r'#define AH_CARDS_ABI_VERSION_2 2u\b')
@@ -700,6 +1096,8 @@ class CardContract(unittest.TestCase):
         self.assertEqual(len(mh['indices']), 2 * len(mh['quads']))
         self.assertTrue(np.all(mh['card_ranges']['is_closed_tube'] == 0))
         self.assertEqual(len(mh['tiles']), 16)
+        ribbon_metrics = verify_ribbon_geometry(self, mh)
+        print('CARDS_V2_RIBBON_METRICS', json.dumps(ribbon_metrics, sort_keys=True), flush=True)
         motion = mh['motion_rig']
         self.assertIsNotNone(motion)
         guides, points, rows = (motion[name] for name in ('guides', 'points', 'rows'))
@@ -776,6 +1174,12 @@ class RealFixtures(unittest.TestCase):
                    '--python', str(Path(__file__).resolve()), '--', '--fixture-worker', name]
         subprocess.run(command, cwd=ROOT, check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
 
+    def test_path_a_p2_realistic_cards(self):
+        for name, path in PATH_A_FIXTURES.items():
+            if path.is_file():
+                with self.subTest(fixture=name):
+                    self.run_fixture(name)
+
     def test_ex04(self):
         self.run_fixture('ex04')
 
@@ -795,4 +1199,3 @@ if __name__ == '__main__':
             raise RuntimeError('Cards GLB fixture verification failed')
     else:
         unittest.main(verbosity=2)
-
