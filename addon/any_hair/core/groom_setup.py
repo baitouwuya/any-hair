@@ -1106,6 +1106,15 @@ def ensure_matte_scalp(groom, created=None, *, render_visible: bool | None = Non
             attr.attribute_name = "root_cap_edge_fade"
             alpha = g.math("MULTIPLY", -120, -140, attr.outputs["Fac"], .88)
             g.set(shader.inputs['Alpha'], alpha)
+        elif not fitted_head:
+            # Keep the helper scalp render-enabled for legacy scene contracts,
+            # but make an auto proxy with no fitted head fully transparent. It
+            # has no trustworthy hairline and must never become a black visor.
+            shader.inputs['Alpha'].default_value = 0.0
+            try:
+                material.surface_render_method = 'DITHERED'
+            except (AttributeError, TypeError, ValueError):
+                pass
         g.set(g.node("ShaderNodeOutputMaterial", 420, 0).inputs["Surface"], shader.outputs["BSDF"])
         scalp.data.polygons.foreach_set('use_smooth', [True] * len(scalp.data.polygons))
         scalp["any_hair_feathered_root_cap"] = use_feathered

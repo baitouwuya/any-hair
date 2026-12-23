@@ -1721,7 +1721,39 @@ void fit_head(SourceAnalysis &s, const TriangleBvh &shell) {
     auto radius = [](const std::vector<float> &r, float fallback) {
         return r.size() < 4 ? fallback : std::clamp(quantile(r, .35f) * .88f, .16f, .40f);
     };
-    s.cranial.head_radii = {radius(rx, .26f), radius(ry, .245f), radius(rz, .29f)};
+    const auto primary_x = radius(rx, .26f);
+    const auto primary_y = radius(ry, .245f);
+    const auto primary_z = radius(rz, .29f);
+
+    // Only rescue a demonstrably collapsed fit: one lateral axis has hit the
+    // hard .16f floor while the orthogonal/vertical probes are also sparse.
+    // Healthy meshes never enter the reverse-ray pass, preserving their fitted
+    // head radii bit-for-bit.
+    const bool collapsed_inner_curl = primary_x <= .19f && rx.size() < 20 && (ry.size() < 8 || rz.size() < 4);
+    if (!collapsed_inner_curl) {
+        s.cranial.head_radii = {primary_x, primary_y, primary_z};
+        s.cranial.skull_radius = .5f * (primary_x + primary_y);
+        s.cranial.crown_center = {0, 0, primary_z};
+        return;
+    }
+
+    std::vector<float> ox, oy, oz;
+    for (int k = 0; k < 64; ++k) {
+        const float phi = 2 * pi * static_cast<float>(k) / 64;
+        for (float elevation : {.32f, .65f, 1.08f}) {
+            const Vec3f d{std::cos(phi) * std::cos(elevation), std::sin(phi) * std::cos(elevation),
+                          std::sin(elevation)};
+            const auto h = ray_cast(s.mesh, shell, {}, d, .65f);
+            const auto outer = ray_cast(s.mesh, shell, d * .65f, d * -1.f, .65f);
+            const float reverse_distance = outer ? .65f - outer->distance : 0.f;
+            const float measured = std::max(h ? h->distance : 0.f, reverse_distance);
+            if ((!h && !outer) || measured < .14f || (h && dot(h->normal, d) < -.95f && h->distance < .20f))
+                continue;
+            (elevation > 1 ? oz : (std::abs(d.x) > std::abs(d.y) ? ox : oy)).push_back(measured);
+        }
+    }
+    const float sparse = (ox.size() < 48 || oy.size() < 48) ? 1.06f : 1.f;
+    s.cranial.head_radii = {radius(ox, primary_x) * sparse, radius(oy, primary_y) * sparse, radius(oz, primary_z)};
     s.cranial.skull_radius = .5f * (s.cranial.head_radii.x + s.cranial.head_radii.y);
     s.cranial.crown_center = {0, 0, s.cranial.head_radii.z};
 }
@@ -1996,7 +2028,15 @@ void classify_aperture(const MeshView &view, SourceAnalysis &s, const TriangleBv
         const float facing = dot(unit({p.x, p.y, 0}), face.normal);
         const bool central = std::abs(p.y) < .64f * r;
         const bool below_arch = p.z < arch[col] + .055f * r;
-        if (below_arch && inset > .025f * r &&
+        // A thin hanging lateral cheek/bang lock curving past the aperture edge
+        // has an outward-facing front wall backed closely by its own opposing
+        // wall. A mannequin face or wig cavity has no such thin back wall.
+        const bool thin_lock = p.x > .15f * r && std::abs(p.y) > .35f * r && facing > .10f && [&] {
+            const auto back = ray_cast(s.mesh, raw, p - face.normal * (.002f * r), face.normal * -1.f,
+                                       .24f * r, FaceId(i));
+            return back && dot(back->normal, face.normal) < -.25f;
+        }();
+        if (!thin_lock && below_arch && inset > .025f * r &&
             ((central && p.x > -.12f * r) || (facing < -.20f && p.x > -.26f * r)))
             face.classification = FaceClass::cavity;
     });
@@ -3375,20 +3415,24 @@ ScalpSurface build_explicit_scalp(const SourceAnalysis &s, const ExplicitScalpIn
     return scalp;
 }
 
-ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const CranialRoof &envelope) {
+ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const CranialRoof &envelope, bool tied = false) {
     constexpr int rings = 24, segments = 96;
     ScalpSurface scalp;
     auto &m = scalp.mesh;
     const auto r = s.cranial.head_radii;
     const float inset = o.scalp_inset_ratio;
     const bool closed_head = s.explicit_head && s.explicit_head->closed_oriented;
-    auto dir = [closed_head](int i, int j) {
+    auto dir = [closed_head, tied](int i, int j) {
         float a = 2 * pi * static_cast<float>(j) / segments, c = std::cos(a);
         // Where there is a measured head, include the lateral skin down to
         // the hairline. Coverage checks still mask unroofed chart samples.
         const float sides = closed_head ? .31f * (1.f - c * c) : 0.f;
+        // Inferior gather seeds need real follicles, not a descending run
+        // from the crown followed by a U-turn. Extend the inferred chart
+        // over the occiput, leaving the anterior aperture unchanged.
+        const float posterior = tied ? .66f * saturate((.38f - c) / .65f) : 0.f;
         float theta = static_cast<float>(i) / rings *
-            (1.46f - .515f * std::pow(std::max(0.f, c), 4.f) + .36f * std::min(0.f, c) * std::min(0.f, c) + sides);
+            (1.46f - .515f * std::pow(std::max(0.f, c), 4.f) + .36f * std::min(0.f, c) * std::min(0.f, c) + sides + posterior);
         return Vec3f{std::sin(theta) * c, std::sin(theta) * std::sin(a), std::cos(theta)};
     };
     std::vector<float> radii((rings + 1) * segments);
@@ -3405,6 +3449,14 @@ ScalpSurface fit_scalp(const SourceAnalysis &s, const SolveOptions &o, const Cra
                 ceiling[i * segments + j] = hit->distance - s.frame.canonical_mm(.76f);
             radii[i * segments + j] =
                 std::max(.4f * base, std::clamp(local, .85f * base, 1.14f * base) - inset);
+            // A pulled occipital sheet is a measured roof, not a free
+            // curtain. Seat its inferior follicles below that roof instead
+            // of leaving a deep radial void behind the parting.
+            if (tied && hit && d.x < 0.f && local < 1.48f * s.cranial.skull_radius) {
+                const float weight = saturate((.55f - std::abs(d.y)) / .28f) * saturate((.68f - d.z) / .21f);
+                auto &value = radii[i * segments + j];
+                value = std::lerp(value, local - .08f * s.cranial.skull_radius, weight);
+            }
         }
     for (int pass = 0; pass < 4; ++pass) {
         auto tmp = radii;
@@ -3642,6 +3694,11 @@ bool clear_penetrating_shell(SourceAnalysis &s, const TriangleBvh &raw, const So
     return changed;
 }
 } // namespace
+
+void fit_tail_scalp(SourceAnalysis &s, const SolveOptions &o) {
+    if (!s.scalp.is_explicit && !s.explicit_head)
+        s.scalp = fit_scalp(s, o, CranialRoof(s), true);
+}
 
 SourceAnalysis analyze_source(const MeshView &source, const MeshView *head, const SolveOptions &o,
                               MtgSolveStats &stats, const ExplicitScalpInput *scalp) {

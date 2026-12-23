@@ -488,6 +488,12 @@ struct NeuralFlowUsage {
 // Read a validated directed prediction, normalized after tangent projection.
 [[nodiscard]] Vec3f neural_tangent(const MtgNeuralFlowPriorV1&, std::size_t face, Vec3f normal) noexcept;
 
+struct TailTie {
+    Vec3f center{}; // Measured compact neck center relative to the cranial center.
+    Vec3f axis{};   // Outward exit axis from the cranial center.
+    float radius{}; // Robust neck radius in canonical units.
+};
+
 struct FlowAndFeatures {
     std::vector<FaceFlow> flow;             // Native face domain, including excluded rows.
     std::vector<FeatureId> feature_by_face; // Dense feature IDs or -1 for excluded faces.
@@ -502,6 +508,8 @@ struct FlowAndFeatures {
     Vec3f updo_center{};
     float updo_coil_reach{};
     bool has_updo_bun{};
+    std::vector<TailTie> tail_ties; // Geometry-driven single/multi ponytail throats.
+    std::vector<FaceId> tail_cap; // Welded dome, excluding detached fringe, ribbons and ties.
     bool retain_braid_graph{}; // Card analysis: retain local IDs even when the graph is empty.
     BraidGraph braids;
     // Logical plaits can span many cut features and manifold components.
@@ -596,6 +604,7 @@ inline constexpr float authored_roof_reach = .82f;
 // open barriers. Peeled cavity sheets are tested separately along segments.
 [[nodiscard]] float solid_gap(const SourceAnalysis&, Vec3f point);
 [[nodiscard]] bool crosses_cavity(const SourceAnalysis&, Vec3f a, Vec3f b);
+void fit_tail_scalp(SourceAnalysis&, const SolveOptions&);
 [[nodiscard]] SourceAnalysis analyze_source(const MeshView& source, const MeshView* explicit_head,
     const SolveOptions&, MtgSolveStats&, const ExplicitScalpInput* scalp = nullptr);
 

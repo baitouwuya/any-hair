@@ -1,7 +1,9 @@
 #include <cmath> // INFINITY in groom_internal.hpp
 
 #include "groom_internal.hpp"
+
 #include "precision_internal.hpp"
+#include "tail_gather.hpp"
 #include "facial_hair.hpp"
 
 #if defined(MTG_BUILD_CARDS_V2)
@@ -1098,6 +1100,7 @@ MtgOutputGroom views(GroomStorage &owner, const CanonicalFrame &frame, const Mtg
 struct FeatureCounts {
     std::size_t wisp_regions{}, emitted_wisp_regions{};
 };
+
 } // namespace
 
 void append_head_stats(std::ostream &, const SourceAnalysis &);
@@ -1167,7 +1170,20 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
     if (a.strips.empty())
         json << ",\"macro_guides_ms\":" << draft.postpass.macro_guides_ms
              << ",\"macro_throats\":" << draft.postpass.macro_throats
-             << ",\"forward_gathers\":" << draft.postpass.forward_gathers;
+             << ",\"forward_gathers\":" << draft.postpass.forward_gathers
+             << ",\"tail_ties\":" << flow.tail_ties.size();
+    if (!flow.tail_ties.empty()) {
+        json << ",\"tail_collars_world\":[";
+        bool first = true;
+        for (const auto &tie : flow.tail_ties) {
+            const auto c = a.frame.world_position(a.cranial.head_center + tie.center);
+            const auto v = a.frame.world_direction(tie.axis);
+            json << (first ? "[" : ",[") << c.x << ',' << c.y << ',' << c.z << ','
+                 << v.x << ',' << v.y << ',' << v.z << ',' << a.frame.world_length(tie.radius) << ']';
+            first = false;
+        }
+        json << ']';
+    }
     append_head_stats(json, a);
     json << ",\"head_barrier_mode\":\"" << (!a.explicit_head ? "none" :
         (a.explicit_head->closed_oriented ? "closed" : "open_surface")) << '"';
@@ -1272,9 +1288,11 @@ Clock::time_point prepare_structure_field(StructuralSolve &result, const MeshVie
 }
 
 void prepare_groom(StructuralSolve &result, const MeshView &mesh, const SolveOptions &o,
-                   bool retain_braid_graph, const MtgNeuralFlowPriorV1 *prior = nullptr) {
+                   bool retain_braid_graph, const MtgNeuralFlowPriorV1 *prior = nullptr, bool head_hair = false) {
     const auto stage = prepare_structure_field(result, mesh, o, retain_braid_graph, prior);
     auto &[a, f, field, traces] = result.analysis;
+    if (head_hair && !f.tail_ties.empty())
+        fit_tail_scalp(a, o);
     const auto trace_start = Clock::now();
     traces = trace_geodesic_paths(a, f, field, o, o.render_budget());
     result.tracing_ms = elapsed(trace_start);
@@ -1355,7 +1373,7 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
         finish(mesh, a, f, o, draft, CardWitnesses{}, structure.stats, 0., 0., comb_ms, a.strips.size(), 0);
         return;
     }
-    prepare_groom(structure, mesh, o, false, validated_prior ? &*validated_prior : nullptr);
+    prepare_groom(structure, mesh, o, false, validated_prior ? &*validated_prior : nullptr, !Cards);
     const auto &traces = structure.analysis.traces;
     const auto path_count = traces.paths.size();
     const auto refill_count = traces.refill_paths;
@@ -1364,6 +1382,8 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     auto draft = refine_draft(structure, o, Cards ? &card_witnesses : nullptr, crown_flow_ms);
     if constexpr (!Cards) { // Strips returned above; Cards v2 calls refine_draft directly.
         const auto start = Clock::now();
+        if (!structure.analysis.flow.tail_ties.empty())
+            tail_detail::trace_tail_basins(structure.analysis.source, structure.analysis.flow, o, draft);
         synthesize_macro_guides(structure.analysis.source, structure.analysis.flow, o, draft);
         draft.postpass.macro_guides_ms = elapsed(start);
         structure.stats.postpass_ms += draft.postpass.macro_guides_ms;

@@ -524,6 +524,23 @@ struct ExteriorTailGuard {
 // A single quintic fit uses shared tangent and curvature jets, including at
 // the exterior join. Jets are in length units. The arc table controls sampling
 // density independently of the spacing of the incoming support witnesses.
+bool scalp_to_roof_supported(const SourceAnalysis &a, Vec3f p) {
+    if (a.scalp.is_explicit)
+        return false;
+    const auto h = a.cranial.head_center;
+    const float r = a.cranial.skull_radius;
+    const auto rel = p - h;
+    if (rel.x <= .55f * r || rel.z <= .35f * r || std::abs(rel.y) >= .70f * r)
+        return false;
+    const auto radial = unit(rel);
+    const float reach = .48f * r;
+    const auto roof = ray_cast(a.mesh, a.exterior_bvh, p, radial, reach);
+    if (!roof || dot(roof->normal, radial) <= .20f)
+        return false;
+    const auto bed = ray_cast(a.scalp.mesh, a.scalp.bvh, p, radial * -1.f, reach);
+    return bed && dot(bed->normal, radial) > .20f;
+}
+
 bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint> knots,
                std::size_t join, const FiberProfile &profile, RootedFiber &fiber, bool tight = false,
                const CrownArch *arch = nullptr, bool shell_entry = false) {
@@ -872,7 +889,8 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
                 const auto component = face >= 0 ? a.faces[face].component : invalid_id;
                 if (!supported_short_span && !source_span_supported(a, last, p, 4.5f * mm, component))
                     return false;
-            } else if (!gap_span && !scalp_approach_supported(a, last, p, false)) {
+            } else if (!gap_span && !scalp_approach_supported(a, last, p, false) &&
+                       !scalp_to_roof_supported(a, mix(last, p, .5f))) {
                 return fail_at(j);
             }
             if (j <= join && q < steps)

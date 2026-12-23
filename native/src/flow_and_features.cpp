@@ -488,6 +488,144 @@ std::vector<Vec3f> vertex_normals(const SourceAnalysis &s, unsigned threads) {
     parallel(normals.size(), threads, [&](std::size_t i) { normals[i] = unit(normals[i]); });
     return normals;
 }
+
+// Reconnect UV cuts for measurement only. The manifold used for tracing
+// deliberately cuts non-manifold edges; duplicate UV and normal vertices must not
+// bias the fitted collar.
+void detect_tail_ties(const SourceAnalysis &s, FlowAndFeatures &out) {
+    if (out.has_updo_bun)
+        return;
+    const float r = s.cranial.skull_radius;
+    const auto head = s.cranial.head_center;
+    const auto &m = s.mesh;
+    auto parent = s.topology.welded_vertex;
+    auto find = [&](VertexId v) {
+        while (v != parent[v]) {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        return v;
+    };
+    for (const auto &t : m.triangles)
+        for (int k = 1; k < 3; ++k) {
+            const auto a = find(t[0]), b = find(t[k]);
+            parent[std::max(a, b)] = std::min(a, b);
+        }
+    struct PieceMeasure {
+        std::vector<FaceId> faces;
+        float cap{}, hanging{}, bottom{INFINITY}, top{-INFINITY}, braid{};
+        Aabb bounds{empty_bounds()};
+    };
+    std::map<VertexId, PieceMeasure> pieces;
+    for (FaceId i = 0; i < FaceId(s.faces.size()); ++i) {
+        const auto &f = s.faces[i];
+        if (f.classification == FaceClass::degenerate)
+            continue;
+        auto &piece = pieces[find(m.triangles[i][0])];
+        piece.faces.push_back(i);
+        const auto q = (center(m, i) - head) * (1.f / r);
+        expand(piece.bounds, q);
+        if (f.classification != FaceClass::exterior)
+            continue;
+        const float area = f.twice_area / (2.f * r * r);
+        if (q.x < .65f && q.z > -.7f && norm(q) < 1.46f)
+            piece.cap += area;
+        if (std::hypot(q.x, q.y) > 1.32f && q.x < .15f) {
+            piece.hanging += area;
+            piece.bottom = std::min(piece.bottom, q.z);
+            piece.top = std::max(piece.top, q.z);
+            const auto id = out.feature_by_face[i];
+            if (id >= 0 && out.features[id].kind == FeatureKind::braid_lobe)
+                piece.braid += area;
+        }
+    }
+    const PieceMeasure *dome = nullptr;
+    std::vector<const PieceMeasure *> tails;
+    for (const auto &[id, p] : pieces) {
+        if (!dome || p.cap > dome->cap)
+            dome = &p;
+        if (p.hanging > .55f && p.top - p.bottom > .85f && p.braid < .05f * p.hanging)
+            tails.push_back(&p);
+    }
+    if (tails.empty() || !dome || dome->cap < 1.f)
+        return;
+
+    // Fit the plane of a thin annulus by inverse iteration on its second
+    // moment. Require radial support all the way around, not a patch at the
+    // apex of an arch. The normal points from the scalp into the free tail.
+    for (const auto &[id, band] : pieces) {
+        const auto box = band.bounds;
+        const auto mid = (box.min + box.max) * .5f;
+        if (band.faces.size() < 12 || norm(box.max - box.min) > .68f || norm(mid) < .96f || norm(mid) > 1.65f ||
+            mid.x > .12f || mid.z < -.55f)
+            continue;
+        std::vector<VertexId> vertices;
+        for (auto i : band.faces)
+            for (auto j : m.triangles[i])
+                vertices.push_back(s.topology.welded_vertex[j]);
+        std::ranges::sort(vertices);
+        vertices.erase(std::unique(vertices.begin(), vertices.end()), vertices.end());
+        const float weight = 1.f / float(vertices.size());
+        Vec3f c{};
+        for (auto j : vertices)
+            c = c + (m.vertices[j] - head) * weight;
+        Vec3f x{}, y{}, z{};
+        for (auto j : vertices) {
+            const auto q = (m.vertices[j] - head - c) * (1.f / r);
+            const auto w = q * weight;
+            x = x + w * q.x;
+            y = y + w * q.y;
+            z = z + w * q.z;
+        }
+        auto axis = unit(c);
+        for (int k = 0; k < 4; ++k)
+            axis = unit(cross(y, z) * axis.x + cross(z, x) * axis.y + cross(x, y) * axis.z);
+        if (dot(axis, unit(c)) < .70f)
+            continue;
+        const auto u = unit(project(std::abs(axis.x) < .8f ? Vec3f{1, 0, 0} : Vec3f{0, 1, 0}, axis));
+        const auto v = cross(axis, u);
+        float radius = 0.f, variance = 0.f, depth = 0.f;
+        std::array<bool, 12> sectors{};
+        for (auto j : vertices) {
+            const auto q = m.vertices[j] - head - c;
+            const float w = weight;
+            const float rho = norm(project(q, axis));
+            radius += rho * w;
+            variance += rho * rho * w;
+            depth += dot(q, axis) * dot(q, axis) * w;
+            const float angle = std::atan2(dot(q, v), dot(q, u));
+            sectors[std::clamp(int((angle / pi + 1.f) * 6.f), 0, 11)] = true;
+        }
+        if (radius < .04f * r || radius > .21f * r || variance > 1.035f * radius * radius ||
+            depth > .06f * radius * radius || std::ranges::count(sectors, true) < 11)
+            continue;
+        for (auto tail : tails) {
+            float throat = 0.f, flared_area = 0.f;
+            for (auto i : tail->faces) {
+                if (s.faces[i].classification != FaceClass::exterior)
+                    continue;
+                const auto q = center(m, i) - head - c;
+                const float t = dot(q, axis), d = norm(project(q, axis));
+                if (std::abs(t) < .6f * radius && d < 1.12f * radius)
+                    throat += s.faces[i].twice_area;
+                if (t > radius && t < .6f * r && d < .45f * r)
+                    flared_area += s.faces[i].twice_area;
+            }
+            if (throat > .25f * radius * radius && flared_area > .12f * r * r &&
+                std::ranges::none_of(out.tail_ties,
+                                     [&](const TailTie &t) { return norm(c - t.center) < 3.f * radius; })) {
+                out.tail_ties.push_back({c, axis, radius});
+                break;
+            }
+        }
+    }
+    std::ranges::sort(out.tail_ties, {}, [](const TailTie &t) { return t.center.y; });
+    if (!out.tail_ties.empty())
+        for (auto i : dome->faces)
+            if (s.faces[i].classification == FaceClass::exterior)
+                out.tail_cap.push_back(i);
+}
+
 void initialize_flow(const SourceAnalysis &s, const MeshView &mesh, const SolveOptions &options,
                      FlowAndFeatures &out, const MtgNeuralFlowPriorV1 *prior) {
     std::atomic_uint32_t faces_used{}, cut_edges_overridden{};
@@ -2040,6 +2178,7 @@ FlowAndFeatures build_flow_and_features(const MeshView &input, const SourceAnaly
     find_raised_stems(analysis, pieces, out);
     find_connected_crests(analysis, out);
     auto segmentation = segment(analysis, options, out, pieces);
+    detect_tail_ties(analysis, out);
     std::vector<bool> rooted(static_cast<std::size_t>(segmentation.island_count));
     emit_seeds(analysis, segmentation, out, rooted);
     link_islands(analysis, segmentation, out, rooted);

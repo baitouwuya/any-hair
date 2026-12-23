@@ -526,12 +526,12 @@ def card_section_cages(points, guides, skull_radius, head_center, front_axis):
             found = members[labels[members] == label]
             throat[found] = np.maximum(guides['emergence_index'][found], measured[found])
             collar = collar_records[label - 1]
-            unmatched = members[labels[members] != label]
-            departures = canonical[starts[unmatched] + guides['emergence_index'][unmatched]]
-            downstream = (departures - collar.center) @ collar.normal
             # A guide whose shell entry is already downstream of the measured
-            # tie follows the bundle. Its first render station is not a tie.
-            throat[unmatched[downstream > .16]] = -1
+            # tie (even if its hidden scalp prefix crossed the tie) follows the
+            # bundle. Its first render station is not a tie.
+            departures = canonical[starts[members] + guides['emergence_index'][members]]
+            downstream = (departures - collar.center) @ collar.normal
+            throat[members[(downstream > .16) | (departures[:, 2] < -.38)]] = -1
 
     sections = {1: [], 2: []}
     for group in np.unique(groups[kind > 0]):

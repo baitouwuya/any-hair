@@ -103,7 +103,7 @@ struct Track {
 struct Lane {
     Track track;
     int domain{}, group{};
-    bool clean{}, ahoge{};
+    bool clean{}, ahoge{}, tied{};
 };
 struct Master {
     DraftCurve curve;
@@ -301,6 +301,12 @@ struct Population {
                 for (int j = 1; j < edges && ok; ++j)
                     ok = dot(x.t[j - 1], x.t[j]) > -.174f && (j > 4 || dot(x.t[0], x.t[j]) > -.55f);
                 lanes[i].clean = ok;
+                if (!flow.retain_braid_graph && !flow.tail_ties.empty() && !d.tracked_plaits && x.arc > .85f) {
+                    const auto exit = path(int(i))[curve.scalp_gather_end].sample.position - c.center;
+                    lanes[i].tied = std::ranges::any_of(flow.tail_ties, [&](const TailTie &tie) {
+                        return length(exit - tie.center) <= tie.radius;
+                    });
+                }
                 lanes[i].ahoge = (curve.stem_routed && length(curve.plume_width_axis) > .5f) ||
                                   (curve.feature >= 0 && flow.features[curve.feature].kind == FeatureKind::ahoge);
             }
@@ -337,6 +343,33 @@ struct Population {
         const auto &x = lane.track;
         const auto &curve = d.curves[row];
         const auto donor = path(row);
+        // A long tail can spend less than one uniform master interval on
+        // the whole neck. Preserve its native collar and early arch as
+        // separate knots, then fit the remaining length at coarser spacing.
+        if (lane.tied && donor.size() > curve.scalp_gather_end + 5) {
+            Line q(max_controls);
+            const auto join = curve.scalp_gather_end;
+            q[0] = x.p[0];
+            q[1] = c.local(donor[join / 2].sample.position);
+            q[2] = c.local(donor[join].sample.position);
+            q[3] = c.local(donor[join + 2].sample.position);
+            Line distal;
+            for (std::size_t i = join + 4; i < donor.size(); ++i)
+                distal.push_back(c.local(donor[i].sample.position));
+            resample(distal, std::span(q).subspan(4));
+            smooth_controls(q);
+            q[2] = mix(q[2], c.local(donor[join].sample.position), .54f);
+            for (int pass = 0; pass < 6; ++pass)
+                for (int i = 1; i + 1 < max_controls; ++i)
+                    if (i != 2 && dot(unit(q[i] - q[i - 1]), unit(q[i + 1] - q[i])) < .76f)
+                        q[i] = mix(q[i], (q[i - 1] + q[i + 1]) * .5f, .36f);
+            m.forward = true;
+            if (finish_master(c, curve, donor, curve.pin, q, 2.f / (max_controls - 1), m)) {
+                m.domain = lane.domain;
+                return true;
+            }
+            return false;
+        }
         const auto &group = groups[lane.group];
         std::vector<std::pair<float, int>> near;
         for (auto j : group) {
@@ -471,7 +504,7 @@ struct Population {
             const auto &lane = lanes[i];
             if (!lane.clean || render[lane.domain].empty())
                 continue;
-            const float weight = unsigned(i) < d.guide_curve_count ? 2.6f : 1.f;
+            const float weight = lane.tied ? 2.4f : unsigned(i) < d.guide_curve_count ? 2.6f : 1.f;
             order.emplace_back(-std::log(draw(o.seed + unsigned(i))) * std::sqrt(float(groups[lane.group].size())) / weight, i);
         }
         const auto size = std::min(order.size(), std::size_t(budget * 19));
@@ -637,6 +670,8 @@ void select_spines(const Population &pop, int budget, const SolveOptions &o, Sel
             const float diversity = .15f + std::min(.9f, std::sqrt(s.shape)) + .45f * std::min(.30f, std::sqrt(s.root));
             float value = (.55f + .45f * pool[i].quality) * diversity * balance[k] *
                 (.47f + std::pow(std::clamp(s.gain, 0.f, 12.f), .69f));
+            if (pool[i].forward)
+                value *= 1.48f;
             // Secure rare banks and phases before a common cell can exclude
             // their only admissible roots by Poisson or cubic conflicts.
             if (!covered[k])
@@ -1181,11 +1216,18 @@ void synthesize_macro_guides(const SourceAnalysis &a, const FlowAndFeatures &flo
     const Chart chart(a);
     const Population pop(chart, flow, d, o.thread_count);
     Selection selection(chart);
-    select_spines(pop, budget, o, selection);
-    const auto throats = detect_throats(pop, flow);
-    d.postpass.macro_throats = throats.size();
-    for (auto throat : throats)
-        gather(pop, throat, o, std::min(budget / 16, max_masters - int(selection.chosen.size())), selection);
+    // Certified ring medoids already include the approach. Do not splice
+    // a second, independently inferred throat into these same tracks.
+    const bool tied = !flow.retain_braid_graph && !flow.tail_ties.empty() && !d.tracked_plaits;
+    select_spines(pop, std::min(max_masters, budget + (tied ? budget / 48 : 0)), o, selection);
+    if (tied) {
+        d.postpass.macro_throats = flow.tail_ties.size();
+    } else {
+        const auto throats = detect_throats(pop, flow);
+        d.postpass.macro_throats = throats.size();
+        for (auto throat : throats)
+            gather(pop, throat, o, std::min(budget / 16, max_masters - int(selection.chosen.size())), selection);
+    }
     rebind(pop, selection, o, d);
 }
 } // namespace mtg

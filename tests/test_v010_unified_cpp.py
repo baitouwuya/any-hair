@@ -605,6 +605,7 @@ class BlenderTests(unittest.TestCase):
         with abi.solve(bpy.context, source, head, config) as out:
             n, guides = out.curve_count, out.stats.guide_curve_count
             stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            self.assertEqual(stats['tail_ties'], 0)
             self.assertTrue(stats['explicit_head_closed'])
             self.assertEqual(out.stats.input_triangle_count, len(mesh.loop_triangles))
             self.assertEqual(out.stats.degenerate_triangle_count, 0)
@@ -678,6 +679,7 @@ class BlenderTests(unittest.TestCase):
                 kwargs = dict(scalp_vertex_group=group) if mode == 'explicit_subset' else dict(scalp_obj=surface)
                 result = generate_volumetric_groom(context, source, collision, config, **kwargs)
                 context.view_layer.update()
+                self.assertEqual(result.stats['tail_ties'], 0)
                 self.assertEqual(result.stats['scalp_mode'], mode)
                 self.assertEqual(result.stats['head_barrier_mode'], 'closed' if collision else 'none')
                 self.assertGreater(result.stats['explicit_scalp_surviving_pins'], 0)
@@ -1328,6 +1330,112 @@ class BlenderTests(unittest.TestCase):
         return np.percentile(degrees, [50, 90]), np.percentile(gap, [50, 90])
 
 
+    def _assert_tail_basins(self, source, stats, points, offsets, split, joins, components):
+        """Independent geometric witnesses, in scene mm, on the native render population."""
+        from mathutils.bvhtree import BVHTree
+        from mathutils.kdtree import KDTree
+
+        head = np.asarray(stats['cranial_center_world'])
+        r = stats['skull_radius_world']
+        norm = lambda q: np.linalg.norm(q, axis=-1)
+        dot = lambda a, b: np.einsum('...i,...i->...', a, b)
+        # Weld the fixture's UV seams independently of native face IDs. The
+        # largest roof, two hanging islands and the two bands are distinct.
+        mesh = source.data
+        mesh.calc_loop_triangles()
+        xyz, inverse = np.unique(abi._read(mesh.vertices, 'co', 3, np.float32), axis=0, return_inverse=True)
+        faces = inverse.ravel()[abi._read(mesh.loop_triangles, 'vertices', 3, np.int32)]
+        label = np.arange(len(xyz))
+        while True:
+            previous = label.copy()
+            np.minimum.at(label, faces, label[faces].min(axis=1)[:, None])
+            label = label[label]
+            if np.array_equal(previous, label):
+                break
+        local = (xyz - head) / r
+        roof = np.argmax(np.bincount(label[(local[:, 2] > .85) & (abs(local[:, 1]) < .55) & (local[:, 0] < 0.)]))
+        shell = BVHTree.FromPolygons(xyz, faces[label[faces[:, 0]] == roof], all_triangles=True)
+        start = offsets[split:-1] - offsets[split]
+        points = points[offsets[split]:]
+        counts = np.diff(offsets)[split:]
+        row = np.repeat(np.arange(len(start)), counts)
+        tip = start + counts - 1
+        delta = np.diff(points, axis=0, append=points[-1:])
+        delta[tip] = 0.
+        length = norm(delta)
+        arc = np.add.reduceat(length, start)
+        q = (points - head) / r
+        exposed = (np.arange(len(q)) >= (start + joins[split:])[row]) & (length > 0.)
+
+        def coverage(witness, eligible):
+            # Segment distances, not the nearest CV. The candidate subset
+            # makes this a conservative lower bound on actual coverage.
+            ids = np.flatnonzero(eligible & (length > 0.))
+            tree = KDTree(len(ids))
+            for i in ids:
+                tree.insert(points[i] + .5 * delta[i], int(i))
+            tree.balance()
+            candidates = np.array([[j for _, j, _ in tree.find_n(p, 32)] for p in witness])
+            v = witness[:, None] - points[candidates]
+            d = delta[candidates]
+            t = np.clip(dot(v, d) / dot(d, d), 0., 1.)
+            return np.mean(norm(v - t[..., None] * d).min(axis=1) <= .002)
+
+        crown = xyz[(label == roof) & (local[:, 2] > .86) & (local[:, 0] < .72)]
+        self.assertGreater(len(crown), 100)
+        fraction = coverage(crown, exposed & (q[:, 2] > .70))
+        print(f'Crown within 2 mm: {fraction:.2%} ({len(crown)} welded vertices)', flush=True)
+        self.assertGreaterEqual(fraction, .99)
+        rear = exposed & (q[:, 0] < -.64) & (q[:, 2] > -.65) & (q[:, 2] < .55) & (norm(q) < 1.45)
+        # Reject detached decorative curls, not low or ascending stations
+        # on the main sheet. Never use the reported collar to select a cap.
+        main = np.argmax(np.bincount(components[split:][row[rear]]))
+        rear &= components[split:][row] == main
+        collars = np.asarray(stats['tail_collars_world'])
+        self.assertEqual(collars.shape, (2, 7))
+        for sign, (cx, cy, cz, ax, ay, az, width) in zip((-1, 1), collars):
+            center, axis = np.array([cx, cy, cz]), np.array([ax, ay, az])
+            self.assertGreater(sign * (cy - head[1]), .65*r)
+            self.assertGreater(np.dot(center-head, axis), 1.15*r)
+            # Match the actual annular island, not the arch peak or a point
+            # on the underlying dome. Its middle plane determines the axis.
+            islands = np.unique(label[norm(xyz - center) < .16*r])
+            band = min((xyz[label == i] for i in islands), key=lambda p: norm(p.mean(0)-center))
+            self.assertGreater(len(band), 80)
+            self.assertLess(norm(band.mean(0)-center), .001)
+            self.assertLess(abs(np.median(norm(band-center))-width), .001)
+            self.assertGreater(abs(np.linalg.eigh(np.cov(band.T))[1][:, 0] @ axis), .995)
+            at = np.flatnonzero(rear & (sign*q[:, 1] > .04))
+            self.assertGreater(len(at), 1000)
+            radial = q[at] / norm(q[at])[:, None]
+            target = center - head - radial * dot(radial, center-head)[:, None]
+            alignment = np.mean(dot(delta[at], target) / (length[at] * norm(target)))
+            p10 = np.percentile(arc[np.unique(row[at])], 10) * 1000.
+            probes = np.concatenate([points[at], points[at] + .5*delta[at]])
+            lift = max(shell.find_nearest(p)[3] for p in probes) * 1000.
+            self.assertGreaterEqual(alignment, .75)
+            self.assertGreaterEqual(p10, 80.)
+            self.assertLessEqual(lift, 2.5)
+            # Select by *distal* extension, independently of the crossing.
+            tail = (np.maximum.reduceat(sign*q[:, 1], start) > 1.32) & (q[tip, 0] < -.25) & (sign*q[tip, 1] > 1.)
+            along = (points - center) @ axis
+            hit = np.flatnonzero(tail[row] & (along <= 0.) & (np.roll(along, -1) > 0.) & (length > 0.))
+            first = hit[np.unique(row[hit], return_index=True)[1]]
+            self.assertGreater(len(first), 10000)
+            self.assertEqual(len(first), tail.sum())
+            cross = points[first] - delta[first] * (along[first] / (delta[first] @ axis))[:, None]
+            radial_distance = norm(cross - center)
+            p90 = np.percentile(radial_distance, 90)
+            self.assertLess(radial_distance.max(), width)
+            island = np.argmax(np.bincount(label[(sign*local[:, 1] > 1.4) & (local[:, 2] < -1.)]))
+            arch = xyz[(label == island) & ((xyz-center) @ axis > .04*r) & (norm(xyz-center) < .77*r)]
+            self.assertGreater(len(arch), 250)
+            reach = coverage(arch, tail[row] & (norm(points-center) < r))
+            self.assertGreaterEqual(reach, .90)
+            print(f'Bank {sign:+}: alignment={alignment:.4f}, rear p10={p10:.2f} mm, max lift={lift:.4f} mm, '
+                  f'collar P90={1000*p90:.2f}/{1000*width:.2f} mm, arch within 2 mm={reach:.2%}', flush=True)
+
+
     def test_native_guide_families(self):
         """Audit both ABI populations, before GN finish or export guide reduction."""
         from any_hair.core import GroomConfig
@@ -1398,7 +1506,10 @@ class BlenderTests(unittest.TestCase):
                 self.assertLessEqual(hole_p90, 5.0, (hole_p90, hole_max))
                 self.assertLessEqual(hole_max, 8.0, (hole_p90, hole_max))
 
+            self.assertEqual(stats['tail_ties'], 2 if name == 'Blonde_Twintails_P2' else 0)
             join = column('scalp_gather_end')
+            if name == 'Blonde_Twintails_P2':
+                self._assert_tail_basins(source, stats, points, offsets, split, join, column('source_component'))
             self.assertTrue(np.all((join >= 2) & (join <= np.minimum(8, counts - 2))))
             donor = column('guide_curve_index')
             np.testing.assert_array_equal(donor[:split], np.arange(split))
@@ -1471,13 +1582,16 @@ class BlenderTests(unittest.TestCase):
             # the whole guide back on itself. Only the coil may wrap freely.
             self.assertFalse(np.any((chord < .45 * arc[:split]) & (turn[:split] >= np.deg2rad(270.)) &
                                     (column('updo_region')[:split] != 1)))
+            prefix = np.empty(split)
             for i in range(split):
                 at = starts[i]
-                self.assertLess(np.sum(np.arccos(cosine[at:at+join[i]+2].clip(-1., 1.))), np.deg2rad(110.))
+                prefix[i] = np.sum(np.arccos(cosine[at:at+join[i]+2].clip(-1., 1.)))
+                self.assertLess(prefix[i], np.deg2rad(110.))
                 self.assertGreaterEqual((tangent[at:at+join[i]+4] @ launch[i]).min(), -.2)
-            self.assertEqual(self._macro_contacts(points, offsets[:split+1]), 0)
+            contacts = self._macro_contacts(points, offsets[:split+1])
+            self.assertEqual(contacts, 0)
 
-            # The four benchmark meshes face +X after applying the GLB transform.
+            # The benchmark meshes face +X after applying the GLB transform.
             # Infer the cap's lateral axis independently of the native partition.
             part = np.asarray(stats['crown_parting_world'])
             side = unit(np.cross(vertices.astype(float).mean(0) - head, [1., 0., 0.]))
@@ -1497,7 +1611,7 @@ class BlenderTests(unittest.TestCase):
             if name == 'Blue_Hair_No_Headband_P2':
                 self.assertEqual(stats['macro_throats'], 0)
                 self.assertEqual(stats['forward_gathers'], 0)
-            else:
+            elif name != 'h35_ex08':
                 self.assertGreater(stats['forward_gathers'], 0)
             if name in ('Blue_Hair_No_Headband_P2', 'Blonde_Twintails_P2'):
                 self.assertFalse(np.any(column('braid_bundle') >= 0))
@@ -1513,7 +1627,13 @@ class BlenderTests(unittest.TestCase):
             # plaits. Use a fixed physical radius and count unordered pairs.
             domain = list(zip(triangles, column('source_component'), column('foreground_tier'),
                               column('updo_region'), column('braid_bundle')))
-            for lo, hi in ((0, split), (split, out.curve_count)):
+            # The additional high-poly braid is a negative control for
+            # tie detection and the 11 macro gates. Keep the four original
+            # dense follower audits on their original populations.
+            populations = [(0, split)]
+            if name != 'h35_ex08':
+                populations.append((split, out.curve_count))
+            for lo, hi in populations:
                 rows = slice(lo, hi)
                 with self.subTest(population='guides' if not lo else 'render'):
                     self.assertLess(np.mean(reversal[rows]), .016)
@@ -1534,7 +1654,22 @@ class BlenderTests(unittest.TestCase):
                         self.assertGreater(min(gap for _, _, gap in close), .015 * radius)
                         same = [(i, j) for i, j, _ in close if np.array_equal(labels[i], labels[j])]
                         self.assertGreater(len(same), 20)
-                        self.assertFalse(any(dot(projected[i], projected[j]) < -.5 for i, j in same))
+                        opposition = [(i, j) for i, j in same if dot(projected[i], projected[j]) < -.5]
+                        gates = dict(
+                            joints_ge45=np.count_nonzero(cosine[:offsets[split]] <= np.cos(np.pi / 4)),
+                            neighbor_opposition_gt120=sum(np.linalg.norm(root[i]-root[j]) <= .002 for i, j in opposition),
+                            root_spikes=np.count_nonzero(spike[:split]),
+                            prefix_turn_ge120=np.count_nonzero(prefix >= np.deg2rad(120.)),
+                            early_reversals=np.count_nonzero(reversal[:split]),
+                            non_coil_hairpins=np.count_nonzero((chord < .40 * arc[:split]) &
+                                (turn[:split] >= np.deg2rad(160.)) & (column('updo_region')[:split] != 1)),
+                            duplicate_roots=split - len(multiplicity),
+                            pitch_outside_15_50=np.count_nonzero((pitch < np.sin(np.deg2rad(15))) |
+                                                                (pitch > np.sin(np.deg2rad(50)))),
+                            opposition_6mm=len(opposition), cubic_near_crossings_90_140=contacts,
+                            closed_distal_returns=np.count_nonzero(closed & (peak > 2.2 * radius)))
+                        print(f'{name}: {stats["tail_ties"]} ties, guide gates {json.dumps(gates, default=int)}', flush=True)
+                        self.assertFalse(any(gates.values()), gates)
                         if name == 'Blonde_Twintails_P2':
                             cap = vertices[faces].mean(1) - head
                             rear = cap[(cap[:, 0] < 0) & (cap[:, 2] < .35 * radius)]
