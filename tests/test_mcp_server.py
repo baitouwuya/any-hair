@@ -170,6 +170,20 @@ class ToolTests(unittest.TestCase):
         standalone = self.tool('render_preview', **self.inputs)
         self.assertTrue(all(m['source_fraction'] > .05 for m in standalone['qa']['silhouette_coverage'].values()))
 
+    def test_preview_rejects_case_alias_input(self):
+        alias_input = self.root / 'preview_case_input.png'
+        alias_input.write_bytes(b'placeholder')
+        alias_output = self.root / 'PREVIEW_CASE_INPUT.PNG'
+        if not alias_output.exists() or alias_input.stat().st_ino != alias_output.stat().st_ino:
+            self.skipTest('Filesystem is case-sensitive')
+        error = server.call_tool('anyhair_render_preview', dict(
+            input_path=str(alias_input),
+            output_path=str(alias_output),
+        ))
+        self.assertTrue(error['isError'])
+        self.assertIn('Preview cannot replace an input', error['content'][0]['text'])
+        self.assertEqual(alias_input.read_bytes(), b'placeholder')
+
     def test_numpy_strands_lengths_and_surface_distance(self):
         mesh = load_mesh(self.hair)
         roots = mesh.positions[mesh.indices[:2]].mean(axis=1)

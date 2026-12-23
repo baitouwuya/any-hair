@@ -37,6 +37,12 @@ target_include_directories(any_hair_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/inc
 target_compile_definitions(any_hair_core PRIVATE MTG_BUILD_DLL MTG_BUILD_CARDS_V2 MTG_WLR_SEPARATE_TU)
 target_link_libraries(any_hair_core PRIVATE Threads::Threads)
 set_target_properties(any_hair_core PROPERTIES CXX_EXTENSIONS OFF CXX_VISIBILITY_PRESET hidden)
+if(APPLE)
+    set_target_properties(any_hair_core PROPERTIES
+        INSTALL_NAME_DIR "@loader_path"
+        BUILD_WITH_INSTALL_NAME_DIR ON
+    )
+endif()
 if(MSVC)
     target_compile_options(any_hair_core PRIVATE /EHsc)
 endif()

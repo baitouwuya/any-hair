@@ -168,7 +168,8 @@ def _preview(args: Json) -> Json:
     backend = args.pop('preview_backend', args.pop('backend', 'software'))
     front = args.pop('front_axis', 'AUTO')
     comparison = args.pop('output_mesh', None)
-    if any(path.resolve() == Path(p).expanduser().resolve() for p in (source_path, args['head_path'], comparison) if p):
+    target_key = commands._key(path)
+    if any(target_key == commands._key(Path(p).expanduser()) for p in (source_path, args['head_path'], comparison) if p):
         raise ValueError('Preview cannot replace an input')
     args['backend'] = args.pop('input_backend', 'auto')
     args.setdefault('scale', 1.)

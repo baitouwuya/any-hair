@@ -39,6 +39,20 @@ cwd = "D:/Projects/Blender/mesh-to-groom"
 tool_timeout_sec = 600
 ```
 
+On macOS Apple Silicon (if you do not have a separate Python 3.10+ environment with NumPy), you can use Blender's bundled Python directly (or `anyhair-mcp` after installing the macOS `arm64` wheel):
+
+```json
+{
+  "mcpServers": {
+    "anyhair": {
+      "command": "/Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13",
+      "args": ["-B", "-m", "anyhair", "mcp"],
+      "env": {"PYTHONPATH": "/path/to/any-hair"}
+    }
+  }
+}
+```
+
 ## Inspect, solve, check
 
 Start with `anyhair_doctor` and `anyhair_list_presets` (no arguments). The `groom` preset group controls density, `head` selects style, `facial` selects beard presets and `cards` sets triangle budgets. `lookdev_scope` distinguishes native geometry from Blender GN, shader and web effects. `anyhair_get_schema` accepts `{"command":"groom"}`, `cards` or `convert`; use the relevant `params_schema` or `params_schema_by_abi["2"]` for extra fields under `params`. Explicit top-level controls override matching parameters.

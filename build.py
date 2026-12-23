@@ -67,7 +67,7 @@ CARDS_ABI = ('ah_cards_abi_version', 1, (
     'ah_cards_last_error', 'ah_solve_cards_v1', 'ah_free_cards_v1',
 ))
 CARDS_V2_ABI = ('ah_cards_abi_version_v2', 2, (
-    'ah_solve_cards_v2', 'ah_free_cards_v2',
+    'ah_solve_cards_v2', 'ah_cards_motion_rig_v2', 'ah_free_cards_v2',
 ))
 
 
