@@ -6,7 +6,7 @@ import { inflateSync } from 'node:zlib';
 import { encodeCardsAtlasPng, exportCardsAtlasPng, exportCardsGlb } from '../src/cardsGltfExport.ts';
 import { Texture, Vector3 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { formatAppError } from '../src/i18n.ts';
+import { formatAppError, getLang, setLang, SUPPORTED_LANGS, t as i18nT } from '../src/i18n.ts';
 import { loadMeshFromArrayBuffer, prepareColliders, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from '../src/meshLoader.ts';
 import { exportGroomAlembic, OgawaWriter } from '../src/alembicExport.ts';
 
@@ -823,4 +823,36 @@ test('Cards Bento keeps one set of shared shader and motion controls, with finis
     assert.match(sections.get(name), /\bcards-only\b/);
     assert.match(sections.get(name), /\bstrands-only\b/);
   }
+});
+
+test('Language dropdown supports zh, en, ja, ko with full DOM and i18n coverage', (t) => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="lang-switch"/);
+  assert.match(html, /id="lang-trigger"[^>]*aria-haspopup="menu"/);
+  assert.match(html, /id="lang-menu"[^>]*role="menu"/);
+  assert.deepEqual([...SUPPORTED_LANGS], ['zh', 'en', 'ja', 'ko']);
+  for (const code of SUPPORTED_LANGS) {
+    assert.match(html, new RegExp(`data-lang-btn="${code}"`), `missing button for ${code}`);
+  }
+  const prev = getLang();
+  t.after(() => setLang(prev));
+  const i18nKeys = Array.from(new Set(Array.from(html.matchAll(/data-i18n(?:-(?:title|aria))?="([^"]+)"/g), ([, key]) => key)));
+  assert.ok(i18nKeys.length > 50, 'expected HTML i18n keys');
+  for (const code of SUPPORTED_LANGS) {
+    setLang(code);
+    assert.equal(getLang(), code);
+    for (const key of i18nKeys) {
+      const text = i18nT(key);
+      assert.equal(typeof text, 'string', `${code}.${key} must be a string`);
+      assert.ok(text.trim().length > 0, `${code}.${key} must be non-empty`);
+    }
+  }
+  setLang('ja');
+  assert.match(i18nT('mode.tabHead'), /頭髪/);
+  assert.match(i18nT('cards.trigger'), /ヘアカード/);
+  assert.match(formatAppError('solve', 'out of memory'), /メモリ/);
+  setLang('ko');
+  assert.match(i18nT('mode.tabHead'), /헤어/);
+  assert.match(i18nT('cards.trigger'), /헤어 카드/);
+  assert.match(formatAppError('solve', 'out of memory'), /메모리/);
 });

@@ -108,6 +108,62 @@ const WELCOME_COPY: Record<Lang, ReleaseCopy> = {
     cta: 'Get Started',
     closeAria: 'Close welcome dialog',
   },
+  ja: {
+    kicker: `AnyHair Core · v${CORE_VERSION}`,
+    title: 'AnyHair WebGPU Studio へようこそ',
+    subtitle: 'ネイティブ C++20 マルチスレッド WASM と WebGPU により、3D ヘアメッシュから立体グルームを生成するブラウザスタジオです。',
+    items: [
+      {
+        badge: '01',
+        title: 'ソリッド髪メッシュから立体ヘアをワンクリック生成',
+        desc: 'Tripo AI / ZBrush / Blender のヘアメッシュ（.glb / .gltf / .obj）を読み込み、頭皮フィットから多層 3D ストランドを自動生成（最大 500 万面対応）。',
+      },
+      {
+        badge: '02',
+        title: 'リアルタイム GPU 造形 & 物理プレビュー',
+        desc: '60 FPS で子毛密度・太さ・束感・アホ毛・PBR ヘアシェーディング（3D Self-AO 付き）を調整でき、XPBD 物理スウェイも即座に確認できます。',
+      },
+      {
+        badge: '03',
+        title: '主要 3D ツールへそのままエクスポート',
+        desc: 'Unreal / Blender 用 Alembic (.abc)、バインド頭皮 (.obj)、Maya XGen 一括バンドル (.zip) に対応。サンプルまたは中央の + から開始できます。',
+      },
+    ],
+    noticeLabel: 'ご案内',
+    noticeText:
+      'Web 版はブラウザの VRAM・WebGPU ドライバ・サンドボックス制限の影響を受けるため、高密度モデルでは不完全な結果や動作不良が起きる場合があります。最高の安定性と品質にはネイティブ Blender アドオンを推奨します：',
+    noticeLinkText: 'Blender アドオンを入手 ↗',
+    cta: 'はじめる',
+    closeAria: 'ウェルカムダイアログを閉じる',
+  },
+  ko: {
+    kicker: `AnyHair Core · v${CORE_VERSION}`,
+    title: 'AnyHair WebGPU Studio에 오신 것을 환영합니다',
+    subtitle: '네이티브 C++20 멀티스레드 WASM과 WebGPU로 스컬프팅 헤어 메시를 입체 그룸으로 변환하는 브라우저 스튜디오입니다.',
+    items: [
+      {
+        badge: '01',
+        title: '솔리드 헤어 블록을 입체 모발로 원클릭 변환',
+        desc: 'Tripo AI / ZBrush / Blender 헤어 메시(.glb / .gltf / .obj)를 불러와 두피 피팅과 다층 3D 모발을 자동 생성합니다(최대 500만 삼각형 지원).',
+      },
+      {
+        badge: '02',
+        title: '실시간 GPU 스타일링 및 물리 프리뷰',
+        desc: '60 FPS로 자식모 밀도, 굵기, 뭉침, 잔머리 및 PBR 셰이딩(실시간 3D Self-AO 포함)을 조절하고 XPBD 고개 흔들기 물리를 즉시 확인할 수 있습니다.',
+      },
+      {
+        badge: '03',
+        title: '주요 엔진용 에셋 즉시 내보내기',
+        desc: 'Unreal / Blender Alembic(.abc), 바인딩 두피(.obj), Maya XGen 패키지(.zip) 내보내기를 지원합니다. 샘플 또는 중앙 + 버튼을 눌러 시작하세요.',
+      },
+    ],
+    noticeLabel: '안내',
+    noticeText:
+      '웹 버전은 브라우저 VRAM, WebGPU 드라이버 및 샌드박스 제약으로 인해 일부 기기나 대용량 모델에서 오류가 발생할 수 있습니다. 최상의 안정성과 품질을 원하시면 네이티브 Blender 애드온을 권장합니다:',
+    noticeLinkText: 'Blender 애드온 받기 ↗',
+    cta: '시작하기',
+    closeAria: '환영 창 닫기',
+  },
 };
 
 const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
@@ -177,6 +233,72 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
     cta: 'Got It',
     closeAria: 'Close release notes dialog',
   },
+  ja: {
+    kicker: `コア更新 · v${CORE_VERSION}`,
+    title: `AnyHair コアを v${CORE_VERSION} へ更新しました`,
+    subtitle: 'ストランド計算品質（マクロマスターガイド・編み込み/継ぎ目/貫通対策）、Blender ルックデブ、WebGPU スタジオ UI を大幅に強化しました：',
+    items: [
+      {
+        badge: 'ガイド',
+        title: 'スタジオ品質の Macro Master Guides と編み込み・束口修正',
+        desc: '約 580〜605 本の C² 滑らかなマスターガイドを生成し 64k レンダリング毛と正確に連動。ツイン編み込み、浮き彫り編み込み、こめかみ凹み、頭部貫通を改善。',
+      },
+      {
+        badge: '質感',
+        title: 'Blender に Huang ヘア BSDF とフェザー頭皮キャップを追加',
+        desc: 'Principled Hair BSDF の CHIANG / HUANG 切替、測地フェザー付きマット頭皮底面、Cycles 24 バウンス透過プレビューに対応。',
+      },
+      {
+        badge: 'WEB UI',
+        title: '横並びモードタブ & 独立物理パッケージ @baitouwuya/webgpu-xpbd',
+        desc: 'ドロップダウンを廃止し、GPU 弾性スライドタブ（頭髪 / ヒゲ / ヘアカード Beta）と滑らかなパネル伸縮アニメーションを採用。',
+      },
+      {
+        badge: 'カード',
+        title: 'Beta ヘアカード生成・共通プリセット・評価ツールを継続強化',
+        desc: 'ネイティブ C++20/WASM によるヘアカード（.glb / アトラス PNG 出力）に加え、共通プリセット・anyhair-mcp・品質評価ツールを搭載。',
+      },
+    ],
+    noticeLabel: 'ご案内',
+    noticeText:
+      'Web 版にはブラウザの WebGPU / VRAM / WASM 制限があります。起動エラーや複雑なモデルの計算にはネイティブ Blender アドオンのご利用をおすすめします：',
+    noticeLinkText: 'Blender アドオンを入手 ↗',
+    cta: '了解',
+    closeAria: '更新情報を閉じる',
+  },
+  ko: {
+    kicker: `코어 업데이트 · v${CORE_VERSION}`,
+    title: `AnyHair 코어가 v${CORE_VERSION}(으)로 업데이트되었습니다`,
+    subtitle: '이번 업데이트는 모발 솔버 품질(매크로 마스터 가이드, 땋은 머리/이음새/관통 개선), Blender 룩뎁 및 WebGPU 스튜디오 UI를 강화했습니다:',
+    items: [
+      {
+        badge: '가이드',
+        title: '스튜디오급 Macro Master Guides 및 땋은 머리·묶음 개선',
+        desc: '약 580~605개의 C² 마스터 가이드를 생성해 64k 렌더 모발과 정밀 바인딩하며, 양갈래 땋기·관자놀이 함몰·두개골 관통 문제를 해결했습니다.',
+      },
+      {
+        badge: '룩뎁',
+        title: 'Blender Huang 헤어 BSDF 및 페더 무광 두피 캡 추가',
+        desc: 'Principled Hair BSDF의 CHIANG / HUANG 모델 전환, 측지 페더링 두피 캡, Cycles 24 바운스 투과 프리뷰를 지원합니다.',
+      },
+      {
+        badge: 'WEB UI',
+        title: '가로형 모드 탭 전환 및 독립 @baitouwuya/webgpu-xpbd 패키지',
+        desc: '드롭다운 대신 GPU 탄성 슬라이드 탭(헤어 / 수염 / 카드 Beta)과 부드러운 패널 높이 전환을 적용하고 XPBD 물리 패키지를 분리했습니다.',
+      },
+      {
+        badge: '카드',
+        title: 'Beta 헤어 카드 파이프라인, 공유 프리셋 및 평가 도구',
+        desc: 'Beta 헤어 카드(.glb 및 아틀라스 PNG 내보내기)와 Addon/CLI 공유 프리셋, anyhair-mcp 및 모발 품질 평가 도구를 함께 제공합니다.',
+      },
+    ],
+    noticeLabel: '안내',
+    noticeText:
+      '웹 버전은 브라우저 WebGPU, VRAM 및 WASM 샌드박스 한계가 있습니다. 실행 오류나 대용량 모델 계산 시 네이티브 Blender 애드온 사용을 권장합니다:',
+    noticeLinkText: 'Blender 애드온 받기 ↗',
+    cta: '확인',
+    closeAria: '업데이트 안내 닫기',
+  },
 };
 
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
@@ -189,6 +311,16 @@ const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
     badge: `Web ${WEB_VERSION}`,
     summary: 'Web updated to v1.3.1: Macro Master Guides, braid/seam/head-clearance solver fixes, animated mode dock & @baitouwuya/webgpu-xpbd',
     closeAria: 'Dismiss web update notice',
+  },
+  ja: {
+    badge: `Web ${WEB_VERSION}`,
+    summary: 'Web 版を v1.3.1 へ更新：Macro Master Guides、編み込み・貫通改善、横並びモードタブ、独立 WebGPU XPBD 対応',
+    closeAria: 'Web 更新通知を閉じる',
+  },
+  ko: {
+    badge: `Web ${WEB_VERSION}`,
+    summary: 'Web v1.3.1 업데이트: Macro Master Guides, 땋은 머리·관통 개선, 가로형 모드 탭 및 독립 WebGPU XPBD 적용',
+    closeAria: '웹 업데이트 알림 닫기',
   },
 };
 

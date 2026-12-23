@@ -2731,50 +2731,186 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: linear-gradient(155deg, rgba(248, 250, 255, 0.86), rgba(226, 233, 245, 0.74));
 }
 .lang-switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 4px;
+}
+.lang-trigger-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 11px;
   border-radius: 999px;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.68), rgba(236, 240, 247, 0.48));
   border: 1px solid rgba(255, 255, 255, 0.78);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.72), rgba(236, 240, 247, 0.52));
   backdrop-filter: blur(18px) saturate(145%);
   -webkit-backdrop-filter: blur(18px) saturate(145%);
   box-shadow:
     inset 0 1px 1px rgba(255, 255, 255, 0.92),
     0 12px 28px -8px rgba(15, 23, 42, 0.24),
     0 3px 8px rgba(15, 23, 42, 0.10);
+  color: rgba(30, 41, 59, 0.86);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.18s ease, color 0.18s ease, transform 0.16s ease, box-shadow 0.18s ease;
+}
+.lang-trigger-btn:hover,
+.lang-switch.open .lang-trigger-btn {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.90), rgba(238, 244, 255, 0.80));
+  color: var(--ink);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.98),
+    0 14px 30px -8px rgba(37, 99, 235, 0.26),
+    0 4px 10px rgba(15, 23, 42, 0.12);
+}
+.lang-globe-icon {
+  width: 13.5px;
+  height: 13.5px;
+  color: #2563eb;
+  flex-shrink: 0;
+}
+.lang-caret-icon {
+  width: 12px;
+  height: 12px;
+  color: rgba(30, 41, 59, 0.58);
+  flex-shrink: 0;
+  transition: transform 0.22s cubic-bezier(0.22, 1.12, 0.36, 1), color 0.18s ease;
+}
+.lang-switch.open .lang-caret-icon {
+  transform: rotate(180deg);
+  color: #2563eb;
 }
 /* On Start Screen, disable live backdrop-filter above 28 moving blocks so Chromium compositor runs at locked 120 FPS */
-#app[data-stage="landing"] .lang-switch {
+#app[data-stage="landing"] .lang-trigger-btn {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   background: linear-gradient(155deg, rgba(248, 250, 255, 0.86), rgba(226, 233, 245, 0.74));
 }
-.lang-switch-btn {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: rgba(30, 41, 59, 0.68);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  line-height: 1;
-  padding: 6px 11px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease, transform 0.14s ease;
-}
-.lang-switch-btn:hover {
-  color: var(--ink);
-}
-.lang-switch-btn.active {
-  background: rgba(255, 255, 255, 0.92);
-  color: var(--ink);
+.lang-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 95;
+  min-width: 152px;
+  padding: 5px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.88), rgba(238, 243, 251, 0.78));
+  border: 1px solid rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(22px) saturate(175%);
+  -webkit-backdrop-filter: blur(22px) saturate(175%);
   box-shadow:
-    0 2px 6px rgba(15, 23, 42, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 1);
+    inset 0 1px 1px rgba(255, 255, 255, 0.96),
+    0 18px 40px -10px rgba(15, 23, 42, 0.30),
+    0 4px 12px rgba(15, 23, 42, 0.12);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(-6px) scale(0.96);
+  transform-origin: top right;
+  transition:
+    opacity 0.2s ease,
+    transform 0.24s cubic-bezier(0.22, 1.12, 0.36, 1),
+    visibility 0.2s ease;
+}
+/* Invisible hover bridge between trigger pill and dropdown panel so pointer never drops hover */
+.lang-menu::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -10px;
+  height: 10px;
+}
+#app[data-stage="landing"] .lang-menu {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: linear-gradient(155deg, rgba(250, 252, 255, 0.96), rgba(236, 241, 250, 0.94));
+}
+.lang-switch.open .lang-menu {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+@media (hover: hover) and (pointer: fine) {
+  .lang-switch:not(.hover-suppressed):hover .lang-menu {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+  }
+  .lang-switch:not(.hover-suppressed):hover .lang-caret-icon {
+    transform: rotate(180deg);
+    color: #2563eb;
+  }
+}
+.lang-option {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: rgba(30, 41, 59, 0.84);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.1;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.lang-option:hover {
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--ink);
+}
+.lang-option.active {
+  background: rgba(37, 99, 235, 0.11);
+  border-color: rgba(37, 99, 235, 0.22);
+  color: #1d4ed8;
+  font-weight: 700;
+}
+.lang-option-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.lang-option-code {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: rgba(30, 41, 59, 0.45);
+}
+.lang-option.active .lang-option-code {
+  color: rgba(29, 78, 216, 0.78);
+}
+.lang-option-check {
+  width: 13px;
+  height: 13px;
+  color: #2563eb;
+  opacity: 0;
+  transform: scale(0.75);
+  transition: opacity 0.16s ease, transform 0.18s ease;
+}
+.lang-option.active .lang-option-check {
+  opacity: 1;
+  transform: scale(1);
 }
 @media (max-width: 640px) {
   .top-right-tools {
@@ -2786,12 +2922,12 @@ input[type="range"]::-webkit-slider-thumb:hover {
     padding: 6px 10px;
     font-size: 11px;
   }
-  .lang-switch {
-    padding: 3px;
-  }
-  .lang-switch-btn {
-    padding: 5px 9px;
+  .lang-trigger-btn {
+    padding: 6px 9px;
     font-size: 11px;
+  }
+  .lang-menu {
+    min-width: 142px;
   }
 }
 

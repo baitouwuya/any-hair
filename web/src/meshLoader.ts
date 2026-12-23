@@ -3,7 +3,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
-import { getLang } from './i18n.ts';
+import { pickLang } from './i18n.ts';
 import type {
   LoadedMesh,
   MeshDiagnostics,
@@ -1000,7 +1000,12 @@ async function parseObject3D(root: THREE.Object3D, name: string, options: MeshIm
   });
 
   if (totalVerts === 0 || totalTris === 0) {
-    throw new Error(getLang() === 'en' ? 'No valid triangle mesh found in file' : '模型中未找到有效三角网格');
+    throw new Error(pickLang({
+      zh: '模型中未找到有效三角网格',
+      en: 'No valid triangle mesh found in file',
+      ja: 'ファイル内に有効な三角形メッシュが見つかりません',
+      ko: '파일에서 유효한 삼각형 메시를 찾을 수 없습니다',
+    }));
   }
 
   const positions = new Float32Array(totalVerts * 3);
@@ -1369,9 +1374,12 @@ export function prefetchMeshUrl(url: string): Promise<ArrayBuffer> {
     pending = fetch(url).then((res) => {
       if (!res.ok) {
         throw new Error(
-          getLang() === 'en'
-            ? `Failed to download mesh (${res.status}): ${url}`
-            : `下载模型失败 (${res.status}): ${url}`,
+          pickLang({
+            zh: `下载模型失败 (${res.status}): ${url}`,
+            en: `Failed to download mesh (${res.status}): ${url}`,
+            ja: `メッシュのダウンロードに失敗しました (${res.status}): ${url}`,
+            ko: `메시 다운로드 실패 (${res.status}): ${url}`,
+          }),
         );
       }
       return res.arrayBuffer();

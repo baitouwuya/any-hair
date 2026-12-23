@@ -5,7 +5,7 @@ import {
 } from '@baitouwuya/webgpu-xpbd';
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { GpuDeviceSnapshot } from './diagnostics';
-import { getLang } from './i18n';
+import { pickLang } from './i18n';
 import backdropWgsl from './shaders/backdrop.wgsl?raw';
 import finishWgsl from './shaders/finish.wgsl?raw';
 import hairAoWgsl from './shaders/hairAo.wgsl?raw';
@@ -742,9 +742,12 @@ export class WebGPUGroomRenderer {
   async init(): Promise<void> {
     if (!navigator.gpu) {
       throw new Error(
-        getLang() === 'en'
-          ? 'WebGPU is not supported in this browser (please use latest Chrome / Edge with hardware acceleration enabled)'
-          : '当前浏览器不支持 WebGPU（请使用最新版 Chrome / Edge 并开启硬件加速）',
+        pickLang({
+          zh: '当前浏览器不支持 WebGPU（请使用最新版 Chrome / Edge 并开启硬件加速）',
+          en: 'WebGPU is not supported in this browser (please use latest Chrome / Edge with hardware acceleration enabled)',
+          ja: 'このブラウザは WebGPU に対応していません（最新の Chrome / Edge でハードウェアアクセラレーションを有効にしてください）',
+          ko: '이 브라우저는 WebGPU를 지원하지 않습니다 (최신 Chrome / Edge에서 하드웨어 가속을 활성화해 주세요)',
+        }),
       );
     }
 
@@ -798,16 +801,22 @@ export class WebGPUGroomRenderer {
       const rawMsg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? '');
       if (/dxil\.dll|EnsureDXCLibraries|PlatformFunctionsD3D12/i.test(rawMsg)) {
         throw new Error(
-          getLang() === 'en'
-            ? 'WebGPU D3D12 initialization failed (dxil.dll error 87). Please update Chrome/Edge & GPU drivers, or open chrome://flags → enable Vulkan / switch ANGLE backend and relaunch.'
-            : 'WebGPU 显卡驱动初始化失败（Windows D3D12 加载 dxil.dll 错误 87）。请更新 Chrome/Edge 与显卡驱动，或在 chrome://flags 中切换 ANGLE/Vulkan 图形后端后重启浏览器。',
+          pickLang({
+            zh: 'WebGPU 显卡驱动初始化失败（Windows D3D12 加载 dxil.dll 错误 87）。请更新 Chrome/Edge 与显卡驱动，或在 chrome://flags 中切换 ANGLE/Vulkan 图形后端后重启浏览器。',
+            en: 'WebGPU D3D12 initialization failed (dxil.dll error 87). Please update Chrome/Edge & GPU drivers, or open chrome://flags → enable Vulkan / switch ANGLE backend and relaunch.',
+            ja: 'WebGPU D3D12 の初期化に失敗しました（dxil.dll エラー 87）。Chrome/Edge と GPU ドライバを更新するか、chrome://flags で Vulkan / ANGLE バックエンドを切り替えて再起動してください。',
+            ko: 'WebGPU D3D12 초기화에 실패했습니다 (dxil.dll 오류 87). Chrome/Edge 및 GPU 드라이버를 업데이트하거나 chrome://flags에서 Vulkan/ANGLE 백엔드를 전환한 뒤 브라우저를 재시작하세요.',
+          }),
         );
       }
       throw new Error(
         rawMsg ||
-          (getLang() === 'en'
-            ? 'Failed to acquire a WebGPU graphics device'
-            : '未能获取 WebGPU 显卡设备'),
+          pickLang({
+            zh: '未能获取 WebGPU 显卡设备',
+            en: 'Failed to acquire a WebGPU graphics device',
+            ja: 'WebGPU グラフィックデバイスを取得できませんでした',
+            ko: 'WebGPU 그래픽 디바이스를 가져오지 못했습니다',
+          }),
       );
     }
 
@@ -825,7 +834,12 @@ export class WebGPUGroomRenderer {
 
     const ctx = this.canvas.getContext('webgpu');
     if (!ctx) {
-      throw new Error(getLang() === 'en' ? 'Failed to create WebGPU canvas context' : '无法创建 WebGPU Canvas 上下文');
+      throw new Error(pickLang({
+        zh: '无法创建 WebGPU Canvas 上下文',
+        en: 'Failed to create WebGPU canvas context',
+        ja: 'WebGPU Canvas コンテキストを作成できませんでした',
+        ko: 'WebGPU Canvas 컨텍스트를 생성하지 못했습니다',
+      }));
     }
     this.ctx = ctx;
     this.format = navigator.gpu.getPreferredCanvasFormat();

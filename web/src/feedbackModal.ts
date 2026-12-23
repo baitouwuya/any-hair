@@ -1,5 +1,5 @@
 import { collectDeviceInfo, getRecentLogs, recordLog, type GpuDeviceSnapshot } from './diagnostics';
-import { getLang, onLangChange, type Lang } from './i18n';
+import { getLang, onLangChange, pickLang, type Lang } from './i18n';
 import { CORE_VERSION, WEB_VERSION } from './releaseNotes';
 import type { LoadedMesh } from './types';
 
@@ -162,6 +162,80 @@ const COPY: Record<Lang, FeedbackCopy> = {
     errModelTooLarge: 'Compressed model still exceeds 30 MB; uncheck source mesh upload and retry',
     errSubmitFailed: 'Upload failed. Please check your connection and try again',
     successMsg: 'Feedback received — thank you for helping improve AnyHair!',
+  },
+  ja: {
+    kicker: 'FEEDBACK · フィードバック',
+    title: 'フィードバックを送信',
+    subtitleLanding: 'スタート画面からはテキストのみ送信されます（ログイン不要）。モデルやレンダリング画像を添付する場合はスタジオ内で開いてください。',
+    subtitleStudio: 'ログイン不要で送信できます。現在のモデルと 6 方向プレビューをローカルで圧縮し、プライベートストレージへ安全に送信します。',
+    categoryLabel: '問題の種類',
+    categories: [
+      { value: 'solve_error', label: '計算エラー / ヘア生成失敗' },
+      { value: 'hair_quality', label: '毛束の破損 / 欠損 / 方向異常' },
+      { value: 'gpu_compat', label: 'WebGPU 画面真っ暗 / クラッシュ / 重い' },
+      { value: 'export_issue', label: 'エクスポート異常（UE / Blender / Maya XGen）' },
+      { value: 'feature', label: '機能要望 / その他' },
+    ],
+    descLabel: '詳細',
+    optionalTag: '（任意）',
+    descPlaceholder: '発生した現象や改善要望をご記入ください（未入力でも送信可）…',
+    consentAssetsTitle: '現在の元モデルと 6 方向レンダリング画像を添付する',
+    consentAssetsSub: '送信時に 6 方向ビュー（AVIF / WebP）を自動取得し、モデルとテクスチャを Draco + WebP + Gzip で圧縮して原因調査のみに使用します',
+    consentAssetsSampleTitle: '現在の 6 方向レンダリング画像を添付する',
+    consentAssetsSampleSub: '内蔵サンプルの元モデルは送信せず、6 方向ビュー（AVIF / WebP）のみ添付して通信量を節約します',
+    consentDeviceTitle: 'デバイス情報と動作ログを添付する',
+    consentDeviceSub: 'ブラウザ・WebGPU アダプタ・計算パラメータ・直近のエラーログを含め、互換性問題の特定に役立てます',
+    landingNote: 'スタート画面ではモデルや画像は収集されず、選択した種別とテキストのみ送信されます。',
+    capturingRender: '6 方向ビューの生成とモデル圧縮中…',
+    renderReadyLabel: '',
+    renderUnavailable: '',
+    modelReadyFmt: (name, tris) => `${name}（${(tris / 1000).toFixed(1)}k 面）`,
+    sampleReadyFmt: (id) => `内蔵サンプル ${id}`,
+    submitBtn: '送信する',
+    compressingBtn: '6 方向ビュー取得・圧縮中…',
+    compressingViewsOnlyBtn: '6 方向ビュー取得中…',
+    submittingBtn: '送信中…',
+    closeAria: 'フィードバック画面を閉じる',
+    errModelTooLarge: '圧縮後のモデルが 30 MB を超えています。「元モデルを添付」のチェックを外して再送信してください',
+    errSubmitFailed: '送信に失敗しました。ネットワークを確認して再試行してください',
+    successMsg: 'フィードバックを受信しました。AnyHair の改善にご協力ありがとうございます！',
+  },
+  ko: {
+    kicker: 'FEEDBACK · 피드백',
+    title: '피드백 보내기',
+    subtitleLanding: '시작 화면에서는 텍스트 피드백만 전송됩니다(로그인 불필요). 모델과 렌더 이미지를 함께 보내려면 스튜디오에서 열어 주세요.',
+    subtitleStudio: '로그인 없이 제출할 수 있습니다. 현재 원본 모델과 6방향 렌더 뷰를 로컬에서 압축해 비공개 저장소로 전송합니다.',
+    categoryLabel: '문의 유형',
+    categories: [
+      { value: 'solve_error', label: '계산 오류 / 모발 생성 실패' },
+      { value: 'hair_quality', label: '모발 깨짐 / 누락 / 방향 이상' },
+      { value: 'gpu_compat', label: 'WebGPU 빈 화면 / 충돌 / 끊김' },
+      { value: 'export_issue', label: '내보내기 오류 (UE / Blender / Maya XGen)' },
+      { value: 'feature', label: '기능 제안 / 기타 의견' },
+    ],
+    descLabel: '상세 내용',
+    optionalTag: '(선택)',
+    descPlaceholder: '발생한 문제나 개선 아이디어를 간단히 적어 주세요(선택 사항)…',
+    consentAssetsTitle: '현재 원본 모델 및 6방향 렌더 스냅샷 포함',
+    consentAssetsSub: '제출 시 6방향 뷰(AVIF / WebP)를 자동 캡처하고 모델·텍스처를 Draco + WebP + Gzip으로 압축해 문제 분석 용도로만 사용합니다',
+    consentAssetsSampleTitle: '현재 6방향 렌더 스냅샷 포함',
+    consentAssetsSampleSub: '내장 샘플 모델은 중복 업로드하지 않고 6방향 뷰(AVIF / WebP)만 첨부해 데이터 사용량을 절약합니다',
+    consentDeviceTitle: '기기 정보 및 실행 로그 포함',
+    consentDeviceSub: '브라우저, WebGPU GPU 모델, 솔버 파라미터 및 최근 오류 로그를 포함해 호환성 진단에 활용합니다',
+    landingNote: '시작 화면에서는 모델이나 스크린샷을 수집하지 않으며 선택한 유형과 텍스트만 전송합니다.',
+    capturingRender: '6방향 뷰 렌더링 및 모델 압축 중…',
+    renderReadyLabel: '',
+    renderUnavailable: '',
+    modelReadyFmt: (name, tris) => `${name} (${(tris / 1000).toFixed(1)}k 면)`,
+    sampleReadyFmt: (id) => `내장 샘플 ${id}`,
+    submitBtn: '피드백 제출',
+    compressingBtn: '6방향 뷰 캡처 및 압축 중…',
+    compressingViewsOnlyBtn: '6방향 뷰 캡처 중…',
+    submittingBtn: '업로드 중…',
+    closeAria: '피드백 창 닫기',
+    errModelTooLarge: '압축된 모델이 30 MB를 초과합니다. "원본 모델 포함"을 해제한 뒤 다시 제출해 주세요',
+    errSubmitFailed: '업로드에 실패했습니다. 네트워크 연결을 확인한 뒤 다시 시도해 주세요',
+    successMsg: '피드백이 접수되었습니다. AnyHair 개선에 참여해 주셔서 감사합니다!',
   },
 };
 
@@ -673,8 +747,17 @@ export function initFeedbackModal(getContext: () => FeedbackContextSnapshot): Fe
     const ctx = activeSnapshot ?? getContext();
     const isStudio = ctx.stage === 'studio';
 
-    if (triggerLabel) triggerLabel.textContent = lang === 'en' ? 'Feedback' : '反馈';
-    if (triggerBtn) triggerBtn.title = lang === 'en' ? 'Send feedback or report an issue' : '提交问题反馈';
+    if (triggerLabel) {
+      triggerLabel.textContent = pickLang({ zh: '反馈', en: 'Feedback', ja: 'フィードバック', ko: '피드백' });
+    }
+    if (triggerBtn) {
+      triggerBtn.title = pickLang({
+        zh: '提交问题反馈',
+        en: 'Send feedback or report an issue',
+        ja: 'フィードバックを送信・不具合を報告',
+        ko: '피드백 보내기 또는 문제 신고',
+      });
+    }
     if (kickerEl) kickerEl.textContent = copy.kicker;
     if (titleEl) titleEl.textContent = copy.title;
     if (subtitleEl) subtitleEl.textContent = isStudio ? copy.subtitleStudio : copy.subtitleLanding;

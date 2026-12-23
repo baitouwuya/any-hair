@@ -3,7 +3,7 @@ import { initRuntimeDiagnostics, recordLog } from './diagnostics';
 import { exportCardsAtlasPng, exportCardsGlb } from './cardsGltfExport';
 import { exportXGenBundleZip } from './xgenExport';
 import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
-import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangChange, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey, type Lang } from './i18n';
+import { applyDomTranslations, formatAppError, formatTriCount, getLang, isLang, onLangChange, pickLang, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareColliders, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
@@ -51,11 +51,44 @@ const HEAD_LOOK_KEYS = [
 async function bootstrap() {
   initRuntimeDiagnostics();
   applyDomTranslations();
+  const langSwitch = document.getElementById('lang-switch');
+  const langTrigger = document.getElementById('lang-trigger') as HTMLButtonElement | null;
+  const setLangMenuOpen = (open: boolean, suppressHover = false) => {
+    if (!langSwitch) return;
+    langSwitch.classList.toggle('open', open);
+    langSwitch.classList.toggle('hover-suppressed', !open && suppressHover);
+    langTrigger?.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  langTrigger?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const nextOpen = !langSwitch?.classList.contains('open');
+    setLangMenuOpen(nextOpen, !nextOpen);
+  });
+  langSwitch?.addEventListener('mouseenter', () => {
+    langSwitch.classList.remove('hover-suppressed');
+  });
+  langSwitch?.addEventListener('mouseleave', () => {
+    langSwitch.classList.remove('hover-suppressed');
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-lang-btn]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const next = btn.dataset.langBtn as Lang | undefined;
-      if (next === 'zh' || next === 'en') setLang(next);
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const next = btn.dataset.langBtn;
+      if (isLang(next)) setLang(next);
+      setLangMenuOpen(false, true);
+      btn.blur();
     });
+  });
+  document.addEventListener('click', (ev) => {
+    if (langSwitch?.classList.contains('open') && !langSwitch.contains(ev.target as Node)) {
+      setLangMenuOpen(false);
+    }
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && langSwitch?.classList.contains('open')) {
+      setLangMenuOpen(false, true);
+      langTrigger?.focus();
+    }
   });
   initReleaseModal();
 
@@ -483,22 +516,57 @@ async function bootstrap() {
     switch (data.stage) {
       case 'init':
       case 'wasm_load':
-        return 'Loading multi-threaded WASM engine...';
+        return pickLang({
+          zh: '正在加载多线程 WASM 引擎...',
+          en: 'Loading multi-threaded WASM engine...',
+          ja: 'マルチスレッド WASM エンジン読込中...',
+          ko: '멀티스레드 WASM 엔진 로딩 중...',
+        });
       case 'wasm_init':
-        return data.is64 ? 'Initializing 64-bit worker pool & memory (16GB)...' : 'Initializing worker pool & memory...';
-      case 'solving':
+        return data.is64
+          ? pickLang({
+            zh: '正在初始化 64 位线程池与内存 (16GB)...',
+            en: 'Initializing 64-bit worker pool & memory (16GB)...',
+            ja: '64 ビットワーカプールとメモリ (16GB) を初期化中...',
+            ko: '64비트 워커 풀 및 메모리(16GB) 초기화 중...',
+          })
+          : pickLang({
+            zh: '正在初始化线程池与内存...',
+            en: 'Initializing worker pool & memory...',
+            ja: 'ワーカプールとメモリを初期化中...',
+            ko: '워커 풀 및 메모리 초기화 중...',
+          });
+      case 'solving': {
         if (isCards()) return `${t('cards.solving')} (${data.threadCount ?? 1}T)`;
-        return `Solving ${(data.strandCount ?? 20000).toLocaleString()} strands (${data.threadCount ?? 16}T)...`;
+        const strands = (data.strandCount ?? 20000).toLocaleString();
+        const threads = data.threadCount ?? 16;
+        return pickLang({
+          zh: `正在解算 ${strands} 根发丝 (${threads}T)...`,
+          en: `Solving ${strands} strands (${threads}T)...`,
+          ja: `${strands} 本のストランドを計算中 (${threads}T)...`,
+          ko: `${strands} 가닥 계산 중 (${threads}T)...`,
+        });
+      }
       case 'pack_gpu':
-        return 'Packing WebGPU buffers & clump guides...';
+        return pickLang({
+          zh: '正在打包 WebGPU 缓冲区与簇引导...',
+          en: 'Packing WebGPU buffers & clump guides...',
+          ja: 'WebGPU バッファと束ガイドをパック中...',
+          ko: 'WebGPU 버퍼 및 클럼프 가이드 패킹 중...',
+        });
       case 'transfer':
-        return 'Uploading groom to WebGPU...';
+        return pickLang({
+          zh: '正在上传毛发数据至 WebGPU...',
+          en: 'Uploading groom to WebGPU...',
+          ja: 'グルームを WebGPU にアップロード中...',
+          ko: '그룸 데이터를 WebGPU에 업로드 중...',
+        });
       default:
-        return data.message ?? 'Solving...';
+        return data.message ?? t('solver.solving');
     }
   };
 
-  const cardCountLabel = (n: number) => `${n.toLocaleString()} ${getLang() === 'en' ? 'cards' : '片'}`;
+  const cardCountLabel = (n: number) => `${n.toLocaleString()} ${pickLang({ zh: '片', en: 'cards', ja: '枚', ko: '장' })}`;
   const syncExportSummary = () => {
     const strands = Boolean(currentGroom);
     $('sum-export-formats').textContent = isCards() ? 'GLB / PNG' : 'ABC / XGEN';
@@ -516,9 +584,13 @@ async function bootstrap() {
     if (currentCards) {
       $('sum-export').textContent = `${cardCountLabel(currentCards.stats.cardCount)} · GLB`;
     } else if (currentGroom) {
-      $('sum-export').textContent = getLang() === 'en'
-        ? `${currentGroom.renderCount.toLocaleString()} strands ready`
-        : `${currentGroom.renderCount.toLocaleString()} 发丝就绪`;
+      const rendered = currentGroom.renderCount.toLocaleString();
+      $('sum-export').textContent = pickLang({
+        zh: `${rendered} 发丝就绪`,
+        en: `${rendered} strands ready`,
+        ja: `${rendered} 本 出力可`,
+        ko: `${rendered} 가닥 준비됨`,
+      });
     } else if (sourceMesh) {
       $('sum-export').textContent = t('export.pending');
     } else {
@@ -622,17 +694,28 @@ async function bootstrap() {
       const fallbackAxisLabel = autoFrontNoticeAxis !== null ? (FRONT_LABELS[autoFrontNoticeAxis] ?? '+X') : null;
       const sparseThreshold = Math.max(200, Math.round(lastSolveTargetStrands * 0.15));
       const isSeverelySparse = !next.facial && currentGroom.renderCount < sparseThreshold;
+      const renderedCount = currentGroom.renderCount.toLocaleString();
+      const targetCount = lastSolveTargetStrands.toLocaleString();
       const doneMsg = isSeverelySparse
-        ? (getLang() === 'en'
-          ? `Only ${currentGroom.renderCount.toLocaleString()} strands generated (target ${lastSolveTargetStrands.toLocaleString()}).\nTry switching Front Axis (+X / -X / +Y / -Y) in bottom "Solve Hair", or click ↻90° if sideways. (Click to dismiss)`
-          : `仅生成 ${currentGroom.renderCount.toLocaleString()} 根发丝（远低于目标 ${lastSolveTargetStrands.toLocaleString()} 根）。\n请在底部「发丝解算」→「正脸朝向」手动切换 +X / -X / +Y / -Y 重试，若模型躺倒请先点 ↻90°。（点击关闭）`)
+        ? pickLang({
+          zh: `仅生成 ${renderedCount} 根发丝（远低于目标 ${targetCount} 根）。\n请在底部「发丝解算」→「正脸朝向」手动切换 +X / -X / +Y / -Y 重试，若模型躺倒请先点 ↻90°。（点击关闭）`,
+          en: `Only ${renderedCount} strands generated (target ${targetCount}).\nTry switching Front Axis (+X / -X / +Y / -Y) in bottom "Solve Hair", or click ↻90° if sideways. (Click to dismiss)`,
+          ja: `${renderedCount} 本のみ生成されました（目標 ${targetCount} 本）。\n下部の「ヘア計算」→「正面軸」で +X / -X / +Y / -Y を切り替えるか、横倒しの場合は ↻90° を押して再試行してください。（クリックで閉じる）`,
+          ko: `${renderedCount} 가닥만 생성되었습니다(목표 ${targetCount} 가닥).\n하단 「헤어 계산」→「정면 축」에서 +X / -X / +Y / -Y를 바꾸거나, 누워 있으면 ↻90°를 눌러 다시 시도하세요. (클릭하여 닫기)`,
+        })
         : fallbackAxisLabel
-          ? (getLang() === 'en'
-            ? `Done · ${currentGroom.renderCount.toLocaleString()} strands (view front ${fallbackAxisLabel})`
-            : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝（已按视角正脸 ${fallbackAxisLabel}）`)
-          : (getLang() === 'en'
-            ? `Done · ${currentGroom.renderCount.toLocaleString()} strands`
-            : `解算完成 · ${currentGroom.renderCount.toLocaleString()} 根发丝`);
+          ? pickLang({
+            zh: `解算完成 · ${renderedCount} 根发丝（已按视角正脸 ${fallbackAxisLabel}）`,
+            en: `Done · ${renderedCount} strands (view front ${fallbackAxisLabel})`,
+            ja: `計算完了 · ${renderedCount} 本（視点正面 ${fallbackAxisLabel}）`,
+            ko: `계산 완료 · ${renderedCount} 가닥 (시점 정면 ${fallbackAxisLabel})`,
+          })
+          : pickLang({
+            zh: `解算完成 · ${renderedCount} 根发丝`,
+            en: `Done · ${renderedCount} strands`,
+            ja: `計算完了 · ${renderedCount} 本`,
+            ko: `계산 완료 · ${renderedCount} 가닥`,
+          });
       const doneHideDelay = fallbackAxisLabel ? 2600 : 650;
       const elapsedSec = solveStartMs > 0 ? (performance.now() - solveStartMs) / 1000 : 0;
       recordLog(
@@ -851,8 +934,14 @@ async function bootstrap() {
   const updateHud = (fps = renderer.currentFps, idle = lastIdle, forceDetails = false) => {
     lastIdle = idle;
     const fpsNum = fps || 60;
-    const isEn = getLang() === 'en';
-    const fpsText = idle ? (isEn ? `Idle · ${fpsNum} FPS` : `待机 · ${fpsNum} FPS`) : `${fpsNum} FPS`;
+    const fpsText = idle
+      ? pickLang({
+        zh: `待机 · ${fpsNum} FPS`,
+        en: `Idle · ${fpsNum} FPS`,
+        ja: `待機 · ${fpsNum} FPS`,
+        ko: `대기 · ${fpsNum} FPS`,
+      })
+      : `${fpsNum} FPS`;
     if (sumStatsFps) sumStatsFps.textContent = `${fpsNum} FPS`;
     const detailsOpen = forceDetails || Boolean(statusModule?.classList.contains('expanded'));
     const stat = (label: string, value: string) => `<span class="stats-kv"><em>${label}</em><strong>${value}</strong></span>`;
@@ -867,7 +956,7 @@ async function bootstrap() {
       if (sumStatsMain) {
         const triangles = stats.indexCount / 3;
         const compact = triangles < 1000 ? String(triangles) : `${Math.round(triangles / 1000)}k`;
-        sumStatsMain.textContent = `${cardCountLabel(stats.cardCount)} · ${compact}${isEn ? '' : ' 面'}`;
+        sumStatsMain.textContent = `${cardCountLabel(stats.cardCount)} · ${compact}${pickLang({ zh: ' 面', en: '', ja: ' 面', ko: ' 면' })}`;
         sumStatsMain.title = hints.join(' · ');
       }
       if (detailsOpen) {
@@ -889,7 +978,14 @@ async function bootstrap() {
         }
       } else {
         const triLabel = formatTriCount(sourceMesh.triangleCount, 1);
-        if (sumStatsMain) sumStatsMain.textContent = isEn ? `Source ${triLabel}` : `源网格 ${triLabel}`;
+        if (sumStatsMain) {
+          sumStatsMain.textContent = pickLang({
+            zh: `源网格 ${triLabel}`,
+            en: `Source ${triLabel}`,
+            ja: `元メッシュ ${triLabel}`,
+            ko: `원본 메시 ${triLabel}`,
+          });
+        }
         if (detailsOpen) {
           statsBar.innerHTML =
             `<span class="stats-kv"><em>${t('status.trisLabel')}</em><strong>${sourceMesh.triangleCount.toLocaleString()}</strong></span>` +
@@ -902,9 +998,14 @@ async function bootstrap() {
     }
     const visibleFibers = renderer.getVisibleFiberCount();
     if (sumStatsMain) {
-      sumStatsMain.textContent = isEn
-        ? `${visibleFibers.toLocaleString()} strands · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`
-        : `${visibleFibers.toLocaleString()} 发丝 · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`;
+      const fiberStr = visibleFibers.toLocaleString();
+      const secStr = (currentGroom.elapsedMs / 1000).toFixed(1);
+      sumStatsMain.textContent = pickLang({
+        zh: `${fiberStr} 发丝 · ${secStr}s`,
+        en: `${fiberStr} strands · ${secStr}s`,
+        ja: `${fiberStr} 本 · ${secStr}s`,
+        ko: `${fiberStr} 가닥 · ${secStr}s`,
+      });
     }
     if (detailsOpen) {
       statsBar.innerHTML =
@@ -929,26 +1030,60 @@ async function bootstrap() {
       $('sum-input').textContent = t('import.waitingShort');
       return;
     }
-    const isEn = getLang() === 'en';
     const texNote = sourceMesh.baseColorTex
-      ? (isEn ? ` · Tex ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}` : ` · 贴图 ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}`)
+      ? pickLang({
+        zh: ` · 贴图 ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}`,
+        en: ` · Tex ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}`,
+        ja: ` · テクスチャ ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}`,
+        ko: ` · 텍스처 ${sourceMesh.baseColorTex.width}×${sourceMesh.baseColorTex.height}`,
+      })
       : '';
     const diag = sourceMesh.diagnostics;
     let repairNote = '';
     if (diag && (diag.repairedSeams > 0 || diag.repairedWindingTris > 0)) {
       const parts: string[] = [];
       if (diag.repairedSeams > 0) {
-        parts.push(isEn ? `${diag.repairedSeams.toLocaleString()} seams` : `${diag.repairedSeams.toLocaleString()} 接缝`);
+        const seams = diag.repairedSeams.toLocaleString();
+        parts.push(pickLang({
+          zh: `${seams} 接缝`,
+          en: `${seams} seams`,
+          ja: `${seams} シーム`,
+          ko: `${seams} 심`,
+        }));
       }
       if (diag.repairedWindingTris > 0) {
-        parts.push(isEn ? `${diag.repairedWindingTris.toLocaleString()} normals` : `${diag.repairedWindingTris.toLocaleString()} 法线`);
+        const norms = diag.repairedWindingTris.toLocaleString();
+        parts.push(pickLang({
+          zh: `${norms} 法线`,
+          en: `${norms} normals`,
+          ja: `${norms} 法線`,
+          ko: `${norms} 노멀`,
+        }));
       }
-      repairNote = isEn ? ` · Repaired ${parts.join(' / ')}` : ` · 已自动修复 ${parts.join(' / ')}`;
+      const joined = parts.join(' / ');
+      repairNote = pickLang({
+        zh: ` · 已自动修复 ${joined}`,
+        en: ` · Repaired ${joined}`,
+        ja: ` · 自動修復 ${joined}`,
+        ko: ` · 자동 복구 ${joined}`,
+      });
     }
-    const headNote = headMesh ? (isEn ? ` | Head: ${headMesh.name}` : ` | 头模: ${headMesh.name}`) : '';
-    meshMeta.textContent = isEn
-      ? `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} verts, ${sourceMesh.triangleCount.toLocaleString()} tris${texNote}${repairNote})${headNote}`
-      : `${sourceMesh.name} (${sourceMesh.vertexCount.toLocaleString()} 顶点, ${sourceMesh.triangleCount.toLocaleString()} 面${texNote}${repairNote})${headNote}`;
+    const headNote = headMesh
+      ? pickLang({
+        zh: ` | 头模: ${headMesh.name}`,
+        en: ` | Head: ${headMesh.name}`,
+        ja: ` | 頭部: ${headMesh.name}`,
+        ko: ` | 헤드: ${headMesh.name}`,
+      })
+      : '';
+    const verts = sourceMesh.vertexCount.toLocaleString();
+    const tris = sourceMesh.triangleCount.toLocaleString();
+    meshMeta.textContent = pickLang({
+      zh: `${sourceMesh.name} (${verts} 顶点, ${tris} 面${texNote}${repairNote})${headNote}`,
+      en: `${sourceMesh.name} (${verts} verts, ${tris} tris${texNote}${repairNote})${headNote}`,
+      ja: `${sourceMesh.name} (${verts} 頂点, ${tris} 面${texNote}${repairNote})${headNote}`,
+      ko: `${sourceMesh.name} (${verts} 정점, ${tris} 면${texNote}${repairNote})${headNote}`,
+    });
     const shortName = sourceMesh.name.replace(/_No_Headband_P2|_P2|\.[^.]+$/g, '').replace(/_/g, ' ');
     const triBadge = formatTriCount(sourceMesh.triangleCount, 0);
     $('sum-input').textContent = `${shortName} · ${triBadge}`;
@@ -1019,12 +1154,15 @@ async function bootstrap() {
     stopProgressTimers();
     btnSolve.disabled = true;
     if (btnDockSolve) btnDockSolve.disabled = true;
-    setDockSolveLabel(getLang() === 'en' ? 'Solving 2%' : '解算中 2%');
+    setDockSolveLabel(pickLang({ zh: '解算中 2%', en: 'Solving 2%', ja: '計算中 2%', ko: '계산 중 2%' }));
     const retryAxisLabel = FRONT_LABELS[params.frontAxis] ?? '+X';
     const initialStageMsg = isAutoFrontRetry
-      ? (getLang() === 'en'
-        ? `Symmetric hair · retrying with view front (${retryAxisLabel})`
-        : `模型轮廓对称 · 已按当前视角正脸 (${retryAxisLabel}) 自动求解`)
+      ? pickLang({
+        zh: `模型轮廓对称 · 已按当前视角正脸 (${retryAxisLabel}) 自动求解`,
+        en: `Symmetric hair · retrying with view front (${retryAxisLabel})`,
+        ja: `対称形状を検出 · 現在の視点正面 (${retryAxisLabel}) で自動再計算`,
+        ko: `대칭 헤어 감지 · 현재 시점 정면 (${retryAxisLabel})으로 자동 재계산`,
+      })
       : t(isCards() ? 'cards.solving' : params.facial ? 'facial.solving' : 'solver.stage1');
     setStatus(initialStageMsg, false, 2, 1);
     const id = ++reqId;
@@ -1105,7 +1243,12 @@ async function bootstrap() {
       cancelActiveSolve();
       const fromLanding = app.dataset.stage === 'landing';
       if (!fromLanding) {
-        setStatus(getLang() === 'en' ? 'Parsing 3D hair mesh...' : '解析三维发模中...');
+        setStatus(pickLang({
+          zh: '解析三维发模中...',
+          en: 'Parsing 3D hair mesh...',
+          ja: '3D ヘアメッシュを解析中...',
+          ko: '3D 헤어 메시 분석 중...',
+        }));
       }
       const loaded = await loader;
       if (revision !== loadRevision) return;
@@ -1194,7 +1337,12 @@ async function bootstrap() {
     if (!f) return;
     input.value = '';
     try {
-      setStatus(getLang() === 'en' ? 'Parsing head collision mesh...' : '解析头模网格...');
+      setStatus(pickLang({
+        zh: '解析头模网格...',
+        en: 'Parsing head collision mesh...',
+        ja: '頭部コリジョンメッシュを解析中...',
+        ko: '헤드 충돌 메시 분석 중...',
+      }));
       headMesh = await loadMeshFromArrayBuffer(await f.arrayBuffer(), f.name);
       syncPartPicker();
       markSolverSettingsPending();
@@ -1242,20 +1390,38 @@ async function bootstrap() {
         window.clearTimeout(solveDoneHideTimer);
         solveDoneHideTimer = null;
       }
-      const isEn = getLang() === 'en';
       const curFrontLabel = FRONT_LABELS[Number(selFront.value)];
       const rotateHint = frontReset
-        ? (isEn
-          ? 'Rotated mesh 90° · Front Axis reset to Auto (set +X/-X/+Y/-Y in Solve Hair if needed)'
-          : '已旋转模型 90° · 正脸朝向已重置为 Auto（如解算异常请在底部「发丝解算」手动切换方向）')
+        ? pickLang({
+          zh: '已旋转模型 90° · 正脸朝向已重置为 Auto（如解算异常请在底部「发丝解算」手动切换方向）',
+          en: 'Rotated mesh 90° · Front Axis reset to Auto (set +X/-X/+Y/-Y in Solve Hair if needed)',
+          ja: 'メッシュを 90° 回転 · 正面軸を自動にリセット（必要時は下部「ヘア計算」で +X/-X/+Y/-Y を指定）',
+          ko: '메시를 90° 회전했습니다 · 정면 축이 자동으로 초기화됨 (필요시 하단 「헤어 계산」에서 +X/-X/+Y/-Y 지정)',
+        })
         : curFrontLabel
-          ? (isEn
-            ? `Rotated mesh 90° · Kept Front Axis ${curFrontLabel} (switch in Solve Hair if needed)`
-            : `已旋转模型 90° · 保持正脸朝向 ${curFrontLabel}（如解算异常请在底部「发丝解算」切换方向）`)
-          : (isEn
-            ? 'Rotated mesh 90° · If solving fails, try manually setting Front Axis (+X/-X/+Y/-Y) in Solve Hair'
-            : '已旋转模型 90° · 若解算失败请在底部「发丝解算」→「正脸朝向」手动切换 +X/-X/+Y/-Y');
-      setStatus(isFacial() ? (isEn ? 'Rotated mesh 90° · Check Forward and Up axes' : '已旋转模型 90° · 请检查正面轴和上方轴') : rotateHint, 'info');
+          ? pickLang({
+            zh: `已旋转模型 90° · 保持正脸朝向 ${curFrontLabel}（如解算异常请在底部「发丝解算」切换方向）`,
+            en: `Rotated mesh 90° · Kept Front Axis ${curFrontLabel} (switch in Solve Hair if needed)`,
+            ja: `メッシュを 90° 回転 · 正面軸 ${curFrontLabel} を維持（必要時は下部「ヘア計算」で変更）`,
+            ko: `메시를 90° 회전했습니다 · 정면 축 ${curFrontLabel} 유지 (필요시 하단 「헤어 계산」에서 변경)`,
+          })
+          : pickLang({
+            zh: '已旋转模型 90° · 若解算失败请在底部「发丝解算」→「正脸朝向」手动切换 +X/-X/+Y/-Y',
+            en: 'Rotated mesh 90° · If solving fails, try manually setting Front Axis (+X/-X/+Y/-Y) in Solve Hair',
+            ja: 'メッシュを 90° 回転 · 計算に失敗する場合は下部「ヘア計算」→「正面軸」で +X/-X/+Y/-Y を指定してください',
+            ko: '메시를 90° 회전했습니다 · 계산 실패 시 하단 「헤어 계산」→「정면 축」에서 +X/-X/+Y/-Y를 지정하세요',
+          });
+      setStatus(
+        isFacial()
+          ? pickLang({
+            zh: '已旋转模型 90° · 请检查正面轴和上方轴',
+            en: 'Rotated mesh 90° · Check Forward and Up axes',
+            ja: 'メッシュを 90° 回転 · 正面軸と上方向軸を確認してください',
+            ko: '메시를 90° 회전했습니다 · 정면 축과 상단 축을 확인하세요',
+          })
+          : rotateHint,
+        'info',
+      );
       solveDoneHideTimer = window.setTimeout(() => {
         if (!solving && !lastActiveError) setStatus(null);
       }, 3600);
@@ -1299,7 +1465,15 @@ async function bootstrap() {
       btn.className = 'sample-tile' + (sample.id === activeSampleId ? ' active' : '');
       btn.dataset.id = sample.id;
       btn.dataset.tag = sample.tag;
-      btn.setAttribute('aria-label', getLang() === 'en' ? `${sample.tag} Sample` : `${sample.tag} 参考案例`);
+      btn.setAttribute(
+        'aria-label',
+        pickLang({
+          zh: `${sample.tag} 参考案例`,
+          en: `${sample.tag} Sample`,
+          ja: `${sample.tag} サンプル`,
+          ko: `${sample.tag} 샘플`,
+        }),
+      );
       btn.innerHTML =
         `<span class="sample-badge ${sample.tag === 'H3.5' ? 'badge-h35' : 'badge-p2'}">${sample.tag}</span>` +
         `<img src="${sample.thumb}" alt="" loading="lazy" draggable="false" />`;
@@ -1594,9 +1768,16 @@ async function bootstrap() {
     $('val-radius').textContent = fp.radiusScale.toFixed(2);
     $('val-clump').textContent = fp.clump.toFixed(2);
     $('val-flyaways').textContent = fp.flyaways.toFixed(2);
-    $('sum-finish').textContent = currentGroom?.facial ? t('facial.preview') : getLang() === 'en'
-      ? `×${fp.children} · Den ${Math.round(fp.density * 100)}% · Clump ${fp.clump.toFixed(2)}`
-      : `×${fp.children} · 密度 ${Math.round(fp.density * 100)}% · 聚束 ${fp.clump.toFixed(2)}`;
+    const denPct = Math.round(fp.density * 100);
+    const clumpVal = fp.clump.toFixed(2);
+    $('sum-finish').textContent = currentGroom?.facial
+      ? t('facial.preview')
+      : pickLang({
+        zh: `×${fp.children} · 密度 ${denPct}% · 聚束 ${clumpVal}`,
+        en: `×${fp.children} · Den ${denPct}% · Clump ${clumpVal}`,
+        ja: `×${fp.children} · 密度 ${denPct}% · 束感 ${clumpVal}`,
+        ko: `×${fp.children} · 밀도 ${denPct}% · 뭉침 ${clumpVal}`,
+      });
     renderer.updateFinish(fp);
     updateHud();
   };
@@ -1674,7 +1855,12 @@ async function bootstrap() {
     $('val-damping').textContent = xp.damping.toFixed(3);
     $('val-wind').textContent = xp.wind.toFixed(2);
     $('sum-xpbd').textContent = xp.enabled
-      ? (getLang() === 'en' ? `XPBD On · ${xp.inertia.toFixed(2)}` : `XPBD 开启 · ${xp.inertia.toFixed(2)}`)
+      ? pickLang({
+        zh: `XPBD 开启 · ${xp.inertia.toFixed(2)}`,
+        en: `XPBD On · ${xp.inertia.toFixed(2)}`,
+        ja: `XPBD オン · ${xp.inertia.toFixed(2)}`,
+        ko: `XPBD 켜짐 · ${xp.inertia.toFixed(2)}`,
+      })
       : t('physics.off');
     renderer.updateXpbd(xp);
   };
@@ -1800,7 +1986,12 @@ async function bootstrap() {
   const syncSampleCountSummary = () => {
     const sumCount = document.getElementById('sum-sample-count');
     if (sumCount) {
-      sumCount.textContent = getLang() === 'en' ? `${allSamples.length} samples` : `${allSamples.length} 案例`;
+      sumCount.textContent = pickLang({
+        zh: `${allSamples.length} 案例`,
+        en: `${allSamples.length} samples`,
+        ja: `${allSamples.length} 作例`,
+        ko: `${allSamples.length} 샘플`,
+      });
     }
   };
   syncSampleCountSummary();
