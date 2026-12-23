@@ -5,7 +5,7 @@ import os
 bl_info = {
     "name": "AnyHair",
     "author": "baitouwuya",
-    "version": (1, 3, 1),
+    "version": (1, 4, 0),
     "blender": (5, 0, 0),
     "location": "View3D > Sidebar (N) > AnyHair",
     "description": "Convert sculpted or AI-generated hair meshes into volumetric native Blender Hair Curves or Hair Cards",

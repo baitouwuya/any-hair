@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.3.1';
+export const CORE_VERSION = '1.4.0';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.22-1445';
+export const WEB_VERSION = '2026.12.23-1700';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -170,27 +170,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次小版本重点强化发丝求解质量、Blender 写实材质与 Web 端工作台交互，同步升级独立 WebGPU XPBD 物理包：',
+    subtitle: '本次版本对写实发片管线进行架构级重构，同步强化多马尾/刘海/侧发发丝求解质量，并正式上线 Web 端四语种支持：',
     items: [
       {
-        badge: '导发',
-        title: '稀疏工作流级主引导线（Macro Master Guides）与编发/束口升级',
-        desc: '自动合成 ~580–605 根 C² 平滑主引导线并保持 64k 渲染发丝精确主从绑定；修复双马花辫、贴头浮雕麻花辫、头皮回环、束口折返、颞部暗坑与开放/闭合头骨穿模。',
-      },
-      {
-        badge: '材质',
-        title: 'Blender 新增 Huang 头发着色模型与羽化哑光头皮底盖',
-        desc: '支持 Principled Hair BSDF 的 CHIANG / HUANG 切换与高光平衡、可选测地羽化防露头皮底盖，以及 Cycles 24 弹射高透射预览。',
-      },
-      {
-        badge: '交互',
-        title: 'Web 端全新横向模式栏（头发 / 胡须 / 发片 Beta）与液体动效',
-        desc: '底部控制栏升级为 GPU 弹性滑动胶囊切换与便当盒高度液体伸缩动效，并抽离独立物理包 @baitouwuya/webgpu-xpbd。',
-      },
-      {
         badge: '发片',
-        title: '继续保留 Beta 发片模式、共享预设与 MCP 生态',
-        desc: '原生 C++20/WASM 发片求解与 .glb/PNG 导出持续迭代中，桌面端同步内置清洁版发丝可用性评测工具与 anyhair-mcp 服务。',
+        title: 'Realistic Hair Cards v2 架构重做与刘海/冠顶专项补全',
+        desc: '写实发片接入 Macro Master Guides，新增额前刘海专场补全与致密底层托底（Path A2.6）、按需冠顶微封补与发辫末端流苏 XPBD 摆尾驱动，覆盖率与观感显著跃升。',
+      },
+      {
+        badge: '发丝',
+        title: '多马尾扎口收束与螺旋侧发 / 高颅顶前刘海漏空修复',
+        desc: '新增多马尾扎口收敛通道与方位角重试，加入侧颊薄壁发束防误判保护及前额蓬松刘海径向放行判定，彻底修复长螺旋侧发截短与前刘海缺块。',
+      },
+      {
+        badge: '多语',
+        title: 'WebGPU Studio 新增简体中文 / English / 日本語 / 한국어 四语适配',
+        desc: '右上角语言选择器升级为悬停 + 点击双触发磨砂玻璃下拉菜单，全站界面、参数说明、错误提示与更新日志均已完整适配四种语言。',
+      },
+      {
+        badge: '生态',
+        title: 'Blender Huang 材质、共享预设与 MCP / GPU XPBD 生态全线同步',
+        desc: '持续配套 Blender 5.3 插件、独立 CLI/Wheel、`anyhair-mcp` 与开源 GPU XPBD World 物理联动，桌面端与 Web 端统一内核。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -203,27 +203,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'This update upgrades strand solver quality (Macro Master Guides, braid/gather/seam & head-clearance fixes), Blender Lookdev, and the WebGPU Studio dock:',
+    subtitle: 'v1.4.0 brings a major Realistic Hair Cards v2 overhaul, multi-ponytail & bangs/cheek-lock strand fixes, and full 4-language WebGPU Studio localization:',
     items: [
       {
-        badge: 'GUIDES',
-        title: 'Studio-Grade Macro Master Guides & Braid / Gather / Seam Fixes',
-        desc: 'Synthesizes ~580–605 C2 master guides with exact 64k master-slave bindings, fixes twin/mounted braids, scalp loops, temple pockets, braid-wall seams, splayed ahoge, and head pre-clearance.',
-      },
-      {
-        badge: 'LOOKDEV',
-        title: 'Huang Hair BSDF Model & Feathered Under-Scalp Matte Root Cap',
-        desc: 'Adds CHIANG / HUANG hair shading selector with specular tuning, optional geodesic-feathered root cap to prevent scalp show-through, and a 24-bounce Cycles preview floor.',
-      },
-      {
-        badge: 'WEB UI',
-        title: 'Animated Horizontal Mode Dock & Modular @baitouwuya/webgpu-xpbd',
-        desc: 'Replaces the dropdown with an elastic GPU pill switcher (Head / Facial / Hair Cards Beta) and fluid drawer morphing, backed by the standalone @baitouwuya/webgpu-xpbd solver package.',
-      },
-      {
         badge: 'CARDS',
-        title: 'Beta Hair Cards Pipeline, Shared Presets & Usability Evaluator',
-        desc: 'Continues shipping Beta Hair Cards (.glb + atlas PNG export) alongside shared Addon/CLI presets, anyhair-mcp, and a clean-room strand usability evaluator.',
+        title: 'Realistic Hair Cards v2 Overhaul, Bangs Completion & Crown Sealing',
+        desc: 'Integrates Macro Master Guides into Realistic Cards v2, adds priority anterior bangs completion with dense base backing (Path A2.6), on-demand crown pinhole sealing, and distal-tassel braid XPBD motion.',
+      },
+      {
+        badge: 'STRANDS',
+        title: 'Multi-Ponytail Gather & Spiral Cheek-Lock / Forehead Bangs Fixes',
+        desc: 'Adds multi-ponytail gather collars and retry stability, protects thin cheek locks from cavity mis-classification, and fixes elevated forehead bangs rooting coverage.',
+      },
+      {
+        badge: 'I18N',
+        title: '4-Language WebGPU Studio (ZH / EN / JA / KO) & Frosted Menu',
+        desc: 'Replaces the language toggle with a hover + click frosted glass dropdown and ships complete Japanese and Korean localization across all controls, errors, and release notes.',
+      },
+      {
+        badge: 'ECOSYSTEM',
+        title: 'Unified Blender Add-on, Self-Contained CLI/Wheel & MCP Server',
+        desc: 'Continues shipping Blender 5.3 Huang/Chiang Lookdev, feathered root caps, shared presets, anyhair-mcp, and GPU XPBD World physics integration.',
       },
     ],
     noticeLabel: 'Note',
@@ -236,27 +236,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ja: {
     kicker: `コア更新 · v${CORE_VERSION}`,
     title: `AnyHair コアを v${CORE_VERSION} へ更新しました`,
-    subtitle: 'ストランド計算品質（マクロマスターガイド・編み込み/継ぎ目/貫通対策）、Blender ルックデブ、WebGPU スタジオ UI を大幅に強化しました：',
+    subtitle: 'v1.4.0 では写実ヘアカード v2 の大幅刷新、マルチポニーテール・前髪/サイドロック計算の根因修正、Web 版 4 言語対応を実施しました：',
     items: [
       {
-        badge: 'ガイド',
-        title: 'スタジオ品質の Macro Master Guides と編み込み・束口修正',
-        desc: '約 580〜605 本の C² 滑らかなマスターガイドを生成し 64k レンダリング毛と正確に連動。ツイン編み込み、浮き彫り編み込み、こめかみ凹み、頭部貫通を改善。',
-      },
-      {
-        badge: '質感',
-        title: 'Blender に Huang ヘア BSDF とフェザー頭皮キャップを追加',
-        desc: 'Principled Hair BSDF の CHIANG / HUANG 切替、測地フェザー付きマット頭皮底面、Cycles 24 バウンス透過プレビューに対応。',
-      },
-      {
-        badge: 'WEB UI',
-        title: '横並びモードタブ & 独立物理パッケージ @baitouwuya/webgpu-xpbd',
-        desc: 'ドロップダウンを廃止し、GPU 弾性スライドタブ（頭髪 / ヒゲ / ヘアカード Beta）と滑らかなパネル伸縮アニメーションを採用。',
-      },
-      {
         badge: 'カード',
-        title: 'Beta ヘアカード生成・共通プリセット・評価ツールを継続強化',
-        desc: 'ネイティブ C++20/WASM によるヘアカード（.glb / アトラス PNG 出力）に加え、共通プリセット・anyhair-mcp・品質評価ツールを搭載。',
+        title: 'Realistic Hair Cards v2 刷新・前髪補完・つむじピンホール封止',
+        desc: 'Macro Master Guides を写実カードに統合し、前髪専用補完と高密度ベース裏打ち（Path A2.6）、つむじ局所封止、編み込み先端 XPBD 駆動を導入しました。',
+      },
+      {
+        badge: '発毛',
+        title: 'マルチポニーテール収束・螺旋サイド髪/前髪欠損の修正',
+        desc: '複数ポニーテール結束パスと再試行安定化を追加。薄いサイド毛束の誤除外防止と前額ボリューム前髪のルート判定改善で欠損を解消しました。',
+      },
+      {
+        badge: '多言語',
+        title: '日本語・韓国語を含む 4 言語対応 & すりガラス言語メニュー',
+        desc: '右上の言語切替をホバー＋クリック対応のドロップダウンに刷新し、UI・エラー案内・リリースノート全編を中/英/日/韓の 4 言語に対応しました。',
+      },
+      {
+        badge: '連携',
+        title: 'Blender 5.3 プラグイン・CLI/Wheel・MCP・GPU XPBD 連携',
+        desc: 'Huang/Chiang BSDF、フェザー頭皮キャップ、共通プリセット、anyhair-mcp、GPU XPBD World 物理連携を最新コアへ同期しました。',
       },
     ],
     noticeLabel: 'ご案内',
@@ -269,27 +269,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ko: {
     kicker: `코어 업데이트 · v${CORE_VERSION}`,
     title: `AnyHair 코어가 v${CORE_VERSION}(으)로 업데이트되었습니다`,
-    subtitle: '이번 업데이트는 모발 솔버 품질(매크로 마스터 가이드, 땋은 머리/이음새/관통 개선), Blender 룩뎁 및 WebGPU 스튜디오 UI를 강화했습니다:',
+    subtitle: 'v1.4.0은 Realistic Hair Cards v2 대규모 개편, 멀티 포니테일·앞머리/옆머리 솔버 수정, WebGPU Studio 4개 언어 지원을 제공합니다:',
     items: [
       {
-        badge: '가이드',
-        title: '스튜디오급 Macro Master Guides 및 땋은 머리·묶음 개선',
-        desc: '약 580~605개의 C² 마스터 가이드를 생성해 64k 렌더 모발과 정밀 바인딩하며, 양갈래 땋기·관자놀이 함몰·두개골 관통 문제를 해결했습니다.',
-      },
-      {
-        badge: '룩뎁',
-        title: 'Blender Huang 헤어 BSDF 및 페더 무광 두피 캡 추가',
-        desc: 'Principled Hair BSDF의 CHIANG / HUANG 모델 전환, 측지 페더링 두피 캡, Cycles 24 바운스 투과 프리뷰를 지원합니다.',
-      },
-      {
-        badge: 'WEB UI',
-        title: '가로형 모드 탭 전환 및 독립 @baitouwuya/webgpu-xpbd 패키지',
-        desc: '드롭다운 대신 GPU 탄성 슬라이드 탭(헤어 / 수염 / 카드 Beta)과 부드러운 패널 높이 전환을 적용하고 XPBD 물리 패키지를 분리했습니다.',
-      },
-      {
         badge: '카드',
-        title: 'Beta 헤어 카드 파이프라인, 공유 프리셋 및 평가 도구',
-        desc: 'Beta 헤어 카드(.glb 및 아틀라스 PNG 내보내기)와 Addon/CLI 공유 프리셋, anyhair-mcp 및 모발 품질 평가 도구를 함께 제공합니다.',
+        title: 'Realistic Hair Cards v2 개편, 앞머리 보완 및 정수리 핀홀 보정',
+        desc: 'Macro Master Guides를 사실적 카드에 통합하고, 앞머리 우선 보완 및 고밀도 베이스 받침(Path A2.6), 정수리 국소 보정, 땋은 머리 끝단 XPBD 구동을 추가했습니다.',
+      },
+      {
+        badge: '모발',
+        title: '멀티 포니테일 묶음 수렴 및 나선형 옆머리·앞머리 누락 수정',
+        desc: '다중 포니테일 묶음 채널과 재시도 안정성을 강화하고, 얇은 옆머리 오분류 방지 및 풍성한 앞머리 루팅 판정을 개선해 빈 공간을 해결했습니다.',
+      },
+      {
+        badge: '다국어',
+        title: '한국어·일본어 포함 4개 언어 지원 및 프로스트 글래스 메뉴',
+        desc: '우측 상단 언어 선택기를 호버+클릭 드롭다운으로 개편하고 모든 컨트롤, 오류 안내 및 릴리스 노트를 중/영/일/한 4개 언어로 완전 지원합니다.',
+      },
+      {
+        badge: '생태계',
+        title: 'Blender 5.3 애드온, 독립 CLI/Wheel, MCP 및 GPU XPBD 동기화',
+        desc: 'Huang/Chiang BSDF, 페더 두피 캡, 공유 프리셋, anyhair-mcp 및 GPU XPBD World 물리 연동을 최신 코어와 함께 제공합니다.',
       },
     ],
     noticeLabel: '안내',
@@ -304,22 +304,22 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已升级至 v1.3.1：稀疏主引导线与编发/接缝/防穿模求解升级，全新横向模式栏与独立 WebGPU XPBD 包',
+    summary: 'Web 端已升级至 v1.4.0：写实发片 v2 重构与刘海/冠顶补全、多马尾与侧发/刘海发丝修复，以及中/英/日/韩四语支持',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated to v1.3.1: Macro Master Guides, braid/seam/head-clearance solver fixes, animated mode dock & @baitouwuya/webgpu-xpbd',
+    summary: 'Web updated to v1.4.0: Realistic Cards v2 overhaul & bangs/crown completion, multi-ponytail & bangs strand fixes, plus ZH/EN/JA/KO i18n',
     closeAria: 'Dismiss web update notice',
   },
   ja: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 版を v1.3.1 へ更新：Macro Master Guides、編み込み・貫通改善、横並びモードタブ、独立 WebGPU XPBD 対応',
+    summary: 'Web 版を v1.4.0 へ更新：写実カード v2 刷新・前髪/つむじ補完、マルチポニーテール/前髪ストランド修正、4 言語対応',
     closeAria: 'Web 更新通知を閉じる',
   },
   ko: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web v1.3.1 업데이트: Macro Master Guides, 땋은 머리·관통 개선, 가로형 모드 탭 및 독립 WebGPU XPBD 적용',
+    summary: 'Web v1.4.0 업데이트: Realistic 카드 v2 개편·앞머리/정수리 보완, 멀티 포니테일·앞머리 모발 수정 및 4개 언어 지원',
     closeAria: '웹 업데이트 알림 닫기',
   },
 };
