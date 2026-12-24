@@ -531,7 +531,11 @@ async function compressLoadedMeshDracoGzip(
   mesh: LoadedMesh,
   fallbackLocalFile: File | null,
 ): Promise<CompressedPayload> {
-  const baseName = (mesh.name || 'hair_mesh').replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]/g, '_') || 'hair_mesh';
+  const asciiBase = (mesh.name || 'hair_mesh')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const baseName = /[a-zA-Z0-9]/.test(asciiBase) ? asciiBase : 'hair_mesh';
   const rawEstimate =
     fallbackLocalFile?.size ??
     (mesh.positions.byteLength +

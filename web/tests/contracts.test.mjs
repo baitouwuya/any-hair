@@ -987,3 +987,21 @@ test('Language dropdown supports zh, en, ja, ko with full DOM and i18n coverage'
   assert.match(i18nT('cards.trigger'), /헤어 카드/);
   assert.match(formatAppError('solve', 'out of memory'), /메모리/);
 });
+
+test('camera zoom bounds scale with model size instead of locking millimeter-scale OBJs at distance 50', async t => {
+  const { renderer } = await motionPreview(t);
+  renderer.frameBounds([-250.76, -210.06, -289.56], [239.90, 316.70, 246.52], 4);
+  const base = renderer.baseCamDistance;
+  assert.ok(base > 1000, `expected mm-scale baseCamDistance > 1000, got ${base}`);
+  const zoomedIn = renderer.clampZoom(base * 0.85);
+  assert.ok(Math.abs(zoomedIn - base * 0.85) < 1e-6, 'zooming in must not clamp down to 50');
+  const zoomedOut = renderer.clampZoom(zoomedIn * 1.3);
+  assert.ok(zoomedOut > zoomedIn, 'zooming back out must increase distance freely');
+  assert.equal(renderer.clampZoom(base * 0.01), base * 0.035);
+  assert.equal(renderer.clampZoom(base * 50), base * 20);
+  renderer.frameBounds([-0.005, -0.005, -0.005], [0.005, 0.005, 0.005], 4);
+  const tinyBase = renderer.baseCamDistance;
+  assert.ok(tinyBase < 0.05);
+  assert.ok(renderer.clampZoom(tinyBase * 0.5) < tinyBase, 'tiny model must be able to zoom in');
+  renderer.dispose();
+});

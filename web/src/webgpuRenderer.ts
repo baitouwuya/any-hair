@@ -1773,7 +1773,7 @@ export class WebGPUGroomRenderer {
       ptCount ? (minY + maxY) * 0.5 : groom.headCenter[1],
       ptCount ? (minZ + maxZ) * 0.5 : groom.headCenter[2],
     ];
-    const boundsRadius = ptCount ? Math.max(groom.facial ? 1e-7 : 0.08, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54) : groom.headRadius;
+    const boundsRadius = ptCount ? Math.max(1e-7, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54) : groom.headRadius;
     const frame = {
       frontDir: frontAxisVector(groom.frontAxis),
       headCenter: groom.headCenter,
@@ -2198,10 +2198,8 @@ export class WebGPUGroomRenderer {
   }
 
   private clampZoom(distance: number): number {
-    if (this.groomGpu?.facial || this.cardsGpu) {
-      return Math.max(this.baseCamDistance * 0.035, Math.min(this.baseCamDistance * 20, distance));
-    }
-    return Math.max(0.08, Math.min(50, distance));
+    const base = Math.max(1e-6, this.baseCamDistance);
+    return Math.max(base * 0.035, Math.min(base * 20, distance));
   }
 
   private frameBounds(bmin: [number, number, number], bmax: [number, number, number], frontAxis: number): void {
@@ -2211,7 +2209,7 @@ export class WebGPUGroomRenderer {
       (bmin[2] + bmax[2]) * 0.5,
     ];
     const dx = bmax[0] - bmin[0], dy = bmax[1] - bmin[1], dz = bmax[2] - bmin[2];
-    const radius = Math.max(this.cardsGpu ? 1e-8 : 0.05, Math.hypot(dx, dy, dz) * 0.5);
+    const radius = Math.max(1e-8, Math.hypot(dx, dy, dz) * 0.5);
     const aspect = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight);
     const halfFov = this.cardsGpu ? Math.atan(Math.tan(this.fovY * 0.5) * Math.min(1, aspect || 1)) : this.fovY * 0.5;
     this.camDistance = (radius / Math.sin(halfFov)) * 1.06;
@@ -2269,8 +2267,10 @@ export class WebGPUGroomRenderer {
     const dTy = this.targetCamTarget[1] - this.camTarget[1];
     const dTz = this.targetCamTarget[2] - this.camTarget[2];
 
+    const invBase = 1 / Math.max(this.baseCamDistance, 1e-6);
     const residual =
-      Math.abs(dAz) + Math.abs(dEl) + Math.abs(dDist) * 0.5 + Math.abs(dTx) + Math.abs(dTy) + Math.abs(dTz);
+      Math.abs(dAz) + Math.abs(dEl) + Math.abs(dDist) * invBase * 0.5 +
+      (Math.abs(dTx) + Math.abs(dTy) + Math.abs(dTz)) * invBase;
     if (residual < 1e-4) {
       if (residual > 0) {
         this.camAzimuth = this.targetCamAzimuth;
@@ -2317,8 +2317,8 @@ export class WebGPUGroomRenderer {
     const ez = this.camTarget[2] + this.camDistance * Math.sin(this.camElevation);
 
     const aspect = targetW / Math.max(1, targetH);
-    const near = Math.max((this.groomGpu?.facial || this.cardsGpu) ? 1e-8 : 0.002, this.camDistance * 0.01);
-    const far = Math.max(20.0, this.camDistance * 20.0);
+    const near = Math.max(1e-8, this.camDistance * 0.01);
+    const far = Math.max(near * 1000, this.camDistance * 20.0);
     writePerspective(this.projMat, this.fovY, aspect, near, far);
     writeLookAt(this.viewMat, ex, ey, ez, this.camTarget[0], this.camTarget[1], this.camTarget[2]);
     writeMat4Mul(this.vpMat, this.projMat, this.viewMat);
