@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.4.0';
+export const CORE_VERSION = '1.4.1';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.23-1700';
+export const WEB_VERSION = '2026.12.25-0445';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -170,27 +170,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次版本对写实发片管线进行架构级重构，同步强化多马尾/刘海/侧发发丝求解质量，并正式上线 Web 端四语种支持：',
+    subtitle: '本次小版本重点修复 Maya XGen 导出尺寸比例与防崩溃保护，统一四端缩放选项，并同步 macOS 构建与导出修复：',
     items: [
       {
-        badge: '发片',
-        title: 'Realistic Hair Cards v2 架构重做与刘海/冠顶专项补全',
-        desc: '写实发片接入 Macro Master Guides，新增额前刘海专场补全与致密底层托底（Path A2.6）、按需冠顶微封补与发辫末端流苏 XPBD 摆尾驱动，覆盖率与观感显著跃升。',
+        badge: 'MAYA',
+        title: 'Maya XGen 新增 4 种导出缩放模式与实时高度预览',
+        desc: '跨 Blender 插件、WebGPU Studio、CLI 与 MCP 新增「场景单位（米转厘米）」「原始厘米（1:1）」「按毛发校准」「自定义」四种模式，曲线、发丝直径与头皮共用同一换算系数，并实时显示预计总高（cm）。',
       },
       {
-        badge: '发丝',
-        title: '多马尾扎口收束与螺旋侧发 / 高颅顶前刘海漏空修复',
-        desc: '新增多马尾扎口收敛通道与方位角重试，加入侧颊薄壁发束防误判保护及前额蓬松刘海径向放行判定，彻底修复长螺旋侧发截短与前刘海缺块。',
+        badge: '稳定',
+        title: 'Maya 导入脚本单位校验与 XGen 防 OOM 崩溃保护',
+        desc: '自动校验 Maya 场景 Y-up 与厘米（cm）单位；Interactive Groom 按头皮面积归一化初始密度并拦截不支持 -density 的超大网格，彻底避免 100× 尺寸失配引发的百万根默认毛发崩溃；同步修复 CLI 版 Maya 脚本路径与分步检查。',
       },
       {
-        badge: '多语',
-        title: 'WebGPU Studio 新增简体中文 / English / 日本語 / 한국어 四语适配',
-        desc: '右上角语言选择器升级为悬停 + 点击双触发磨砂玻璃下拉菜单，全站界面、参数说明、错误提示与更新日志均已完整适配四种语言。',
+        badge: 'MACOS',
+        title: 'macOS 动态库 @loader_path、Cards 运动导出与 APFS 校验修复',
+        desc: '修复 macOS 构建的 @loader_path 链接配置、验证 Cards v2 运动数据导出以及 APFS 大小写兼容的 MCP 预览路径检查。',
       },
       {
         badge: '生态',
-        title: 'Blender Huang 材质、共享预设与 MCP / GPU XPBD 生态全线同步',
-        desc: '持续配套 Blender 5.3 插件、独立 CLI/Wheel、`anyhair-mcp` 与开源 GPU XPBD World 物理联动，桌面端与 Web 端统一内核。',
+        title: '延续 v1.4.0 写实发片 v2、多马尾/刘海求解与四语言 WebGPU 体验',
+        desc: '完整保留 Realistic Hair Cards v2、多马尾/侧发/刘海发丝求解优化、中/英/日/韩四语支持及开源 GPU XPBD World 物理联动。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -203,27 +203,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'v1.4.0 brings a major Realistic Hair Cards v2 overhaul, multi-ponytail & bangs/cheek-lock strand fixes, and full 4-language WebGPU Studio localization:',
+    subtitle: 'v1.4.1 resolves Maya XGen export scale mismatches and density-driven crashes across all surfaces, plus macOS build and export fixes:',
     items: [
       {
-        badge: 'CARDS',
-        title: 'Realistic Hair Cards v2 Overhaul, Bangs Completion & Crown Sealing',
-        desc: 'Integrates Macro Master Guides into Realistic Cards v2, adds priority anterior bangs completion with dense base backing (Path A2.6), on-demand crown pinhole sealing, and distal-tassel braid XPBD motion.',
+        badge: 'MAYA',
+        title: '4 Maya XGen Export Scale Modes & Live Height Preview',
+        desc: 'Adds Scene units (m→cm), Raw cm (1:1), Groom calibration, and Custom cm/unit across Blender Add-on, WebGPU Studio, CLI, and MCP — applying one shared scale to curves, diameters, and scalp with live cm height preview.',
       },
       {
-        badge: 'STRANDS',
-        title: 'Multi-Ponytail Gather & Spiral Cheek-Lock / Forehead Bangs Fixes',
-        desc: 'Adds multi-ponytail gather collars and retry stability, protects thin cheek locks from cavity mis-classification, and fixes elevated forehead bangs rooting coverage.',
+        badge: 'STABILITY',
+        title: 'Maya Loader Unit Preflight & XGen Density OOM Protection',
+        desc: 'Enforces Y-up & cm units before import, normalizes Interactive Groom initial density by scalp area (blocking unsafe oversized meshes when -density is absent), and fixes CLI Maya loader OBJ path & scene validation.',
       },
       {
-        badge: 'I18N',
-        title: '4-Language WebGPU Studio (ZH / EN / JA / KO) & Frosted Menu',
-        desc: 'Replaces the language toggle with a hover + click frosted glass dropdown and ships complete Japanese and Korean localization across all controls, errors, and release notes.',
+        badge: 'MACOS',
+        title: 'macOS @loader_path, Cards v2 Motion Export & APFS Checks',
+        desc: 'Fixes CMake @loader_path on macOS, verifies Cards v2 motion export, and handles APFS path checks cleanly in MCP preview workflows.',
       },
       {
-        badge: 'ECOSYSTEM',
-        title: 'Unified Blender Add-on, Self-Contained CLI/Wheel & MCP Server',
-        desc: 'Continues shipping Blender 5.3 Huang/Chiang Lookdev, feathered root caps, shared presets, anyhair-mcp, and GPU XPBD World physics integration.',
+        badge: 'CORE',
+        title: 'Includes v1.4.0 Realistic Cards v2, Strands & 4-Language Studio',
+        desc: 'Carries forward Realistic Hair Cards v2, multi-ponytail & bangs strand improvements, ZH/EN/JA/KO localization, and GPU XPBD World physics.',
       },
     ],
     noticeLabel: 'Note',
@@ -236,27 +236,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ja: {
     kicker: `コア更新 · v${CORE_VERSION}`,
     title: `AnyHair コアを v${CORE_VERSION} へ更新しました`,
-    subtitle: 'v1.4.0 では写実ヘアカード v2 の大幅刷新、マルチポニーテール・前髪/サイドロック計算の根因修正、Web 版 4 言語対応を実施しました：',
+    subtitle: 'v1.4.1 では Maya XGen 書き出しのスケール不整合とクラッシュ対策を全環境へ導入し、macOS 向け修正も反映しました：',
     items: [
       {
-        badge: 'カード',
-        title: 'Realistic Hair Cards v2 刷新・前髪補完・つむじピンホール封止',
-        desc: 'Macro Master Guides を写実カードに統合し、前髪専用補完と高密度ベース裏打ち（Path A2.6）、つむじ局所封止、編み込み先端 XPBD 駆動を導入しました。',
+        badge: 'MAYA',
+        title: 'Maya XGen 4 種の書き出し倍率モード & リアルタイム全高プレビュー',
+        desc: 'Blender・WebGPU Studio・CLI・MCP に「シーン単位（m→cm）」「cm のまま（1:1）」「グルームの実寸に合わせる」「カスタム」を追加し、カーブ・太さ・頭皮へ同一倍率を適用します。',
       },
       {
-        badge: '発毛',
-        title: 'マルチポニーテール収束・螺旋サイド髪/前髪欠損の修正',
-        desc: '複数ポニーテール結束パスと再試行安定化を追加。薄いサイド毛束の誤除外防止と前額ボリューム前髪のルート判定改善で欠損を解消しました。',
+        badge: '安定性',
+        title: 'Maya 読込スクリプトの単位検証 & XGen 密度 OOM 防止ガード',
+        desc: '読込前に Y-up と cm 単位を検証し、Interactive Groom の初期密度を頭皮面積で正規化（-density 非対応時の巨大メッシュ暴走も遮断）。CLI 用 Maya スクリプトのパス不具合も修正しました。',
       },
       {
-        badge: '多言語',
-        title: '日本語・韓国語を含む 4 言語対応 & すりガラス言語メニュー',
-        desc: '右上の言語切替をホバー＋クリック対応のドロップダウンに刷新し、UI・エラー案内・リリースノート全編を中/英/日/韓の 4 言語に対応しました。',
+        badge: 'MACOS',
+        title: 'macOS @loader_path・Cards v2 モーション書き出し・APFS 修正',
+        desc: 'macOS 向け CMake @loader_path 設定、Cards v2 モーション出力検証、APFS プレビューパス検証を修正しました。',
       },
       {
-        badge: '連携',
-        title: 'Blender 5.3 プラグイン・CLI/Wheel・MCP・GPU XPBD 連携',
-        desc: 'Huang/Chiang BSDF、フェザー頭皮キャップ、共通プリセット、anyhair-mcp、GPU XPBD World 物理連携を最新コアへ同期しました。',
+        badge: 'コア',
+        title: 'v1.4.0 の写実カード v2・発毛改善・4 言語 UI を継承',
+        desc: 'Realistic Hair Cards v2、マルチポニーテール/前髪ストランド改善、4 言語ローカライズ、GPU XPBD World 連携をそのまま引き継ぎます。',
       },
     ],
     noticeLabel: 'ご案内',
@@ -269,27 +269,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ko: {
     kicker: `코어 업데이트 · v${CORE_VERSION}`,
     title: `AnyHair 코어가 v${CORE_VERSION}(으)로 업데이트되었습니다`,
-    subtitle: 'v1.4.0은 Realistic Hair Cards v2 대규모 개편, 멀티 포니테일·앞머리/옆머리 솔버 수정, WebGPU Studio 4개 언어 지원을 제공합니다:',
+    subtitle: 'v1.4.1은 전 플랫폼 Maya XGen 내보내기 배율 불일치 및 크래시 방지 가드와 macOS 빌드·내보내기 수정을 포함합니다:',
     items: [
       {
-        badge: '카드',
-        title: 'Realistic Hair Cards v2 개편, 앞머리 보완 및 정수리 핀홀 보정',
-        desc: 'Macro Master Guides를 사실적 카드에 통합하고, 앞머리 우선 보완 및 고밀도 베이스 받침(Path A2.6), 정수리 국소 보정, 땋은 머리 끝단 XPBD 구동을 추가했습니다.',
+        badge: 'MAYA',
+        title: 'Maya XGen 4가지 내보내기 배율 모드 및 실시간 높이 미리보기',
+        desc: 'Blender 애드온·WebGPU Studio·CLI·MCP에 장면 단위(m→cm), cm 그대로(1:1), 그룸 실측 크기, 사용자 지정 모드를 추가해 커브·굵기·두피에 동일 배율을 적용합니다.',
       },
       {
-        badge: '모발',
-        title: '멀티 포니테일 묶음 수렴 및 나선형 옆머리·앞머리 누락 수정',
-        desc: '다중 포니테일 묶음 채널과 재시도 안정성을 강화하고, 얇은 옆머리 오분류 방지 및 풍성한 앞머리 루팅 판정을 개선해 빈 공간을 해결했습니다.',
+        badge: '안정성',
+        title: 'Maya 로더 단위 검사 및 XGen 밀도 OOM 크래시 방지',
+        desc: '가져오기 전 Y-up·cm 단위를 검증하고 Interactive Groom 초기 밀도를 두피 면적 기준으로 안전 정규화하며, CLI Maya 로더의 경로·검증 버그를 수정했습니다.',
       },
       {
-        badge: '다국어',
-        title: '한국어·일본어 포함 4개 언어 지원 및 프로스트 글래스 메뉴',
-        desc: '우측 상단 언어 선택기를 호버+클릭 드롭다운으로 개편하고 모든 컨트롤, 오류 안내 및 릴리스 노트를 중/영/일/한 4개 언어로 완전 지원합니다.',
+        badge: 'MACOS',
+        title: 'macOS @loader_path, Cards v2 모션 내보내기 및 APFS 수정',
+        desc: 'macOS CMake @loader_path 설정, Cards v2 모션 내보내기 검증 및 APFS MCP 프리뷰 경로 검사를 수정했습니다.',
       },
       {
-        badge: '생태계',
-        title: 'Blender 5.3 애드온, 독립 CLI/Wheel, MCP 및 GPU XPBD 동기화',
-        desc: 'Huang/Chiang BSDF, 페더 두피 캡, 공유 프리셋, anyhair-mcp 및 GPU XPBD World 물리 연동을 최신 코어와 함께 제공합니다.',
+        badge: '코어',
+        title: 'v1.4.0 Realistic 카드 v2, 모발 개선 및 4개 언어 UI 유지',
+        desc: 'Realistic Hair Cards v2, 멀티 포니테일·앞머리 솔버 개선, 중/영/일/한 4개 언어 지원 및 GPU XPBD World 연동을 그대로 제공합니다.',
       },
     ],
     noticeLabel: '안내',
@@ -304,22 +304,22 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已升级至 v1.4.0：写实发片 v2 重构与刘海/冠顶补全、多马尾与侧发/刘海发丝修复，以及中/英/日/韩四语支持',
+    summary: 'Web 端已升级至 v1.4.1：新增 Maya XGen 4 种导出比例与实时高度预览、Maya 导入防崩溃保护，并同步 macOS 修复',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated to v1.4.0: Realistic Cards v2 overhaul & bangs/crown completion, multi-ponytail & bangs strand fixes, plus ZH/EN/JA/KO i18n',
+    summary: 'Web updated to v1.4.1: 4 Maya XGen export scale modes with live cm height preview, Maya loader crash guards & macOS fixes',
     closeAria: 'Dismiss web update notice',
   },
   ja: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 版を v1.4.0 へ更新：写実カード v2 刷新・前髪/つむじ補完、マルチポニーテール/前髪ストランド修正、4 言語対応',
+    summary: 'Web 版を v1.4.1 へ更新：Maya XGen 4 種の書き出し倍率・全高プレビュー、Maya 読込クラッシュ対策および macOS 修正',
     closeAria: 'Web 更新通知を閉じる',
   },
   ko: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web v1.4.0 업데이트: Realistic 카드 v2 개편·앞머리/정수리 보완, 멀티 포니테일·앞머리 모발 수정 및 4개 언어 지원',
+    summary: 'Web v1.4.1 업데이트: Maya XGen 4가지 내보내기 배율·실시간 높이 미리보기, Maya 로더 크래시 방지 및 macOS 수정',
     closeAria: '웹 업데이트 알림 닫기',
   },
 };

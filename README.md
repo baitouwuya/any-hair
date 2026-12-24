@@ -1,10 +1,10 @@
 <p align="right">
-  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://baitouwuya.github.io/any-hair/">Live WebGPU Demo →</a> · <a href="https://github.com/baitouwuya/any-hair/releases/tag/v1.4.0">Releases (v1.4.0)</a> · <a href="./docs/cli.md">CLI Docs</a> · <a href="./docs/mcp_setup.md">MCP Setup</a>
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://baitouwuya.github.io/any-hair/">Live WebGPU Demo →</a> · <a href="https://github.com/baitouwuya/any-hair/releases/tag/v1.4.1">Releases (v1.4.1)</a> · <a href="./docs/cli.md">CLI Docs</a> · <a href="./docs/mcp_setup.md">MCP Setup</a>
 </p>
 
 <p align="center">
   <a href="https://baitouwuya.github.io/any-hair/">
-    <img src="./assets/readme/en/hero.webp" width="100%" alt="AnyHair v1.4.0: turn any polygon hair or beard mesh into live, sculptable, physics-ready 3D hair grooms and Beta hair cards in Blender 5.3+, CLI/MCP, and WebGPU — real before-and-after capture from polygon mesh to live 3D groom.">
+    <img src="./assets/readme/en/hero.webp" width="100%" alt="AnyHair v1.4.1: turn any polygon hair or beard mesh into live, sculptable, physics-ready 3D hair grooms and Beta hair cards in Blender 5.3+, CLI/MCP, and WebGPU — real before-and-after capture from polygon mesh to live 3D groom.">
   </a>
 </p>
 
@@ -23,7 +23,7 @@ Convert AI-generated or sculpted polygon hair and facial hair meshes ([Tripo Stu
   <img src="./assets/readme/en/proof-board.webp" width="100%" alt="Real engine captures from AnyHair v1.2.0: Unreal Engine 5.9 silver-hair physics, Blender Cycles V8 facial mocap, 50/50 split beard mesh to volumetric facial hair, and stylized anime twintails, ahoge curls, and clean natural parting.">
 </p>
 
-*Every frame above is a real engine render (Unreal Engine 5.9 & Blender Cycles) — no synthetic concept illustrations. Volumetric scalp hair, native facial hair / beard pipelines, and Beta Hair Cards all ship in `v1.4.0`.*
+*Every frame above is a real engine render (Unreal Engine 5.9 & Blender Cycles) — no synthetic concept illustrations. Volumetric scalp hair, native facial hair / beard pipelines, and Beta Hair Cards all ship in `v1.4.1`.*
 
 ### Video Showcase
 
@@ -64,19 +64,19 @@ Test with 27 built-in hair samples or drop your own `.glb` / `.obj` directly in 
 
 Open **[AnyHair WebGPU Studio](https://baitouwuya.github.io/any-hair/)** in Chrome or Edge (`WebGPU` enabled), pick one of the 27 samples or upload a hair mesh, and export directly.
 
-### 2 · Blender 5.3+ Add-on (`v1.4.0`)
+### 2 · Blender 5.3+ Add-on (`v1.4.1`)
 
-1. Download `any_hair-1.4.0-windows-x64.zip` from **[GitHub Releases (`v1.4.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.4.0)**.
+1. Download `any_hair-1.4.1-windows-x64.zip` from **[GitHub Releases (`v1.4.1`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.4.1)**.
 2. In Blender, go to `Edit > Preferences > Get Extensions > Install from Disk` and select the zip.
 3. Select any hair or beard mesh, open `3D Viewport > N-Panel > AnyHair`, choose **Curves** (Head Hair / Facial Hair) or **Hair Cards (Beta)**, and click **Convert** to generate a live `CURVES` groom or game-ready hair cards.
 
 ### 3 · Standalone CLI & MCP Server (`anyhair` / `anyhair-mcp`) — No Blender Required
 
-Install the self-contained Windows `x64` wheel (bundles the compiled C++20 native core) from **[Releases (`v1.4.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.4.0)**, or extract the portable bundle `anyhair-cli-1.4.0-windows-x64.zip`:
+Install the self-contained Windows `x64` wheel (bundles the compiled C++20 native core) from **[Releases (`v1.4.1`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.4.1)**, or extract the portable bundle `anyhair-cli-1.4.1-windows-x64.zip`:
 
 ```bash
-# Install self-contained wheel (or use: uv tool install anyhair-1.4.0-py3-none-win_amd64.whl)
-pip install anyhair-1.4.0-py3-none-win_amd64.whl
+# Install self-contained wheel (or use: uv tool install anyhair-1.4.1-py3-none-win_amd64.whl)
+pip install anyhair-1.4.1-py3-none-win_amd64.whl
 
 # Verify native core (ABI 101 + Cards v1/v2) and inspect or batch-convert meshes
 anyhair doctor --json
@@ -93,7 +93,7 @@ See **[docs/cli.md](./docs/cli.md)** for full CLI flags (head hair, facial hair,
 Requires Python 3.11+ (macOS system Python 3.9+ is also supported) and a C++20 compiler:
 
 ```bash
-# Build Blender extension package -> dist/any_hair-1.4.0-{platform}.zip
+# Build Blender extension package -> dist/any_hair-1.4.1-{platform}.zip
 python3 build.py
 
 # Build Blender extension + standalone CLI packages (zip & wheel)
@@ -116,7 +116,7 @@ pnpm dev
   <img src="./assets/readme/en/section-capabilities.svg" width="100%" alt="04 Capabilities and dynamics: built for real character production.">
 </p>
 
-| Area | What You Get in `v1.4.0` |
+| Area | What You Get in `v1.4.1` |
 | :--- | :--- |
 | **Hair Cards (Beta)** | Native C++20/WASM **Beta Hair Cards** pipeline across **Blender, CLI, and WebGPU Studio**: overhauled **Realistic Cards v2** driven by Macro Master Guides with priority anterior bangs completion & dense base backing, on-demand crown pinhole sealing, distal-tassel braid XPBD motion, stylized `ANIME` mode, `LOW/MEDIUM/HIGH/ULTRA` triangle budgets, procedural multi-plane atlas baking (Albedo+Alpha / Normal+Flow / Data), and deterministic `.glb` + standalone PNG atlas export. |
 | **Volumetric Hair & Facial Hair** | Converts polygon hair and beard meshes (up to 5M triangles) — including hair-card source meshes — into 4-layer volumetric strands with **studio-grade Macro Master Guides** (~580–605 C2 guides with exact 64k bindings), **multi-ponytail gather collars**, cheek `thin_lock` cavity guard & elevated forehead bangs rooting, signed BVH head-penetration pre-clearance, braid-wall seam & temple pocket fixes, and a dedicated native **Facial Hair / Beard** solver (`stubble`, `scruffy`, `short`, `full`, `long`). |
@@ -136,7 +136,7 @@ Pair AnyHair with **[GPU XPBD World](https://github.com/baitouwuya/blender-gpu-x
 <details>
 <summary><strong>Native Core & GPU XPBD World Technical Details (ABI 101 / HAIR_GUIDE_BAKE_ABI 4)</strong></summary>
 
-`v1.4.0` builds complete scalp-converged guides from `Groom | Scalp` to tips before sampling per-fiber 3D offsets along parallel-transported guide frames, and exposes additive neural flow prior hooks (`mtg_solve_groom_with_prior`):
+`v1.4.1` builds complete scalp-converged guides from `Groom | Scalp` to tips before sampling per-fiber 3D offsets along parallel-transported guide frames, and exposes additive neural flow prior hooks (`mtg_solve_groom_with_prior`):
 
 - `xpbd_bind_u` preserves each strand's arc-length guide coordinate while `xpbd_surface_hold` releases smoothly from the matte root-tinted UV proxy scalp by physical length.
 - For tied hairstyles, curve-domain `xpbd_tie_group` and `xpbd_tie_index` encode each gathered bundle and its last scalp-bound control point; `xpbd_tail_u` aligns varying strand lengths across shared longitudinal tail sections.

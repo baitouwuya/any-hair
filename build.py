@@ -23,7 +23,7 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         tomllib = None
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'any_hair'
 CLI_PKG = ROOT / 'anyhair'
@@ -347,8 +347,8 @@ def package_cli_wheel(binary, tag, dest_dir, tbb=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     verify = parser.add_mutually_exclusive_group()
-    verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the v1.4.0 desktop groom exports and ABI')
-    verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify the v1.4.0 desktop groom and cards exports and ABIs')
+    verify.add_argument('--verify', metavar='LIBRARY', type=Path, help='verify the v1.4.1 desktop groom exports and ABI')
+    verify.add_argument('--verify-cards', metavar='LIBRARY', type=Path, help='verify the v1.4.1 desktop groom and cards exports and ABIs')
     parser.add_argument('--native-only', action='store_true', help='build and install the native library without packaging')
     parser.add_argument('--with-cli', action='store_true', help='also build compiled standalone CLI zip and wheel packages')
     args = parser.parse_args()
