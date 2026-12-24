@@ -189,6 +189,96 @@ test('UE Alembic writes one guide-first ID range and linear control polygons', (
   assert.deepEqual(samples('groom_id', Int32Array), [[0, 1]]);
 });
 
+// Keep the production extensionless import used by Vite and the Python parity harness.
+async function xgenModule() {
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      return next(specifier === './alembicExport' ? './alembicExport.ts' : specifier, context);
+    },
+  });
+  try { return await import('../src/xgenExport.ts'); } finally { hooks.deregister(); }
+}
+
+test('XGen resolves scene, raw, calibrated and custom units independently for head and facial hair', async () => {
+  const { resolveXGenScaleCm } = await xgenModule();
+  for (const facial of [false, true]) {
+    const stats = { groom_mm_world: 0.002, world_units_per_mm: 0.008 };
+    const groom = { facial, stats };
+    const calibrated = { scaleMode: 'GROOM_CALIBRATED' };
+    assert.equal(resolveXGenScaleCm(groom), 100);
+    assert.equal(resolveXGenScaleCm(groom, { scaleMode: 'SCENE_METERS_TO_CM' }), 100);
+    assert.equal(resolveXGenScaleCm(groom, { scaleMode: 'RAW_CM', customScaleCm: NaN }), 1);
+    assert.equal(resolveXGenScaleCm(groom, calibrated), facial ? 12.5 : 50);
+    assert.equal(resolveXGenScaleCm(groom, { scaleMode: 'CUSTOM', customScaleCm: 0.125 }), 0.125);
+    assert.throws(() => resolveXGenScaleCm({ facial }, calibrated), /calibration.*solve/i);
+    assert.throws(() => resolveXGenScaleCm(groom, { scaleMode: 'unknown' }), /scale mode/i);
+    for (const bad of [undefined, null, '2', 0, -1, NaN, Infinity, -Infinity]) {
+      const key = facial ? 'world_units_per_mm' : 'groom_mm_world';
+      // Leave the other solver's calibration intact to detect accidental fallback.
+      assert.throws(() => resolveXGenScaleCm({ facial, stats: { ...stats, [key]: bad } }, calibrated), /calibration/i);
+      assert.throws(() => resolveXGenScaleCm(groom, { scaleMode: 'CUSTOM', customScaleCm: bad }), /customScaleCm/);
+    }
+  }
+});
+
+async function storedZipFiles(blob) {
+  const bytes = Buffer.from(await blob.arrayBuffer());
+  const files = new Map();
+  let pos = 0;
+  while (bytes.readUInt32LE(pos) === 0x04034b50) {
+    assert.equal(bytes.readUInt16LE(pos + 8), 0, 'expected a stored ZIP entry');
+    const nameEnd = pos + 30 + bytes.readUInt16LE(pos + 26);
+    const start = nameEnd + bytes.readUInt16LE(pos + 28);
+    const end = start + bytes.readUInt32LE(pos + 18);
+    files.set(bytes.toString('utf8', pos + 30, nameEnd), bytes.subarray(start, end));
+    pos = end;
+  }
+  assert.equal(bytes.readUInt32LE(pos), 0x02014b50);
+  return files;
+}
+
+test('XGen ZIP bakes the same scale and Maya basis into strand CVs, diameters and scalp vertices', async () => {
+  const { exportXGenBundleZip, xgenHeightWorld } = await xgenModule();
+  const groom = {
+    stats: { groom_mm_world: 0.002, world_units_per_mm: 0.008 },
+    scalpVertexCount: 3, scalpTriangleCount: 1, scalpIndices: new Int32Array([0, 1, 2]),
+    scalpPositions: new Float32Array([1, 2, 3, 4, 2, 3, 1, 5, 2]),
+    scalpUv: new Float32Array([0, 0, 1, 0, 0, 1]),
+  };
+  for (const prefix of ['guide', 'render']) {
+    groom[prefix + 'Count'] = 1;
+    groom[prefix + 'PointCount'] = 2;
+    groom[prefix + 'Offsets'] = new Int32Array([0, 2]);
+    groom[prefix + 'Positions'] = new Float32Array([1, 2, 3, 2, 6, prefix === 'guide' ? 7 : 8]);
+    groom[prefix + 'Radius'] = new Float32Array([0.03125, 0.015625]);
+    groom[prefix + 'Color'] = new Float32Array(8).fill(1);
+    groom[prefix + 'RootUv'] = new Float32Array(2);
+    groom[prefix + 'LockId'] = new Int32Array(1);
+  }
+  assert.equal(xgenHeightWorld(groom), 6, 'combined source Z spans scalp to highest tip');
+  for (const facial of [false, true]) {
+    groom.facial = facial;
+    for (const profile of ['XGEN_GUIDES', 'XGEN_INTERACTIVE']) {
+      for (const [options, scale] of [
+        [{}, 100], [{ scaleMode: 'RAW_CM' }, 1],
+        [{ scaleMode: 'GROOM_CALIBRATED' }, facial ? 12.5 : 50],
+        [{ scaleMode: 'CUSTOM', customScaleCm: 2.75 }, 2.75],
+      ]) {
+        const { blob, filename } = exportXGenBundleZip(groom, 'Scale', profile, options);
+        const stem = filename.slice(0, -4);
+        const files = await storedZipFiles(blob);
+        const curves = files.get(stem + '.abc');
+        const scalp = files.get(stem + '_scalp.abc');
+        const scaled = values => Buffer.from(Float32Array.from(values, n => n * scale).buffer);
+        assert.ok(curves.includes(scaled([1, 3, -2, 2, profile === 'XGEN_GUIDES' ? 7 : 8, -6])), 'curve positions');
+        assert.ok(curves.includes(scaled([0.0625, 0.03125])), 'curve diameters');
+        assert.ok(scalp.includes(scaled([1, 3, -2, 4, 3, -2, 1, 2, -5])), 'scalp positions');
+      }
+    }
+  }
+  assert.throws(() => exportXGenBundleZip(groom, 'Scale', 'XGEN_GUIDES', { scaleMode: 'CUSTOM' }), /customScaleCm/);
+});
+
 test('worker rejects ABI mismatch before pointer access, accepts 101 and legacy exports', async (t) => {
   const messages = [];
   globalThis.self = { crossOriginIsolated: true, postMessage: (m) => messages.push(m) };
@@ -822,6 +912,47 @@ test('Cards Bento keeps one set of shared shader and motion controls, with finis
   for (const name of ['finish', 'shader', 'export']) {
     assert.match(sections.get(name), /\bcards-only\b/);
     assert.match(sections.get(name), /\bstrands-only\b/);
+  }
+});
+
+test('XGen scale controls share the strands-only export Bento and both Maya downloads', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const panel = html.match(/data-module="export"[^>]*>([\s\S]*?)<\/section>/)[1];
+  const tile = panel.split('<div class="bento-tile span-2 strands-only">')
+    .find(part => part.includes('data-i18n="export.xgenLabel"')).split('<div class="bento-tile')[0];
+  for (const id of ['sel-xgen-scale-mode', 'inp-xgen-scale-cm', 'xgen-scale-preview',
+                    'btn-export-xgen-guides', 'btn-export-xgen-interactive']) {
+    assert.ok(tile.includes(`id="${id}"`));
+    assert.equal(html.split(`id="${id}"`).length, 2);
+    assert.ok(main.includes(`('${id}')`));
+  }
+  assert.deepEqual([...tile.matchAll(/<option value="([^"]+)"/g)].map(m => m[1]),
+    ['SCENE_METERS_TO_CM', 'RAW_CM', 'GROOM_CALIBRATED', 'CUSTOM']);
+  assert.match(tile, /value="SCENE_METERS_TO_CM"[^>]*selected/);
+  assert.match(tile, /id="xgen-custom-field"[^>]*hidden/);
+  assert.match(tile, /type="number"[^>]*id="inp-xgen-scale-cm"[^>]*value="100"/);
+  assert.match(main, /xgenScaleMode\.addEventListener\('change', syncXgenScale\)/);
+  assert.match(main, /xgenScaleCm\.addEventListener\('input', syncXgenScale\)/);
+  assert.match(main, /customScaleCm: xgenScaleCm\.valueAsNumber/);
+  assert.match(main, /resolveXGenScaleCm\(currentGroom, options\)/);
+  for (const profile of ['XGEN_GUIDES', 'XGEN_INTERACTIVE']) {
+    assert.ok(main.includes(`exportXGenBundleZip(currentGroom!, base, '${profile}', readXgenOptions())`));
+  }
+});
+
+test('XGen preview, warning and validation messages cover all four languages', (t) => {
+  const previous = getLang();
+  t.after(() => setLang(previous));
+  const scripts = { zh: /[\u4e00-\u9fff]/, en: /[a-z]/i, ja: /[\u3040-\u30ff\u4e00-\u9fff]/, ko: /[가-힣]/ };
+  for (const lang of SUPPORTED_LANGS) {
+    setLang(lang);
+    for (const name of ['Scale', 'Scene', 'Raw', 'Calibrated', 'Custom', 'Preview', 'Warning',
+                        'InvalidCustom', 'MissingCalibration']) {
+      assert.match(i18nT('export.xgen' + name), scripts[lang], lang + ' ' + name);
+    }
+    assert.match(i18nT('export.xgenPreview'), /\{scale\}.*\{height\}/);
+    assert.match(i18nT('export.xgenUnit'), /cm|厘米/);
   }
 });
 

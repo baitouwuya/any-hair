@@ -1152,7 +1152,20 @@ html, body, #app {
   }
 }
 #facial-settings .chk { align-self: center; }
-#facial-settings input[type="number"] {
+.xgen-scale-fields { display: flex; align-items: end; gap: 6px; margin-bottom: 6px; }
+.xgen-scale-fields .field { flex: 1; margin-bottom: 0; }
+#xgen-custom-field { flex: 0 0 38%; }
+#xgen-scale-preview:not([hidden]) {
+  display: block;
+  margin: 0 0 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-mid);
+  overflow-wrap: anywhere;
+}
+#xgen-scale-preview.warn { color: #843b0c; }
+#facial-settings input[type="number"], #inp-xgen-scale-cm {
   width: 100%;
   min-width: 0;
   border: 1px solid var(--glass-tile-border);

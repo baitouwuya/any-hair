@@ -10,7 +10,7 @@ from .core.groom_setup import find_finish_modifier, find_groom_guides
 from .core.types import GROOM_MODE_KEY
 from .core.presets import CARD_PRESETS, GROOM_PRESET_ITEMS
 from .core.ue_groom_export import UE_GUIDES_ONLY
-from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE
+from .core.xgen_export import XGEN_GUIDES, XGEN_INTERACTIVE, XGEN_SCALE_CUSTOM
 
 
 def _iter_gn_input_sockets(mod: bpy.types.NodesModifier):
@@ -408,6 +408,9 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
         xgen_box = layout.box()
         xgen_box.label(text="Maya XGen (.abc + Scalp + Script)", icon="CURVES")
         xgen_box.prop(settings, "xgen_export_profile", expand=True)
+        xgen_box.prop(settings, "xgen_scale_mode")
+        if settings.xgen_scale_mode == XGEN_SCALE_CUSTOM:
+            xgen_box.prop(settings, "xgen_custom_scale_cm")
         xgen_box.prop(settings, "xgen_export_scalp")
         xgen_box.prop(settings, "xgen_export_maya_script")
         if settings.xgen_export_profile == XGEN_GUIDES:
@@ -420,6 +423,8 @@ class VIEW3D_PT_any_hair_guides(bpy.types.Panel):
         xrow.enabled = groom is not None
         xop = xrow.operator("any_hair.export_xgen", text="导出 Maya XGen .abc", icon="EXPORT")
         xop.profile = settings.xgen_export_profile
+        xop.xgen_scale_mode = settings.xgen_scale_mode
+        xop.xgen_custom_scale_cm = settings.xgen_custom_scale_cm
         xop.export_scalp = settings.xgen_export_scalp
         xop.export_maya_script = settings.xgen_export_maya_script
         xop.evaluate_modifiers = settings.xgen_evaluate_modifiers

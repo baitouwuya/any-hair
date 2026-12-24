@@ -85,6 +85,20 @@ values take precedence. `--root-radius-mm` and `--tip-radius-mm` are direct CLI 
 The same settings can be supplied in `--params-json` with `hair_style_preset` and
 underscore field names.
 
+## Maya XGen scale and profile
+
+Use `--format xgen` with `groom` or `--groom-format xgen` with `convert`. The bundle includes curve Alembic, a UV-mapped scalp OBJ and a Python loader for a Y-up Maya scene in centimetres.
+
+- `--xgen-profile guides` (default) exports Classic guides. Use `interactive` for Interactive Groom render strands.
+- `--xgen-scale-mode scene` (default) converts metres per input unit to centimetres by multiplying by 100. Use `raw-cm` for a 1:1 Maya round trip or `calibrated` for the solver’s physical head or facial scale.
+- `--xgen-scale-mode custom` requires `--xgen-scale-cm` with a positive finite number of centimetres per world unit.
+
+These options affect only XGen output. The separate `--scale` flag sets metres per input unit for the solver.
+
+```powershell
+anyhair groom hair.glb -o out/ --format xgen --xgen-profile interactive --xgen-scale-mode custom --xgen-scale-cm 2.5
+```
+
 ## Facial hair and named glTF parts
 
 `groom` and `convert` default to `--groom-mode head`. Use `--groom-mode facial`

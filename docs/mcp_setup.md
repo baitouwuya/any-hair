@@ -72,6 +72,8 @@ Start with `anyhair_doctor` and `anyhair_list_presets` (no arguments). The `groo
 
 For facial hair use `"target_mode":"facial", "facial_preset":"short"` instead of the head preset and style. `beard` also selects facial mode. Use `scalp` for the binding surface, `head_mesh` for a collider, or set `params.base_part` and `params.collider_part` on a multi-part glTF. Review `export_geometry_mode`, any per-format overrides and `unapplied_lookdev_fields`: the preview shows raw geometry, not a finished shader or evaluated GN children.
 
+For `"formats":["xgen"]`, set `xgen_profile` (`guides` by default or `interactive`) and `xgen_scale_mode` (`scene` by default, `raw-cm`, `calibrated` or `custom`) at the top level of `anyhair_solve_groom`. Only `custom` takes `xgen_scale_cm`, a required positive number of centimetres per world unit. The separate `scale` field controls solver input units. See [Maya XGen scale and profile](cli.md#maya-xgen-scale-and-profile).
+
 3. Alternatively call `anyhair_solve_cards` (Beta; v2, `anime` or `realistic`):
 
 ```json

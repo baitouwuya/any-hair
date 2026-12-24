@@ -267,6 +267,9 @@ export interface GpuPrepacked extends PackedGuides, PackedSkin {
 }
 
 export interface SolveStats extends Record<string, unknown> {
+  /** Solver calibration in world units per millimetre for head and facial hair, respectively. */
+  groom_mm_world?: number;
+  world_units_per_mm?: number;
   /** Omitted by solvers that don't report head-hair strip diagnostics. */
   hair_card_strips?: number;
   alpha_card_strips?: number;

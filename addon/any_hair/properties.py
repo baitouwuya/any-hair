@@ -34,6 +34,10 @@ from .core.xgen_export import (
     DEFAULT_GUIDE_CV_COUNT,
     XGEN_GUIDES,
     XGEN_INTERACTIVE,
+    XGEN_SCALE_SCENE,
+    XGEN_SCALE_RAW_CM,
+    XGEN_SCALE_CALIBRATED,
+    XGEN_SCALE_CUSTOM,
 )
 
 
@@ -45,6 +49,13 @@ UE_EXPORT_PROFILES = (
 XGEN_EXPORT_PROFILES = (
     (XGEN_GUIDES, "Classic XGen 导向", "导出 Maya Y-up 厘米导向曲线 .abc、绑定头皮与可选 Maya 导入脚本"),
     (XGEN_INTERACTIVE, "Interactive Groom", "导出完整发丝 .abc（Maya XGen Interactive Groom Splines 缓存）与头皮网格"),
+)
+
+XGEN_SCALE_MODES = (
+    (XGEN_SCALE_SCENE, "场景单位", "根据场景的单位比例将米转换为 Maya 厘米"),
+    (XGEN_SCALE_RAW_CM, "原始厘米 (1:1)", "每个世界单位直接作为 1 厘米，适合 Maya 厘米往返"),
+    (XGEN_SCALE_CALIBRATED, "Groom 物理校准", "按生成毛发时保存的头部或面部毫米尺度导出"),
+    (XGEN_SCALE_CUSTOM, "自定义", "指定每个世界单位对应的厘米数"),
 )
 
 
@@ -284,6 +295,8 @@ class AnyHairSettings(bpy.types.PropertyGroup):
         items=XGEN_EXPORT_PROFILES,
         default=XGEN_GUIDES,
     )
+    xgen_scale_mode: EnumProperty(name="XGen 导出比例", items=XGEN_SCALE_MODES, default=XGEN_SCALE_SCENE)
+    xgen_custom_scale_cm: FloatProperty(name="厘米 / 世界单位", default=100.0, min=1e-4, max=10000.0, precision=4)
     xgen_export_scalp: BoolProperty(
         name="导出绑定头皮 (_scalp.abc)",
         description="在同目录导出匹配 UV 与 Maya 坐标系的绑定头皮 PolyMesh Alembic",

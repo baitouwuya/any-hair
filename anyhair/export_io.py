@@ -24,6 +24,8 @@ from .mesh_io import _gltf_document
 from .model import CardsResult, CliError, ExitCode, GroomResult, find_blender_executable
 
 ALPHA_MODES = ("OPAQUE", "MASK", "BLEND")
+XGEN_SCALE_MODES = ("scene", "raw-cm", "calibrated", "custom")
+XGEN_PROFILES = {"guides": "XGEN_GUIDES", "interactive": "XGEN_INTERACTIVE"}
 _Z_UP_TO_Y_UP = np.array(((1., 0., 0.), (0., 0., 1.), (0., -1., 0.)))
 
 
@@ -212,19 +214,38 @@ def xgen_paths(output_dir, stem):
     return directory / f"{stem}.abc", directory / f"{stem}_scalp.obj", directory / f"{stem}_maya_xgen.py"
 
 
-def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", profile="XGEN_GUIDES") -> list[Path]:
+def validate_xgen_scale(mode, cm):
+    if mode not in XGEN_SCALE_MODES:
+        raise CliError("invalid_export_scale", ExitCode.USAGE, f"Unknown XGen scale mode {mode!r}.")
+    if mode == "custom":
+        if type(cm) not in (float, int) or not 0. < cm < math.inf:
+            raise CliError("invalid_export_scale", ExitCode.USAGE,
+                           "Custom XGen scale requires a positive finite xgen_scale_cm (--xgen-scale-cm).")
+    elif cm is not None:
+        raise CliError("invalid_export_scale", ExitCode.USAGE, "Use --xgen-scale-mode custom with --xgen-scale-cm.")
+
+
+def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", profile="XGEN_GUIDES",
+                       xgen_scale_mode="scene", xgen_scale_cm=None) -> list[Path]:
     abc, obj, loader = xgen_paths(output_dir, stem)
     xgen = import_addon_core("xgen_export")
     if profile not in (xgen.XGEN_GUIDES, xgen.XGEN_INTERACTIVE):
         raise CliError("invalid_export_profile", ExitCode.USAGE, f"Unknown XGen profile {profile!r}.")
+    validate_xgen_scale(xgen_scale_mode, xgen_scale_cm)
     with _exporting(abc):
+        modes = {"scene": xgen.XGEN_SCALE_SCENE, "raw-cm": xgen.XGEN_SCALE_RAW_CM,
+                 "calibrated": xgen.XGEN_SCALE_CALIBRATED, "custom": xgen.XGEN_SCALE_CUSTOM}
+        cm = xgen.resolve_xgen_scale_cm(
+            modes[xgen_scale_mode], meters_per_world_unit=groom.meters_per_unit,
+            mm_world=groom.stats.get("world_units_per_mm", groom.stats.get("groom_mm_world")),
+            custom_scale_cm=xgen_scale_cm,
+        )
         offsets, points, flags, groups, uv, radius, rgba, split = _groom_streams(groom)
         first, last = (0, split) if profile == xgen.XGEN_GUIDES else (split, len(flags))
         if first == last:
             raise ValueError("The requested XGen profile has no curves")
         counts = np.diff(offsets[first:last + 1])
         span = slice(offsets[first], offsets[last])
-        cm = _units(groom.meters_per_unit) * 100.
         degree = 3 if np.all(counts >= 4) else 1
         curves = xgen.XGenCurveData(xgen.blender_to_maya_cm(points[span], cm), counts, radius[span] * (2. * cm),
                                     uv[first:last], np.arange(first, last, dtype="<i4"), groups[first:last],
@@ -232,38 +253,9 @@ def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", pr
         xyz, faces, scalp_uv = _scalp(groom)
         xyz = xgen.blender_to_maya_cm(xyz, cm)
         group = "AnyHair_XGen_" + (re.sub(r"[^A-Za-z0-9_]+", "_", abc.stem).strip("_") or "Groom")
-        script = xgen._maya_loader_script(abc, profile=profile, scalp_path=None, group_name=group,
-                                           curve_count=len(counts))
-        _addon_entry = (
-            '\ndef onMayaDroppedPythonFile(*args, **kwargs):\n    main()\n\n\n'
-            'if not globals().get("__file__") or globals().get("__name__") == "__main__":\n    main()\n'
-        )
-        script, launch, _ = script.rpartition(_addon_entry)
-        if not launch:
-            raise ValueError("The addon XGen loader entry point has changed")
-        # Pass the imported OBJ to the addon loader's existing scalp parameter.
-        script += f"\nSCALP_OBJ = {obj.name!r}\n" + '''
+        script = xgen._maya_loader_script(abc, profile=profile, scalp_path=obj, scalp_format="obj",
+                                          group_name=group, curve_count=len(counts), export_dir_hint=None)
 
-
-def _bundle_main():
-    if cmds.upAxis(query=True, axis=True).lower() != "y" or cmds.currentUnit(query=True, linear=True) != "cm":
-        raise RuntimeError("Import this groom into a Y-up Maya scene using centimeters")
-    _load_plugin("objExport")
-    nodes = cmds.file(_path(SCALP_OBJ), i=True, type="OBJ", returnNewNodes=True)
-    shapes = cmds.ls(nodes, dag=True, type="mesh", noIntermediate=True, long=True) or []
-    shapes = list(dict.fromkeys(shapes))
-    if len(shapes) != 1:
-        raise RuntimeError("Expected one binding scalp mesh from " + SCALP_OBJ)
-    return main(scalp=shapes[0])
-
-
-def onMayaDroppedPythonFile(*args, **kwargs):
-    _bundle_main()
-
-
-if not globals().get("__file__") or globals().get("__name__") == "__main__":
-    _bundle_main()
-'''
         def write_curves(stream):
             xgen._write_archive(stream, xgen._validate_curves(curves), None, profile, group + "_curves")
 
@@ -657,6 +649,7 @@ def _blender_groom(payload):
             obj = bpy.data.objects.new(name, hair)
             bpy.context.collection.objects.link(obj)
             obj.parent = surface
+            obj["any_hair_groom_mm_world"] = surface["groom_mm_world"]
             hair["any_hair_owned"] = True
             if facial:
                 obj["any_hair_groom_mode"] = "FACIAL"

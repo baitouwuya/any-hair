@@ -1,7 +1,7 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
 import { initRuntimeDiagnostics, recordLog } from './diagnostics';
 import { exportCardsAtlasPng, exportCardsGlb } from './cardsGltfExport';
-import { exportXGenBundleZip } from './xgenExport';
+import { exportXGenBundleZip, resolveXGenScaleCm, xgenHeightWorld, type XGenScaleMode } from './xgenExport';
 import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
 import { applyDomTranslations, formatAppError, formatTriCount, getLang, isLang, onLangChange, pickLang, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey } from './i18n';
 import { LiquidLandingStage, type SampleItem } from './landingStage';
@@ -116,6 +116,9 @@ async function bootstrap() {
   const btnExportScalp = $<HTMLButtonElement>('btn-export-scalp');
   const btnExportXgenGuides = $<HTMLButtonElement>('btn-export-xgen-guides');
   const btnExportXgenInteractive = $<HTMLButtonElement>('btn-export-xgen-interactive');
+  const xgenScaleMode = $<HTMLSelectElement>('sel-xgen-scale-mode');
+  const xgenScaleCm = $<HTMLInputElement>('inp-xgen-scale-cm');
+  const xgenPreview = $<HTMLOutputElement>('xgen-scale-preview');
   const btnExportCardsGlb = $<HTMLButtonElement>('btn-export-cards-glb');
   const btnExportCardsAtlas = $<HTMLButtonElement>('btn-export-cards-atlas');
   const exportCardsPlane = $<HTMLSelectElement>('sel-export-cards-plane');
@@ -390,6 +393,7 @@ async function bootstrap() {
   let lastLocalModelFile: File | null = null;
   let headMesh: LoadedMesh | null = null;
   let currentGroom: GroomBuffers | null = null;
+  let xgenHeightUnits = 0;
   let currentCards: CardsBuffers | null = null;
   let cardsElapsedMs = 0;
   let pendingCardsHead: SolverHeadPayload | null = null;
@@ -567,12 +571,46 @@ async function bootstrap() {
   };
 
   const cardCountLabel = (n: number) => `${n.toLocaleString()} ${pickLang({ zh: '片', en: 'cards', ja: '枚', ko: '장' })}`;
+  const readXgenOptions = () => ({
+    scaleMode: xgenScaleMode.value as XGenScaleMode,
+    customScaleCm: xgenScaleCm.valueAsNumber,
+  });
+  const syncXgenScale = () => {
+    const options = readXgenOptions();
+    const custom = options.scaleMode === 'CUSTOM';
+    $('xgen-custom-field').hidden = !custom;
+    xgenScaleCm.disabled = !custom;
+    xgenPreview.hidden = !currentGroom;
+    btnExportXgenGuides.disabled = btnExportXgenInteractive.disabled = true;
+    if (!currentGroom) return;
+
+    let scaleCm: number;
+    try {
+      scaleCm = resolveXGenScaleCm(currentGroom, options);
+    } catch {
+      xgenPreview.value = t(custom ? 'export.xgenInvalidCustom' : 'export.xgenMissingCalibration');
+      xgenPreview.classList.add('warn');
+      return;
+    }
+    const heightCm = xgenHeightUnits * scaleCm;
+    const unusual = !currentGroom.facial && (heightCm < 5 || heightCm > 80);
+    const format = (n: number) => n.toLocaleString(getLang(), { maximumSignificantDigits: 5 });
+    xgenPreview.value = t('export.xgenPreview')
+      .replace('{scale}', format(scaleCm)).replace('{height}', format(heightCm))
+      + (unusual ? ' ' + t('export.xgenWarning') : '');
+    xgenPreview.classList.toggle('warn', unusual);
+    btnExportXgenGuides.disabled = btnExportXgenInteractive.disabled = false;
+  };
+  xgenScaleMode.addEventListener('change', syncXgenScale);
+  xgenScaleCm.addEventListener('input', syncXgenScale);
+
   const syncExportSummary = () => {
     const strands = Boolean(currentGroom);
     $('sum-export-formats').textContent = isCards() ? 'GLB / PNG' : 'ABC / XGEN';
-    for (const btn of [btnExportAbc, btnExportGuides, btnExportScalp, btnExportXgenGuides, btnExportXgenInteractive]) {
+    for (const btn of [btnExportAbc, btnExportGuides, btnExportScalp]) {
       btn.disabled = !strands;
     }
+    syncXgenScale();
     btnExportCardsGlb.disabled = !currentCards;
     for (const option of exportCardsPlane.options) {
       option.disabled = !currentCards?.atlasPlanes.some(p => p.semantic === Number(option.value));
@@ -678,6 +716,8 @@ async function bootstrap() {
       const { gpu: _uploadedPreview, ...exportGroom } = next;
       currentCards = null;
       currentGroom = exportGroom;
+      // Scan lossless buffers once per solve, never on each custom-scale keystroke.
+      xgenHeightUnits = xgenHeightWorld(exportGroom);
       committedStyle = solvingStyle;
       solving = false;
       solverSettingsPending = false;
@@ -1929,13 +1969,13 @@ async function bootstrap() {
   }));
   btnExportXgenGuides.addEventListener('click', () => runExport('xgen_guides', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
-    const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_GUIDES');
+    const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_GUIDES', readXgenOptions());
     triggerDownload(blob, filename);
     return { filename, size: blob.size };
   }));
   btnExportXgenInteractive.addEventListener('click', () => runExport('xgen_interactive', () => {
     const base = (sourceMesh?.name ?? 'groom').replace(/\.[^.]+$/, '');
-    const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_INTERACTIVE');
+    const { blob, filename } = exportXGenBundleZip(currentGroom!, base, 'XGEN_INTERACTIVE', readXgenOptions());
     triggerDownload(blob, filename);
     return { filename, size: blob.size };
   }));

@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from .core import (
@@ -30,9 +30,11 @@ from .core.xgen_export import (
     DEFAULT_GUIDE_CV_COUNT,
     XGEN_GUIDES,
     XGEN_INTERACTIVE,
+    XGEN_SCALE_CUSTOM,
+    XGEN_SCALE_SCENE,
     export_xgen_groom,
 )
-from .properties import UE_EXPORT_PROFILES, XGEN_EXPORT_PROFILES
+from .properties import UE_EXPORT_PROFILES, XGEN_EXPORT_PROFILES, XGEN_SCALE_MODES
 
 
 def resolve_source_mesh(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -487,6 +489,8 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
     filename_ext = ".abc"
     filter_glob: StringProperty(default="*.abc", options={"HIDDEN"})
     profile: EnumProperty(name="Maya XGen 模式", items=XGEN_EXPORT_PROFILES, default=XGEN_GUIDES)
+    xgen_scale_mode: EnumProperty(name="XGen 导出比例", items=XGEN_SCALE_MODES, default=XGEN_SCALE_SCENE)
+    xgen_custom_scale_cm: FloatProperty(name="厘米 / 世界单位", default=100.0, min=1e-4, max=10000.0, precision=4)
     export_scalp: BoolProperty(name="导出绑定头皮 (_scalp.abc)", default=True)
     export_maya_script: BoolProperty(name="生成 Maya 导入脚本 (.py)", default=True)
     evaluate_modifiers: BoolProperty(name="包含 Finish 修改器展开", default=True)
@@ -501,6 +505,10 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
         settings = context.scene.any_hair
         if not self.properties.is_property_set("profile"):
             self.profile = settings.xgen_export_profile
+        if not self.properties.is_property_set("xgen_scale_mode"):
+            self.xgen_scale_mode = settings.xgen_scale_mode
+        if not self.properties.is_property_set("xgen_custom_scale_cm"):
+            self.xgen_custom_scale_cm = settings.xgen_custom_scale_cm
         if not self.properties.is_property_set("export_scalp"):
             self.export_scalp = settings.xgen_export_scalp
         if not self.properties.is_property_set("export_maya_script"):
@@ -515,6 +523,9 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
 
     def draw(self, _context):
         self.layout.prop(self, "profile", expand=True)
+        self.layout.prop(self, "xgen_scale_mode")
+        if self.xgen_scale_mode == XGEN_SCALE_CUSTOM:
+            self.layout.prop(self, "xgen_custom_scale_cm")
         self.layout.prop(self, "export_scalp")
         self.layout.prop(self, "export_maya_script")
         if self.profile == XGEN_GUIDES:
@@ -557,7 +568,11 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
                 evaluate_modifiers=eval_mods,
                 max_curves=guide_count if profile == XGEN_GUIDES else 0,
                 guide_cv_count=guide_cv_count,
-                scale_cm=float(context.scene.unit_settings.scale_length) * 100.0,
+                scale_cm=None,  # Resolve scene units from this context.
+                scale_mode=(self.xgen_scale_mode if self.properties.is_property_set("xgen_scale_mode")
+                            else settings.xgen_scale_mode),
+                custom_scale_cm=(self.xgen_custom_scale_cm if self.properties.is_property_set("xgen_custom_scale_cm")
+                                 else settings.xgen_custom_scale_cm),
             )
         except (ValueError, OSError, RuntimeError) as exc:
             self.report({"ERROR"}, f"Maya XGen 导出失败: {exc}")
@@ -568,9 +583,12 @@ class ANY_HAIR_OT_export_xgen(bpy.types.Operator, ExportHelper):
         if result.script_path is not None:
             extras.append("Maya 脚本")
         extra_str = f"（含 {' / '.join(extras)}）" if extras else ""
+        if result.binding_warning:
+            self.report({"WARNING"}, result.binding_warning)
         self.report(
             {"INFO"},
-            f"导出 Maya XGen ({result.profile}) {result.curve_count:,} 根曲线{extra_str}: {result.abc_path}",
+            f"导出 Maya XGen ({result.profile}) {result.curve_count:,} 根曲线{extra_str}，"
+            f"比例 {result.unit_scale_cm:.6g} cm/单位，曲线高度 {result.height_cm:.6g} cm，{result.abc_path}",
         )
         return {"FINISHED"}
 

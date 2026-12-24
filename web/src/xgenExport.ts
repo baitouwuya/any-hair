@@ -3,8 +3,8 @@
  * bundled into a single zero-dependency .zip archive.
  * Ported 1:1 from addon/any_hair/core/xgen_export.py.
  *
- * Coordinate convention: Blender (+Z up, meters) -> Maya (+Y up, cm):
- *   (x, y, z) -> (x, z, -y) * 100.0
+ * Blender (+Z up) -> Maya (+Y up, cm): (x, y, z) -> (x, z, -y) * scaleCm.
+ * Scene units default to metres (100 cm per unit).
  */
 import {
   asBytes,
@@ -21,11 +21,15 @@ import {
 import type { GroomBuffers } from './types';
 
 export type XGenProfile = 'XGEN_GUIDES' | 'XGEN_INTERACTIVE';
+export type XGenScaleMode = 'SCENE_METERS_TO_CM' | 'RAW_CM' | 'GROOM_CALIBRATED' | 'CUSTOM';
 
 export const DEFAULT_GUIDE_CAP = 320;
 export const DEFAULT_GUIDE_CV_COUNT = 10;
 
 export interface XGenExportOptions {
+  scaleMode?: XGenScaleMode;
+  /** Centimetres per world unit in CUSTOM mode. */
+  customScaleCm?: number;
   /** Defaults to 320 for Classic and unlimited for Interactive. Zero keeps all curves.
    * Reducing the Classic count selects at most one guide per exact root. */
   maxCurves?: number;
@@ -127,6 +131,42 @@ function finishArchive(w: OgawaWriter, rootName: string, props: PropNode, childr
 
 function validateScale(scaleCm: number): void {
   if (!Number.isFinite(scaleCm) || scaleCm <= 0) throw new Error('scaleCm must be finite and greater than zero');
+}
+
+/** Resolve a single factor for Maya positions, strand widths and binding geometry. */
+export function resolveXGenScaleCm(
+  groom: Pick<GroomBuffers, 'facial' | 'stats'>,
+  { scaleMode = 'SCENE_METERS_TO_CM', customScaleCm }: XGenExportOptions = {},
+): number {
+  switch (scaleMode) {
+    case 'SCENE_METERS_TO_CM': return 100;
+    case 'RAW_CM': return 1;
+    case 'GROOM_CALIBRATED': {
+      const mmWorld = groom.facial ? groom.stats?.world_units_per_mm : groom.stats?.groom_mm_world;
+      if (typeof mmWorld !== 'number' || !Number.isFinite(mmWorld) || mmWorld <= 0 || !Number.isFinite(0.1 / mmWorld)) {
+        throw new Error('XGen calibration is missing or invalid. Solve the groom again or choose another scale mode.');
+      }
+      return 0.1 / mmWorld;
+    }
+    case 'CUSTOM':
+      if (typeof customScaleCm !== 'number' || !Number.isFinite(customScaleCm) || customScaleCm <= 0) {
+        throw new Error('Enter a positive finite customScaleCm in centimetres per world unit.');
+      }
+      return customScaleCm;
+    default: throw new Error('Unsupported XGen scale mode');
+  }
+}
+
+/** Pre-reduction estimate for both profiles. Source Z becomes Maya Y. */
+export function xgenHeightWorld(groom: GroomBuffers): number {
+  let low = Infinity, high = -Infinity;
+  for (const xyz of [groom.guidePositions, groom.renderPositions, groom.scalpPositions]) {
+    for (let i = 2; i < xyz.length; i += 3) {
+      low = Math.min(low, xyz[i]);
+      high = Math.max(high, xyz[i]);
+    }
+  }
+  return high - low;
 }
 
 function guideRows({ xyz, offsets, groups }: CurveData, cap: number): number[] {
@@ -469,8 +509,8 @@ export function buildXGenScalpAbcBytes(
 // Keep these in sync with the add-on. test_xgen_export.py checks the shared Python payload.
 const MAYA_LOADER_DOC = `Import an AnyHair XGen groom in Maya 2020-2025.
 
-1. Keep this script and the .abc files together in an ASCII folder without spaces.
-2. Use a Y-up scene. For Classic, set the Maya project and save the scene first.
+1. Keep the script, curve .abc and any scalp .abc or .obj together in an ASCII folder without spaces.
+2. Use a Y-up scene in centimetres (cm). For Classic, set the Maya project and save the scene first.
    If there is no scalp archive, select the matching UV-mapped scalp.
 3. Load this file in a Python Script Editor tab, select all, and press Ctrl+Enter.
    You can also use runpy.run_path(path, run_name="__main__") or drop the file into
@@ -610,6 +650,23 @@ def _import(path, group, kind):
     return shapes
 
 
+def _import_scalp(directory, group):
+    path = _path(directory, SCALP_FILE)
+    if SCALP_FORMAT == "abc":
+        meshes = _import(path, group, "mesh")
+    else:
+        _load_plugin("objExport")
+        nodes = cmds.file(path, i=True, type="OBJ", returnNewNodes=True)
+        meshes = set(_shapes(nodes, "mesh")) if nodes else set()
+        if len(meshes) == 1:
+            cmds.parent(_parent(next(iter(meshes))), group)
+            meshes = _shapes(group, "mesh")
+    if len(meshes) != 1:
+        raise RuntimeError(u"Expected one binding scalp mesh from " + path)
+    scalp, = meshes
+    return scalp
+
+
 def _command_flags(command):
     # Full quick help includes the short and long flags on separate lines.
     return set(re.findall(r"-([A-Za-z][A-Za-z0-9]*)", cmds.help(command) or ""))
@@ -626,7 +683,18 @@ def _scalp_area_cm2(scalp):
         area += faces.getArea(om.MSpace.kWorld)
         faces.next()
     if not 0.0 < area < float("inf"):
-        raise RuntimeError("The binding scalp needs a positive surface area.")
+        raise RuntimeError("The binding scalp needs a finite positive surface area in cm^2.")
+    return area
+
+
+def _scalp_preflight(scalp):
+    area = _scalp_area_cm2(scalp)
+    bounds = cmds.exactWorldBoundingBox(scalp)
+    extent = max(bounds[i + 3] - bounds[i] for i in range(3))
+    if extent < 5.0 or extent > 80.0:
+        cmds.warning(u"AnyHair: binding mesh {} spans {:.4g} cm (area {:.4g} cm^2). "
+                     u"XGen density is per cm^2. Check the export scale mode and binding region."
+                     .format(scalp, extent, area))
     return area
 
 
@@ -670,7 +738,12 @@ def _classic(scalp, shapes, name, arnold):
     if len(curves) != len(sources):
         cmds.warning("AnyHair: {} source curves share an existing guide root and will be kept as NURBS only."
                      .format(len(sources) - len(curves)))
-    area = _scalp_area_cm2(scalp)
+    area = _scalp_preflight(scalp)
+    # Refuse implausible densities before creating a collection or binding patches.
+    if area < 8000.0 / 1000000.0:
+        raise RuntimeError("Binding area is too small for Classic XGen (over 1,000,000 hairs/cm^2). "
+                           "Check the export scale mode before binding.")
+    density = 8000.0 / area
     scalp_transform = _parent(scalp)
     namespace = scalp_transform.rsplit("|", 1)[-1].rpartition(":")[0]
     prefix = namespace + ":" if namespace else ""
@@ -714,7 +787,7 @@ def _classic(scalp, shapes, name, arnold):
                 cmds.warning("AnyHair: Using FileRenderer. Load MtoA before XGen to enable Arnold in Preview/Output.")
         if not arnold and not xg.setActive(palette, description, "FileRenderer"):
             raise RuntimeError("XGen refused its FileRenderer output mode.")
-        if not xg.setAttr("density", str(8000.0 / area), palette, description, "RandomGenerator"):
+        if not xg.setAttr("density", str(density), palette, description, "RandomGenerator"):
             raise RuntimeError("XGen could not set the initial density.")
         if not xg.setAttr("width", "0.015", palette, description, "SplinePrimitive"):
             raise RuntimeError("XGen could not set the initial width.")
@@ -774,15 +847,21 @@ def _ig_nodes():
 
 
 def _interactive(scalp, path, name):
+    area = _scalp_preflight(scalp)
+    init_density = min(0.1, max(1e-6, 12.0 / area))
+    flags = _command_flags("xgmCreateSplineDescription")
+    if "density" not in flags and area > 5000.0:
+        raise RuntimeError("Binding area is {:.4g} cm^2 and Maya lacks the -density flag. "
+                           "Creating default hair could exhaust memory. Re-export with RAW_CM, "
+                           "GROOM_CALIBRATED or a smaller scale.".format(area))
     scalp_transform = _parent(scalp)
     before = _ig_nodes()
     try:
         cmds.select(scalp_transform, replace=True)
         # Ask the installed native creator for its defaults, including the
         # initialized Sculpt layer. Maya versions register different flags.
-        flags = _command_flags("xgmCreateSplineDescription")
         options = {key: value for key, value in (("name", name + "_Description"),
-                   ("createDefaultHair", True), ("density", 0.1)) if key in flags}
+                   ("createDefaultHair", True), ("density", init_density)) if key in flags}
         cmds.xgmCreateSplineDescription(**options)
         shapes = [node for node in _ig_nodes() - before if cmds.nodeType(node) == "xgmSplineDescription"]
         if len(shapes) != 1:
@@ -865,6 +944,9 @@ def main(scalp=None, directory=None):
     try:
         if cmds.upAxis(query=True, axis=True).lower() != "y":
             raise RuntimeError("Use a Y-up Maya scene. AnyHair Alembic positions are in centimetres.")
+        if cmds.currentUnit(query=True, linear=True).lower() != "cm":
+            raise RuntimeError("Set Maya Preferences > Settings > Working Units > Linear to "
+                               "centimetres (cm) before importing this Y-up bundle.")
         include_scalp = bool(SCALP_FILE and scalp is None)
         directory = _bundle_dir(directory, include_scalp)
         curve_path = _path(directory, CURVE_FILE)
@@ -883,19 +965,19 @@ def main(scalp=None, directory=None):
             arnold = _load_classic_renderer()
         _load_plugin("xgenToolkit")
         if include_scalp or classic:
-            _load_plugin("AbcImport")
+            if classic or SCALP_FORMAT == "abc":
+                _load_plugin("AbcImport")
             group = cmds.ls(cmds.group(empty=True, world=True, name=":" + GROUP_NAME), long=True)[0]
             name = group.rsplit("|", 1)[-1]
             if include_scalp:
-                meshes = _import(_path(directory, SCALP_FILE), group, "mesh")
-                if len(meshes) != 1:
-                    raise RuntimeError("Expected one mesh shape from the binding scalp archive.")
+                scalp = _import_scalp(directory, group)
                 # Classic patches are named after the bound geometry. Give
                 # this imported scalp a unique name for repeat imports.
-                if classic:
-                    cmds.rename(_parent(meshes[0]), ":" + name + "_Scalp")
-                    meshes = _shapes(group, "mesh")
-                scalp, = meshes
+                if classic or SCALP_FORMAT == "obj":
+                    cmds.rename(_parent(scalp), ":" + name + "_Scalp")
+                    scalp, = _shapes(group, "mesh")
+                if BINDING_WARNING:
+                    cmds.warning(BINDING_WARNING)
         else:
             name = GROUP_NAME
         if not cmds.polyEvaluate(scalp, uvcoord=True):
@@ -904,7 +986,7 @@ def main(scalp=None, directory=None):
             result = _classic(scalp, _import(curve_path, group, "nurbsCurve"), name, arnold)
         else:
             result = _interactive(scalp, curve_path, name)
-        if include_scalp and globals().get("HIDE_IMPORTED_SCALP", False):
+        if include_scalp and HIDE_IMPORTED_SCALP:
             cmds.setAttr(scalp + ".visibility", False)
         return result
     except _Cancelled:
@@ -942,8 +1024,10 @@ export function buildMayaLoaderScript(
     `PROFILE = ${pyStr(profile)}\n` +
     `CURVE_FILE = ${pyStr(curveFilename)}\n` +
     `SCALP_FILE = ${pyStr(scalpFilename)}\n` +
+    `SCALP_FORMAT = u"abc"\n` +
     `GROUP_NAME = ${pyStr(groupName)}\n` +
     `EXPORT_DIR_HINT = None\nEXPECTED_CURVES = ${curveCount}\n` +
+    `BINDING_WARNING = None\nHIDE_IMPORTED_SCALP = False\n` +
     MAYA_LOADER_BODY
   );
 }
@@ -1045,7 +1129,7 @@ function buildZipBlob(entries: Array<{ name: string; data: Uint8Array }>): Blob 
 const MAYA_README = `AnyHair XGen for Maya 2020-2025
 
 1. Extract all files to one folder with an ASCII path and no spaces.
-2. Open a Y-up Maya scene. For Classic, set the Maya project and save a .ma or .mb scene.
+2. Use a Y-up Maya scene in centimetres (cm). For Classic, set the project and save a .ma or .mb scene.
    If there is no scalp archive, select the matching UV-mapped scalp.
 3. Load *_maya_xgen.py into a Python tab in Maya's Script Editor. Select all and
    press Ctrl+Enter. If prompted, choose the folder containing the Alembic files.
@@ -1071,7 +1155,7 @@ Save the Maya scene after editing. Keep the Classic project's xgen data with it.
 AnyHair XGen 导入 Maya 2020-2025
 
 1. 解压全部文件到同一文件夹，路径使用 ASCII 字符且不含空格。
-2. 使用 Y 轴向上的场景。Classic 模式请先设置 Maya 项目，并保存 .ma 或 .mb 场景。
+2. 使用 Y 轴向上、单位为厘米 (cm) 的场景。Classic 模式请先设置 Maya 项目，并保存 .ma 或 .mb 场景。
    如果没有头皮文件，请选择匹配的头皮网格（需要 UV）。
 3. 在 Maya 脚本编辑器的 Python 标签页中打开 *_maya_xgen.py，全选后按 Ctrl+Enter 运行脚本。
    若出现选择窗口，请选择 Alembic 文件所在的文件夹。
@@ -1104,14 +1188,15 @@ export function exportXGenBundleZip(
   const scalpFile = hasScalp ? `${stem}_scalp.abc` : null;
   const scriptFile = `${stem}_maya_xgen.py`;
 
-  const data = prepareCurves(groom, profile, 100, options);
+  const scaleCm = resolveXGenScaleCm(groom, options);
+  const data = prepareCurves(groom, profile, scaleCm, options);
   const entries: Array<{ name: string; data: Uint8Array }> = [
     { name: curveFile, data: writeCurveArchive(data, profile, `${groupName}_curves`) },
   ];
   if (scalpFile) {
     entries.push({
       name: scalpFile,
-      data: buildXGenScalpAbcBytes(groom, `${groupName}_scalp`),
+      data: buildXGenScalpAbcBytes(groom, `${groupName}_scalp`, scaleCm),
     });
   }
   entries.push({

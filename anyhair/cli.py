@@ -12,7 +12,7 @@ import traceback
 
 from . import __version__
 from . import commands
-from .export_io import ALPHA_MODES, json_bytes
+from .export_io import ALPHA_MODES, XGEN_PROFILES, XGEN_SCALE_MODES, json_bytes
 from .model import CliError, ExitCode
 
 
@@ -61,6 +61,12 @@ def _facial_preset(value):
 
 
 def _groom_options(parser):
+    parser.add_argument("--xgen-scale-mode", choices=XGEN_SCALE_MODES, default="scene",
+                        help="XGen export only. Use scene units, 1:1 cm, solver calibration or a custom factor.")
+    parser.add_argument("--xgen-scale-cm", type=float, metavar="CM",
+                        help="Positive cm per world unit for --xgen-scale-mode custom. Does not affect --scale.")
+    parser.add_argument("--xgen-profile", choices=tuple(XGEN_PROFILES), default="guides",
+                        help="Export Classic guides (default) or Interactive Groom render strands.")
     parser.add_argument("--groom-mode", type=str.lower, choices=commands.GROOM_MODES,
                         help="Head hair (default) or facial hair (alias: beard).")
     for role in ("base", "collider"):

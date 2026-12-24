@@ -502,6 +502,23 @@
               </div>
               <div class="bento-tile span-2 strands-only">
                 <div class="tile-label" data-i18n="export.xgenLabel">Maya XGen (.abc + 头皮 + 一键导入脚本)</div>
+                <div class="xgen-scale-fields">
+                  <div class="field compact">
+                    <label for="sel-xgen-scale-mode" data-i18n="export.xgenScale">Maya 导出比例</label>
+                    <select id="sel-xgen-scale-mode" aria-describedby="xgen-scale-preview">
+                      <option value="SCENE_METERS_TO_CM" data-i18n="export.xgenScene" selected>场景单位（米转厘米）</option>
+                      <option value="RAW_CM" data-i18n="export.xgenRaw">原始厘米（1:1）</option>
+                      <option value="GROOM_CALIBRATED" data-i18n="export.xgenCalibrated">按毛发校准</option>
+                      <option value="CUSTOM" data-i18n="export.xgenCustom">自定义</option>
+                    </select>
+                  </div>
+                  <div id="xgen-custom-field" class="field compact" hidden>
+                    <label for="inp-xgen-scale-cm" data-i18n="export.xgenUnit">厘米/单位</label>
+                    <input type="number" id="inp-xgen-scale-cm" value="100" step="any" min="0" required
+                           aria-describedby="xgen-scale-preview" />
+                  </div>
+                </div>
+                <output id="xgen-scale-preview" for="sel-xgen-scale-mode inp-xgen-scale-cm" aria-live="polite" hidden></output>
                 <div class="btn-row">
                   <button id="btn-export-xgen-guides" class="btn btn-primary" data-i18n="export.xgenGuides" disabled>XGen 导发 .zip</button>
                   <button id="btn-export-xgen-interactive" class="btn" data-i18n="export.xgenInteractive" disabled>XGen 交互毛发 .zip</button>

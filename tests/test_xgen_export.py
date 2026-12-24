@@ -289,6 +289,98 @@ def _curves(counts=(2, 3), degree=1):
 
 
 class PurePythonTests(_GeometryAssertions, unittest.TestCase):
+    def test_xgen_scale_modes_and_invalid_calibration(self):
+        resolve = xgen.resolve_xgen_scale_cm
+        self.assertEqual(resolve(), 100.)
+        self.assertEqual(resolve(meters_per_world_unit=.025), 2.5)
+        self.assertEqual(resolve(xgen.XGEN_SCALE_RAW_CM, meters_per_world_unit=.025), 1.)
+        self.assertEqual(resolve(xgen.XGEN_SCALE_CUSTOM, custom_scale_cm=4.25), 4.25)
+        for value in (None, 0, -1, float("inf"), float("nan"), "unknown"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "calibration"):
+                    resolve(xgen.XGEN_SCALE_CALIBRATED, mm_world=value)
+                with self.assertRaisesRegex(ValueError, "custom_scale_cm"):
+                    resolve(xgen.XGEN_SCALE_CUSTOM, custom_scale_cm=value)
+                with self.assertRaises(ValueError):
+                    resolve(xgen.XGEN_SCALE_CALIBRATED, mm_world=.001, uniform_scale=value)
+        with self.assertRaisesRegex(ValueError, "scale mode"):
+            resolve("unsupported")
+
+    def test_calibrated_export_uses_bind_units_and_actual_curve_world_scale(self):
+        context = SimpleNamespace(scene=SimpleNamespace(objects=[], unit_settings=SimpleNamespace(scale_length=.25)))
+        surface_props = {"groom_mm_world": .008}
+        surface = SimpleNamespace(type="MESH", get=surface_props.get)
+        data = SimpleNamespace(surface=surface)
+        matrix = np.diag([2.5, -2.5, 2.5, 1.])
+        matrix[:3, 3] = [1, 2, 3]
+        guide_props = {"any_hair_guides": True, "any_hair_groom_mm_world": .002}
+        guide = SimpleNamespace(name="Guides", type="CURVES", data=data, get=guide_props.get, matrix_world=matrix)
+        props = {"any_hair_guide_object": guide, "any_hair_groom_mm_world": .004}
+        groom = SimpleNamespace(name="Render", type="CURVES", data=data, get=props.get, matrix_world=matrix)
+        options = dict(export_scalp=False, export_maya_script=False, evaluate_modifiers=False)
+        fake_bpy = SimpleNamespace(path=SimpleNamespace(abspath=str))
+        with patch.dict(sys.modules, bpy=fake_bpy), patch.object(xgen, "_evaluation"), \
+             patch.object(xgen, "_extract_curves", return_value=_curves()) as extract, \
+             patch.object(xgen, "_publish_outputs") as publish:
+            def export(**kw):
+                return xgen.export_xgen_groom(context, groom, "test.abc", **options, **kw)
+
+            self.assertEqual(export().unit_scale_cm, 100.)  # Legacy Python keyword default.
+            self.assertEqual(export(scale_cm=None).unit_scale_cm, 25.)
+            self.assertEqual(export(scale_cm=12.5).unit_scale_cm, 12.5)
+            self.assertEqual(export(scale_mode=xgen.XGEN_SCALE_RAW_CM).unit_scale_cm, 1.)
+            self.assertEqual(export(scale_mode=xgen.XGEN_SCALE_CUSTOM, custom_scale_cm=7.).unit_scale_cm, 7.)
+            for profile, mm in ((xgen.XGEN_GUIDES, .002), (xgen.XGEN_INTERACTIVE, .004)):
+                result = export(scale_mode=xgen.XGEN_SCALE_CALIBRATED, profile=profile)
+                self.assertEqual(result.scale_mode, xgen.XGEN_SCALE_CALIBRATED)
+                self.assertEqual(result.height_cm, np.ptp(_curves().points[:, 1]))
+                self.assertEqual(extract.call_args.args[1], result.unit_scale_cm)
+                self.assertAlmostEqual(result.unit_scale_cm, .1 / (mm * 2.5))
+                points = xgen._world_points(np.array([[0, 0, 0], [0, 0, 100 * mm]]), matrix, result.unit_scale_cm)
+                np.testing.assert_allclose(points[1] - points[0], [0, 10, 0], atol=1e-5)
+            del guide_props["any_hair_groom_mm_world"]
+            self.assertEqual(export(scale_mode=xgen.XGEN_SCALE_CALIBRATED).unit_scale_cm, 10.)
+            del props["any_hair_groom_mm_world"]
+            self.assertEqual(export(scale_mode=xgen.XGEN_SCALE_CALIBRATED).unit_scale_cm, 5.)
+            surface_props.clear()
+            publish.reset_mock()
+            with self.assertRaisesRegex(ValueError, "calibration"):
+                export(scale_mode=xgen.XGEN_SCALE_CALIBRATED)
+            publish.assert_not_called()
+
+    def test_guide_provenance_and_strict_export_before_evaluation(self):
+        context = SimpleNamespace(scene=SimpleNamespace(objects=[]))
+        links = {}
+        groom = SimpleNamespace(type="CURVES", name="Render", data=SimpleNamespace(surface=None),
+                                parent=None, get=links.get, evaluated_get=Mock())
+        guide = SimpleNamespace(type="CURVES", name="Guides", data=SimpleNamespace(surface=None),
+                                parent=None, get={"any_hair_guides": True}.get, evaluated_get=Mock())
+        options = dict(export_scalp=False, export_maya_script=False)
+        fake_bpy = SimpleNamespace(path=SimpleNamespace(abspath=str))
+        with patch.dict(sys.modules, bpy=fake_bpy), patch.object(xgen, "_evaluation") as evaluate, \
+             patch.object(xgen, "_extract_curves", return_value=_curves()) as extract, \
+             patch.object(xgen, "_publish_outputs") as publish:
+            with self.assertRaisesRegex(ValueError, "authored guides"):
+                xgen.export_xgen_groom(context, groom, "strict.abc", strict_guides=True, **options)
+            evaluate.assert_not_called()
+            publish.assert_not_called()
+
+            fallback = xgen.export_xgen_groom(context, groom, "fallback.abc", **options)
+            self.assertEqual(fallback.guide_provenance, "render_fallback")
+            self.assertIs(extract.call_args.args[0], groom)
+            groom.evaluated_get.assert_not_called()
+
+            interactive = xgen.export_xgen_groom(context, groom, "interactive.abc", profile=xgen.XGEN_INTERACTIVE,
+                                                  strict_guides=True, **options)
+            self.assertIsNone(interactive.guide_provenance)
+            self.assertIs(extract.call_args.args[0], groom.evaluated_get.return_value)
+
+            links["any_hair_guide_object"] = guide
+            for source in (groom, guide):
+                result = xgen.export_xgen_groom(context, source, "authored.abc", strict_guides=True, **options)
+                self.assertEqual(result.guide_provenance, "authored_guides")
+                self.assertIs(extract.call_args.args[0], guide.evaluated_get.return_value)
+
     def test_right_hand_rotation_and_unit_scale(self):
         self.assertEqual(float(np.linalg.det(xgen.MAYA_BASIS)), 1.)
         np.testing.assert_array_equal(xgen.MAYA_BASIS.T @ xgen.MAYA_BASIS, np.eye(3))
@@ -418,6 +510,9 @@ for (const prefix of ['guide', 'render']) {
                                      + ["README_MAYA.txt"])
                     script = bundle.read(stem + "_maya_xgen.py").decode("utf-8")
                     ast.parse(script)
+                    self.assertIn('SCALP_FORMAT = u"abc"', script)
+                    self.assertIn("BINDING_WARNING = None", script)
+                    self.assertIn("HIDE_IMPORTED_SCALP = False", script)
                     self.assertIn(f"EXPECTED_CURVES = {len(expected.n_vertices)}\n", script)
                     self.assertRegex(bundle.read("README_MAYA.txt").decode("utf-8"), r"[\u4e00-\u9fff]")
                     path = scratch / (stem + ".abc")
@@ -606,12 +701,30 @@ class MayaLoaderTests(unittest.TestCase):
                     self.assertEqual(scope["_bundle_dir"](None, True), str(scratch))
                     self.assertEqual(cmds.fileDialog2.call_count, 1)
 
+    def test_unit_and_axis_checks_precede_lookup_and_scene_changes(self):
+        for up, linear, message in (("z", "cm", "Y-up"), ("Y", "m", "centimetres"), ("y", "mm", "cm")):
+            with self.subTest(up=up, linear=linear):
+                cmds = Mock()
+                cmds.upAxis.return_value = up
+                cmds.currentUnit.return_value = linear
+                cmds.about.return_value = False
+                loader = self._loader(Path("test.abc"), xgen.XGEN_INTERACTIVE, None, cmds)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    loader["main"]()
+                cmds.upAxis.assert_called_once_with(query=True, axis=True)
+                if up.lower() == "y":
+                    cmds.currentUnit.assert_called_once_with(query=True, linear=True)
+                cmds.workspace.assert_not_called()
+                cmds.loadPlugin.assert_not_called()
+                cmds.confirmDialog.assert_called_once()
+
     def test_classic_unsaved_scene_prompts_before_any_import(self):
         with _scratch() as scratch:
             path = scratch / "groom.abc"
             path.touch()
             cmds = Mock()
             cmds.upAxis.return_value = "y"
+            cmds.currentUnit.return_value = "cm"
             cmds.file.return_value = ""
             cmds.workspace.return_value = str(scratch)
             cmds.about.return_value = False
@@ -639,6 +752,7 @@ class MayaLoaderTests(unittest.TestCase):
                 cmds.objExists.return_value = False
                 cmds.about.return_value = True
                 cmds.pointPosition.side_effect = [(0, 0, 0), (0, 0, 0) if shared else (1, 0, 0)]
+                cmds.exactWorldBoundingBox.return_value = [0, 0, 0, 20, 20, 10]
                 selected = curves[:1] if shared else curves
                 xg = Mock()
                 xg.palettes.return_value = []
@@ -665,6 +779,7 @@ class MayaLoaderTests(unittest.TestCase):
                 xg.createBindDescription.assert_called_once_with("Groom_Collection", "Groom_Description",
                                                                 "Spline", "Random", "Renderman", "Guides", False)
                 xg.setAttr.assert_any_call("density", "20.0", "Groom_Collection", "Groom_Description", "RandomGenerator")
+                xg.setAttr.assert_any_call("width", "0.015", "Groom_Collection", "Groom_Description", "SplinePrimitive")
                 if arnold:
                     xg.setAttr.assert_any_call("renderer", "Arnold Renderer", "Groom_Collection",
                                                "Groom_Description", "RendermanRenderer")
@@ -675,10 +790,35 @@ class MayaLoaderTests(unittest.TestCase):
                     self.assertIn("share an existing guide root", cmds.warning.call_args.args[0])
                 cmds.xgmCurveToGuide.assert_called_once_with(description="Groom_Description", deleteCurve=False)
 
+    def test_classic_tiny_area_rejected_before_binding(self):
+        cmds, xg = Mock(), Mock()
+        cmds.listRelatives.return_value = ["|Guide"]
+        cmds.pointPosition.return_value = (0, 0, 0)
+        cmds.exactWorldBoundingBox.return_value = [0, 0, 0, .01, .01, .01]
+        loader = self._loader(Path("groom.abc"), xgen.XGEN_GUIDES, None, cmds, count=1)
+        loader["_scalp_area_cm2"] = Mock(return_value=1e-310)
+        with patch.dict(sys.modules, {"xgenm": xg}), self.assertRaisesRegex(RuntimeError, "too small"):
+            loader["_classic"]("|Scalp|Shape", ["|Guide|Shape"], "Groom", False)
+        xg.createBindDescription.assert_not_called()
+        self.assertIn("cm^2", cmds.warning.call_args.args[0])
+
+    def test_interactive_missing_density_refuses_oversize_before_creation(self):
+        cmds = Mock()
+        cmds.help.return_value = "-n -name -cdh -createDefaultHair"
+        cmds.exactWorldBoundingBox.return_value = [0, 0, 0, 1000, 20, 100]
+        loader = self._loader(Path("groom.abc"), xgen.XGEN_INTERACTIVE, None, cmds)
+        loader["_scalp_area_cm2"] = Mock(return_value=5000.01)
+        with self.assertRaisesRegex(RuntimeError, "density.*RAW_CM.*GROOM_CALIBRATED"):
+            loader["_interactive"]("|Scalp|Shape", "groom.abc", "Groom")
+        cmds.xgmCreateSplineDescription.assert_not_called()
+        cmds.delete.assert_not_called()
+        self.assertIn("scale mode", cmds.warning.call_args.args[0])
+
     def test_interactive_connects_cache_below_sculpt_and_rolls_back_failed_imports(self):
         path = Path("groom.abc")
-        for error in (None, "plug", "count"):
-            with self.subTest(error=error):
+        for error, area, density in ((None, 100., .1), (None, 5e6, 2.4e-6), (None, 5e8, 1e-6),
+                                     (None, 5000., None), ("plug", 400., .03), ("count", 400., .03)):
+            with self.subTest(error=error, area=area):
                 cmds = Mock()
                 description = "|Hair|HairShape"
                 original_types = {"artistHair": "xgmSplineDescription"}
@@ -691,6 +831,9 @@ class MayaLoaderTests(unittest.TestCase):
                 cmds.nodeType.side_effect = nodes.__getitem__
                 cmds.listRelatives.side_effect = lambda shape, **kwargs: [shape.rsplit("|", 1)[0]]
                 cmds.help.return_value = "Synopsis: xgmCreateSplineDescription [flags]\n -cdh -createDefaultHair\n -n -name string\n -d -density float"
+                if density is None:
+                    cmds.help.return_value = "-createDefaultHair -name"
+                cmds.exactWorldBoundingBox.return_value = [0, 0, 0, 10, np.sqrt(area), 10]
                 cmds.xgmCreateSplineDescription.side_effect = lambda **kwargs: nodes.update(new_types)
                 cmds.connectionInfo.side_effect = lambda plug, **kwargs: connections[plug]
                 def query_attr(attr, **kwargs):
@@ -712,7 +855,9 @@ class MayaLoaderTests(unittest.TestCase):
                 cmds.createNode.side_effect = create_node
                 loader = self._loader(path, xgen.XGEN_INTERACTIVE, None, cmds)
                 loader["_bundle_dir"] = Mock(return_value="D:/bundle")
+                loader["_scalp_area_cm2"] = Mock(return_value=area)
                 cmds.upAxis.return_value = "y"
+                cmds.currentUnit.return_value = "CM"
                 cmds.ls.side_effect = lambda **kw: ["|Scalp|ScalpShape"] if kw.get("selection") else sorted(nodes)
                 cmds.polyEvaluate.return_value = 3
                 cmds.pluginInfo.return_value = ["xgenToolkit"]
@@ -730,6 +875,8 @@ class MayaLoaderTests(unittest.TestCase):
                     cmds.connectAttr.assert_any_call("base.outMeshData", converter + ".inMeshData")
                     cmds.connectAttr.assert_any_call(converter + ".outSplineData", "sculpt.inSplineData", force=True)
                     cmds.connectAttr.assert_any_call("sculpt.message", description + ".activeSculpt", force=True)
+                    cmds.setAttr.assert_any_call(description + ".width", 1.0)
+                    cmds.setAttr.assert_any_call(description + ".widthTaper", 0.0)
                     cmds.setAttr.assert_any_call(converter + ".fileName", "D:/bundle/groom.abc", type="string")
                     cmds.setAttr.assert_any_call(converter + ".useAlembicCurve", True)
                     cmds.setAttr.assert_any_call(converter + ".useMayaCurve", False)
@@ -739,8 +886,12 @@ class MayaLoaderTests(unittest.TestCase):
                     cmds.xgmSplineQuery.assert_called_once_with(splineCount="|Hair")
                     cmds.delete.assert_not_called()
                 cmds.help.assert_called_once_with("xgmCreateSplineDescription")
+                options = {} if density is None else {"density": density}
                 cmds.xgmCreateSplineDescription.assert_called_once_with(
-                    name="AnyHair_XGen_Elan_Description", createDefaultHair=True, density=.1)
+                    name="AnyHair_XGen_Elan_Description", createDefaultHair=True, **options)
+                loader["_scalp_area_cm2"].assert_called_once_with("|Scalp|ScalpShape")
+                if area == 5e6:
+                    self.assertIn("cm^2", cmds.warning.call_args.args[0])
                 cmds.AbcImport.assert_not_called()
                 self.assertFalse(any(".inputCurves[" in str(call) for call in cmds.connectAttr.call_args_list))
 
@@ -873,6 +1024,7 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
             scalp, guide, groom, faces, expected_uv = self._fixture()
             result = xgen.export_xgen_groom(bpy.context, groom, scratch / "Wavy Groom.abc", profile=profile)
             self.assertEqual(result.profile, profile)
+            self.assertEqual(result.guide_provenance, "authored_guides" if profile == xgen.XGEN_GUIDES else None)
             self.assertEqual(result.unit_scale_cm, 100.)
             self.assertEqual(result.scalp_face_count, 2)
             self.assertEqual(result.scalp_path.name, "Wavy Groom_scalp.abc")
@@ -959,6 +1111,29 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
     def test_classic_guides_and_binding_scalp_roundtrip(self):
         self._assert_roundtrip(xgen.XGEN_GUIDES)
 
+    def test_calibrated_curve_and_scalp_roundtrip_with_scaled_parent(self):
+        with _scratch() as scratch:
+            scalp, guide, groom, faces, _ = self._fixture()
+            for obj in (guide, groom):
+                obj["any_hair_groom_mm_world"] = .002
+                obj["any_hair_direct_binding"] = True
+                obj["any_hair_binding_subset"] = True
+            result = xgen.export_xgen_groom(bpy.context, groom, scratch / "calibrated.abc",
+                                            scale_mode=xgen.XGEN_SCALE_CALIBRATED)
+            self.assertAlmostEqual(result.unit_scale_cm, 40., places=4)
+            self.assertEqual(result.scalp_face_count, len(faces))
+            self.assertIn("entire exported mesh", result.binding_warning)
+            expected = self._world(guide, [p.vector for p in guide.data.position_data]) * 40.
+            self.assertAlmostEqual(result.height_cm, np.ptp(expected[:, 2]), places=4)
+            imports = self._import_all(result.abc_path, "CURVES")
+            actual = np.vstack([self._world(obj, [p.vector for p in obj.data.position_data]) for obj in imports])
+            np.testing.assert_allclose(actual, expected, atol=5e-6)
+            np.testing.assert_allclose([r.value for obj in imports for r in obj.data.attributes["radius"].data],
+                                       .001 * 1.25 * 40. / 2., atol=1e-7)
+            mesh = self._import(result.scalp_path, "MESH")
+            np.testing.assert_allclose(self._world(mesh, [v.co for v in mesh.data.vertices]),
+                                       self._world(scalp, [v.co for v in scalp.data.vertices]) * 40., atol=5e-6)
+
     def test_operator_centimeter_scene_roundtrip(self):
         from mathutils import Vector
         from mathutils.bvhtree import BVHTree
@@ -1008,6 +1183,9 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
             self.assertIsNone(guide)
             options = dict(export_scalp=False, export_maya_script=False, max_curves=2)
             classic = xgen.export_xgen_groom(bpy.context, groom, scratch / "fallback.abc", **options)
+            self.assertEqual(classic.guide_provenance, "render_fallback")
+            with self.assertRaisesRegex(ValueError, "authored guides"):
+                xgen.export_xgen_groom(bpy.context, groom, scratch / "strict.abc", strict_guides=True, **options)
             self.assertEqual((classic.curve_count, classic.point_count, classic.scalp_face_count), (2, 9, 0))
             self.assertIsNone(classic.scalp_path)
             self.assertIsNone(classic.script_path)

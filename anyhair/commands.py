@@ -700,14 +700,14 @@ def _asset_metrics(result, target):
                               for key, plane in sorted(result.atlas_planes.items())])
 
 
-def _write_output(output, result, blender, card_options):
+def _write_output(output, result, blender, card_options, xgen_options):
     name, path = output.format, output.path
     if name == "blend":
         options = card_options if output.target == "cards" else {}
         return export.export_blend_via_blender(result, path, blender=blender, **options)
     if output.target == "groom":
         if name == "xgen":
-            return export.export_xgen_bundle(result, path.parent, stem=path.stem)
+            return export.export_xgen_bundle(result, path.parent, stem=path.stem, **(xgen_options or {}))
         function = export.export_ue_groom_abc if name == "ue-abc" else export.export_scalp_obj
         return [function(result, path)]
     if name == "obj":
@@ -734,7 +734,9 @@ def _artifacts(output, files):
 def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend, up_axis, scale, native_lib, blender,
               dry_run, manifest_path, card_options, requested, groom_preset=None, scalp_path=None,
               scalp_mask=None, scalp_vertex_group=None, scalp_flip_normals=False, part=None,
-              diagnostics: Diagnostics | None = None):
+              diagnostics: Diagnostics | None = None, xgen_options=None):
+    if xgen_options and not any(output.format == "xgen" for output in outputs):
+        raise _param_error("xgen", "XGen export options require the xgen output format")
     groom = parameters.get("groom", {})
     facial = groom.get("groom_mode") == "facial"
     part = groom.get("part", part)
@@ -832,6 +834,8 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
         plan["native_library_error"] = exc.to_dict()
     if "cards" in parameters:
         plan.update(cards_abi=cards_abi, card_export=card_options)
+    if xgen_options:
+        plan["xgen_export"] = xgen_options
     for output in plan["outputs"]:
         target = output["target"]
         config = groom if target == "groom" else parameters["cards_solver"]
@@ -869,7 +873,7 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
         publication = []
         for i, output in enumerate(outputs):
             staged = _Output(output.target, output.format, staging / str(i) / output.path.name, output.backend)
-            files = _write_output(staged, results[output.target], blender, card_options)
+            files = _write_output(staged, results[output.target], blender, card_options, xgen_options)
             destinations = [(file, output.path.with_name(file.name)) for file in files]
             publication.extend(export._copy_output(file, destination) for file, destination in destinations)
             summary["artifacts"].extend(_artifacts(output, destinations))
@@ -899,6 +903,14 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
     return summary
 
 
+def _xgen_export_options(mode, cm, profile):
+    export.validate_xgen_scale(mode, cm)
+    _name(profile, export.XGEN_PROFILES, "xgen_profile")
+    if mode == "scene" and profile == "guides":
+        return {}  # Keep the default plan and manifest unchanged.
+    return dict(profile=export.XGEN_PROFILES[profile], xgen_scale_mode=mode, xgen_scale_cm=cm)
+
+
 def _card_export_options(mode="MASK", cutoff=0.5, atlas=False, motion=False, abi=2):
     if type(abi) is not int or abi not in CARD_STYLES:
         raise _param_error("cards_abi", "expected integer 1 or 2")
@@ -912,13 +924,15 @@ def _card_export_options(mode="MASK", cutoff=0.5, atlas=False, motion=False, abi
 
 def cmd_groom(input_path, output_path, *, formats=None, preset=None, params=None, head_path=None, up_axis="auto",
               scale=1.0, backend="auto", native_lib=None, blender=None, dry_run=False, manifest_path=None,
-              scalp_path=None, scalp_mask=None, scalp_vertex_group=None, scalp_flip_normals=False):
+              scalp_path=None, scalp_mask=None, scalp_vertex_group=None, scalp_flip_normals=False,
+              xgen_scale_mode="scene", xgen_scale_cm=None, xgen_profile="guides"):
     parameters = {"groom": _groom_target_config(params, preset)}
     outputs = _output_plan("groom", input_path, output_path, formats, backend)
     return _pipeline(input_path, head_path, outputs=outputs, parameters=parameters, cards_abi=None, backend=backend,
                      up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender, dry_run=dry_run,
                      manifest_path=manifest_path, card_options=_card_export_options(), scalp_path=scalp_path,
                      requested={"groom": params}, groom_preset=preset, scalp_mask=scalp_mask,
+                     xgen_options=_xgen_export_options(xgen_scale_mode, xgen_scale_cm, xgen_profile),
                      scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals)
 
 
@@ -942,7 +956,8 @@ def cmd_convert(input_path, output_dir, *, target="groom", groom_formats=None, c
                 up_axis="auto", scale=1.0, backend="auto", native_lib=None, blender=None,
                 alpha_mode="MASK", alpha_cutoff=0.5, export_atlas_pngs=False, export_motion_rig=False,
                 dry_run=False, manifest_path=None, scalp_path=None, part=None, scalp_mask=None, scalp_vertex_group=None,
-                scalp_flip_normals=False, diagnostics: Diagnostics | None = None):
+                scalp_flip_normals=False, diagnostics: Diagnostics | None = None,
+                xgen_scale_mode="scene", xgen_scale_cm=None, xgen_profile="guides"):
     target = _name(target, TARGETS, "target")
     values = _as_parameters(params)
     active = ("groom", "cards") if target == "both" else (target,)
@@ -977,5 +992,6 @@ def cmd_convert(input_path, output_dir, *, target="groom", groom_formats=None, c
                      backend=backend, up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender,
                      dry_run=dry_run, manifest_path=output_dir / "manifest.json" if manifest_path is None else manifest_path,
                      card_options=options, scalp_path=scalp_path, part=part, requested=by_target, diagnostics=diagnostics,
+                     xgen_options=_xgen_export_options(xgen_scale_mode, xgen_scale_cm, xgen_profile),
                      groom_preset=groom_preset, scalp_mask=scalp_mask,
                      scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals)

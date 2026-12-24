@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
@@ -20,7 +21,7 @@ from anyhair import commands, import_addon_core
 from anyhair.export_io import (export_cards_glb, export_cards_obj, export_scalp_obj,
                                export_ue_groom_abc, export_xgen_bundle)
 from anyhair.mesh_io import inspect_mesh, load_mesh
-from anyhair.model import CardsResult, CliError, ExitCode, find_native_library, solve_groom_mesh
+from anyhair.model import CardsResult, CliError, ExitCode, GroomResult, find_native_library, solve_groom_mesh
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLUE_HAIR_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "blue_hair_3d_model.glb"
@@ -193,7 +194,193 @@ _GROOM_ARGS = ("--front-axis", "NEG_Y", "--strand-count", "750", "--points-per-c
                "--params-json", '{"thread_count":1}')
 
 
+def _xgen_groom(stats):
+    # One authored guide and one render strand. Distinct roots expose profile mixups.
+    xyz = np.array([[1., 2., 3.], [2., 2., 3.], [1., 4., 3.]])
+    uv = np.array([[0., 0.], [1., 0.], [0., 1.]])
+    curves = dict(offsets=np.array([0, 2, 4]), groom_guide=np.array([1, 0]), lock_id=np.zeros(2, int),
+                  root_uv=uv[:2])
+    points = dict(positions_xyz=xyz[[0, 0, 1, 1]].copy(), radius=np.full(4, .003), source_color_rgba=np.ones((4, 4)))
+    points["positions_xyz"][1::2, 2] += .5
+    scalp = dict(positions_xyz=xyz, triangle_indices=np.array([[0, 1, 2]]), vertex_uv=uv)
+    return GroomResult(curves, points, scalp, stats, {}, [], {}, .25, 101)
+
+
 class TestAnyHairCliContract(unittest.TestCase):
+    def test_xgen_scale_modes_head_and_facial_curve_width_and_scalp(self):
+        xgen = import_addon_core("xgen_export")
+        with tempfile.TemporaryDirectory() as folder:
+            for key, mm in (("groom_mm_world", .002), ("world_units_per_mm", .004)):
+                groom = _xgen_groom({key: mm})
+                for mode, factor in (("scene", 25.), ("raw-cm", 1.), ("calibrated", .1 / mm), ("custom", 3.5)):
+                    with self.subTest(key=key, mode=mode), patch.object(xgen, "_write_archive",
+                                                                    wraps=xgen._write_archive) as write:
+                        options = {"xgen_scale_mode": mode}
+                        if mode == "custom":
+                            options["xgen_scale_cm"] = factor
+                        abc, obj, _ = export_xgen_bundle(groom, Path(folder), **options)
+                        self.assertTrue(abc.is_file())
+                        curves = write.call_args.args[1]
+                        np.testing.assert_allclose(curves.points, np.array([[1., 3., -2.], [1., 3.5, -2.]]) * factor)
+                        np.testing.assert_allclose(curves.width, .006 * factor)
+                        vertex = obj.read_text().splitlines()[1].split()[1:]
+                        np.testing.assert_allclose(np.array(vertex, float), np.array([1., 3., -2.]) * factor)
+                        self.assertEqual(groom.meters_per_unit, .25)
+            with self.assertRaisesRegex(CliError, "calibration"):
+                export_xgen_bundle(_xgen_groom({}), Path(folder), xgen_scale_mode="calibrated")
+
+    def test_xgen_schema_and_solver_scale_separation(self):
+        from anyhair.cli import _dispatch, build_parser
+        from anyhair import mcp_tools
+
+        schema = commands.get_schema()["commands"]
+        props = mcp_tools.TOOLS["anyhair_solve_groom"]["inputSchema"]["properties"]
+        self.assertNotIn("xgen_scale_mode", mcp_tools.TOOLS["anyhair_solve_cards"]["inputSchema"]["properties"])
+        for command in ("groom", "convert"):
+            opts = {item["name"]: item for item in schema[command]["options"]}
+            self.assertEqual(opts["xgen_scale_mode"]["default"], "scene")
+            self.assertEqual(opts["xgen_scale_mode"]["choices"], ["scene", "raw-cm", "calibrated", "custom"])
+            for name in ("xgen_profile", "xgen_scale_mode"):
+                self.assertEqual(opts[name]["choices"], props[name]["enum"])
+            self.assertEqual(opts["xgen_scale_cm"]["type"], props["xgen_scale_cm"]["type"])
+        args = dict(input_path="hair.obj", out_dir="bundle", formats=["xgen"], scale=.25,
+                    xgen_scale_mode="custom", xgen_scale_cm=7., xgen_profile="interactive")
+        mcp_tools.validate("anyhair_solve_groom", args)
+        with patch.object(commands, "cmd_convert", return_value={"results": {"groom": {}}}) as convert:
+            mcp_tools.execute("anyhair_solve_groom", args)
+        for key in ("scale", "xgen_scale_mode", "xgen_scale_cm", "xgen_profile"):
+            self.assertEqual(convert.call_args.kwargs[key], args[key])
+            self.assertNotIn(key, convert.call_args.kwargs["params"])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            hair, _, _ = _write_groom_fixture(root)
+            parser = build_parser()
+            for command in ("groom", "convert"):
+                argv = [command, str(hair), str(root / command), "--format", "xgen", "--scale", ".25",
+                        "--xgen-profile", "interactive", "--xgen-scale-mode", "custom"]
+                for invalid in ([], ["--xgen-scale-cm", "nan"], ["--xgen-scale-cm", "0"]):
+                    with self.assertRaisesRegex(CliError, "xgen_scale_cm"):
+                        _dispatch(parser.parse_args([*argv, *invalid, "--dry-run"]))
+                with patch.object(commands, "find_native_library", return_value=root / "unused"), \
+                     patch.object(commands, "solve_groom_mesh", return_value=_xgen_groom({})) as solve:
+                    result = _dispatch(parser.parse_args([*argv, "--xgen-scale-cm", "7"]))
+                self.assertEqual(solve.call_args.args[0].meters_per_unit, .25)
+                self.assertFalse(any(k.startswith("xgen") for k in solve.call_args.args[1]))
+                self.assertEqual([a["kind"] for a in result["artifacts"]], ["groom", "scalp", "maya-loader"])
+                script = Path(result["artifacts"][2]["path"]).read_text(encoding="ascii")
+                self.assertIn("PROFILE = u'XGEN_INTERACTIVE'", script)
+                self.assertIn("EXPORT_DIR_HINT = None", script)
+                self.assertNotIn("anyhair-convert-", script)
+                obj = Path(result["artifacts"][1]["path"]).read_text()
+                self.assertIn("v 7 21 -14\n", obj)
+
+    def test_xgen_generated_obj_loader_executes_both_profiles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scene = root / "project.ma"
+            scene.touch()
+            for profile in ("XGEN_GUIDES", "XGEN_INTERACTIVE"):
+                with self.subTest(profile=profile):
+                    abc, obj, loader = export_xgen_bundle(_xgen_groom({}), root, stem="发's Hair", profile=profile)
+                    script = loader.read_text(encoding="ascii")
+                    self.assertNotIn(folder, script)
+                    self.assertNotIn("_bundle_main", script)
+                    maya = ModuleType("maya")
+                    maya.cmds, maya.mel, maya.api = Mock(), Mock(), ModuleType("maya.api")
+                    cmds = maya.cmds
+                    maya.api.OpenMaya = om = Mock()
+                    faces = om.MItMeshPolygon.return_value
+                    faces.isDone.side_effect = [False, True]
+                    faces.getArea.return_value = 400.
+                    cmds.upAxis.return_value = "y"
+                    cmds.currentUnit.return_value = "cm"
+                    cmds.workspace.return_value = folder
+                    cmds.about.return_value = True
+                    cmds.pluginInfo.return_value = []
+                    cmds.file.side_effect = lambda *a, **kw: str(scene) if kw.get("sceneName") else ["|obj", "|obj|mesh"]
+                    group = "|Groom2"
+                    cmds.group.return_value = group
+                    cmds.listRelatives.side_effect = lambda node, **kw: [node.rsplit("|", 1)[0]]
+                    cmds.exactWorldBoundingBox.return_value = (0, 0, 0, 20, 20, 10)
+                    cmds.objExists.return_value = False
+                    cmds.pointPosition.return_value = (1, 3, -2)
+                    cmds.help.return_value = "-density"
+                    desc = "|Hair|Shape"
+                    types = {desc: "xgmSplineDescription", "base": "xgmSplineBase", "sculpt": "xgmModifierSculpt"}
+
+                    def ls(node=None, **kw):
+                        if isinstance(kw.get("type"), list):
+                            return list(types) if cmds.xgmCreateSplineDescription.called else []
+                        if kw.get("type") == "mesh":
+                            if isinstance(node, list):
+                                return ["|obj|mesh", "|obj|mesh"]
+                            if node == "artist":
+                                return ["|artist|mesh"]
+                            return [group + ("|Groom2_Scalp|mesh" if cmds.rename.called else "|obj|mesh")]
+                        if kw.get("type") == "nurbsCurve":
+                            return [group + "|guide|curve"] if cmds.AbcImport.called else []
+                        return [group]
+
+                    cmds.ls.side_effect = ls
+                    cmds.nodeType.side_effect = types.__getitem__
+                    cmds.connectionInfo.side_effect = lambda plug, **kw: (
+                        "sculpt.outSplineData" if plug.startswith(desc) else "base.outSplineData")
+                    cmds.attributeQuery.side_effect = lambda *a, **kw: ["enable", "lock"] if kw.get("listChildren") else True
+                    cmds.getAttr.side_effect = lambda *a, **kw: [0] if kw.get("multiIndices") else 1
+                    cmds.createNode.return_value = "converter"
+                    cmds.xgmSplineQuery.return_value = 1
+                    xg = Mock()
+                    xg.palettes.return_value = []
+                    xg.descriptions.side_effect = [[], ["Groom2_Description"]]
+                    xg.getActive.side_effect = ["SplinePrimitive", "RendermanRenderer"]
+                    xg.descriptionGuides.return_value = ["guide"]
+                    scope = {"__file__": str(loader), "__name__": "test_loader"}
+                    modules = {"maya": maya, "maya.cmds": cmds, "maya.mel": maya.mel,
+                               "maya.api": maya.api, "maya.api.OpenMaya": om, "xgenm": xg}
+                    with patch.dict(sys.modules, modules):
+                        exec(compile(script, str(loader), "exec"), scope)
+                        self.assertIsNone(scope["EXPORT_DIR_HINT"])
+                        self.assertEqual(scope["SCALP_FILE"], obj.name)
+                        self.assertEqual(scope["SCALP_FORMAT"], "obj")
+                        self.assertEqual(scope["_bundle_dir"](None, True), folder)
+                        partial = root / profile
+                        partial.mkdir()
+                        (partial / abc.name).touch()
+                        with self.assertRaisesRegex(RuntimeError, "scalp.obj"):
+                            scope["main"](directory=str(partial))
+                        cmds.file.assert_not_called()
+                        if profile == "XGEN_GUIDES":
+                            cmds.about.return_value = False
+                            cmds.file.side_effect = None
+                            cmds.file.return_value = ""
+                            cmds.confirmDialog.return_value = "Cancel"
+                            self.assertIsNone(scope["main"]())
+                            cmds.group.assert_not_called()
+                            cmds.loadPlugin.assert_not_called()
+                            cmds.about.return_value = True
+                            cmds.file.side_effect = [str(scene), ["|obj", "|obj|mesh"]]
+                        result = scope["main"]()
+                        cmds.file.assert_called_with(obj.as_posix(), i=True, type="OBJ", returnNewNodes=True)
+                        cmds.loadPlugin.assert_any_call("objExport", quiet=True)
+                        cmds.parent.assert_called_once_with("|obj", group)
+                        cmds.rename.assert_called_once_with(group + "|obj", ":Groom2_Scalp")
+                        om.MSelectionList.return_value.add.assert_called_once_with(group + "|Groom2_Scalp|mesh")
+                        if profile == "XGEN_GUIDES":
+                            self.assertEqual(result, "Groom2_Description")
+                            cmds.AbcImport.assert_called_once_with(abc.as_posix(), mode="import", reparent=group)
+                            xg.createBindDescription.assert_called_once()
+                        else:
+                            self.assertEqual(result, "|Hair")
+                            cmds.AbcImport.assert_not_called()
+                            cmds.setAttr.assert_any_call("converter.fileName", abc.as_posix(), type="string")
+                            cmds.xgmCreateSplineDescription.assert_called_once_with(density=.03)
+                            # Explicit binding bypasses OBJ lookup/import, even without a bundled scalp.
+                            with patch.dict(scope, _interactive=Mock(return_value="override")):
+                                self.assertEqual(scope["main"](scalp="artist", directory=str(partial)), "override")
+                                scope["_interactive"].assert_called_once_with(
+                                    "|artist|mesh", (partial / abc.name).as_posix(), scope["GROUP_NAME"])
+                            cmds.parent.assert_called_once()
+
     def test_doctor_reports_stale_desktop_exports(self):
         bridge = import_addon_core("native_bridge")
         stale = Mock(spec=("mtg_abi_version", "mtg_last_error", "mtg_free_groom", "mtg_solve_groom",
@@ -916,15 +1103,13 @@ class TestAnyHairCliContract(unittest.TestCase):
             for key, values in lean.points.items():
                 np.testing.assert_array_equal(values, full.points[key])
 
-            def export_hashes(groom):
-                # The Maya loader embeds the export directory, so use the same paths for both modes.
-                directory = root / "exports"
+            def export_hashes(groom, directory):
                 files = [export_ue_groom_abc(groom, directory / "ue.abc"),
                          *export_xgen_bundle(groom, directory),
                          export_scalp_obj(groom, directory / "scalp.obj")]
                 return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
 
-            self.assertEqual(export_hashes(full), export_hashes(lean))
+            self.assertEqual(export_hashes(full, root / "full"), export_hashes(lean, root / "lean"))
 
     @unittest.skipUnless(_has_live_native_dll() and BLUE_HAIR_FIXTURE.is_file(),
                          "Native DLL or fixture unavailable")

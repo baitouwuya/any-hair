@@ -1523,14 +1523,14 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
             if snapshot is not None:
                 binding = _direct_binding(context, binding_obj, out, stats)
             collection = _collection(context.scene, config.collection_name, created)
+            calibration = stats.get('world_units_per_mm' if facial else 'groom_mm_world')
             if snapshot is None:
                 scalp = create_object(bpy.data.meshes, _SCALP_NAME)
                 native_bridge.write_scalp(scalp.data, out.scalp)
                 scalp.location = origin.tolist()
                 scalp[_SCALP] = True
-                calibration = 'world_units_per_mm' if facial else 'groom_mm_world'
-                if calibration in stats:
-                    scalp['groom_mm_world'] = stats[calibration]
+                if calibration is not None:
+                    scalp['groom_mm_world'] = float(calibration)
                 scalp.add_rest_position_attribute = True
                 if head_obj:
                     scalp['any_hair_fitted_head'] = head_obj
@@ -1546,6 +1546,8 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                 progress_cb(78)
             for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
                 obj = create_object(bpy.data.hair_curves, name)
+                if calibration is not None:
+                    obj['any_hair_groom_mm_world'] = float(calibration)
                 reference = native_bridge.write_curves(obj.data, out, guides=guides, diagnostics=diagnostics)
                 if snapshot is None:
                     obj.parent = scalp  # Proxy and curves share the same translated frame.
@@ -1554,6 +1556,7 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                     split = out.stats.guide_curve_count
                     selection = slice(None, split) if guides else slice(split, None)
                     _write_direct_binding(obj, scalp, snapshot.uv_layer_name, binding, selection)
+                    obj['any_hair_binding_subset'] = len(stats['explicit_scalp_face_map']) < len(snapshot.eval_tri_verts)
                 if facial:
                     obj[GROOM_MODE_KEY] = 'FACIAL'
                     if export_chart is not None:
@@ -1578,8 +1581,7 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
             progress_cb(88)
         if stats.get("render_curve_count", 0) <= 0:
             raise RuntimeError("Native groom solver emitted 0 render curves; keeping previous groom intact")
-        # The dynamics attachment authors collars on demand. Generating a
-        # static groom only needs the exported bind stations and root pins.
+        # Finish uses its own static structure mask. XPBD authors collars on demand.
         material = build_or_update_hair_material(groom, config)
         if material is not None and material.get(_OWNED):
             created.append((bpy.data.materials, material))
