@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.4.1';
+export const CORE_VERSION = '1.4.2';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.25-0445';
+export const WEB_VERSION = '2026.12.27-0145';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -170,27 +170,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次小版本重点修复 Maya XGen 导出尺寸比例与防崩溃保护，统一四端缩放选项，并同步 macOS 构建与导出修复：',
+    subtitle: '本次小版本全面升级引导线求解与 Maya XGen Classic 导发质量，并扩展原生 D3D11 GPU 加速与 Cycles GPU 自动开启：',
     items: [
       {
+        badge: '导发',
+        title: '引导线全链路重构 & Maya XGen Classic 导发质量飞跃',
+        desc: '重写引导线弧长归一化、CPU/GPU 容差与 BVH 溢出回放、仿真槽位映射；彻底消除 XGen Ptex 单根微分区、双马尾扎口刺猬扎堆、穿头皮与 >45° 急折，补齐多站点编发三维股瓣引导线抽样。',
+      },
+      {
+        badge: 'GPU',
+        title: '原生 D3D11 GPU 加速扩展至 6 阶段 & Blender Cycles GPU 自动开启',
+        desc: '新增底层毛囊匹配与落点发射 GPU 计算着色器（单次 BVH4 上传复用，常规发型加速 0.3–1.0 秒），Blender 插件生成时显示 GPU/CPU 耗时并在可用时自动启用 Cycles GPU 渲染。',
+      },
+      {
         badge: 'MAYA',
-        title: 'Maya XGen 新增 4 种导出缩放模式与实时高度预览',
-        desc: '跨 Blender 插件、WebGPU Studio、CLI 与 MCP 新增「场景单位（米转厘米）」「原始厘米（1:1）」「按毛发校准」「自定义」四种模式，曲线、发丝直径与头皮共用同一换算系数，并实时显示预计总高（cm）。',
+        title: '延续 v1.4.1 Maya 四模式导出缩放与防崩溃保护',
+        desc: '保留四端统一的 Maya 导出比例（场景单位 / 原始厘米 / 按毛发校准 / 自定义）、实时 cm 高度预览与 Interactive/Classic 面积归一化防 OOM 保护。',
       },
       {
-        badge: '稳定',
-        title: 'Maya 导入脚本单位校验与 XGen 防 OOM 崩溃保护',
-        desc: '自动校验 Maya 场景 Y-up 与厘米（cm）单位；Interactive Groom 按头皮面积归一化初始密度并拦截不支持 -density 的超大网格，彻底避免 100× 尺寸失配引发的百万根默认毛发崩溃；同步修复 CLI 版 Maya 脚本路径与分步检查。',
-      },
-      {
-        badge: 'MACOS',
-        title: 'macOS 动态库 @loader_path、Cards 运动导出与 APFS 校验修复',
-        desc: '修复 macOS 构建的 @loader_path 链接配置、验证 Cards v2 运动数据导出以及 APFS 大小写兼容的 MCP 预览路径检查。',
-      },
-      {
-        badge: '生态',
-        title: '延续 v1.4.0 写实发片 v2、多马尾/刘海求解与四语言 WebGPU 体验',
-        desc: '完整保留 Realistic Hair Cards v2、多马尾/侧发/刘海发丝求解优化、中/英/日/韩四语支持及开源 GPU XPBD World 物理联动。',
+        badge: '文档',
+        title: '中英文 README 排版精修 & CLI/MCP 完整导发选项',
+        desc: '更新中英文 README 首屏徽章与快速开始，CLI 新增可选 Classic 导发数量与控制点预算参数，全面覆盖桌面端、CLI、MCP 与 WebGPU 四语言体验。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -203,27 +203,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'v1.4.1 resolves Maya XGen export scale mismatches and density-driven crashes across all surfaces, plus macOS build and export fixes:',
+    subtitle: 'v1.4.2 overhauls the guide curve pipeline and Maya XGen Classic guide quality, expands native D3D11 GPU acceleration to 6 stages, and auto-enables Cycles GPU:',
     items: [
       {
+        badge: 'GUIDES',
+        title: 'Guide Curve Pipeline Overhaul & XGen Classic Guide Quality',
+        desc: 'Unifies guide arc-length normalization, CPU/GPU tolerances, BVH stack overflow replay, and simulation slot mapping; eliminates XGen Ptex singleton fragments, ponytail tie clumping, scalp penetrations, and >45° kinks while adding multi-station braid lobe sampling.',
+      },
+      {
+        badge: 'GPU',
+        title: '6-Stage Native D3D11 GPU Acceleration & Auto Cycles GPU',
+        desc: 'Expands D3D11 compute shaders to undercoat follicle matching and settle launch trials with single BVH4 upload reuse (0.3–1.0 s faster on standard meshes), reports GPU/CPU stats in Blender, and auto-selects Cycles GPU when enabled.',
+      },
+      {
         badge: 'MAYA',
-        title: '4 Maya XGen Export Scale Modes & Live Height Preview',
-        desc: 'Adds Scene units (m→cm), Raw cm (1:1), Groom calibration, and Custom cm/unit across Blender Add-on, WebGPU Studio, CLI, and MCP — applying one shared scale to curves, diameters, and scalp with live cm height preview.',
+        title: 'Builds on v1.4.1 4-Mode Maya Scale & Loader Crash Protection',
+        desc: 'Keeps unified Maya scale modes (Scene / Raw cm / Groom calibration / Custom), live cm height preview, and Interactive/Classic area-normalized OOM protection across all surfaces.',
       },
       {
-        badge: 'STABILITY',
-        title: 'Maya Loader Unit Preflight & XGen Density OOM Protection',
-        desc: 'Enforces Y-up & cm units before import, normalizes Interactive Groom initial density by scalp area (blocking unsafe oversized meshes when -density is absent), and fixes CLI Maya loader OBJ path & scene validation.',
-      },
-      {
-        badge: 'MACOS',
-        title: 'macOS @loader_path, Cards v2 Motion Export & APFS Checks',
-        desc: 'Fixes CMake @loader_path on macOS, verifies Cards v2 motion export, and handles APFS path checks cleanly in MCP preview workflows.',
-      },
-      {
-        badge: 'CORE',
-        title: 'Includes v1.4.0 Realistic Cards v2, Strands & 4-Language Studio',
-        desc: 'Carries forward Realistic Hair Cards v2, multi-ponytail & bangs strand improvements, ZH/EN/JA/KO localization, and GPU XPBD World physics.',
+        badge: 'DOCS',
+        title: 'Refreshed Bilingual READMEs & Optional CLI XGen Budgets',
+        desc: 'Updates English & Chinese READMEs with cleaner badges and quickstart guides, and adds opt-in Classic guide/CV budgets to standalone CLI exports.',
       },
     ],
     noticeLabel: 'Note',
@@ -236,27 +236,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ja: {
     kicker: `コア更新 · v${CORE_VERSION}`,
     title: `AnyHair コアを v${CORE_VERSION} へ更新しました`,
-    subtitle: 'v1.4.1 では Maya XGen 書き出しのスケール不整合とクラッシュ対策を全環境へ導入し、macOS 向け修正も反映しました：',
+    subtitle: 'v1.4.2 ではガイドカーブ全工程と Maya XGen Classic ガイド品質を大幅強化し、ネイティブ D3D11 GPU 6 段階高速化と Cycles GPU 自動切替を追加しました：',
     items: [
       {
+        badge: 'ガイド',
+        title: 'ガイドライン全工程刷新 & Maya XGen Classic 品質向上',
+        desc: '弧長正規化・CPU/GPU 誤差統一・BVH 溢れ再評価を整備し、XGen Ptex 微細断片・結び目集中・頭皮貫通・>45° 急折を解消。編み込み多地点サンプリングも補完しました。',
+      },
+      {
+        badge: 'GPU',
+        title: 'ネイティブ D3D11 GPU 6 段階高速化 & Cycles GPU 自動有効化',
+        desc: 'アンダーコート毛根照合と発射試行を D3D11 コンピュートシェーダーへ拡張（BVH4 単一アップロード再利用）。Blender で GPU/CPU 統計を表示し Cycles GPU を自動選択します。',
+      },
+      {
         badge: 'MAYA',
-        title: 'Maya XGen 4 種の書き出し倍率モード & リアルタイム全高プレビュー',
-        desc: 'Blender・WebGPU Studio・CLI・MCP に「シーン単位（m→cm）」「cm のまま（1:1）」「グルームの実寸に合わせる」「カスタム」を追加し、カーブ・太さ・頭皮へ同一倍率を適用します。',
+        title: 'v1.4.1 の Maya 4 種倍率モードとクラッシュ防止を継承',
+        desc: '4 種の Maya 書き出し倍率・リアルタイム全高プレビュー・Interactive/Classic 面積正規化 OOM ガードを全環境で維持しています。',
       },
       {
-        badge: '安定性',
-        title: 'Maya 読込スクリプトの単位検証 & XGen 密度 OOM 防止ガード',
-        desc: '読込前に Y-up と cm 単位を検証し、Interactive Groom の初期密度を頭皮面積で正規化（-density 非対応時の巨大メッシュ暴走も遮断）。CLI 用 Maya スクリプトのパス不具合も修正しました。',
-      },
-      {
-        badge: 'MACOS',
-        title: 'macOS @loader_path・Cards v2 モーション書き出し・APFS 修正',
-        desc: 'macOS 向け CMake @loader_path 設定、Cards v2 モーション出力検証、APFS プレビューパス検証を修正しました。',
-      },
-      {
-        badge: 'コア',
-        title: 'v1.4.0 の写実カード v2・発毛改善・4 言語 UI を継承',
-        desc: 'Realistic Hair Cards v2、マルチポニーテール/前髪ストランド改善、4 言語ローカライズ、GPU XPBD World 連携をそのまま引き継ぎます。',
+        badge: '改善',
+        title: 'README 刷新 & CLI XGen ガイド数/CV 上限オプション',
+        desc: '英中 README の構成とクイックスタートを刷新し、CLI の Classic XGen 書き出しに任意ガイド数・CV 数制限を追加しました。',
       },
     ],
     noticeLabel: 'ご案内',
@@ -269,27 +269,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ko: {
     kicker: `코어 업데이트 · v${CORE_VERSION}`,
     title: `AnyHair 코어가 v${CORE_VERSION}(으)로 업데이트되었습니다`,
-    subtitle: 'v1.4.1은 전 플랫폼 Maya XGen 내보내기 배율 불일치 및 크래시 방지 가드와 macOS 빌드·내보내기 수정을 포함합니다:',
+    subtitle: 'v1.4.2는 가이드 커브 파이프라인과 Maya XGen Classic 가이드 품질을 전면 개선하고, 네이티브 D3D11 GPU 6단계 가속과 Cycles GPU 자동 활성화를 제공합니다:',
     items: [
       {
+        badge: '가이드',
+        title: '가이드 커브 전면 개편 및 Maya XGen Classic 품질 향상',
+        desc: '호 길이 정규화·CPU/GPU 오차 정렬·BVH 오버플로 재실행을 통합하고, XGen Ptex 미세 조각·포니테일 뭉침·두피 관통·>45° 급꺾임을 해소했으며 땋은 머리 다지점 샘플링을 보완했습니다.',
+      },
+      {
+        badge: 'GPU',
+        title: '네이티브 D3D11 GPU 6단계 가속 및 Cycles GPU 자동 활성화',
+        desc: '언더코트 모근 매칭과 발사 탐색을 D3D11 컴퓨트 셰이더로 확장하고(BVH4 단일 업로드 재사용), Blender에서 GPU/CPU 통계를 표시하며 Cycles GPU를 자동 선택합니다.',
+      },
+      {
         badge: 'MAYA',
-        title: 'Maya XGen 4가지 내보내기 배율 모드 및 실시간 높이 미리보기',
-        desc: 'Blender 애드온·WebGPU Studio·CLI·MCP에 장면 단위(m→cm), cm 그대로(1:1), 그룸 실측 크기, 사용자 지정 모드를 추가해 커브·굵기·두피에 동일 배율을 적용합니다.',
+        title: 'v1.4.1 Maya 4가지 배율 모드 및 크래시 방지 기능 유지',
+        desc: '전 플랫폼 Maya 4가지 내보내기 배율, 실시간 cm 높이 미리보기 및 Interactive/Classic 면적 기준 OOM 방지를 그대로 제공합니다.',
       },
       {
-        badge: '안정성',
-        title: 'Maya 로더 단위 검사 및 XGen 밀도 OOM 크래시 방지',
-        desc: '가져오기 전 Y-up·cm 단위를 검증하고 Interactive Groom 초기 밀도를 두피 면적 기준으로 안전 정규화하며, CLI Maya 로더의 경로·검증 버그를 수정했습니다.',
-      },
-      {
-        badge: 'MACOS',
-        title: 'macOS @loader_path, Cards v2 모션 내보내기 및 APFS 수정',
-        desc: 'macOS CMake @loader_path 설정, Cards v2 모션 내보내기 검증 및 APFS MCP 프리뷰 경로 검사를 수정했습니다.',
-      },
-      {
-        badge: '코어',
-        title: 'v1.4.0 Realistic 카드 v2, 모발 개선 및 4개 언어 UI 유지',
-        desc: 'Realistic Hair Cards v2, 멀티 포니테일·앞머리 솔버 개선, 중/영/일/한 4개 언어 지원 및 GPU XPBD World 연동을 그대로 제공합니다.',
+        badge: '문서',
+        title: 'README 개편 및 CLI XGen 가이드/CV 예산 옵션 추가',
+        desc: '영/중 README 배지와 빠른 시작 가이드를 정돈하고 독립 CLI Classic XGen 내보내기에 선택적 가이드/CV 수 제한을 추가했습니다.',
       },
     ],
     noticeLabel: '안내',
@@ -304,22 +304,22 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已升级至 v1.4.1：新增 Maya XGen 4 种导出比例与实时高度预览、Maya 导入防崩溃保护，并同步 macOS 修复',
+    summary: 'Web 端已升级至 v1.4.2：引导线全链路与 Maya XGen Classic 导发质量大幅升级（零 Ptex 碎片/零穿头皮/多站点编发抽样）',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated to v1.4.1: 4 Maya XGen export scale modes with live cm height preview, Maya loader crash guards & macOS fixes',
+    summary: 'Web updated to v1.4.2: Guide curve pipeline & Maya XGen Classic guide quality overhaul (zero Ptex fragments/penetrations, multi-station braid sampling)',
     closeAria: 'Dismiss web update notice',
   },
   ja: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 版を v1.4.1 へ更新：Maya XGen 4 種の書き出し倍率・全高プレビュー、Maya 読込クラッシュ対策および macOS 修正',
+    summary: 'Web 版を v1.4.2 へ更新：ガイドカーブ全工程と Maya XGen Classic ガイド品質を大幅強化（Ptex 断片・貫通ゼロ＆編み込み多地点抽出）',
     closeAria: 'Web 更新通知を閉じる',
   },
   ko: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web v1.4.1 업데이트: Maya XGen 4가지 내보내기 배율·실시간 높이 미리보기, Maya 로더 크래시 방지 및 macOS 수정',
+    summary: 'Web v1.4.2 업데이트: 가이드 커브 파이프라인 및 Maya XGen Classic 가이드 품질 전면 개선(Ptex 조각·관통 0 및 땋은 머리 다지점 샘플링)',
     closeAria: '웹 업데이트 알림 닫기',
   },
 };
