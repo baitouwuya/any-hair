@@ -11,7 +11,7 @@ bool CurveRefiner::return_supported(Vec3f position, float reach) const {
 }
 
 bool CurveRefiner::barrier_clear(Vec3f a, Vec3f b) const {
-    return !crosses_cavity(source, a, b) && !open_head_edit_blocked(source, b);
+    return !crosses_part(source, a, b) && !crosses_cavity(source, a, b) && !open_head_edit_blocked(source, b);
 }
 
 bool CurveRefiner::fit_span(Vec3f a, Vec3f b) const {
@@ -19,7 +19,7 @@ bool CurveRefiner::fit_span(Vec3f a, Vec3f b) const {
 }
 
 Vec3f CurveRefiner::limit_motion(Vec3f candidate, unsigned j, float reach, float normal_reach) const {
-    const auto &seat = authored[j].sample;
+    const auto &seat = authored[j];
     if (distal_lock_zone(source, seat.position)) {
         reach = std::min(reach, 2.8f * mm);
         normal_reach = std::min(normal_reach, 1.05f * mm);
@@ -321,14 +321,14 @@ void CurveRefiner::fit_bends(unsigned pre, bool ribbon) {
                 const auto q = i == hi ? b : adjust(i);
                 const auto chord = q - previous;
                 if (i < hi) {
-                    const auto &anchor = authored[i].sample;
+                    const auto &anchor = authored[i];
                     auto offset = q - anchor.position;
                     // Compare to the nearby supporting stroke, allowing
                     // the station to slide longitudinally in its tube.
                     if (length(offset) > 4.2f * mm) {
                         for (auto k = i > lo + 2 ? i - 2 : lo; k < std::min(hi, i + 3); ++k) {
-                            const auto p = authored[k].sample.position;
-                            const auto v = authored[k + 1].sample.position - p;
+                            const auto p = authored[k].position;
+                            const auto v = authored[k + 1].position - p;
                             const auto fraction = std::clamp(dot(q - p, v) / std::max(dot(v, v), 1e-12f), 0.f, 1.f);
                             const auto candidate = q - (p + v * fraction);
                             if (dot(candidate, candidate) < dot(offset, offset))
@@ -340,7 +340,7 @@ void CurveRefiner::fit_bends(unsigned pre, bool ribbon) {
                         clear = false;
                         break;
                     }
-                    const auto face = anchor.support.face;
+                    const auto face = work[i].sample.support.face;
                     if (i > pre && face >= 0 && length(offset) > 4.f * mm &&
                         !has_exterior_within(source, q, 8.6f * mm, {anchor.outward, .15f, source.faces[face].component})) {
                         clear = false;
@@ -435,7 +435,7 @@ void CurveRefiner::relax_elastic(unsigned pre, bool ribbon) {
     }
     for (unsigned parity = 0; parity < 2; ++parity)
         for (unsigned j = 1 + parity; j + 1 < n; j += 2) {
-            const auto &anchor = authored[j].sample;
+            const auto &anchor = authored[j];
             const auto q = limit_motion(proposal[j], j, 14.f * mm, 8.0f * mm);
             auto &position = work[j].sample.position;
             if (length(q - position) < .035f * mm || crosses_part(source, position, q) ||
@@ -444,11 +444,12 @@ void CurveRefiner::relax_elastic(unsigned pre, bool ribbon) {
             if (j > pre && (!exterior_edit_supported(source, work[j - 1].sample.position, q, mm) ||
                             !exterior_edit_supported(source, q, work[j + 1].sample.position, mm)))
                 continue;
-            if (j > pre && anchor.support.face >= 0 && length(q - anchor.position) > 5.f * mm &&
+            const auto face = work[j].sample.support.face;
+            if (j > pre && face >= 0 && length(q - anchor.position) > 5.f * mm &&
                 !has_exterior_within(source, q, 8.8f * mm,
-                                     {anchor.outward, .10f, source.faces[anchor.support.face].component}))
+                                     {anchor.outward, .10f, source.faces[face].component}))
                 continue;
-            if (return_supported(q, return_reach[j]))
+            if (return_supported(q, authored[j].return_reach))
                 position = q;
         }
 }
@@ -544,14 +545,15 @@ void CurveRefiner::relax_controls(unsigned join, bool ribbon) {
     const auto last = unsigned(sites.size() - 1);
     const auto position = [&](unsigned j) { return work[sites[j]].sample.position; };
     const auto witness = [&](unsigned j, Vec3f q) {
-        const auto &anchor = authored[sites[j]].sample;
+        const auto &anchor = authored[sites[j]];
         const auto delta = q - anchor.position;
         if (crosses_part(source, anchor.position, q))
             return false;
-        if (j <= join || anchor.support.face < 0 || length(delta) <= 4.f * mm)
+        const auto face = work[sites[j]].sample.support.face;
+        if (j <= join || face < 0 || length(delta) <= 4.f * mm)
             return true;
         return has_exterior_within(source, q, 9.f * mm,
-            {anchor.outward, .10f, source.faces[anchor.support.face].component});
+            {anchor.outward, .10f, source.faces[face].component});
     };
     const auto safe_segment = [&](Vec3f p, Vec3f q, unsigned j) {
         if (!barrier_clear(p, q))
@@ -2119,15 +2121,15 @@ unsigned CurveRefiner::recover(std::span<const DraftPoint> path, unsigned join, 
     return best_join;
 }
 
-unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> path, float base_spacing,
-             const CrownDirections &directions, std::vector<DraftPoint> &output, bool preserve_hooks) {
+void CurveRefiner::prepare_pass1(const DraftCurve &curve, std::span<const DraftPoint> path,
+                                 const CrownDirections &directions, bool preserve_hooks) {
     const unsigned gather = std::clamp(curve.scalp_gather_end, 1u, unsigned(path.size() - 2));
     const bool ribbon = curve.stem_routed || length(curve.plume_width_axis) > .5f;
     arc.set(path);
     const float entry = arc.distance[gather], total = arc.distance.back();
     const unsigned pre = std::max(2u, unsigned(std::ceil(entry / (5.5f * mm))));
     const float grid_pitch = total - entry > 7.8f * source.cranial.skull_radius ? 3.58f : 4.5f;
-    unsigned post = std::max(1u, unsigned(std::ceil((total - entry) / (grid_pitch * mm))));
+    const unsigned post = std::max(1u, unsigned(std::ceil((total - entry) / (grid_pitch * mm))));
     work.clear();
     work.reserve(pre + post + 1);
     std::size_t edge = 0;
@@ -2140,16 +2142,21 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
     trim_return(curve, pre, preserve_hooks);
     if (curve.braid_bundle < 0 && curve.updo_region != MTG_UPDO_COIL)
         remove_repeated_stroke(pre, ribbon);
-    post = unsigned(work.size() - pre - 1);
-    authored = work;
     preserve_return_support = !ribbon && curve.braid_bundle < 0 && curve.updo_region < 0;
-    return_reach.assign(work.size(), 0.f);
-    if (preserve_return_support)
-        return_support_reaches(source, authored, pre, mm, return_reach);
-    proposal.resize(work.size());
-    comb.assign(work.size(), {});
+    if (preserve_return_support) {
+        return_reach.resize(work.size());
+        return_support_reaches(source, work, pre, mm, return_reach);
+    }
+    authored.clear();
+    authored.reserve(work.size());
+    for (std::size_t j = 0; j < work.size(); ++j) {
+        const auto &seat = work[j].sample;
+        authored.push_back({seat.position, preserve_return_support ? return_reach[j] : 0.f, seat.outward, {}});
+    }
+    constexpr unsigned comb_count = 18;
+    std::array<Vec3f, comb_count> comb{};
     if (!ribbon && length(directions.front().direction) > .5f) {
-        for (unsigned j = pre; j + 1 < work.size() && j < pre + 18; ++j) {
+        for (unsigned j = pre; j + 1 < work.size() && j < pre + comb_count; ++j) {
             if (!crown_station(source, curve, work[j].sample.position))
                 continue;
             const float u = work[j].stream_u;
@@ -2161,11 +2168,11 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
             if (right < directions.size() && length(directions[right].direction) > .5f) {
                 const auto &next = directions[right];
                 const auto t = std::clamp((u - left.station) / std::max(next.station - left.station, 1e-6f), 0.f, 1.f);
-                comb[j] = unit(mix(left.direction, next.direction, t));
+                comb[j - pre] = unit(mix(left.direction, next.direction, t));
                 auto &sample = work[j].sample;
                 sample.outward = unit(mix(sample.outward, unit(mix(left.normal, next.normal, t)), .32f));
             } else if (u <= left.station + .06f) {
-                comb[j] = left.direction;
+                comb[j - pre] = left.direction;
                 auto &sample = work[j].sample;
                 sample.outward = unit(mix(sample.outward, left.normal, .32f));
             }
@@ -2174,46 +2181,50 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
     // Integrate the directed reference over each contiguous crown run.
     // Center it on the authored lane so a uniform heading correction
     // can rotate the run without translating the entire sheet.
-    comb_target.assign(work.size(), {});
-    for (unsigned first = pre; first + 2 < work.size();) {
-        if (length(comb[first]) < .5f) {
+    for (unsigned first = pre; first + 2 < work.size() && first < pre + comb_count;) {
+        if (length(comb[first - pre]) < .5f) {
             ++first;
             continue;
         }
         unsigned last = first;
-        while (last + 1 < work.size() && length(comb[last + 1]) > .5f)
+        while (last + 1 < work.size() && last + 1 < pre + comb_count && length(comb[last + 1 - pre]) > .5f)
             ++last;
         if (last - first >= 2) {
             auto integrated = work[first].sample.position;
             Vec3f drift{};
             for (unsigned j = first + 1; j <= last; ++j) {
                 const auto authored_step = work[j].sample.position - work[j - 1].sample.position;
-                const auto heading = unit(comb[j] + comb[j - 1]);
+                const auto heading = unit(comb[j - pre] + comb[j - 1 - pre]);
                 const auto turned = unit(mix(unit(authored_step), heading, .44f));
                 integrated = integrated + turned * length(authored_step);
-                comb_target[j] = integrated - work[j].sample.position;
-                drift = drift + comb_target[j];
+                authored[j].comb = integrated - work[j].sample.position;
+                drift = drift + authored[j].comb;
             }
             const auto mean = drift * (1.f / float(last - first + 1));
             for (unsigned j = first; j <= last; ++j)
-                comb_target[j] = comb_target[j] - mean;
+                authored[j].comb = authored[j].comb - mean;
         }
         first = last + 1;
     }
-    // Pre-validate invariant comb targets once instead of re-querying the BVH every Jacobi iteration.
-    for (unsigned j = pre; j + 1 < work.size(); ++j) {
-        const float mag = length(comb_target[j]);
+    pass1_pre_ = pre;
+    pass1_ribbon_ = ribbon;
+}
+
+void CurveRefiner::run_pass1_cpu() {
+    proposal.resize(work.size());
+    for (unsigned j = pass1_pre_; j + 1 < work.size(); ++j) {
+        const float mag = length(authored[j].comb);
         if (mag <= .12f * mm)
             continue;
-        const auto correction = comb_target[j] * std::min(1.f, 5.f * mm / mag);
-        const auto combed = authored[j].sample.position + correction;
-        const auto &seat = authored[j].sample;
-        if (!crosses_part(source, seat.position, combed) &&
-            exterior_edit_supported(source, seat.position, combed, mm, false))
-            comb_target[j] = correction;
-        else
-            comb_target[j] = {};
+        const auto correction = authored[j].comb * std::min(1.f, 5.f * mm / mag);
+        const auto combed = authored[j].position + correction;
+        const auto &seat = authored[j];
+        authored[j].comb = (!crosses_part(source, seat.position, combed) &&
+                          exterior_edit_supported(source, seat.position, combed, mm, false)) ? correction : Vec3f{};
     }
+    const unsigned pre = pass1_pre_;
+    const unsigned post = unsigned(work.size() - pre - 1);
+    const bool ribbon = pass1_ribbon_;
     // Jacobi relaxation is local to a strand. Arc-length weights avoid
     // dragging a short bend toward the endpoint of a longer adjacent span.
     for (unsigned iteration = 0; iteration < refinement_iterations; ++iteration) {
@@ -2237,8 +2248,8 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
                 const float u = length(p - left) + l, v = length(right - r) + h;
                 target = mix(target, mix(left, right, u / std::max(u + v, 1e-8f)), .46f * excess);
             }
-            if (j >= pre && length(comb_target[j]) > .12f * mm) {
-                const auto combed = authored[j].sample.position + comb_target[j];
+            if (j >= pre && length(authored[j].comb) > .12f * mm) {
+                const auto combed = authored[j].position + authored[j].comb;
                 target = mix(target, combed, .56f);
             }
             const float reach = (ribbon ? 2.2f : j <= pre + 2 ? 12.f : 9.5f) * mm;
@@ -2255,7 +2266,7 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
                 const auto q = proposal[j];
                 auto &current = work[j].sample.position;
                 if (length(q - current) > .025f * mm &&
-                    return_supported(q, return_reach[j]) &&
+                    return_supported(q, authored[j].return_reach) &&
                     barrier_clear(work[j - 1].sample.position, q) &&
                     barrier_clear(q, work[j + 1].sample.position) &&
                     (j <= pre || exterior_edit_supported(source, work[j - 1].sample.position, q, mm)) &&
@@ -2263,7 +2274,12 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
                     current = q;
             }
     }
+}
 
+unsigned CurveRefiner::finish_pass1(const DraftCurve &curve, float base_spacing,
+                                    std::vector<DraftPoint> &output) {
+    const unsigned pre = pass1_pre_;
+    const bool ribbon = pass1_ribbon_;
     relax_elastic(pre, ribbon);
     fit_bends(pre, ribbon);
 
@@ -2288,6 +2304,7 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
     const unsigned suffix = std::clamp(std::max(minimum, unsigned(std::ceil(measure.back() - measure[pre]))),
                                         ribbon ? 15u : 1u, max_curve_controls - prefix - 1);
     sites.clear();
+    sites.reserve(prefix + suffix + 1);
     sites.push_back(0);
     const auto redistribute = [&](unsigned first, unsigned last, unsigned count) {
         unsigned cursor = first;
@@ -2381,6 +2398,7 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
         relax_controls(join, ribbon);
     }
     controls.clear();
+    controls.reserve(sites.size());
     for (const auto j : sites)
         controls.push_back(work[j]);
     redistribute_residual_chords(join, ribbon);
@@ -2400,6 +2418,19 @@ unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> 
     for (std::size_t j = output.size() - 2; j > begin; --j)
         output[j].stream_u = std::min(output[j].stream_u, std::nextafter(output[j + 1].stream_u, 0.f));
     return join;
+}
+
+void CurveRefiner::apply_pass1_positions(std::span<const Vec3f> positions) {
+    const std::size_t n = std::min(positions.size(), work.size());
+    for (std::size_t i = 0; i < n; ++i)
+        work[i].sample.position = positions[i];
+}
+
+unsigned CurveRefiner::run(const DraftCurve &curve, std::span<const DraftPoint> path, float base_spacing,
+             const CrownDirections &directions, std::vector<DraftPoint> &output, bool preserve_hooks) {
+    prepare_pass1(curve, path, directions, preserve_hooks);
+    run_pass1_cpu();
+    return finish_pass1(curve, base_spacing, output);
 }
 
 float curve_residual(std::span<const DraftPoint> path, unsigned join, float mm, bool physical) {

@@ -31,6 +31,26 @@ except ImportError:
     bpy = None
 
 
+def _segment_gaps(a, b, c, d):
+    """Finite 3D segments. Compare four endpoint projections and the interior solution."""
+    dot = lambda x, y: np.einsum('...i,...i->...', x, y)
+    ab, cd = b - a, d - c
+
+    def endpoint(p, origin, axis):
+        t = dot(p - origin, axis) / np.maximum(dot(axis, axis), 1.e-24)
+        return np.linalg.norm(p - origin - t.clip(0., 1.)[..., None] * axis, axis=-1)
+
+    gap = np.minimum.reduce([endpoint(a, c, cd), endpoint(b, c, cd),
+                             endpoint(c, a, ab), endpoint(d, a, ab)])
+    n = np.cross(ab, cd)
+    denom = dot(n, n)
+    u = dot(np.cross(c - a, cd), n)
+    v = dot(np.cross(c - a, ab), n)
+    interior = (denom > 0) & (u >= 0) & (u <= denom) & (v >= 0) & (v <= denom)
+    height = abs(dot(c - a, n)) / np.sqrt(np.where(denom > 0., denom, 1.))
+    return np.where(interior, np.minimum(height, gap), gap)
+
+
 class ContractTests(unittest.TestCase):
     def test_c_header(self):
         header = (ROOT / 'native/include/mesh_to_groom_c_api.h').read_text(encoding='utf-8')
@@ -48,11 +68,37 @@ class ContractTests(unittest.TestCase):
         for name, field, off in re.findall(r'^MTG_OFFSET\((\w+), (\w+), (\d+)\);', header, re.M):
             checked[getattr(abi, name)][2][field] = int(off)
         self.assertEqual(checked, abi.ABI_LAYOUT)
+        self.assertEqual(tuple(map(C.sizeof, (abi.MtgCurveBuffers, abi.MtgPointBuffers, abi.MtgOutputGroom))),
+                         (160, 144, 544))
+
+    def test_finite_stem_contacts_all_angles(self):
+        # Acute, orthogonal, obtuse, nearly reversed and exactly collinear.
+        angles = np.deg2rad([0., 2., 30., 90., 120., 179.999, 180.])
+        d = np.column_stack([np.cos(angles), np.sin(angles), np.zeros_like(angles)])
+        x = np.broadcast_to([1., 0., 0.], d.shape)
+        for height in (0., 1.49, 1.51):
+            z = np.array([0., 0., height])
+            np.testing.assert_allclose(_segment_gaps(-x, x, z - d, z + d), height, atol=1.e-10)
+        np.testing.assert_allclose(_segment_gaps(-x, x, 3*x, 2*x), 1.)
+        np.testing.assert_allclose(_segment_gaps(x, x, -x, -x), 2.)
+
+    def test_calibrated_cubic_stem_witnesses(self):
+        # Two cubics launch above a planar scalp. Only the second returns
+        # through it before 25 mm. Both distal endpoints are above the scalp.
+        cvs = np.array([[0, 0, 0], [10, 0, 4], [20, 0, 4], [30, 0, 4],
+                        [0, 0, 0], [10, 0, 4], [20, 0, -9], [30, 0, 4]], float)
+        offsets = np.array([0, 4, 8])
+        sample = BlenderTests._guide_stems
+        stems = sample(cvs * .001, offsets, .001)
+        np.testing.assert_allclose(stems, sample(cvs * .0037, offsets, .0037), atol=1.e-10)
+        self.assertTrue(np.all(stems[:, 0, 2] > 0))
+        self.assertGreater(stems[0, 2:, 2].min(), .025)
+        self.assertLess(stems[1, 2:, 2].min(), -1.)
 
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / 'addon/any_hair/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (1, 4, 1))
-        self.assertEqual(manifest['version'], '1.4.1')
+        self.assertEqual(addon.bl_info['version'], (1, 4, 0))
+        self.assertEqual(manifest['version'], '1.4.0')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 
@@ -1221,6 +1267,79 @@ class BlenderTests(unittest.TestCase):
         strong = (chord < .45 * arc) & (np.add.reduceat(turns, starts) >= 230.)
         return prefix, peak, reach[ends], arc, strong
 
+    def _assert_head_emission(self, out, stats, lock_budget):
+        n, g, p = out.curve_count, out.stats.guide_curve_count, out.point_count
+        self.assertIs(stats['head_invariants_valid'], True)
+        self.assertTrue(0 < g < n)
+        self.assertEqual(out.stats.render_curve_count, n - g)
+        outcome = stats['macro_reduction']
+        self.assertEqual(outcome['guides_after'], g)
+        self.assertIn(outcome['status'], ('skipped', 'fallback', 'reduced'))
+        self.assertTrue(outcome['reason'])
+        if outcome['status'] == 'reduced':
+            self.assertGreater(outcome['guides_before'], g)
+            self.assertEqual(outcome['reason'], 'success')
+        else:
+            self.assertEqual(outcome['guides_before'], g)
+            self.assertNotEqual(outcome['reason'], 'success')
+
+        def column(name):
+            return abi._view(getattr(out.curves, name), n).ravel()
+
+        offsets = abi._view(out.curves.offsets, n + 1).ravel()
+        self.assertEqual((offsets[0], offsets[-1]), (0, p))
+        self.assertTrue(np.all(np.diff(offsets) > 0))
+        np.testing.assert_array_equal(column('groom_guide'), np.arange(n) < g)
+        donor = column('guide_curve_index')
+        np.testing.assert_array_equal(donor[:g], np.arange(g))
+        self.assertTrue(np.all((donor[g:] >= 0) & (donor[g:] < g)))
+        locks = column('lock_id')
+        self.assertTrue(0 < out.stats.macro_lock_count <= lock_budget)
+        self.assertEqual(stats['macro_lock_count'], out.stats.macro_lock_count)
+        np.testing.assert_array_equal(np.unique(locks), np.arange(out.stats.macro_lock_count))
+        np.testing.assert_array_equal(locks, locks[donor])
+        self.assertTrue(np.isfinite(abi._view(out.points.positions_xyz, p, 3)).all())
+        radii = abi._view(out.points.radius, p).ravel()
+        self.assertTrue(np.all(np.isfinite(radii) & (radii > 0)))
+        u = abi._view(out.points.xpbd_bind_u, p).ravel()
+        self.assertTrue(np.isfinite(u).all())
+        np.testing.assert_array_equal(u[offsets[:-1]], 0.)
+        np.testing.assert_array_equal(u[offsets[1:] - 1], 1.)
+        delta = np.diff(u)
+        delta[offsets[1:-1] - 1] = 1.
+        self.assertTrue(np.all(delta > 0))
+        components = column('source_component')
+        relaxed = components != components[donor]
+        if outcome['status'] == 'reduced':
+            self.assertEqual(stats['inherited_domain_mismatches'], 0)
+            for name in ('foreground_tier', 'updo_region', 'braid_bundle'):
+                values = column(name)
+                np.testing.assert_array_equal(values, values[donor])
+            self.assertEqual(stats['motion_only_component_fallbacks'], np.count_nonzero(relaxed))
+            joins = column('scalp_gather_end')
+            gathered = joins > 0
+            anchors = u[offsets[:-1] + joins]
+            np.testing.assert_array_equal(anchors[gathered], anchors[donor[gathered]])
+        if relaxed.any():
+            clump = abi._view(out.points.clump_offset_xyz, p, 3)
+            np.testing.assert_array_equal(clump[np.repeat(relaxed, np.diff(offsets))], 0.)
+
+    def test_head_emission_with_tight_motion_lock_budget(self):
+        from dataclasses import replace
+
+        source, head, *_, config = self._explicit_native_fixture()
+        for count, budget in ((8, 1), (750, 2)):
+            with self.subTest(render_count=count, max_macro_locks=budget):
+                options = replace(config, strand_count=count, max_macro_locks=budget)
+                with abi.solve(bpy.context, source, head, options) as out:
+                    stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+                    self._assert_head_emission(out, stats, budget)
+                    self.assertEqual(out.stats.render_curve_count, count)
+                    if count == 8:
+                        self.assertEqual(stats['macro_reduction']['reason'], 'within_budget')
+                    else:
+                        self.assertGreater(out.stats.guide_curve_count, budget)
+
     def test_macro_budget_on_tiny_groom_is_thread_deterministic(self):
         from test_front_auto_bvh4 import MTG_FRONT_POS_X, _make_wig_mesh, _solve_raw
 
@@ -1231,8 +1350,68 @@ class BlenderTests(unittest.TestCase):
         parallel = _solve_raw(lib, *mesh, thread_count=4, **options)
         self.assertEqual(serial['render_curve_count'], 64)
         self.assertTrue(0 < serial['guide_curve_count'] < 32)
+        self.assertLessEqual(serial['macro_lock_count'], 24)
+        for field in ('macro_reduction', 'motion_only_component_fallbacks', 'inherited_domain_mismatches'):
+            self.assertEqual(serial['stats'][field], parallel['stats'][field])
         for field in ('points', 'root_triangles', 'offsets'):
             np.testing.assert_array_equal(serial[field], parallel[field], err_msg=field)
+
+    @staticmethod
+    def _guide_stems(points, offsets, mm):
+        """Gather dense cubic samples by actual calibrated arc, independent of the CV join."""
+        from test_facial_groom import evaluated_cubic
+
+        counts = np.diff(offsets)
+        stations = np.r_[.05, np.arange(.25, 25.01, .25)]
+        stems = np.empty((len(counts), len(stations), 3))
+        for count in np.unique(counts):
+            rows = np.flatnonzero(counts == count)
+            controls = points[offsets[rows, None] + np.arange(count)].astype(float) / mm
+            basis = evaluated_cubic(np.eye(count)[None], samples=64*(count-3)+1)[0]
+            for row, line in zip(rows, basis @ controls):
+                arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]
+                stems[row] = np.column_stack([np.interp(stations, arc, axis) for axis in line.T])
+        return stems
+
+    def _assert_inferred_stems(self, stems, vertices, faces, head, domains):
+        from mathutils.bvhtree import BVHTree
+        from mathutils.kdtree import KDTree
+
+        # Both the chart and cubic samples are in calibrated mm. No signed
+        # extension of the last triangle across the open hairline.
+        sheet = BVHTree.FromPolygons(vertices, faces, all_triangles=True)
+        for i, path in enumerate(stems):
+            for j, p in enumerate(path):
+                foot, normal, _, distance = sheet.find_nearest(p)
+                if j >= 2:
+                    self.assertGreater(distance, .025, (i, j, distance))
+                n = np.asarray(normal, dtype=float)
+                n *= np.sign(n @ (np.asarray(foot) - head))
+                v = p - np.asarray(foot)
+                if np.linalg.norm(v - n * (v @ n)) < .001:
+                    self.assertGreaterEqual(v @ n, -.001, (i, j))
+                if j and np.linalg.norm(p - path[j-1]) > 1.e-7:
+                    d = p - path[j-1]
+                    hit = sheet.ray_cast(path[j-1], d, np.linalg.norm(d))[2]
+                    self.assertIsNone(hit, (i, j, hit))
+
+        a, b = (p.reshape(-1, 3) for p in (stems[:, :-1], stems[:, 1:]))
+        mid = .5 * (a + b)
+        owner = np.repeat(np.arange(len(stems)), stems.shape[1] - 1)
+        tree = KDTree(len(a))
+        for i, p in enumerate(mid):
+            tree.insert(p, i)
+        tree.balance()
+        # Half-chords contribute <= .25 mm together. No angle mask within the same interpolation group.
+        for start in range(0, len(a), 4096):
+            pairs = [(i, j) for i in range(start, min(start + 4096, len(a)))
+                     for _, j, _ in tree.find_range(mid[i], 1.35)
+                     if j < i and owner[i] != owner[j] and np.array_equal(domains[owner[i]], domains[owner[j]])]
+            if pairs:
+                i, j = np.asarray(pairs).T
+                gaps = _segment_gaps(a[i], b[i], a[j], b[j])
+                k = gaps.argmin()
+                self.assertGreater(gaps[k], 1.05, (owner[i[k]], owner[j[k]], gaps[k]))
 
     @staticmethod
     def _macro_contacts(points, offsets):
@@ -1449,6 +1628,8 @@ class BlenderTests(unittest.TestCase):
 
         def audit(name, out):
             stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+            self._assert_head_emission(out, stats, 768)
+            self.assertEqual(stats['macro_reduction']['status'], 'reduced')
             head = np.asarray(stats['cranial_center_world'])
             radius = stats['skull_radius_world']
             split = out.stats.guide_curve_count
@@ -1512,14 +1693,6 @@ class BlenderTests(unittest.TestCase):
                 self._assert_tail_basins(source, stats, points, offsets, split, join, column('source_component'))
             self.assertTrue(np.all((join >= 2) & (join <= np.minimum(8, counts - 2))))
             donor = column('guide_curve_index')
-            np.testing.assert_array_equal(donor[:split], np.arange(split))
-            self.assertTrue(np.all((donor >= 0) & (donor < split)))
-            np.testing.assert_array_equal(column('lock_id'), column('lock_id')[donor])
-            bind = abi._view(out.points.xpbd_bind_u, out.point_count).ravel()
-            delta = np.diff(bind)
-            delta[ends[:-1]] = 1.
-            self.assertTrue(np.all(delta > 0.))
-            self.assertTrue(np.all(bind[starts] == 0.) and np.all(bind[ends] == 1.))
             root = points[starts]
             triangles = column('root_triangle')
             self.assertTrue(np.all((triangles >= 0) & (triangles < out.scalp.triangle_count)))
@@ -1527,6 +1700,9 @@ class BlenderTests(unittest.TestCase):
             faces = abi._view(out.scalp.triangle_indices, out.scalp.triangle_count, 3)
             tri = vertices[faces[triangles]]
             weights = abi._view(out.curves.root_barycentric, out.curve_count, 3)
+            self.assertTrue(np.isfinite(weights).all())
+            self.assertTrue(np.all(weights >= -1.e-6))
+            np.testing.assert_allclose(weights.sum(axis=1), 1., rtol=0., atol=1.e-6)
             np.testing.assert_allclose(root, np.einsum('ij,ijk->ik', weights, tri), rtol=0., atol=1.e-6)
             normal = unit(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]))
             normal *= np.sign(dot(normal, root - head))[:, None]
@@ -1601,6 +1777,60 @@ class BlenderTests(unittest.TestCase):
 
             labels = np.column_stack([bank(root), column('updo_region'), column('braid_bundle'), column('foreground_tier')])
             np.testing.assert_array_equal(labels, labels[donor])
+            mm = stats['groom_mm_world']
+            stems = self._guide_stems(points, offsets[:split+1], mm)
+            # Keep the existing four-label audit independent of the tail
+            # separation check. A collar is identified in the head frame.
+            domains = labels
+            if stats['tail_ties']:
+                collars = np.asarray(stats['tail_collars_world'])
+                exit_gap = np.linalg.norm(points[(starts + join), None] - collars[None, :, :3], axis=2)
+                basin = np.argmin(exit_gap, axis=1)
+                tied = np.min(exit_gap, axis=1) <= collars[basin, 6]
+                domains = np.column_stack([labels, np.where(tied, basin, -1)])
+            self._assert_inferred_stems(stems, vertices.astype(float) / mm, faces, head / mm, domains[:split])
+            # Independent witnesses of supported scalp area. Distinct occupied
+            # triangles each vote once so a crowded rim cannot hide a hole.
+            for key in np.unique(domains[:split], axis=0):
+                inside = np.all(domains == key, axis=1)
+                rows = np.flatnonzero(inside[:split])
+                if len(rows) < 12:
+                    continue
+                ids = np.flatnonzero(inside[split:]) + split
+                if not len(ids):
+                    continue
+                witnesses = root[ids[np.unique(triangles[ids], return_index=True)[1]]]
+                dist = np.linalg.norm(witnesses[:, None] - root[rows], axis=2).min(axis=1)
+                self.assertLess(np.percentile(dist, 90), .40 * radius, (name, key, len(rows)))
+                roots = root[rows].astype(float)
+                i, j = np.triu_indices(len(rows), 1)
+                gap = np.linalg.norm(roots[i] - roots[j], axis=1) / mm
+                self.assertGreaterEqual(gap.min(), 1.999)
+                i, j = rows[i[gap < 8.]], rows[j[gap < 8.]]
+                if len(i):
+                    # Minimal rotation from n_j to n_i on the unit sphere.
+                    axis = np.cross(normal[j], normal[i])
+                    t = projected[j]
+                    transported = t + np.cross(axis, t) + np.cross(axis, np.cross(axis, t)) / (
+                        1 + dot(normal[i], normal[j]))[:, None]
+                    self.assertGreater(dot(transported, projected[i]).min(), -.151)
+                    mid = unit(normal[i] + normal[j])
+                    # Transport both launches to mid normal to measure transverse (lateral) non-crossing
+                    # without penalizing upstream-to-downstream vertical shingling along the streamline.
+                    def to_mid(vec, n_src):
+                        ax = np.cross(n_src, mid)
+                        return vec + np.cross(ax, vec) + np.cross(ax, np.cross(ax, vec)) / np.maximum(1. + dot(n_src, mid), 1e-6)[:, None]
+                    flow_dir = unit(to_mid(projected[i], normal[i]) + to_mid(projected[j], normal[j]))
+                    lateral = unit(np.cross(mid, flow_dir))
+                    sep_mm = (root[i] - root[j]).astype(float) / mm
+                    lat_root = dot(sep_mm, lateral)
+                    lat_mask = np.abs(lat_root) >= 1.0
+                    if np.any(lat_mask):
+                        lat_oriented = lateral[lat_mask] * np.sign(lat_root[lat_mask])[:, None]
+                        ii, jj = i[lat_mask], j[lat_mask]
+                        for station in (5, 12, 25):
+                            delta = stems[ii, 4*station] - stems[jj, 4*station]
+                            self.assertGreaterEqual(dot(delta, lat_oriented).min(), -.15, (name, key, station))
             from test_facial_groom import evaluated_cubic
             for count in np.unique(counts[:split]):
                 rows = np.flatnonzero(counts[:split] == count)
@@ -1650,7 +1880,7 @@ class BlenderTests(unittest.TestCase):
                         # A Poisson set has few (often zero) pairs at 2 mm.
                         # Require separation *and* exhaust the wider 6 mm chart
                         # neighborhood across triangles, with zero opposition.
-                        close = [(i, j, gap) for i in range(split) for _, j, gap in tree.find_range(root[i], .006) if i < j]
+                        close = [(i, j, gap) for i in range(split) for _, j, gap in tree.find_range(root[i], max(.006, 6. * mm)) if i < j]
                         self.assertGreater(min(gap for _, _, gap in close), .015 * radius)
                         same = [(i, j) for i, j, _ in close if np.array_equal(labels[i], labels[j])]
                         self.assertGreater(len(same), 20)

@@ -704,10 +704,34 @@ void constrain_finish_spans(const SourceAnalysis &a, std::span<const DraftPoint>
     }
 }
 
-} // namespace
+// Check ranges before any parallel subspan or donor lookup. The pack loop
+// checks the actual float32 positions, radii and stations as it writes them.
+void validate_head_layout(const SourceAnalysis &a, const GroomDraft &d) {
+    const auto guides = d.guide_curve_count;
+    if (!guides || guides >= d.curves.size())
+        throw SolveError(MTG_INTERNAL_ERROR, "Head groom requires guide and render populations");
+    if (d.points.size() > INT32_MAX)
+        limit("Head groom exceeds signed point domain");
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < d.curves.size(); ++i) {
+        const auto &c = d.curves[i];
+        if (c.points.first != offset || c.points.count < 2 || c.points.count > d.points.size() - offset)
+            throw SolveError(MTG_INTERNAL_ERROR, "Head groom has invalid curve offsets");
+        offset += c.points.count;
+        if (c.scalp_gather_end >= c.points.count || c.authored_shell_entry >= c.points.count ||
+            unsigned(c.pin.triangle) >= a.scalp.mesh.triangles.size())
+            throw SolveError(MTG_INTERNAL_ERROR, "Head groom has an invalid root or departure");
+        if ((c.kind == CurveKind::macro_guide) != (i < guides) ||
+            (i < guides ? c.guide_curve_index != int(i) : unsigned(c.guide_curve_index) >= guides))
+            throw SolveError(MTG_INTERNAL_ERROR, "Head groom has an invalid guide reference");
+    }
+    if (offset != d.points.size())
+        throw SolveError(MTG_INTERNAL_ERROR, "Head groom offsets do not cover the point buffer");
+}
 
-GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const FlowAndFeatures &f,
-                           const SolveOptions &o, const GroomDraft &d, MtgSolveStats &stats) {
+GroomStorage pack_groom(const MeshView &mesh, const SourceAnalysis &a, const FlowAndFeatures &f,
+                        const SolveOptions &o, const GroomDraft &d, MtgSolveStats &stats,
+                        std::span<const motion_detail::DriverMatch> drivers) {
     GroomStorage g;
     auto &sc = g.scalp;
     const auto &scalp = a.scalp.mesh;
@@ -785,7 +809,9 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
             std::span<const DraftPoint> guide;
             if (loose && c.guide_curve_index >= 0 && std::size_t(c.guide_curve_index) < d.guide_curve_count) {
                 const auto &master = d.curves[c.guide_curve_index];
-                if (master.source_component == c.source_component && master.points.count >= 2)
+                // Strips and legacy pack callers have no head-domain chart.
+                const auto match = drivers.empty() ? motion_detail::driver_match(c, master, true) : drivers[i];
+                if (match == motion_detail::DriverMatch::exact)
                     guide = std::span(d.points).subspan(master.points.first, master.points.count);
             }
             const bool free_curl = !undercoat && !plume && !c.stem_routed && c.braid_bundle < 0 && c.updo_region < 0 &&
@@ -909,6 +935,10 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
                 pt.ombre_factor[k] = std::clamp(u, 0.f, 1.f);
                 pt.parent_point_u[k] = no_parent_u;
                 pt.xpbd_bind_u[k] = p.stream_u;
+                if (!drivers.empty() && (!std::isfinite(p.stream_u) ||
+                    (j ? p.stream_u <= pt.xpbd_bind_u[k - 1] : p.stream_u != 0.f) ||
+                    (j + 1 == path.size() && p.stream_u != 1.f)))
+                    throw SolveError(MTG_INTERNAL_ERROR, "Head groom has invalid motion stations");
                 pt.volume_depth[k] = p.volume_depth;
                 depth_sum += p.volume_depth;
                 // Finish reconstructs its lateral axis from this normal and
@@ -1050,6 +1080,12 @@ GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const 
     }
     return g;
 }
+} // namespace
+
+GroomStorage bake_and_pack(const MeshView &mesh, const SourceAnalysis &a, const FlowAndFeatures &f,
+                           const SolveOptions &o, const GroomDraft &d, MtgSolveStats &stats) {
+    return pack_groom(mesh, a, f, o, d, stats, {});
+}
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -1111,7 +1147,8 @@ namespace {
 std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, const FeatureCounts &features,
                             const FlowAndFeatures &flow, double dijkstra_ms,
                             double tracing_ms, double crown_flow_ms, const SourceAnalysis &a, std::size_t paths,
-                            std::uint32_t refill, bool neural_active) {
+                            std::uint32_t refill, bool neural_active, const motion_detail::MacroReduction &reduction,
+                            std::span<const motion_detail::DriverMatch> drivers) {
     std::ostringstream json;
     json.imbue(std::locale::classic());
     json.precision(14);
@@ -1167,11 +1204,18 @@ std::string make_stats_json(const MtgSolveStats &s, const GroomDraft &draft, con
          << ',' << a.frame.world_position(a.cranial.head_center).y
          << ',' << a.frame.world_position(a.cranial.head_center).z << ']'
          << ",\"fringe_depth_world\":" << a.frame.world_length(a.cavity.aperture_x);
-    if (a.strips.empty())
-        json << ",\"macro_guides_ms\":" << draft.postpass.macro_guides_ms
+    if (a.strips.empty()) {
+        json << ",\"head_invariants_valid\":true"
+             << ",\"macro_reduction\":{\"status\":\"" << reduction.status << "\",\"reason\":\"" << reduction.reason
+             << "\",\"guides_before\":" << reduction.before << ",\"guides_after\":" << reduction.after << '}'
+             << ",\"motion_only_component_fallbacks\":"
+             << std::ranges::count(drivers, motion_detail::DriverMatch::component_fallback)
+             << ",\"inherited_domain_mismatches\":" << std::ranges::count(drivers, motion_detail::DriverMatch::incompatible)
+             << ",\"macro_guides_ms\":" << draft.postpass.macro_guides_ms
              << ",\"macro_throats\":" << draft.postpass.macro_throats
              << ",\"forward_gathers\":" << draft.postpass.forward_gathers
              << ",\"tail_ties\":" << flow.tail_ties.size();
+    }
     if (!flow.tail_ties.empty()) {
         json << ",\"tail_collars_world\":[";
         bool first = true;
@@ -1296,14 +1340,17 @@ void prepare_groom(StructuralSolve &result, const MeshView &mesh, const SolveOpt
     const auto trace_start = Clock::now();
     traces = trace_geodesic_paths(a, f, field, o, o.render_budget());
     result.tracing_ms = elapsed(trace_start);
-    result.locks = build_structural_locks(result.analysis, o, std::min(o.render_budget(), o.max_macro_locks), false);
+    // Motion proxies are budgeted after rooting. A small proxy budget must
+    // not discard structural lanes needed to cover the source.
+    const auto structural_limit = head_hair ? MTG_MAX_MACRO_LOCKS : o.max_macro_locks;
+    result.locks = build_structural_locks(result.analysis, o, std::min(o.render_budget(), structural_limit), false);
     result.stats.trace_emit_ms = elapsed(stage);
 }
 
 // A null witness sink is the full Head Hair pipeline. Only legacy Cards v1
 // needs the measured sidecar and its different shaft-radius policy.
 GroomDraft refine_draft(StructuralSolve &structure, const SolveOptions &o, CardWitnesses *witnesses,
-                        double &crown_flow_ms, bool keep_field = false) {
+                        double &crown_flow_ms, bool keep_field = false, bool head_groom = false) {
     auto &[a, f, field, traces] = structure.analysis;
     traces = {};
     auto &stats = structure.stats;
@@ -1336,7 +1383,7 @@ GroomDraft refine_draft(StructuralSolve &structure, const SolveOptions &o, CardW
         }
     }
     profile.root_groom_ms = lap();
-    crown_flow_ms = refine_rooted_curves(a, f, field, o, draft);
+    crown_flow_ms = refine_rooted_curves(a, f, field, o, draft, head_groom);
     profile.rooted_refinement_ms = lap();
     if (!keep_field)
         field = {};
@@ -1379,15 +1426,7 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
     const auto refill_count = traces.refill_paths;
     double crown_flow_ms{};
     CardWitnesses card_witnesses;
-    auto draft = refine_draft(structure, o, Cards ? &card_witnesses : nullptr, crown_flow_ms);
-    if constexpr (!Cards) { // Strips returned above; Cards v2 calls refine_draft directly.
-        const auto start = Clock::now();
-        if (!structure.analysis.flow.tail_ties.empty())
-            tail_detail::trace_tail_basins(structure.analysis.source, structure.analysis.flow, o, draft);
-        synthesize_macro_guides(structure.analysis.source, structure.analysis.flow, o, draft);
-        draft.postpass.macro_guides_ms = elapsed(start);
-        structure.stats.postpass_ms += draft.postpass.macro_guides_ms;
-    }
+    auto draft = refine_draft(structure, o, Cards ? &card_witnesses : nullptr, crown_flow_ms, false, !Cards);
     finish(mesh, structure.analysis.source, structure.analysis.flow, o, draft, card_witnesses,
            structure.stats, structure.dijkstra_ms, structure.tracing_ms, crown_flow_ms, path_count, refill_count);
 }
@@ -1468,11 +1507,33 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, const MtgSc
         invalid("Destination must be an empty native result");
     const auto explicit_scalp = validate_scalp_input(scalp);
     solve_draft<false>(source, config, [&](const MeshView &mesh, const SourceAnalysis &a,
-        const FlowAndFeatures &f, const SolveOptions &o, const GroomDraft &draft, const CardWitnesses &,
+        const FlowAndFeatures &f, const SolveOptions &o, GroomDraft &draft, const CardWitnesses &,
         MtgSolveStats &stats, double dijkstra_ms, double tracing_ms, double crown_flow_ms,
         std::size_t path_count, std::uint32_t refill_count) {
+        motion_detail::MacroReduction reduction{};
+        std::vector<motion_detail::DriverMatch> drivers;
+        if (a.strips.empty()) {
+            const auto macro_start = Clock::now();
+            validate_head_layout(a, draft);
+            // Solve-local labels follow the guide compaction. They never enter the ABI.
+            std::vector<int> basins(draft.curves.size(), -1);
+            if (!f.tail_ties.empty())
+                tail_detail::trace_tail_basins(a, f, o, draft, basins);
+            reduction = motion_detail::reduce_macro_guides(a, f, o, draft, &basins);
+            validate_head_layout(a, draft);
+            drivers = motion_detail::classify_drivers(a, draft, basins);
+            for (std::size_t i = 0; i < draft.curves.size(); ++i) {
+                const auto &c = draft.curves[i];
+                if (unsigned(c.lock_id) >= o.max_macro_locks || c.lock_id != draft.curves[c.guide_curve_index].lock_id)
+                    throw SolveError(MTG_INTERNAL_ERROR, "Head groom has an invalid motion lock");
+                if (reduction.after < reduction.before && drivers[i] == motion_detail::DriverMatch::incompatible)
+                    throw SolveError(MTG_INTERNAL_ERROR, "Macro binding crossed a driver domain");
+            }
+            draft.postpass.macro_guides_ms = elapsed(macro_start);
+            stats.postpass_ms += draft.postpass.macro_guides_ms;
+        }
         const auto stage = Clock::now();
-        auto storage = std::make_unique<GroomStorage>(bake_and_pack(mesh, a, f, o, draft, stats));
+        auto storage = std::make_unique<GroomStorage>(pack_groom(mesh, a, f, o, draft, stats, drivers));
         FeatureCounts features;
         std::vector<std::uint8_t> emitted(f.features.size());
         for (const auto &curve : draft.curves)
@@ -1486,7 +1547,7 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, const MtgSc
         stats.bake_pack_ms = elapsed(stage);
         stats.elapsed_ms = elapsed(start);
         storage->stats_json = make_stats_json(stats, draft, features, f, dijkstra_ms, tracing_ms,
-                                             crown_flow_ms, a, path_count, refill_count, prior != nullptr);
+                                             crown_flow_ms, a, path_count, refill_count, prior != nullptr, reduction, drivers);
         if (storage->stats_json.size() > UINT32_MAX)
             limit("Groom diagnostics exceed the ABI byte count");
         *out = views(*storage, a.frame, stats);

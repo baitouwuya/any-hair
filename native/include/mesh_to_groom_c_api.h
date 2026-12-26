@@ -258,14 +258,21 @@ typedef struct MtgScalpBuffers {
 /* All curve/point arrays are non-null on success. Unused roles carry the
  * documented sentinels, or zero for unassigned blend/displacement channels.
  * Array rows use output order. The first stats.guide_curve_count rows are
- * authored, scalp-pinned macro guides. The remaining rows render. Every lock
- * can group multiple macro guides. Each guide row points to itself. Lock IDs are
- * dense in [0, macro_lock_count) and stable within an unchanged solve.
+ * authored, scalp-pinned guides. The remaining rows render. guide_curve_index
+ * names a row in that prefix and each guide points to itself. Lock IDs
+ * are stable within an unchanged solve.
  *
- * An attached detail has parent_lock_id == lock_id, guide_curve_index naming
+ * Head hair: lock_id is a motion group, dense in [0, macro_lock_count).
+ * Several guides can share a lock. A render row inherits its donor's lock_id.
+ * Facial hair: lock_id == guide_curve_index is the per-guide identity.
+ * parent_lock_id is the macro center's guide index in [0, macro_lock_count),
+ * shared by all members including the center itself. It groups scalp-pinned
+ * fibers without attaching them. Both parent_u and parent_point_u remain -1.
+ *
+ * A legacy attached head detail has parent_lock_id == lock_id, guide_curve_index naming
  * that lock's guide, and parent_u in [0,1]. u is normalized cumulative length
  * along the guide's open rest polyline of control points. Other curves have
- * both parent fields -1. Attached details have root_triangle = -1, root_uv =
+ * no attachment stations. Attached details have root_triangle = -1, root_uv =
  * (-1,-1), and zero barycentrics. Use each parent_point_u to locate a segment
  * and fraction on the rest guide. At pose time use the corresponding guide
  * station and rotate the detail's rest offset with the transported frame.
@@ -274,8 +281,8 @@ typedef struct MtgScalpBuffers {
  *
  * A scalp root uses the indexed triangle in MtgScalpBuffers and barycentrics
  * in its original corner order, summing to one. Its first control and root_uv
- * are the barycentric interpolants of scalp position and UV. Since v0.2,
- * every emitted curve is scalp-pinned and uses the no-parent sentinels. root_uv backs
+ * are the barycentric interpolants of scalp position and UV. Current solves
+ * pin all curves to the scalp. Head hair uses parent_lock_id = -1. root_uv backs
  * both surface_uv_coordinate and groom_root_uv. */
 typedef struct MtgCurveBuffers {
     const int32_t* offsets;          /* curve_count + 1, starts at 0 and ends at point_count */
@@ -283,8 +290,8 @@ typedef struct MtgCurveBuffers {
     const int32_t* root_triangle;     /* xpbd_root_triangle */
     const float* root_barycentric;    /* 3 * curve_count, xpbd_root_barycentric */
     const int32_t* groom_guide;       /* 0 or 1 */
-    const int32_t* lock_id;          /* dense motion group; may include several guides */
-    const int32_t* parent_lock_id;
+    const int32_t* lock_id;          /* head motion group or facial guide index */
+    const int32_t* parent_lock_id;   /* facial macro center or head attachment parent */
     const float* parent_u;
     const int32_t* guide_curve_index; /* authored representative row in the guide prefix */
     const int32_t* volume_layer;      /* MTG_LAYER_* */

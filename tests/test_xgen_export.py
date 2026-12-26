@@ -22,12 +22,14 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
+import zlib
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "addon"))
 from any_hair.core import xgen_export as xgen
+from any_hair.core import xgen_guides as guides
 
 try:
     import bpy
@@ -288,6 +290,154 @@ def _curves(counts=(2, 3), degree=1):
     )
 
 
+def _strip(n):
+    vertices = np.array([(i, j, 0.) for i in range(n+1) for j in (0, 1)])
+    faces = np.array([[a, a+2, a+3, a+1] for a in range(0, 2*n, 2)])
+    return xgen.XGenScalpData(vertices, faces, vertices[:, :2], np.tile([0., 0., 1.], (4*n, 1)), faces.ravel())
+
+
+def _guides(paths, degree=1, **columns):
+    points = np.concatenate(paths).astype("<f4")
+    n = len(paths)
+    return xgen.XGenCurveData(points, np.array(list(map(len, paths))), np.linspace(.2, .01, len(points)),
+                              np.zeros((n, 2)), np.arange(n) + 10, np.arange(n) + 20, points * .125,
+                              degree, {k: np.asarray(v) for k, v in columns.items()} or None)
+
+
+class ClassicPreparationTests(_GeometryAssertions, unittest.TestCase):
+    def test_socket_density_and_selected_ptex_support_follow_footprint(self):
+        # Half the donors occupy just two faces. Counterflow noise on the
+        # long strip must not get a protected region for every isolated root.
+        roots = list(np.arange(30) + .5) + list(np.linspace(30.1, 31.9, 30))
+        paths = [[(x, .5, 0), (x, .5 + (-1 if i % 7 == 3 else 1), .25)]
+                 for i, x in enumerate(roots)]
+        data = _guides(paths, updo_region=[0]*30 + [1]*30)
+        result = xgen._limit_curves(data, xgen.XGEN_GUIDES, 18, 0, _strip(32))
+        self.assertEqual(len(result.n_vertices), 18)
+        self.assertEqual(np.count_nonzero(result.layout.layers == "bun"), 3)
+        for name, face_labels in result.layout.face_regions.items():
+            selected = result.layout.regions[result.layout.layers == name]
+            labels, counts = np.unique(selected, return_counts=True)
+            self.assertTrue(np.all(counts >= 3))
+            self.assertEqual(set(face_labels) - {0}, set(labels))
+        self.assertTrue(np.all(np.maximum.reduce(list(result.layout.face_regions.values())) > 0))
+
+    def test_long_curved_launch_tracks_evaluated_source_at_physical_stations(self):
+        t = np.linspace(0., 1., 70)
+        path = np.column_stack((52*t*t, .5*np.sin(5*t), .6*(1-np.exp(-20*t)) + 2*np.sin(4*t)**2))
+        data = _guides([path], degree=3)
+        reduced = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 10)
+
+        def launch(controls):
+            evaluated = guides.evaluate(controls, np.linspace(0., 1., 2001))
+            arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(evaluated, axis=0), axis=1))]
+            return np.stack([np.interp(np.linspace(0, 2.5, 101), arc, axis) for axis in evaluated.T], axis=1)
+
+        error = np.linalg.norm(launch(data.points) - launch(reduced.points), axis=1)
+        self.assertLess(error.mean(), .08)  # 0.8 mm mean over the first 25 mm.
+        self.assertTrue(np.all(np.isfinite(reduced.points)))
+
+    def test_inset_pin_does_not_amplify_vanishing_basis_weights(self):
+        points = np.column_stack((np.arange(15), np.full(15, .5), np.linspace(-.1, .9, 15)))
+        points[1, 2] = -.08
+        data = _guides([points], degree=3)
+        fitted = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 10, _strip(15))
+        np.testing.assert_array_equal(fitted.points[[0, -1]], data.points[[0, -1]])
+        self.assertLess(np.max(np.abs(fitted.points[:, 2])), 2.)
+
+    def test_partial_component_throat_and_shared_layer_root(self):
+        paths = [[(x, 0, 0), (x, 0, .4), (1, 0, 1), (1, 0, 2), (x, 0, 3), (x, 0, 4)]
+                 for x in (0, 1, 2)]
+        paths.append([(3, 0, 0), (3, 0, 1)])
+        data = _guides(paths, source_component=[0, 0, 0, 1])
+        layout = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0).layout
+        self.assertEqual(layout.layers.tolist(), ["tail_01"]*3 + ["base_hair"])
+        untagged = replace(data, semantics=None)
+        self.assertIs(xgen._limit_curves(untagged, xgen.XGEN_GUIDES, 0, 0), untagged)
+        data = _guides([paths[0], paths[1], paths[0]], updo_region=[0, 0, 1])
+        limited = xgen._limit_curves(data, xgen.XGEN_GUIDES, 2, 0, _strip(3))
+        np.testing.assert_array_equal(limited.groom_id, [11, 12])
+        self.assertEqual(limited.layout.layers.tolist(), ["base_hair", "bun"])
+
+    def test_clamped_basis_tangent_clearance_and_source_stations(self):
+        u = np.linspace(0., 1., 4097)
+        # Independent Bernstein reference for the one-span case.
+        np.testing.assert_allclose(guides._matrix(4, u), np.column_stack(
+            ((1-u)**3, 3*u*(1-u)**2, 3*u*u*(1-u), u**3)), atol=1e-14)
+        path = np.array([[0, 0, 0], [.01, 0, .1], [.1, 0, .2], [.55, 0, .02], [.85, 0, .01],
+                         [1, 0, .01], [1.4, 0, .04], [2, 0, .02], [2.5, 0, .01], [3, 0, .1],
+                         [6, 0, 1], [11, 0, 2], [16, 0, 3], [20, 0, 2], [22, 0, 1]])
+        data = _guides([path], degree=3)
+        self.assertIs(xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0), data)
+        scalp = _strip(4)
+        for count in (4, 8, 10):
+            with self.subTest(count=count):
+                raw = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, count)
+                limited = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, count, scalp)
+                q = limited.points
+                np.testing.assert_array_equal(q[[0, -1]], data.points[[0, -1]])
+                np.testing.assert_allclose(q[1] / np.linalg.norm(q[1]), path[1] / np.linalg.norm(path[1]), atol=1e-6)
+                self.assertLess(np.linalg.norm(q[1]), 1.21)
+                if count > 4:
+                    self.assertLess(guides.evaluate(raw.points, u)[:, 2].min(), -.02)
+                self.assertGreaterEqual(guides.evaluate(q, u)[:, 2].min(), -1e-5)
+                self.assertTrue(np.all(np.diff(limited.width) < 0))
+                stations = np.interp(limited.width, data.width[::-1], np.arange(len(path))[::-1])
+                for k in range(3):
+                    np.testing.assert_allclose(limited.groom_color[:, k],
+                                               np.interp(stations, np.arange(len(path)), data.groom_color[:, k]),
+                                               atol=1e-6)
+                self.assertIs(xgen._limit_curves(data, xgen.XGEN_INTERACTIVE, 0, count, scalp), data)
+
+    def test_geodesic_budget_flow_and_duplicate_roots(self):
+        scalp = _strip(6)
+        # A second sheet 0.1 mm away is disconnected from the strip.
+        vertices = np.vstack((scalp.vertices, scalp.vertices[:4] + [0., 0., .01]))
+        faces = np.vstack((scalp.faces, [14, 16, 17, 15]))
+        scalp = replace(scalp, vertices=vertices, faces=faces, normals=np.tile([0., 0., 1.], (28, 1)),
+                        uv=vertices[:, :2], uv_indices=faces.ravel())
+        roots = np.array([[i+.5, .5, 0] for i in range(6)] + [[.5, .5, .01], [.5, .5, 0]])
+        paths = [[root, root + [0, .1, .2], root + [0, 2, .3]] for root in roots]
+        paths[2][1:] = [roots[2] + [0, -.1, .2], roots[2] + [0, -1000, .3]]
+        data = _guides(paths, root_triangle=[0, 2, 4, 6, 8, 10, 12, 0])
+        def select(cap):
+            return xgen._limit_curves(data, xgen.XGEN_GUIDES, cap, 0, scalp)
+        np.testing.assert_array_equal(select(2).groom_id, [10, 16])
+        np.testing.assert_array_equal(select(3).groom_id, [10, 15, 16])
+        self.assertNotIn(12, select(4).groom_id)
+        np.testing.assert_array_equal(select(7).groom_id, np.arange(10, 17))
+        np.testing.assert_array_equal(select(1).groom_id, select(1).groom_id)
+
+    def test_layers_parting_throat_and_ogawa_guide_names(self):
+        scalp = _strip(10)
+        paths = [[(i+.5, .5, 0), (i+.5+sign, .5, .1)] for i, sign in enumerate([-1, -1, 1, 1, 1, 1, 1, 1])]
+        paths.extend([[(x, .5, 0), (x, .5, .1), (9, .5, 1), (9, .5, 3)] for x in (8.5, 9.5)])
+        data = _guides(paths, updo_region=[0]*4 + [1, 2, 2, -1, -1, -1],
+                       braid_bundle=[-1]*5 + [7, 9, -1, -1, -1],
+                       foreground_tier=[0]*7 + [2, 0, 0], scalp_gather_end=[0]*8 + [2, 2])
+        full = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0, scalp)
+        self.assertIs(full.points, data.points)
+        labels = ["base_hair"]*4 + ["bun", "braid_01", "braid_02", "fringe", "tail_01", "tail_01"]
+        self.assertEqual(full.layout.layers.tolist(), labels)
+        np.testing.assert_array_equal(full.layout.regions[:4], [1, 1, 2, 2])
+        np.testing.assert_array_equal(full.layout.face_regions["base_hair"], [1, 1, 2, 2] + [0]*6)
+        limited = xgen._limit_curves(data, xgen.XGEN_GUIDES, 6, 0, scalp)
+        self.assertEqual(set(limited.layout.layers), set(labels))
+        with _scratch() as scratch:
+            path = xgen.write_xgen_alembic(scratch / "layers.abc", full, root_name="Hair_curves")
+            root = self.archive_root(path)
+            self.assertEqual(set(root.children), set(labels))
+            for i, layer in enumerate(labels):
+                group = root.children[layer]
+                self.assert_identity(group)
+                name = f"guide_{i+1:04d}"
+                geom = self.shape_geometry(group.children[name].children[name+"Shape"], "AbcGeom_Curve_v2")
+                self.array(geom[".arbGeomParams"].children["groom_group_id"], [20+i], 6, "<i4",
+                           tags=_tags("uni", "int32_t", 1))
+            single = replace(data, semantics={"foreground_tier": np.full(10, 2)})
+            self.assert_guides(xgen.write_xgen_alembic(scratch / "single.abc", single), single)
+
+
 class PurePythonTests(_GeometryAssertions, unittest.TestCase):
     def test_xgen_scale_modes_and_invalid_calibration(self):
         resolve = xgen.resolve_xgen_scale_cm
@@ -431,28 +581,11 @@ class PurePythonTests(_GeometryAssertions, unittest.TestCase):
                 np.testing.assert_array_equal(cv[[start, start + count - 1]],
                                               data.points[[start, start + count - 1]])
 
-    def test_web_zip_and_addon_have_equivalent_curve_and_scalp_payloads(self):
+    def _web_bundles(self, fixture, cases):
         web = ROOT / "web"
         node = shutil.which("node")
         if not node or not (web / "node_modules" / "typescript").is_dir():
             self.skipTest("Web parity requires Node and the existing web TypeScript dependency")
-        counts = np.array([12, 7, 4, 10, 5], dtype="<i4")
-        n = len(counts)
-        point_count = int(counts.sum())
-        pos = np.concatenate([
-            np.column_stack((1 + row * .02 + t * t, 1 + t * .04, .35 + t * (row + 1) / 8))
-            for row, c in enumerate(counts) for t in [np.linspace(0, .2, c)]
-        ]).astype("<f4")
-        radius = np.linspace(.001, .00005, point_count, dtype="<f4")
-        rgb = (pos * np.float32(.25)).astype("<f4")
-        uv = np.arange(1, n * 2 + 1, dtype="<f4").reshape(-1, 2) * .0625
-        groups = np.array([0, 0, 5, 3, 3], dtype="<i4")
-        vertices = np.array([[1., 1., .35], [2., 1., .35], [1., 2., .35]], dtype="<f4")
-        uvs = np.array([[0., 0.], [1., 0.], [0., 1.]], dtype="<f4")
-        fixture = dict(offsets=[0, *np.cumsum(counts).tolist()], positions=pos.ravel().tolist(),
-                       radius=radius.tolist(), rgba=np.column_stack((rgb, np.ones(point_count))).ravel().tolist(),
-                       rootUv=uv.ravel().tolist(), lockId=groups.tolist(),
-                       scalpPositions=vertices.ravel().tolist(), scalpUv=uvs.ravel().tolist())
         js = r"""
 const fs = require('node:fs');
 const ts = require('typescript');
@@ -469,11 +602,13 @@ const {exportXGenBundleZip} = load('src/xgenExport.ts', path => {
   if (path !== './alembicExport') throw Error(`Unexpected import: ${path}`);
   return ogawa;
 });
-const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {fixture, cases} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const groom = {
-  scalpVertexCount: 3, scalpTriangleCount: 1, scalpIndices: new Int32Array([0, 1, 2]),
+  scalpVertexCount: fixture.scalpPositions.length / 3, scalpTriangleCount: fixture.scalpIndices.length / 3,
+  scalpIndices: Int32Array.from(fixture.scalpIndices),
   scalpPositions: Float32Array.from(fixture.scalpPositions), scalpUv: Float32Array.from(fixture.scalpUv),
 };
+for (const [key, column] of Object.entries(fixture.columns ?? {})) groom[key] = Int32Array.from(column);
 for (const prefix of ['guide', 'render']) {
   groom[prefix + 'Count'] = fixture.offsets.length - 1;
   groom[prefix + 'PointCount'] = fixture.radius.length;
@@ -483,34 +618,63 @@ for (const prefix of ['guide', 'render']) {
        ['Color', 'rgba'], ['RootUv', 'rootUv']]) groom[prefix + suffix] = Float32Array.from(fixture[input]);
 }
 (async () => {
-  const options = {maxCurves: 3, guideCvCount: 6};
-  for (const profile of ['XGEN_GUIDES', 'XGEN_INTERACTIVE']) {
-    const bundle = exportXGenBundleZip(groom, 'Wavy Hair', profile, profile === 'XGEN_GUIDES' ? options : {});
+  for (const [profile, limits] of cases) {
+    const bundle = exportXGenBundleZip(groom, 'Wavy Hair', profile, limits);
     console.log(Buffer.from(await bundle.blob.arrayBuffer()).toString('base64'));
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
-        completed = subprocess.run([node, "-e", js], input=json.dumps(fixture), cwd=web, text=True,
+        completed = subprocess.run([node, "-e", js], input=json.dumps(dict(fixture=fixture, cases=cases)),
+                                   cwd=web, text=True,
                                    capture_output=True, timeout=15, check=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
+        return completed.stdout.splitlines()
+
+    def test_web_zip_and_addon_have_equivalent_curve_and_scalp_payloads(self):
+        counts = np.array([12, 7, 4, 10, 5], dtype="<i4")
+        n = len(counts)
+        point_count = int(counts.sum())
+        pos = np.concatenate([
+            np.column_stack((1 + row * .02 + t * t, 1 + t * .04, .35 + t * (row + 1) / 8))
+            for row, c in enumerate(counts) for t in [np.linspace(0, .2, c)]
+        ]).astype("<f4")
+        radius = np.linspace(.001, .00005, point_count, dtype="<f4")
+        rgb = (pos * np.float32(.25)).astype("<f4")
+        uv = np.arange(1, n * 2 + 1, dtype="<f4").reshape(-1, 2) * .0625
+        groups = np.array([0, 0, 5, 3, 3], dtype="<i4")
+        vertices = np.array([[1., 1., .35], [2., 1., .35], [1., 2., .35]], dtype="<f4")
+        uvs = np.array([[0., 0.], [1., 0.], [0., 1.]], dtype="<f4")
+        fixture = dict(offsets=[0, *np.cumsum(counts).tolist()], positions=pos.ravel().tolist(),
+                       radius=radius.tolist(), rgba=np.column_stack((rgb, np.ones(point_count))).ravel().tolist(),
+                       rootUv=uv.ravel().tolist(), lockId=groups.tolist(),
+                       scalpPositions=vertices.ravel().tolist(), scalpUv=uvs.ravel().tolist(), scalpIndices=[0, 1, 2])
         from base64 import b64decode
 
-        classic, interactive = completed.stdout.splitlines()
+        classic, interactive, lossless = self._web_bundles(fixture, [
+            (xgen.XGEN_GUIDES, dict(maxCurves=3, guideCvCount=6)), (xgen.XGEN_INTERACTIVE, {}),
+            (xgen.XGEN_GUIDES, dict(maxCurves=0, guideCvCount=0))])
         maya_points = xgen.blender_to_maya_cm(pos).astype("<f4")
         data = xgen.XGenCurveData(maya_points, counts, radius * 200, uv, np.arange(n, dtype="<i4"),
                                   groups, rgb, degree=3)
+        scalp = xgen.XGenScalpData(xgen.blender_to_maya_cm(vertices).astype("<f4"), [[0, 1, 2]], uvs,
+                                   np.tile([0., 1., 0.], (3, 1)), np.arange(3))
         with _scratch() as scratch:
-            for encoded, profile in ((classic, xgen.XGEN_GUIDES), (interactive, xgen.XGEN_INTERACTIVE)):
+            for encoded, profile, cap, limit in ((classic, xgen.XGEN_GUIDES, 3, 6),
+                                                 (interactive, xgen.XGEN_INTERACTIVE, 0, 0),
+                                                 (lossless, xgen.XGEN_GUIDES, 0, 0)):
                 is_classic = profile == xgen.XGEN_GUIDES
                 suffix = "guides" if is_classic else "interactive"
                 stem = "Wavy_Hair_xgen_" + suffix
-                expected = xgen._limit_curves(data, profile, 3 if is_classic else 0, 6)
+                expected = xgen._limit_curves(data, profile, cap, limit, scalp)
                 with ZipFile(BytesIO(b64decode(encoded))) as bundle:
                     self.assertEqual(bundle.namelist(), [stem + ext for ext in (".abc", "_scalp.abc", "_maya_xgen.py")]
                                      + ["README_MAYA.txt"])
                     script = bundle.read(stem + "_maya_xgen.py").decode("utf-8")
                     ast.parse(script)
-                    self.assertIn('SCALP_FORMAT = u"abc"', script)
+                    self.assertEqual(script, xgen._maya_loader_script(
+                        Path(stem + ".abc"), profile=profile, scalp_path=Path(stem + "_scalp.abc"),
+                        group_name="AnyHair_XGen_Wavy_Hair", curve_count=len(expected.n_vertices),
+                        export_dir_hint=None, layout=expected.layout))
                     self.assertIn("BINDING_WARNING = None", script)
                     self.assertIn("HIDE_IMPORTED_SCALP = False", script)
                     self.assertIn(f"EXPECTED_CURVES = {len(expected.n_vertices)}\n", script)
@@ -538,6 +702,79 @@ for (const prefix of ['guide', 'render']) {
                     self.array(geometry[".faceIndices"], [2, 1, 0], 6, "<i4")
                     self.array(geometry["uv"].children[".indices"], [2, 1, 0], 5, "<u4")
                     np.testing.assert_array_equal(np.frombuffer(geometry["N"].raw, "<f4"), [0, 1, 0] * 3)
+
+    def test_web_classic_layered_fit_topology_and_ptex_match_python(self):
+        from base64 import b64decode
+
+        vertices = _strip(10).vertices.astype("<f4")
+        faces = np.array([tri for a in range(0, 20, 2) for tri in
+                          ((a, a+2, a+3), (a, a+3, a+1))], dtype="<i4")
+        scalp = xgen.XGenScalpData(xgen.blender_to_maya_cm(vertices, 1), faces, vertices[:, :2],
+                                   np.tile([0., 1., 0.], (faces.size, 1)), faces.ravel())
+        paths = [[(i+.5 + sign*t, .25, .1*t) for t in (0, .2, .6, 1)]
+                 for i, sign in enumerate([-1, -1, 1, 1, 1, 1, 1, 1])]
+        paths[2] = [(2.5+x, .25, z) for x, z in (
+            (0, 0), (.01, .1), (.1, .2), (.55, .02), (.85, .01), (1, .01), (1.4, .04),
+            (2, .02), (2.5, .01), (3, .1), (6, 1), (11, 2), (16, 3), (20, 2), (22, 1))]
+        paths.extend([[(x, .25, 0), (x, .25, .1), (9, .25, 1), (9, .25, 3)] for x in (8.5, 9.5)])
+        columns = dict(updo_region=[0]*4 + [1, 2, 2, -1, -1, -1], braid_bundle=[-1]*5 + [7, 9, -1, -1, -1],
+                       foreground_tier=[0]*7 + [2, 0, 0], scalp_gather_end=[0]*8 + [2, 2],
+                       source_component=[0]*10, root_triangle=list(range(0, 20, 2)))
+        raw = _guides(paths, degree=3, **columns)
+        data = replace(raw, points=xgen.blender_to_maya_cm(raw.points, 1).astype("<f4"),
+                       width=raw.width.astype("<f4"), groom_id=np.arange(10))
+        fixture = dict(offsets=[0, *np.cumsum(raw.n_vertices).tolist()], positions=raw.points.ravel().tolist(),
+                       radius=(data.width*.5).tolist(), rootUv=data.root_uv.ravel().tolist(),
+                       lockId=data.groom_group_id.tolist(), scalpIndices=faces.ravel().tolist(),
+                       rgba=np.column_stack((raw.groom_color, np.ones(len(raw.points)))).ravel().tolist(),
+                       scalpPositions=vertices.ravel().tolist(), scalpUv=scalp.uv.ravel().tolist(),
+                       columns={"guide" + key.title().replace("_", ""): value for key, value in columns.items()})
+        caps = [0, 6, 8]
+        bundles = self._web_bundles(fixture, [(xgen.XGEN_GUIDES, dict(scaleMode="RAW_CM", maxCurves=cap))
+                                              for cap in caps])
+        self.assertEqual(len(bundles), len(caps))
+        stem = "Wavy_Hair_xgen_guides"
+        with _scratch() as scratch:
+            for cap, encoded in zip(caps, bundles):
+                expected = xgen._limit_curves(data, xgen.XGEN_GUIDES, cap, 10, scalp)
+                path = scratch / (stem + ".abc")
+                with ZipFile(BytesIO(b64decode(encoded))) as bundle:
+                    path.write_bytes(bundle.read(path.name))
+                    script = bundle.read(stem + "_maya_xgen.py").decode("utf-8")
+                self.assertEqual(script, xgen._maya_loader_script(
+                    path, profile=xgen.XGEN_GUIDES, scalp_path=Path(stem + "_scalp.abc"),
+                    group_name="AnyHair_XGen_Wavy_Hair", curve_count=len(expected.n_vertices),
+                    export_dir_hint=None, layout=expected.layout))
+                root = self.archive_root(path)
+                self.assertEqual(list(root.children), ["base_hair", "braid_01", "braid_02", "bun", "fringe", "tail_01"])
+                reference = xgen.write_xgen_alembic(scratch / "reference.abc", expected)
+                self.assertEqual(root.children, self.archive_root(reference).children)
+                if cap:
+                    continue
+                shape = root.children["base_hair"].children["guide_0003"].children["guide_0003Shape"]
+                q = np.frombuffer(self.shape_geometry(shape, "AbcGeom_Curve_v2")["P"].raw, "<f4").reshape(-1, 3)
+                source = data.points[8:23]
+                np.testing.assert_array_equal(q[[0, -1]], source[[0, -1]])
+                np.testing.assert_allclose(guides._unit(q[1]-q[0]), guides._unit(source[1]-source[0]), atol=2e-6)
+                self.assertGreaterEqual(guides.evaluate(q, np.linspace(0., 1., 4097))[:, 1].min(), -1e-5)
+                # Exercise the actual Python shipped in the Web ZIP without importing Maya.
+                tree = ast.parse(script)
+                body = [node for node in tree.body if isinstance(node, ast.Assign) or
+                        (isinstance(node, ast.FunctionDef) and node.name == "_region_ptex")]
+                scope = {}
+                exec(compile(ast.Module(body=body, type_ignores=[]), "<web-loader>", "exec"), scope)
+                topology, layers = scope["CLASSIC_LAYOUT"]
+                self.assertEqual(topology, guides._topology(faces))
+                name, rows, regions, runs = layers[0]
+                self.assertEqual((name, rows, regions), ("base_hair", [1, 2, 3, 4], [1, 1, 2, 2]))
+                labels = [label for count, label in runs for _ in range(count)]
+                ptex = scope["_region_ptex"]([3]*len(faces), labels)
+                self.assertEqual(ptex[:4], b"Ptex")
+                count, ext, info, colors = struct.unpack_from("<4I", ptex, 24)
+                self.assertEqual(count, faces.size)
+                offset = 64 + ext + info
+                pixels = zlib.decompress(ptex[offset:offset+colors])
+                self.assertEqual(pixels, b"".join(struct.pack("<I", v*0x9e3779)[:3]*3 for v in labels))
 
     def test_polymesh_exact_indexed_uv_and_normal_winding(self):
         vertices = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [3, 1, 0]])
@@ -662,12 +899,12 @@ for (const prefix of ['guide', 'render']) {
 
 class MayaLoaderTests(unittest.TestCase):
     @staticmethod
-    def _loader(path, profile, scalp, cmds, *, cwd=None, count=64000):
+    def _loader(path, profile, scalp, cmds, *, cwd=None, count=64000, layout=None):
         maya = ModuleType("maya")
         maya.cmds = cmds
         maya.mel = Mock()
         script = xgen._maya_loader_script(path, profile=profile, scalp_path=scalp,
-                                          group_name="AnyHair_XGen_Elan", curve_count=count)
+                                          group_name="AnyHair_XGen_Elan", curve_count=count, layout=layout)
         scope = {"__name__": "anyhair_test_loader", "__file__": str(path.with_suffix(".py"))}
         with patch.dict(sys.modules, {"maya": maya, "maya.cmds": cmds, "maya.mel": maya.mel}):
             exec(compile(script, "groom_maya_xgen.py", "exec"), scope)
@@ -675,6 +912,70 @@ class MayaLoaderTests(unittest.TestCase):
         if cwd is not None:
             scope["os"] = SimpleNamespace(path=os.path, sep=os.sep, getcwd=lambda: str(cwd))
         return scope
+
+    def test_layered_conversion_selects_faces_and_writes_ptex_before_interpolation(self):
+        scalp = _strip(4)
+        paths = [[(i+.5, .5, 0), (i+.5+s, .5, .1)] for i, s in enumerate([-1, 1, 1, 1])]
+        data = _guides(paths, updo_region=[0, 0, 1, 1])
+        layout = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0, scalp).layout
+        cmds = Mock()
+        cmds.listRelatives.side_effect = lambda node, **kw: [node.rsplit("|", 1)[0]]
+        cmds.objExists.return_value = False
+        cmds.pointPosition.side_effect = [p[0] for p in paths]
+        cmds.about.return_value = True
+        sources = [f"|Hair_curves|{name}|guide_{i+1:04d}" for i, name in enumerate(layout.layers)]
+        shapes = [s + "|shape" for s in reversed(sources)]
+        maya, api, om = ModuleType("maya"), ModuleType("maya.api"), Mock()
+        maya.api, api.OpenMaya = api, om
+        mesh = om.MFnMesh.return_value
+        xg = Mock()
+        xg.palettes.return_value = []
+        descriptions = []
+        xg.descriptions.side_effect = lambda: list(descriptions)
+        xg.createBindDescription.side_effect = lambda palette, desc, *a: descriptions.append(desc)
+        xg.palette.return_value = "Hair_Collection"
+        xg.getActive.return_value = "SplinePrimitive"
+        xg.descriptionGuides.return_value = [1, 2]
+        conversions = []
+        cmds.xgmCurveToGuide.side_effect = lambda **kw: conversions.append(
+            (kw["description"], cmds.select.call_args.args[0]))
+        with _scratch() as scratch, patch.dict(sys.modules, {
+                "maya": maya, "maya.api": api, "maya.api.OpenMaya": om, "xgenm": xg}):
+            scope = self._loader(scratch / "hair.abc", xgen.XGEN_GUIDES, None, cmds, count=4, layout=layout)
+            scope["_scalp_preflight"] = Mock(return_value=400.)
+            xg.expandFilepath.return_value = str(scratch / "maps")
+            mesh.getVertices.return_value = ([4]*4, scalp.faces[::-1].ravel())
+            with self.assertRaisesRegex(RuntimeError, "topology"):
+                scope["_classic"]("|Scalp|Shape", shapes, "Hair", False)
+            xg.createBindDescription.assert_not_called()
+            mesh.getVertices.return_value = ([4]*4, scalp.faces[:, ::-1].ravel())
+            result = scope["_classic"]("|Scalp|Shape", shapes, "Hair", False)
+            self.assertEqual(result, ["Hair_base_hair", "Hair_bun"])
+            self.assertEqual(conversions, [(result[0], sources[:2]), (result[1], sources[2:])])
+            for desc in result:
+                xg.createBindDescription.assert_any_call("Hair_Collection", desc, "Spline", "Random",
+                                                         "Renderman", "Guides", False)
+            cmds.select.assert_any_call(["|Scalp.f[0:0]", "|Scalp.f[1:1]"], replace=True)
+            cmds.select.assert_any_call(["|Scalp.f[2:3]"], replace=True)
+            events = [(c[0], c.args[0]) for c in xg.mock_calls if c[0] in ("setAttr", "initInterpolation")]
+            self.assertLess(events.index(("setAttr", "regionMap")), events.index(("setAttr", "regionMask")))
+            self.assertLess(events.index(("setAttr", "regionMask")), events.index(("initInterpolation", "Hair_Collection")))
+            xg.setAttr.assert_any_call("regionMask", "1.0", "Hair_Collection", result[0], "SplinePrimitive")
+            self.assertEqual(xg.initInterpolation.call_count, 2)
+            ptex = (scratch / "maps" / "Scalp.ptx").read_bytes()
+            self.assertEqual(ptex[:4], b"Ptex")
+            faces, ext, info, colors = struct.unpack_from("<4I", ptex, 24)
+            self.assertEqual(faces, 4)
+            offset = 64 + ext + info
+            pixels = zlib.decompress(ptex[offset:offset + colors])
+            self.assertEqual(len(pixels), 12)
+            self.assertNotEqual(pixels[:3], pixels[3:6])
+            self.assertEqual(pixels[6:], bytes(6))
+            mixed = scope["_region_ptex"]([3, 4, 5], [1, 2, 3])
+            self.assertEqual(struct.unpack_from("<I", mixed, 24)[0], 9)
+            xg.expandFilepath.side_effect = RuntimeError("no XGen data path")
+            scope["_region_map"](xg, "Hair_Collection", result[0], "|Scalp", [4, 4], [1, 2])
+            self.assertIn("Ptex region isolation unavailable", cmds.warning.call_args.args[0])
 
     def test_script_editor_paths_share_one_folder_picker(self):
         with _scratch() as scratch:

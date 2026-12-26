@@ -196,11 +196,15 @@ static PhysicsGuide build_physics_guide(const MtgOutputGroom& groom, uint32_t ci
 // The source groom ABI can expose more guides than the V046 live budget.
 // Preserve the producer mapping at ordinary counts. Above budget, cover the
 // launch, middle and tip geometry with a deterministic farthest-point subset.
-static void limit_physics_guides(std::vector<PhysicsGuide>& guides,
-                                 std::vector<std::pair<int32_t, int32_t>>& groups,
-                                 std::vector<int32_t>& donor_to_sim, float skull_radius) {
+static std::vector<int32_t> limit_physics_guides(
+    std::vector<PhysicsGuide>& guides, std::vector<std::pair<int32_t, int32_t>>& groups,
+    std::vector<int32_t>& donor_to_sim, float skull_radius) {
     const uint32_t count = uint32_t(guides.size());
-    if (count <= XPBD_GUIDE_BUDGET) return;
+    std::vector<int32_t> old_to_new(count, -1);
+    if (count <= XPBD_GUIDE_BUDGET) {
+        std::iota(old_to_new.begin(), old_to_new.end(), 0);
+        return old_to_new;
+    }
     struct Shape { V3 launch, middle, tip; float length; };
     std::vector<Shape> shapes;
     shapes.reserve(count);
@@ -241,16 +245,18 @@ static void limit_physics_guides(std::vector<PhysicsGuide>& guides,
     uint32_t kept = 0u;
     for (uint32_t i = 0; i < count; ++i) {
         if (!chosen[i]) continue;
-        chosen[i] = kept + 1u;
+        old_to_new[i] = int32_t(kept);
         guides[kept] = guides[i];
         groups[kept] = groups[i];
         ++kept;
     }
+    // Followers can use a nearby donor. A braid's axial binding requires its own spine.
     for (auto& slot : donor_to_sim) {
-        if (slot >= 0) slot = int32_t(chosen[nearest[uint32_t(slot)]] - 1u);
+        slot = slot >= 0 && uint32_t(slot) < count ? old_to_new[nearest[uint32_t(slot)]] : -1;
     }
     guides.resize(kept);
     groups.resize(kept);
+    return old_to_new;
 }
 
 // V046 links only designated groups. Within each GPU batch, match an unpaired
@@ -832,7 +838,8 @@ static void pack_cards_motion(MtgWasmCardsSession& s, const AhCardsMotionRig& ri
         // pinned station when available, otherwise its -1 unbound sentinel.
         float index = guides.empty() ? -1.f : 0.f, knot = 0.f, hold = 1.f;
         V3 center = guides.empty() ? V3{} : guides.front().points.front();
-        if (sim >= 0) {
+        const bool bound = sim >= 0 && uint32_t(sim) < guides.size();
+        if (bound) {
             const auto& row = rig.rows[ri];
             const auto& guide = guides[uint32_t(sim)];
             index = float(sim);
@@ -848,7 +855,7 @@ static void pack_cards_motion(MtgWasmCardsSession& s, const AhCardsMotionRig& ri
         // Both strips and tubes are sculpted cross-sections. Use finish's local
         // swing path, not its sequential strand edge-length reintegration.
         const V3 offset = point(s.positions.data(), i) - center;
-        s.xpbd_skin_binds.insert(s.xpbd_skin_binds.end(), {index, knot, hold, sim >= 0 ? 1.f : 0.f,
+        s.xpbd_skin_binds.insert(s.xpbd_skin_binds.end(), {index, knot, hold, bound ? 1.f : 0.f,
                                                           offset.x, offset.y, offset.z, 0.f});
     }
 }
@@ -1108,9 +1115,9 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip
     const auto* lock_id = g.curves.lock_id;
     const auto* gather_end = g.curves.scalp_gather_end;
 
-    const float frame_scale = static_cast<float>(g.frame.world_units_per_canonical_unit);
+    if (!std::isfinite(world_units_per_meter) || world_units_per_meter <= 0.f) world_units_per_meter = 1.f;
     const float tip_world = s->facial ? rad[offsets[guide_count + 1u] - 1] :
-        (tip_radius_mm * 0.001f) * (frame_scale > 0.11f ? (frame_scale / 0.095f) : 1.0f);
+        tip_radius_mm * 0.001f * world_units_per_meter;
     const float core_thresh = s->facial ? 0.f : tip_world * 0.01f;
     const float emergence_len = 0.00475f * world_units_per_meter;
     out.tip_radius_world = tip_world;
@@ -1301,12 +1308,11 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip
         sim_guides.push_back(guide);
         groups.push_back(group(ci));
     }
-    limit_physics_guides(sim_guides, groups, donor_to_sim, skull_rad);
-    // Keep braid cluster indices synced after any budget compaction
+    const auto old_to_new = limit_physics_guides(sim_guides, groups, donor_to_sim, skull_rad);
+    // Render-only clusters have a simulation slot but no authored donor.
     for (auto& bc : braid_clusters) {
-        if (bc.sim_gi >= 0 && !bc.guide_curves.empty()) {
-            bc.sim_gi = donor_to_sim[bc.guide_curves[0]];
-        }
+        const int32_t slot = bc.sim_gi;
+        bc.sim_gi = slot >= 0 && uint32_t(slot) < old_to_new.size() ? old_to_new[uint32_t(slot)] : -1;
     }
     const auto physics_bytes = sim_guides.size() * XPBD_GUIDE_PTS * 32u;
     const bool pack_physics = !s->facial && physics_bytes <= bytes_left / 4u;
@@ -1359,7 +1365,7 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip
     // dropping the few CVs that define lip clearance and curl.
     const bool need_adaptive = !s->facial && raw_render_pts > point_cap;
     const float cos_lim = std::cos(8.0f * 3.1415926535f / 180.0f);
-    const float eff_scale = std::max(frame_scale, 0.1f);
+    const float eff_scale = std::max(static_cast<float>(g.frame.world_units_per_canonical_unit), 0.1f);
     const float max_seg = 0.014f * eff_scale;
     const float max_err_sq = (0.0006f * eff_scale) * (0.0006f * eff_scale);
 
@@ -1478,12 +1484,14 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip
         const int32_t donor = g.curves.guide_curve_index[orig_c];
         const bool mounted = rigid_mount(g.curves, orig_c);
         const int32_t b_cid = curve_braid_cluster[orig_c];
-        const bool sculpted = pack_physics && b_cid >= 0 && braid_clusters[uint32_t(b_cid)].sim_gi >= 0;
-        const int32_t sim_gi = sculpted
-            ? braid_clusters[uint32_t(b_cid)].sim_gi
-            : (pack_physics && !mounted && donor >= 0 && uint32_t(donor) < guide_count ? donor_to_sim[donor] : -1);
+        const auto* braid = b_cid >= 0 && uint32_t(b_cid) < braid_clusters.size()
+            ? &braid_clusters[uint32_t(b_cid)] : nullptr;
+        const int32_t slot = braid ? braid->sim_gi :
+            (!mounted && donor >= 0 && uint32_t(donor) < donor_to_sim.size() ? donor_to_sim[donor] : -1);
+        const int32_t sim_gi = slot >= 0 && uint32_t(slot) < sim_guides.size() ? slot : -1;
+        const bool sculpted = braid && sim_gi >= 0;
         const uint32_t c_ge = uint32_t(std::clamp(gather_end[orig_c], 0, int32_t(orig_len) - 2));
-        std::vector<float> curve_cum(sim_gi >= 0 ? orig_len : 0u, 0.f);
+        std::vector<float> curve_cum(sim_gi >= 0 && !sculpted ? orig_len : 0u, 0.f);
         for (uint32_t k = 1; k < curve_cum.size(); ++k) {
             curve_cum[k] = curve_cum[k - 1u] + vlen(point(pos, start + k) - point(pos, start + k - 1u));
         }
@@ -1516,7 +1524,7 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip
                 if (sculpted) {
                     // Axial vertical station (matches V046 _axial_stations): interlaced left/right
                     // lobes at the same height share the exact same braid spine station!
-                    const auto& bc = braid_clusters[uint32_t(b_cid)];
+                    const auto& bc = *braid;
                     const float z_span = std::max(bc.z_top - bc.z_bot, 1e-5f);
                     const float axial_u = std::clamp((bc.z_top - wp.z) / z_span, 0.f, 1.f);
                     prev_braid_u = std::max(prev_braid_u, axial_u);
@@ -1651,7 +1659,7 @@ MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip
         const uint32_t a = static_cast<uint32_t>(offsets[gi]);
         const uint32_t b = static_cast<uint32_t>(offsets[gi + 1]);
         const uint32_t step = std::max(1u, (b - a) / 24u);
-        for (uint32_t p = a; p + step < b; p += step) {
+        for (uint32_t p = a; p + 1u < b; p += step) {
             const uint32_t pn = std::min(b - 1u, p + step);
             if (rad[p] < core_thresh && rad[pn] < core_thresh) continue;
             if (bytes_left < 6u * sizeof(float)) return GPU_PACK_OK;
@@ -1703,6 +1711,12 @@ MTG_WASM_EXPORT double mtg_wasm_elapsed_ms(const MtgWasmSession* s) { return s ?
 MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_offsets(const MtgWasmSession* s) { return s ? s->groom.curves.offsets : nullptr; }
 MTG_WASM_EXPORT const float* mtg_wasm_curve_root_uv(const MtgWasmSession* s) { return s ? s->groom.curves.root_uv : nullptr; }
 MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_lock_id(const MtgWasmSession* s) { return s ? s->groom.curves.lock_id : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_foreground_tier(const MtgWasmSession* s) { return s ? s->groom.curves.foreground_tier : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_updo_region(const MtgWasmSession* s) { return s ? s->groom.curves.updo_region : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_braid_bundle(const MtgWasmSession* s) { return s ? s->groom.curves.braid_bundle : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_source_component(const MtgWasmSession* s) { return s ? s->groom.curves.source_component : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_scalp_gather_end(const MtgWasmSession* s) { return s ? s->groom.curves.scalp_gather_end : nullptr; }
+MTG_WASM_EXPORT const int32_t* mtg_wasm_curve_root_triangle(const MtgWasmSession* s) { return s ? s->groom.curves.root_triangle : nullptr; }
 MTG_WASM_EXPORT const float* mtg_wasm_point_positions_xyz(const MtgWasmSession* s) { return s ? s->groom.points.positions_xyz : nullptr; }
 MTG_WASM_EXPORT const float* mtg_wasm_point_radius(const MtgWasmSession* s) { return s ? s->groom.points.radius : nullptr; }
 MTG_WASM_EXPORT const float* mtg_wasm_point_source_color_rgba(const MtgWasmSession* s) { return s ? s->groom.points.source_color_rgba : nullptr; }

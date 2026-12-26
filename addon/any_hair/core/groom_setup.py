@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 import bpy
@@ -194,7 +195,10 @@ def _facial_finish(groom, config, created):
     return mod
 
 
-def _modifiers(groom, config, scale, created, *, launch_distance):
+def _modifiers(groom, config, created, *legacy_created, launch_distance):
+    if legacy_created:
+        # Older scripts passed (scale, created) after config.
+        created, = legacy_created
     group = _geometry_group("AnyHair | Finish", created)
     children = group.interface.new_socket(name="Children", in_out="INPUT", socket_type="NodeSocketInt")
     children.min_value, children.max_value, children.default_value = 1, 5, config.gn_children
@@ -283,11 +287,9 @@ def _modifiers(groom, config, scale, created, *, launch_distance):
     # An elliptical section fits the local ribbon, with a minor radius greater
     # than two fiber radii whenever the native clearance and turn budget permit.
     gap = g.attribute("finish_allowance", "FLOAT", 1350, -380)
-    tied = g.attribute("xpbd_tie_group", "INT", -1435, -1080)
-    braid = g.attribute("xpbd_structure_id", "INT", -1435, -1270)
-    plait = g.attribute("xpbd_coherent_group", "INT", -1435, -1440)
-    mounts = g.math("MAXIMUM", -1200, -1100, tied, braid)
-    structure = g.math("GREATER_THAN", -760, -1280, g.math("MAXIMUM", -980, -1300, mounts, plait), 0.)
+    # A missing static mask reads as zero, preserving the original .82 spread.
+    mask = g.attribute(native_bridge.ATTR_FINISH_STRUCTURE, "INT", -980, -1280)
+    structure = g.math("GREATER_THAN", -760, -1280, mask, 0.)
     fraction = g.math("MULTIPLY_ADD", -520, -1100, structure, -.17, .82)
     span = g.math("MAXIMUM", -70, -1200, g.math("MULTIPLY", -285, -1090, gap, fraction),
                   g.math("MULTIPLY", -285, -1280, tapered, 3.1))
@@ -1246,6 +1248,17 @@ def setup_studio_lighting(context, target_obj) -> str:
     scene.render.engine = "CYCLES"
     scene.render.film_transparent = False
     if hasattr(scene, "cycles"):
+        # Use Cycles GPU rendering automatically when the user has a GPU compute
+        # backend enabled in Blender's Cycles preferences.
+        try:
+            cycles_addon = context.preferences.addons.get("cycles") if context and hasattr(context, "preferences") else None
+            cprefs = getattr(cycles_addon, "preferences", None)
+            if cprefs is not None and getattr(cprefs, "compute_device_type", "NONE") not in {"NONE", ""}:
+                if any(getattr(dev, "use", False) and getattr(dev, "type", "CPU") != "CPU"
+                       for dev in getattr(cprefs, "devices", ())):
+                    scene.cycles.device = "GPU"
+        except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Could not select the Cycles GPU device. Keeping the current device (%s)", exc)
         # Multi-scatter hair (especially blonde/pastel) needs sufficient bounce depth
         # so Cycles Chiang/Huang TT/TRT lobes do not starve into chalky grey.
         scene.cycles.max_bounces = max(int(scene.cycles.max_bounces), 24)
@@ -1593,7 +1606,7 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                 ensure_matte_scalp(groom, created, render_visible=(head_obj is None or feathered),
                                    feathered_root_cap=feathered)
             mm_world = stats.get('groom_mm_world', stats.get('skull_radius_world', .095) / 95.)
-            _modifiers(groom, config, scale, created, launch_distance=8. * mm_world)
+            _modifiers(groom, config, created, launch_distance=8. * mm_world)
         if snapshot is None:
             deform = _add_surface_deform(groom, created)
             guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform

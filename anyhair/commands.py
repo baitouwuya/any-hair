@@ -278,6 +278,14 @@ def _validated(params, properties, *, apply_defaults=True):
             for key in keys if key in params or "default" in properties[key]}
 
 
+_CLASSIC_LIMITS = {
+    "xgen_max_curves": dict(type="integer", minimum=0, default=0,
+                            description="Classic guide budget. Zero keeps all guides."),
+    "xgen_guide_cv_count": dict(type="integer", minimum=0, default=0, not_values=(1, 2, 3),
+                                description="Classic cubic CV limit must be zero (lossless) or at least four."),
+}
+
+
 def _parameter_patch(target, params, edits, cards_abi):
     """Check supplied JSON values before CLI flags replace them, then merge the flags."""
     params = _canonical_keys(_as_parameters(params, allow_none=False), _GROOM_ALIASES)
@@ -288,6 +296,8 @@ def _parameter_patch(target, params, edits, cards_abi):
             properties = _facial_properties()
         else:
             properties = {**_groom_properties(), **_mode_properties()}
+        if target == "groom":
+            properties.update(_CLASSIC_LIMITS)
         _validated(params, properties, apply_defaults=False)
     return {**params, **edits}
 
@@ -407,10 +417,10 @@ def get_schema(command="all"):
     selected = {name: tables[name] for name in names}
     if {"groom", "convert"} & selected.keys():
         mode_rules = _mode_properties()
-        rules = {**_groom_properties(), **mode_rules}
+        rules = {**_groom_properties(), **mode_rules, **_CLASSIC_LIMITS}
         rules["points_per_curve"] = {**rules["points_per_strand"], "description": "Alias of points_per_strand."}
         groom = _config_schema(rules)
-        facial = _facial_properties()
+        facial = {**_facial_properties(), **_CLASSIC_LIMITS}
         facial["points_per_curve"] = facial["points_per_strand"]
         facial["groom_mode"] = {"type": "string", "enum": ["facial", "beard"]}
         groom["allOf"] = [
@@ -903,12 +913,19 @@ def _pipeline(input_path, head_path, *, outputs, parameters, cards_abi, backend,
     return summary
 
 
-def _xgen_export_options(mode, cm, profile):
+def _xgen_export_options(mode, cm, profile, params):
     export.validate_xgen_scale(mode, cm)
     _name(profile, export.XGEN_PROFILES, "xgen_profile")
-    if mode == "scene" and profile == "guides":
+    limits = {}
+    for key, rule in _CLASSIC_LIMITS.items():
+        value = _check_value(key, params.pop(key, 0), rule)
+        if value:
+            if profile != "guides":
+                raise _param_error(key, "requires Classic XGen guides")
+            limits[key.removeprefix("xgen_")] = value
+    if mode == "scene" and profile == "guides" and not limits:
         return {}  # Keep the default plan and manifest unchanged.
-    return dict(profile=export.XGEN_PROFILES[profile], xgen_scale_mode=mode, xgen_scale_cm=cm)
+    return dict(profile=export.XGEN_PROFILES[profile], xgen_scale_mode=mode, xgen_scale_cm=cm, **limits)
 
 
 def _card_export_options(mode="MASK", cutoff=0.5, atlas=False, motion=False, abi=2):
@@ -926,13 +943,15 @@ def cmd_groom(input_path, output_path, *, formats=None, preset=None, params=None
               scale=1.0, backend="auto", native_lib=None, blender=None, dry_run=False, manifest_path=None,
               scalp_path=None, scalp_mask=None, scalp_vertex_group=None, scalp_flip_normals=False,
               xgen_scale_mode="scene", xgen_scale_cm=None, xgen_profile="guides"):
+    params = dict(_as_parameters(params))
+    xgen_options = _xgen_export_options(xgen_scale_mode, xgen_scale_cm, xgen_profile, params)
     parameters = {"groom": _groom_target_config(params, preset)}
     outputs = _output_plan("groom", input_path, output_path, formats, backend)
     return _pipeline(input_path, head_path, outputs=outputs, parameters=parameters, cards_abi=None, backend=backend,
                      up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender, dry_run=dry_run,
                      manifest_path=manifest_path, card_options=_card_export_options(), scalp_path=scalp_path,
                      requested={"groom": params}, groom_preset=preset, scalp_mask=scalp_mask,
-                     xgen_options=_xgen_export_options(xgen_scale_mode, xgen_scale_cm, xgen_profile),
+                     xgen_options=xgen_options,
                      scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals)
 
 
@@ -977,7 +996,10 @@ def cmd_convert(input_path, output_dir, *, target="groom", groom_formats=None, c
         by_target = {target: values}
     output_dir = Path(output_dir).expanduser().absolute()
     outputs, parameters = [], {}
+    groom_values = dict(by_target.get("groom", {}))
+    xgen_options = _xgen_export_options(xgen_scale_mode, xgen_scale_cm, xgen_profile, groom_values)
     if "groom" in active:
+        by_target["groom"] = groom_values
         parameters["groom"] = _groom_target_config(by_target["groom"], groom_preset)
         outputs.extend(_output_plan("groom", input_path, output_dir, groom_formats, backend, directory=True))
     elif groom_formats is not None or groom_preset is not None:
@@ -992,6 +1014,6 @@ def cmd_convert(input_path, output_dir, *, target="groom", groom_formats=None, c
                      backend=backend, up_axis=up_axis, scale=scale, native_lib=native_lib, blender=blender,
                      dry_run=dry_run, manifest_path=output_dir / "manifest.json" if manifest_path is None else manifest_path,
                      card_options=options, scalp_path=scalp_path, part=part, requested=by_target, diagnostics=diagnostics,
-                     xgen_options=_xgen_export_options(xgen_scale_mode, xgen_scale_cm, xgen_profile),
+                     xgen_options=xgen_options,
                      groom_preset=groom_preset, scalp_mask=scalp_mask,
                      scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals)

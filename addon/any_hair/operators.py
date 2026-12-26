@@ -308,9 +308,20 @@ class MESH_TO_GROOM_OT_generate(bpy.types.Operator):
 
         dt = time.perf_counter() - t0
         requested = result.stats.get("requested_strand_count", result.curve_count)
-        summary = (f"{result.curve_count:,}/{requested:,} fibers | {result.stats['macro_lock_count']:,} locks | "
-                   f"{result.stats['elapsed_ms']:.0f} ms native | {dt:.2f} s total")
         stats = result.stats
+        backend_tag = ""
+        if stats.get("gpu_active") and int(stats.get("gpu_dispatches", 0) or 0) > 0:
+            adapter = str(stats.get("gpu_adapter") or "").strip()
+            backend = str(stats.get("gpu_backend") or "gpu").upper()
+            gpu_ms = float(stats.get("gpu_dispatch_ms", 0.0) or 0.0)
+            gpu_n = int(stats.get("gpu_dispatches", 0) or 0)
+            label = f"{backend} ({adapter})" if adapter else backend
+            backend_tag = f" | {label} {gpu_ms:.0f}ms/{gpu_n}x"
+        elif "gpu_backend" in stats:
+            reason = str(stats.get("gpu_fallback_reason") or "").strip()
+            backend_tag = f" | CPU ({reason})" if reason else " | CPU"
+        summary = (f"{result.curve_count:,}/{requested:,} fibers | {stats['macro_lock_count']:,} locks | "
+                   f"{stats['elapsed_ms']:.0f} ms native | {dt:.2f} s total{backend_tag}")
         if stats.get("solver_mode") == "facial":
             summary += f" | {stats['topology_kind']} | median {stats['strand_length_mm_p50']:.1f} mm"
         if stats.get("scalp_mode") in {"explicit_object", "explicit_subset"} and "explicit_scalp_surviving_pins" in stats:

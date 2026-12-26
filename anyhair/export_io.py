@@ -226,7 +226,8 @@ def validate_xgen_scale(mode, cm):
 
 
 def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", profile="XGEN_GUIDES",
-                       xgen_scale_mode="scene", xgen_scale_cm=None) -> list[Path]:
+                       xgen_scale_mode="scene", xgen_scale_cm=None, max_curves=0, guide_cv_count=0) -> list[Path]:
+    """Export the three-file Maya bundle. Classic reduction is opt-in for CLI clients."""
     abc, obj, loader = xgen_paths(output_dir, stem)
     xgen = import_addon_core("xgen_export")
     if profile not in (xgen.XGEN_GUIDES, xgen.XGEN_INTERACTIVE):
@@ -247,17 +248,29 @@ def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", pr
         counts = np.diff(offsets[first:last + 1])
         span = slice(offsets[first], offsets[last])
         degree = 3 if np.all(counts >= 4) else 1
-        curves = xgen.XGenCurveData(xgen.blender_to_maya_cm(points[span], cm), counts, radius[span] * (2. * cm),
-                                    uv[first:last], np.arange(first, last, dtype="<i4"), groups[first:last],
-                                    rgba[span, :3], degree=degree)
         xyz, faces, scalp_uv = _scalp(groom)
         xyz = xgen.blender_to_maya_cm(xyz, cm)
+        columns = {}
+        if profile == xgen.XGEN_GUIDES:
+            columns = {key: np.asarray(groom.curves[key])[first:last] for key in xgen.xgen_guides.COLUMNS
+                       if key in groom.curves}
+        curves = xgen._validate_curves(xgen.XGenCurveData(
+            xgen.blender_to_maya_cm(points[span], cm), counts, radius[span] * (2. * cm),
+            uv[first:last], np.arange(first, last, dtype="<i4"), groups[first:last],
+            rgba[span, :3], degree=degree, semantics=columns))
+        if profile == xgen.XGEN_GUIDES:
+            tri = xyz[faces]
+            normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
+            scalp = xgen.XGenScalpData(xyz, faces, scalp_uv, np.repeat(normals, 3, axis=0), faces.ravel())
+            curves = xgen._limit_curves(curves, profile, max_curves, guide_cv_count, scalp)
         group = "AnyHair_XGen_" + (re.sub(r"[^A-Za-z0-9_]+", "_", abc.stem).strip("_") or "Groom")
         script = xgen._maya_loader_script(abc, profile=profile, scalp_path=obj, scalp_format="obj",
-                                          group_name=group, curve_count=len(counts), export_dir_hint=None)
+                                          group_name=group, curve_count=len(curves.n_vertices),
+                                          layout=curves.layout, export_dir_hint=None)
 
         def write_curves(stream):
-            xgen._write_archive(stream, xgen._validate_curves(curves), None, profile, group + "_curves")
+            xgen._write_archive(stream, curves, None, profile, group + "_curves")
 
         _publish([(obj, lambda stream: _scalp_obj(stream, xyz, faces, scalp_uv)),
                   _bytes(loader, script.encode("utf-8")), (abc, write_curves)])

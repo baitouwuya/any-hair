@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -38,6 +39,140 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(C.alignment(FacialConfig), 8)
         self.assertEqual({name: getattr(FacialConfig, name).offset for name in offsets}, offsets)
         self.assertEqual(C.sizeof(abi.MtgOutputGroom), 544)
+
+
+class GuideContractTest(unittest.TestCase):
+    @staticmethod
+    def output(facial=False):
+        out = abi.MtgOutputGroom(curve_count=3, point_count=12)
+        out.stats.guide_curve_count = 2
+        out.stats.render_curve_count = out.stats.macro_lock_count = 1
+        out.curves.offsets = (abi.I32 * 4)(0, 4, 8, 12)
+        out.curves.groom_guide = (abi.I32 * 3)(1, 1, 0)
+        out.curves.guide_curve_index = (abi.I32 * 3)(0, 1, 1)
+        out.curves.lock_id = (abi.I32 * 3)(0, int(facial), int(facial))
+        out.curves.parent_lock_id = (abi.I32 * 3)(*([0 if facial else -1] * 3))
+        out.curves.parent_u = (abi.F32 * 3)(-1, -1, -1)
+        out.points.parent_point_u = (abi.F32 * 12)(*([-1] * 12))
+        out.points.xpbd_bind_u = (abi.F32 * 12)(*([0, .25, .5, 1] * 3))
+        return out
+
+    def test_facial_centers_and_shared_head_locks(self):
+        for facial in (True, False):
+            out = self.output(facial)
+            abi._validate_guide_invariants(out, facial=facial)
+            out.curves.lock_id[2] = int(not facial)
+            with self.assertRaisesRegex(ValueError, 'lock'):
+                abi._validate_guide_invariants(out, facial=facial)
+        out = self.output(True)
+        out.curves.parent_lock_id[2] = 1
+        with self.assertRaisesRegex(ValueError, 'macro center'):
+            abi._validate_guide_invariants(out, facial=True)
+        out.curves.parent_lock_id[2] = 0
+        out.points.parent_point_u[9] = .25
+        with self.assertRaisesRegex(ValueError, 'scalp-pinned'):
+            abi._validate_guide_invariants(out, facial=True)
+
+    def test_reject_invalid_buffers_before_writing_either_partition(self):
+        for field, index, value, message in (
+                ('guide_curve_count', None, 0, 'partitions'), ('guide_curve_count', None, 3, 'partitions'),
+                ('render_curve_count', None, 2, 'partitions'), ('groom_guide', 2, 1, 'prefix'),
+                ('guide_curve_index', 1, 0, 'itself'), ('guide_curve_index', 2, -1, 'donor'),
+                ('guide_curve_index', 2, 2, 'donor'), ('offsets', 1, 9, 'offsets'),
+                ('offsets', 2, 9, 'offsets'), ('offsets', 3, 13, 'offsets'),
+                ('xpbd_bind_u', 9, np.nan, 'stations'), ('xpbd_bind_u', 6, np.inf, 'stations'),
+                ('xpbd_bind_u', 8, -.1, 'stations'), ('xpbd_bind_u', 11, 1.1, 'stations'),
+                ('xpbd_bind_u', 9, .75, 'nonmonotone'), ('xpbd_bind_u', 2, .25, 'nonmonotone')):
+            with self.subTest(field=field, index=index, value=value):
+                out = self.output()
+                if index is None:
+                    setattr(out.stats, field, value)
+                else:
+                    owner = out.points if field == 'xpbd_bind_u' else out.curves
+                    getattr(owner, field)[index] = value
+                hair = Mock()
+                for guides in (True, False):
+                    with self.assertRaisesRegex(ValueError, message):
+                        abi.write_curves(hair, out, guides=guides, diagnostics={})
+                hair.add_curves.assert_not_called()
+
+    def test_binding_uses_one_schema_for_both_objects(self):
+        from any_hair.core import xpbd_conformal_adapter as adapter
+
+        class Rows(np.ndarray):
+            def foreach_get(self, prop, destination):
+                destination[:] = self.ravel()
+
+        def obj(is_guide):
+            data = SimpleNamespace(curves=range(1), attributes={},
+                                   position_data=np.array([[0, 0, 0], [0, 0, 1]]).view(Rows),
+                                   curve_offset_data=np.array([0, 2]).view(Rows))
+            for name, values in dict(groom_guide=[int(is_guide)], guide_curve_index=[0], lock_id=[7],
+                                     parent_lock_id=[-1], parent_u=[-1], parent_point_u=[-1, -1]).items():
+                data.attributes[name] = SimpleNamespace(domain='CURVE' if len(values) == 1 else 'POINT',
+                                                        data=np.asarray(values).view(Rows))
+            matrix = np.eye(4) if is_guide else SimpleNamespace(inverted=lambda: np.eye(4))
+            return SimpleNamespace(data=data, matrix_world=matrix, get=lambda name: mode)
+
+        mode = 'HEAD_HAIR'
+        render, guide = obj(False), obj(True)
+        self.assertEqual(set(adapter.bind_blender(render, guide).locks), {0})
+        mode = 'FACIAL'
+        with self.assertRaisesRegex(ValueError, 'Facial lock_id'):
+            adapter.bind_blender(render, guide)
+        mode = 'HEAD_HAIR'
+        for side in (render, guide):
+            index = side.data.attributes.pop('guide_curve_index')
+            with self.assertRaisesRegex(ValueError, 'both'):
+                adapter.bind_blender(render, guide)
+            side.data.attributes['guide_curve_index'] = index
+        for side in (render, guide):
+            del side.data.attributes['guide_curve_index']
+        self.assertEqual(set(adapter.bind_blender(render, guide).locks), {7})
+
+    def test_length_tiers_preserve_motion_and_static_finish(self):
+        from any_hair.core import xpbd_conformal_adapter as adapter
+
+        class Groom(dict):
+            pass
+
+        groom = Groom(groom_head_radius=1., any_hair_cranial_center=(0., 0., 0.), detected_front_axis='POS_X')
+        groom.matrix_world = SimpleNamespace(inverted=lambda: np.eye(4))
+        guide = SimpleNamespace(matrix_world=np.eye(4))
+        for obj in (groom, guide):
+            obj.data = SimpleNamespace(attributes=dict(
+                xpbd_motion_lock=np.array([42]), xpbd_bind_u=np.linspace(0., 1., 4),
+                xpbd_surface_hold=np.zeros(4), scalp_gather_end=np.array([2]),
+                updo_region=np.array([-1]), finish_structure=np.array([0])))
+        points = np.zeros((4, 3))
+        points[:, 2] = np.linspace(0., 1., 4)
+        with patch.object(adapter, '_geometry', return_value=(points, np.array([0, 4]))), \
+             patch.object(adapter, '_column', side_effect=lambda data, name, *_: data.attributes[name].copy()), \
+             patch.object(abi, '_attribute', side_effect=lambda data, name, *args: data.attributes.update({name: args[-1]})):
+            adapter._author_sculpted_structures(groom, guide)
+        for obj in (groom, guide):
+            np.testing.assert_array_equal(obj.data.attributes['xpbd_motion_lock'], [42])
+            np.testing.assert_array_equal(obj.data.attributes['xpbd_length_tier'], [4])
+            np.testing.assert_array_equal(obj.data.attributes['finish_structure'], [0])
+
+    def test_legacy_finish_snapshots_mask_before_dynamics(self):
+        from any_hair.core import xpbd_conformal_adapter as adapter
+
+        names = ('xpbd_tie_group', 'xpbd_structure_id', 'xpbd_coherent_group')
+        nodes = [SimpleNamespace(bl_idname='GeometryNodeInputNamedAttribute',
+                                 inputs={'Name': SimpleNamespace(default_value=name, is_linked=False)})
+                 for name in names]
+        tree = SimpleNamespace(get=lambda key: True, name='AnyHair | Finish', nodes=nodes, users=1)
+        data = SimpleNamespace(curves=range(2), attributes={names[0]: np.array([0, 2])})
+        groom = SimpleNamespace(data=data, modifiers=[SimpleNamespace(node_group=tree)])
+        with patch.object(adapter, '_column', side_effect=lambda data, name, *_: data.attributes[name]), \
+             patch.object(abi, '_attribute', side_effect=lambda data, name, *args: data.attributes.update({name: args[-1]})):
+            adapter._freeze_legacy_finish(groom)
+            data.attributes[names[0]][:] = [3, 0]
+            adapter._freeze_legacy_finish(groom)
+        for node in nodes:
+            mask = data.attributes[node.inputs['Name'].default_value]
+            np.testing.assert_allclose(.82 - .17 * (mask > 0), [.82, .65])
 
 
 def open_annulus(segments=72, rings=15):
@@ -162,7 +297,9 @@ class FacialGroomTest(unittest.TestCase):
         if not path.is_file():
             raise unittest.SkipTest(f"Build the native DLL or set MTG_NATIVE_LIB ({path})")
         cls.lib = abi.load_library(path)
-        cls.solve = cls.lib.mtg_solve_facial_groom_v1
+        # Indexing returns a fresh ctypes function. Keep the cached bridge
+        # signature intact for CLI callers that use MtgFacialGroomConfig.
+        cls.solve = cls.lib["mtg_solve_facial_groom_v1"]
         cls.solve.argtypes = (C.POINTER(abi.MtgInputMesh), C.POINTER(FacialConfig), C.POINTER(abi.MtgOutputGroom))
         cls.solve.restype = C.c_int32
 
@@ -242,6 +379,7 @@ class FacialGroomTest(unittest.TestCase):
                 np.testing.assert_allclose(color, np.broadcast_to([.25, .16, .10, 1], color.shape), atol=2e-6)
             meta = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
             self.assertEqual(meta["solver_mode"], "facial")
+            abi._validate_guide_invariants(out, facial=True)
             self.assertGreater(meta["strand_length_mm_p50"], 0)
             if with_fibers:
                 colors = scalar(out.points.source_color_rgba, points * 4).reshape(total, -1, 4)

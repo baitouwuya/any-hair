@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, BinaryIO, Callable, Iterator, Sequence
 
 import numpy as np
 
+from . import xgen_guides
+
 # Share the existing dependency-free Ogawa primitive encoding. The XGen
 # profile owns its schema, keys, and archive metadata independently of UE.
 from .types import FACIAL_BIND_CHART_KEY, FACIAL_BIND_VERTEX, GROOM_MODE_KEY
@@ -86,6 +88,8 @@ class XGenCurveData:
     groom_group_id: np.ndarray
     groom_color: np.ndarray | None = None
     degree: int = 1
+    semantics: dict[str, np.ndarray] | None = None
+    layout: xgen_guides.Layout | None = None
 
 
 @dataclass(frozen=True)
@@ -207,7 +211,14 @@ def _validate_curves(curves: XGenCurveData) -> XGenCurveData:
         raise ValueError("Curve RGB needs one value per CV")
     if len(np.unique(ids)) != len(ids):
         raise ValueError("Curve IDs must be unique")
-    return XGenCurveData(points, counts, width, uv, ids, groups, color, curves.degree)
+    columns = {}
+    for key, values in (curves.semantics or {}).items():
+        values = np.asarray(values)
+        if values.shape != counts.shape or values.dtype.kind not in "iu":
+            raise ValueError(f"{key} requires one integer per guide")
+        columns[key] = values.astype(np.int64)
+    return XGenCurveData(points, counts, width, uv, ids, groups, color, curves.degree,
+                         columns or None, curves.layout)
 
 
 def _uv_name(name: str) -> str:
@@ -353,7 +364,8 @@ def _write_archive(stream: BinaryIO, curves: XGenCurveData | None, scalp: XGenSc
     if curves is not None and profile == XGEN_GUIDES:
         # AbcImport puts multiple curves from one schema under a common
         # transform, and attaches a single curve directly to its ABC parent.
-        guides = []
+        layers = curves.layout.layers if curves.layout is not None else ["Guides"] * len(curves.n_vertices)
+        guides = {name: [] for name in sorted(set(layers))}
         offset = 0
         for row, count in enumerate(curves.n_vertices):
             guide_name = f"guide_{row + 1:04d}"
@@ -364,9 +376,10 @@ def _write_archive(stream: BinaryIO, curves: XGenCurveData | None, scalp: XGenSc
                 curves.root_uv[strand], curves.groom_id[strand], curves.groom_group_id[strand],
                 None if curves.groom_color is None else curves.groom_color[station], curves.degree,
             )
-            guides.append(transform(guide_name, (_curve_object(writer, guide_name + "Shape", guide),)))
+            guides[layers[row]].append(transform(guide_name, (_curve_object(writer, guide_name + "Shape", guide),)))
             offset = station.stop
-        children.append(transform("Guides", guides))
+        for name, group in guides.items():
+            children.append(transform(name if len(guides) > 1 else "Guides", group))
     elif curves is not None:
         children.append(_curve_object(writer, "InteractiveGroom", curves))
     if scalp is not None:
@@ -437,6 +450,8 @@ def write_xgen_alembic(
         raise ValueError("root_name must be an ASCII Maya DAG name")
     curves = None if curves is None else _validate_curves(curves)
     scalp = None if scalp is None else _validate_scalp(scalp)
+    if curves is not None and curves.semantics and curves.layout is None and profile == XGEN_GUIDES:
+        curves = _limit_curves(curves, profile, 0, 0, scalp)
     _publish_outputs(((path, lambda stream: _write_archive(stream, curves, scalp, profile, root_name)),))
     return path
 
@@ -564,22 +579,34 @@ def _arc_stations(points: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarra
     return lo, weights
 
 
-def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: int) -> XGenCurveData:
+def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: int,
+                  scalp: XGenScalpData | None = None) -> XGenCurveData:
     n = len(data.n_vertices)
+    if min(operator.index(cap), operator.index(guide_cv_count)) < 0:
+        raise ValueError("XGen curve and CV limits must be nonnegative")
     cv_limit = guide_cv_count if profile == XGEN_GUIDES else 0
     if 0 < cv_limit <= data.degree:
         raise ValueError(f"guide_cv_count must be at least {data.degree + 1} for degree {data.degree} curves")
     reduce_count = 0 < cap < n
-    if not reduce_count and (not cv_limit or np.all(data.n_vertices <= cv_limit)):
-        return data
     offsets = np.r_[0, np.cumsum(data.n_vertices, dtype=np.int64)]
+    prep = None
+    if profile == XGEN_GUIDES and (data.semantics or scalp is not None):
+        prep = xgen_guides.Preparation(data, offsets, scalp)
+    if not reduce_count and (not cv_limit or np.all(data.n_vertices <= cv_limit)):
+        return data if prep is None else replace(data, layout=prep.layout(np.arange(n)))
     if not reduce_count:
         rows = np.arange(n)
     elif profile == XGEN_GUIDES:
-        rows = _guide_rows(data.points, offsets, data.groom_group_id, cap)
+        rows = (prep.select(cap) if scalp is not None else
+                _guide_rows(data.points, offsets, data.groom_group_id, cap))
     else:
         # Preserve the explicit Interactive cap's existing uniform row sampling.
         rows = np.arange(cap, dtype=np.int64) * n // cap
+    fits = {}
+    if prep is not None and scalp is not None and data.degree == 3 and cv_limit:
+        prep.comb(rows)
+        if reduce_count:
+            rows, fits = prep.fit_selection(data, offsets, rows, cv_limit)
     counts = data.n_vertices[rows]
     if cv_limit:
         counts = np.minimum(counts, cv_limit)
@@ -590,6 +617,8 @@ def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: i
     buffers = [(data.points, points), (data.width, widths)]
     if colors is not None:
         buffers.append((data.groom_color, colors))
+    gather = (data.semantics or {}).get("scalp_gather_end")
+    layout = None if prep is None else prep.layout(rows)
     out = 0
     for row, count in zip(rows, counts):
         first, stop = offsets[row:row + 2]
@@ -598,9 +627,20 @@ def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: i
             for source, dest in buffers:
                 dest[out:end] = source[first:stop]
         else:
-            lo, weights = _arc_stations(data.points[first:stop], int(count))
+            source_points = data.points[first:stop]
+            fitted = fits.get(row)
+            if data.degree == 3 and row not in fits:
+                fitted = xgen_guides.fit_cubic(source_points, int(count), 0 if gather is None else gather[row],
+                                               None if prep is None else prep.surface,
+                                               None if prep is None else prep.combs.get(row))
+            if fitted is None:
+                lo, weights = _arc_stations(source_points, int(count))
+            else:
+                points[out:end], stations, _ = fitted
+                lo = np.minimum(stations[1:-1].astype(np.int64), len(source_points) - 2)
+                weights = stations[1:-1] - lo
             lo += first
-            for source, dest in buffers:
+            for source, dest in (buffers if fitted is None else buffers[1:]):
                 left = source[lo].astype(np.float64)
                 right = source[lo + 1].astype(np.float64)
                 t = weights[:, None] if source.ndim == 2 else weights
@@ -609,8 +649,10 @@ def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: i
             if np.all(points[out:end] == points[out]):
                 raise ValueError("The XGen guide collapsed during resampling. Increase guide_cv_count.")
         out = end
+    columns = {key: values[rows] for key, values in (data.semantics or {}).items()}
     return XGenCurveData(points, counts, widths, data.root_uv[rows], data.groom_id[rows],
-                         data.groom_group_id[rows], colors, data.degree)
+                         data.groom_group_id[rows], colors, data.degree, columns or None,
+                         layout)
 
 
 def _extract_curves(obj: bpy.types.Object, scale_cm: float, *, guides: bool) -> XGenCurveData:
@@ -660,9 +702,16 @@ def _extract_curves(obj: bpy.types.Object, scale_cm: float, *, guides: bool) -> 
     color = _attribute(data, "groom_color", "POINT", "FLOAT_COLOR", "color", 4)
     if color is None:
         color = _attribute(data, "source_color", "POINT", "FLOAT_COLOR", "color", 4)
+    columns = {}
+    if guides:
+        for key in xgen_guides.COLUMNS:
+            name = "xpbd_root_triangle" if key == "root_triangle" and data.attributes.get("xpbd_root_triangle") else key
+            values = _attribute(data, name, "CURVE", "INT")
+            if values is not None:
+                columns[key] = values
     return _validate_curves(XGenCurveData(
         _world_points(points, matrix, scale_cm), counts, width.astype(np.float64) * (factor * uniform_scale * scale_cm),
-        uv, _unique_ids(ids), groups, None if color is None else color[:, :3], degree,
+        uv, _unique_ids(ids), groups, None if color is None else color[:, :3], degree, columns or None,
     ))
 
 
@@ -715,12 +764,13 @@ def _evaluation(context: bpy.types.Context, *objects: bpy.types.Object | None) -
         yield context.evaluated_depsgraph_get()
 
 
-def _extract_scalp(obj: bpy.types.Object, scale_cm: float, uv_name: str, *, skin=None) -> XGenScalpData:
+def _extract_scalp(obj: bpy.types.Object, scale_cm: float, uv_name: str, *, skin=None,
+                   geometry_only=False) -> XGenScalpData:
     mesh = obj.data
-    if not uv_name:
+    if not geometry_only and not uv_name:
         raise ValueError(f"The groom has no surface UV map set for binding scalp {obj.name!r}")
-    layer = mesh.uv_layers.get(uv_name)
-    if layer is None:
+    layer = None if geometry_only else mesh.uv_layers.get(uv_name)
+    if not geometry_only and layer is None:
         raise ValueError(f"Binding scalp {obj.name!r} is missing its referenced UV map {uv_name!r}")
     counts = _collection_values(mesh.polygons, "loop_total", np.int32)
     corners = _collection_values(mesh.loops, "vertex_index", np.int32)
@@ -730,7 +780,10 @@ def _extract_scalp(obj: bpy.types.Object, scale_cm: float, uv_name: str, *, skin
     starts = _collection_values(mesh.polygons, "loop_start", np.int32)
     if not np.array_equal(starts, offsets - counts):
         raise ValueError(f"{obj.name!r} has noncontiguous scalp face loops")
-    uv = _collection_values(layer.uv, "vector", np.float32, 2)
+    if geometry_only:
+        uv_name, uv = "UVMap", np.zeros((len(corners), 2), np.float32)
+    else:
+        uv = _collection_values(layer.uv, "vector", np.float32, 2)
     if skin is not None:
         attr = mesh.attributes.get(FACIAL_BIND_VERTEX)
         if attr is None or (attr.domain, attr.data_type) != ('POINT', 'INT'):
@@ -983,6 +1036,72 @@ def _classic_preview(description):
         cmds.warning("AnyHair: Guides are ready. Click Preview in the XGen Editor to see the hairs. {}".format(exc))
 
 
+def _binding_topology(scalp, expected):
+    import maya.api.OpenMaya as om
+    import struct
+    import zlib
+
+    selection = om.MSelectionList()
+    selection.add(scalp)
+    counts, vertices = om.MFnMesh(selection.getDagPath(0)).getVertices()
+    offset = checksum = 0
+    for size in counts:
+        face = sorted(vertices[offset:offset+size])
+        checksum = zlib.crc32(struct.pack("<i" + "i"*size, size, *face), checksum)
+        offset += size
+    if (len(counts), checksum & 0xffffffff) != expected:
+        raise RuntimeError("AnyHair: scalp topology or face order changed. Import the original binding mesh "
+                           "before applying face selections and Ptex regions.")
+    return list(counts)
+
+
+def _region_ptex(counts, labels):
+    # Ptex v1, one constant RGB8 texel per Catmull-Clark face. A non-quad
+    # has one subface per corner. Clamp each edge to avoid color bleeding.
+    import struct
+    import zlib
+
+    info, colors = [], []
+    for corners, region in zip(counts, labels):
+        repeats = 1 if corners == 4 else corners
+        flags = 5 if corners == 4 else 13  # constant, constant neighborhood, optional subface
+        info.append(struct.pack("<4B4i", 0, 0, 0, flags, -1, -1, -1, -1) * repeats)
+        rgb = region * 0x9e3779
+        colors.append(struct.pack("<3B", rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255) * repeats)
+    pixels = b"".join(colors)
+    n = len(pixels) // 3
+    faces = zlib.compress(b"".join(info))
+    data = zlib.compress(pixels)
+    level = zlib.compress(b"\0" * (4 * n))
+    header = struct.pack("<4sIIIiHH6IQII", b"Ptex", 1, 1, 0, -1, 3, 1, n, 40,
+                         len(faces), len(data), 16, 4, len(level), 0, 0)
+    return (header + b"\0"*40 + faces + data + struct.pack("<QII", len(level), len(level), n)
+            + level + b"\0"*8)
+
+
+def _region_map(xg, palette, description, scalp_transform, counts, labels):
+    if len(set(labels) - {0}) < 2:
+        return
+    try:
+        relative = "${DESC}/paintmaps/anyhairRegions"
+        directory = xg.expandFilepath(relative, description)
+        if not directory or not os.path.isabs(directory) or "$" in directory:
+            raise ValueError("Cannot resolve the XGen description data path")
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+        patch = scalp_transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+        path = os.path.join(directory, patch + ".ptx")
+        with open(path, "wb") as stream:
+            stream.write(_region_ptex(counts, labels))
+        if not xg.setAttr("regionMap", relative, palette, description, "SplinePrimitive"):
+            raise RuntimeError("XGen refused regionMap")
+        if not xg.setAttr("regionMask", "1.0", palette, description, "SplinePrimitive"):
+            raise RuntimeError("XGen refused regionMask")
+    except (ImportError, AttributeError, IOError, OSError, TypeError, RuntimeError, ValueError) as exc:
+        cmds.warning("AnyHair: Ptex region isolation unavailable for {}. Check the description data path "
+                     "and set Region Map and Region Mask manually. {}".format(description, exc))
+
+
 def _classic(scalp, shapes, name, arnold):
     import xgenm as xg
 
@@ -991,18 +1110,16 @@ def _classic(scalp, shapes, name, arnold):
     if len(sources) != EXPECTED_CURVES or len(set(sources)) != len(sources):
         raise RuntimeError("Expected {} independent guide transforms. Re-export the Classic XGen bundle."
                            .format(EXPECTED_CURVES))
-    # XGen Guide Check rejects guides at the same base. Keep each source curve
-    # in the scene and convert one representative per exact world-space root.
-    roots = set()
-    curves = []
-    for shape, source in zip(shapes, sources):
-        root = tuple(cmds.pointPosition(shape + ".cv[0]", world=True))
-        if root not in roots:
-            roots.add(root)
-            curves.append(source)
-    if len(curves) != len(sources):
-        cmds.warning("AnyHair: {} source curves share an existing guide root and will be kept as NURBS only."
-                     .format(len(sources) - len(curves)))
+    topology, layers = CLASSIC_LAYOUT or (None, [(None, [], [], [])])
+    counts = _binding_topology(scalp, topology) if topology else []
+    multiple = len(layers) > 1
+    indexed = {}
+    if multiple:
+        for shape, source in zip(shapes, sources):
+            leaf = source.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+            indexed[leaf] = (shape, source)
+        if len(indexed) != len(sources):
+            raise RuntimeError("Duplicate Classic guide names in Alembic.")
     area = _scalp_preflight(scalp)
     # Refuse implausible densities before creating a collection or binding patches.
     if area < 8000.0 / 1000000.0:
@@ -1018,13 +1135,58 @@ def _classic(scalp, shapes, name, arnold):
     while True:
         stem = name if index == 1 else name + "_" + str(index)
         palette = prefix + stem + "_Collection"
-        requested = prefix + stem + "_Description"
-        if not any(node in used_names or cmds.objExists(node) for node in (palette, requested)):
+        requests = [prefix + stem + ("_" + layer[0] if multiple else "_Description") for layer in layers]
+        if not any(node in used_names or cmds.objExists(node) for node in [palette] + requests):
             break
         index += 1
+    descriptions = []
+    for requested, (layer, rows, regions, runs) in zip(requests, layers):
+        pairs = list(zip(shapes, sources))
+        if multiple:
+            pairs = []
+            for row in rows:
+                key = "guide_{:04d}".format(row)
+                pair = indexed.pop(key, None)
+                if pair is None or pair[1].split("|")[-2].rsplit(":", 1)[-1] != layer:
+                    raise RuntimeError("Classic layer mismatch for {} in {}".format(key, layer))
+                pairs.append(pair)
+        # Guide Check rejects duplicate roots within a description. Separate
+        # structures may legitimately share a root on the same binding mesh.
+        roots = set()
+        curves = []
+        for shape, source in pairs:
+            root = tuple(cmds.pointPosition(shape + ".cv[0]", world=True))
+            if root not in roots:
+                roots.add(root)
+                curves.append(source)
+        if len(curves) != len(pairs):
+            cmds.warning("AnyHair: {} source curves share an existing guide root and will be kept as NURBS only."
+                         .format(len(pairs) - len(curves)))
+        faces = scalp_transform + ".f[*]"
+        labels = []
+        if runs:
+            faces = []
+            for size, label in runs:
+                start = len(labels)
+                if label:
+                    faces.append("{}.f[{}:{}]".format(scalp_transform, start, start + size - 1))
+                labels.extend([label] * size)
+            if not faces or len(labels) != len(counts) or set(labels) - {0} != set(regions):
+                raise RuntimeError("Invalid Classic region assignment for " + requested)
+        description = _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions,
+                                    faces, curves, density, arnold, counts, labels)
+        previous_descriptions.add(description)
+        descriptions.append(description)
+    cmds.hide(sources)
+    for description in descriptions:
+        _classic_preview(description)
+    return descriptions if multiple else descriptions[0]
+
+
+def _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions,
+                  faces, curves, density, arnold, counts, labels):
     description = requested
     try:
-        faces = scalp_transform + ".f[*]"
         cmds.select(faces, replace=True)
         # Maya's create-and-bind wrapper takes the same short tokens as the
         # Create XGen Description UI. setActive takes a full renderer subtype.
@@ -1033,7 +1195,10 @@ def _classic(scalp, shapes, name, arnold):
         if len(created) != 1:
             raise RuntimeError("XGen did not create one new Classic description on " + scalp_transform)
         description, = created
-        palette = xg.palette(description)
+        bound_palette = xg.palette(description)
+        if CLASSIC_LAYOUT and bound_palette != palette:
+            raise RuntimeError("XGen did not reuse the requested collection " + palette)
+        palette = bound_palette
         if not palette or not xg.boundGeometry(palette, description):
             raise RuntimeError("XGen did not create a collection and scalp patch for " + description)
         if xg.getActive(palette, description, "Primitive") != "SplinePrimitive":
@@ -1062,6 +1227,7 @@ def _classic(scalp, shapes, name, arnold):
         count = len(xg.descriptionGuides(description) or [])
         if count != len(curves):
             raise RuntimeError("XGen created {} guides from {} selected transforms.".format(count, len(curves)))
+        _region_map(xg, palette, description, scalp_transform, counts, labels)
         if not xg.initInterpolation(palette, description):
             raise RuntimeError("XGen could not initialize guide interpolation.")
     except (AttributeError, RuntimeError, TypeError) as exc:
@@ -1073,8 +1239,6 @@ def _classic(scalp, shapes, name, arnold):
                            "or existing guides before retrying."
                            .format(description, exc))
 
-    cmds.hide(sources)
-    _classic_preview(description)
     return description
 
 
@@ -1277,7 +1441,8 @@ _USE_SCRIPT_DIR = object()
 
 def _maya_loader_script(path: Path, *, profile: str, scalp_path: Path | None, group_name: str,
                         curve_count: int, hide_imported_scalp: bool = False, scalp_format: str = "abc",
-                        export_dir_hint=_USE_SCRIPT_DIR, binding_warning: str | None = None) -> str:
+                        export_dir_hint=_USE_SCRIPT_DIR, binding_warning: str | None = None,
+                        layout: xgen_guides.Layout | None = None) -> str:
     if scalp_format not in ("abc", "obj"):
         raise ValueError(f"Unsupported XGen scalp format: {scalp_format!r}")
     if export_dir_hint is _USE_SCRIPT_DIR:
@@ -1295,6 +1460,7 @@ def _maya_loader_script(path: Path, *, profile: str, scalp_path: Path | None, gr
         f"GROUP_NAME = {py_literal(group_name)}\nEXPORT_DIR_HINT = {py_literal(export_dir_hint)}\n"
         f"BINDING_WARNING = {py_literal(binding_warning)}\n"
         f"EXPECTED_CURVES = {curve_count}\n"
+        f"CLASSIC_LAYOUT = {layout.payload() if layout is not None else None!r}\n"
         f"HIDE_IMPORTED_SCALP = {hide_imported_scalp!r}\n"
         + _MAYA_LOADER
     )
@@ -1330,9 +1496,9 @@ def export_xgen_groom(
     Classic budget is 320 guides with at most 10 CVs each. A positive guide_cv_count
     must exceed the curve degree and only applies to Classic. Set max_curves=0 to keep
     every strand and guide_cv_count=0 to keep every original CV on exported guides.
-    Count reduction selects at most one guide per exact root. CV reduction samples
-    cumulative distance along the source control polygon. It retains both endpoints
-    and the spline degree, while approximating the original curve between endpoints.
+    Count reduction selects at most one guide per exact root. Curved cubic guides
+    are fitted to the evaluated spline with pinned endpoints and launch direction.
+    Lines and polylines retain the control-polygon arc-length convention.
     Interactive keeps all strands by default and accepts an explicit max_curves.
     """
     import bpy
@@ -1371,12 +1537,13 @@ def export_xgen_groom(
             mm_world = groom_obj.get("any_hair_groom_mm_world")
         if mm_world is None and surface is not None:
             mm_world = surface.get("groom_mm_world")
-    surface = surface if export_scalp else None
+    if not export_scalp and profile != XGEN_GUIDES:
+        surface = None
     chart = source.get(FACIAL_BIND_CHART_KEY) if surface is not None else None
-    binding_only = bool(surface is not None and groom_obj.get(GROOM_MODE_KEY) == 'FACIAL' and
+    binding_only = bool(export_scalp and surface is not None and groom_obj.get(GROOM_MODE_KEY) == 'FACIAL' and
                         (chart is not None or surface.get('is_groom_scalp')))
     binding_warning = None
-    if (surface is not None and chart is None and source.get("any_hair_direct_binding")
+    if (export_scalp and surface is not None and chart is None and source.get("any_hair_direct_binding")
             and source.get("any_hair_binding_subset", True)):
         # Older grooms store only sampled pins, which cannot reconstruct the growth mask.
         binding_warning = ("AnyHair: XGen binds the entire exported mesh. A Blender face mask does not "
@@ -1395,12 +1562,17 @@ def export_xgen_groom(
                                if scale_mode == XGEN_SCALE_CALIBRATED else 1.),
             )
         authored = _extract_curves(evaluated, scale_cm, guides=profile == XGEN_GUIDES)
-        curves = _limit_curves(authored, profile, cap, cv_limit)
-        if surface is not None:
+        need_surface = (export_scalp or export_maya_script or 0 < cap < len(authored.n_vertices)
+                        or (cv_limit and np.any(authored.n_vertices > cv_limit)))
+        if surface is not None and need_surface:
             evaluated_scalp = surface.evaluated_get(depsgraph) if use_evaluated else surface
-            scalp = (_extract_scalp(chart, scale_cm, 'UVMap', skin=evaluated_scalp) if chart is not None else
-                     _extract_scalp(evaluated_scalp, scale_cm, source.data.surface_uv_map))
+            scalp = (_extract_scalp(chart, scale_cm, 'UVMap', skin=evaluated_scalp, geometry_only=not export_scalp)
+                     if chart is not None else _extract_scalp(evaluated_scalp, scale_cm, source.data.surface_uv_map,
+                                                              geometry_only=not export_scalp))
         else:
+            scalp = None
+        curves = _limit_curves(authored, profile, cap, cv_limit, scalp)
+        if not export_scalp:
             scalp = None
 
     stem = re.sub(r"[^A-Za-z0-9_]+", "_", path.stem).strip("_") or "Groom"
@@ -1414,7 +1586,7 @@ def export_xgen_groom(
     if script_path is not None:
         script = _maya_loader_script(path, profile=profile, scalp_path=scalp_path, group_name=group_name,
                                      curve_count=len(curves.n_vertices), hide_imported_scalp=binding_only,
-                                     binding_warning=binding_warning).encode("utf-8")
+                                     binding_warning=binding_warning, layout=curves.layout).encode("utf-8")
 
         def write_script(stream: BinaryIO) -> None:
             stream.write(script)

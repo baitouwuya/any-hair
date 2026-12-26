@@ -3,10 +3,11 @@
 #include "geodesic_internal.hpp"
 #include "explicit_root_support.hpp"
 
+#include <bit>
 #include <limits>
 #include <numbers>
 #include <numeric>
-#include <queue>
+#include <algorithm>
 #include <unordered_map>
 
 namespace mtg {
@@ -431,7 +432,17 @@ struct ExteriorTailCache {
     Vec3f ext_front{}, ext_second{}, ext_back{};
     ExteriorTailSlot slots[2]; // 0 = tight=false, 1 = tight=true
 
+    // Retries can revisit an identical inland chord after the prefix or
+    // tightness changes. Cache only the pure surface queries for this route.
+    struct Chord {
+        std::array<std::uint32_t, 3> from, to;
+        bool supported;
+    };
+    std::array<Chord, 32> chords;
+    std::uint32_t occupied{};
+
     void reset(std::span<const DraftPoint> exterior) {
+        occupied = 0;
         ext_data = exterior.data();
         ext_size = exterior.size();
         ext_front = exterior.empty() ? Vec3f{} : exterior.front().sample.position;
@@ -541,6 +552,26 @@ bool scalp_to_roof_supported(const SourceAnalysis &a, Vec3f p) {
     return bed && dot(bed->normal, radial) > .20f;
 }
 
+bool launch_chord_supported(const SourceAnalysis &a, Vec3f from, Vec3f to) {
+    const auto test = [&] {
+        return cavity_clear(a, from, to) &&
+               (scalp_approach_supported(a, from, to, false) || scalp_to_roof_supported(a, mix(from, to, .5f)));
+    };
+    if (!tls_tail_cache_active)
+        return test();
+    using Bits = std::array<std::uint32_t, 3>;
+    const auto p = std::bit_cast<Bits>(from), q = std::bit_cast<Bits>(to);
+    const unsigned slot = ((p[0] ^ q[1] ^ p[2]) * 2654435761u) >> 27;
+    const auto bit = std::uint32_t{1} << slot;
+    auto &cache = tls_tail_cache;
+    auto &entry = cache.chords[slot];
+    if ((cache.occupied & bit) && entry.from == p && entry.to == q)
+        return entry.supported;
+    entry = {p, q, test()};
+    cache.occupied |= bit;
+    return entry.supported;
+}
+
 bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint> knots,
                std::size_t join, const FiberProfile &profile, RootedFiber &fiber, bool tight = false,
                const CrownArch *arch = nullptr, bool shell_entry = false) {
@@ -574,8 +605,8 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
     }
     thread_local std::vector<float> chord;
     thread_local std::vector<FollicleJet> jets;
-    chord.assign(n, 0.f);
-    jets.assign(n, FollicleJet{});
+    chord.resize(n);
+    jets.resize(n);
     for (std::size_t j = 0; j < n; ++j) {
         jets[j].position = knots[j].sample.position;
         if (j) {
@@ -592,7 +623,9 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
                         std::abs(root_distance) < 7.f * scene_mm;
     if (valley && !arch && dot(unit(knots[1].sample.position - root), normal) < .91f)
         return false;
-    for (std::size_t j = 0; j < n; ++j) {
+    // Validate every chord above, but only differentiate segments actually
+    // visited. A failed launch or a cached tail need not fit the distal rail.
+    const auto prepare_jet = [&](std::size_t j) {
         const auto p = jets[j].position;
         const auto left = j ? (p - jets[j - 1].position) * (1.f / chord[j]) : Vec3f{};
         const auto right = j + 1 < n ? (jets[j + 1].position - p) * (1.f / chord[j + 1]) : Vec3f{};
@@ -606,8 +639,10 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
             const auto curvature = (turn - tangent * dot(turn, tangent)) * (2.f / (chord[j] + chord[j + 1]));
             const float limit = .75f / std::max(chord[j], chord[j + 1]);
             jets[j].curvature = curvature * std::min(tight ? .24f : 1.f, limit / std::max(length(curvature), 1e-12f));
+        } else {
+            jets[j].curvature = {};
         }
-    }
+    };
     if (arch) {
         // A quintic with these endpoint derivatives reproduces the single
         // cubic exactly. The exterior shares the same tangent and curvature.
@@ -674,6 +709,8 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
         }
         return false;
     };
+    if (!arch)
+        prepare_jet(start_j - 1);
     for (std::size_t j = start_j; j < n; ++j) {
         if (tail_slot && j == join + 2 && !check_skin) {
             const auto anchor = points.back().sample.position;
@@ -711,6 +748,7 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
                 bool tail_ok = true;
                 std::size_t fail_j = 0;
                 for (std::size_t tj = join + 2; tj < n && tail_ok; ++tj) {
+                    prepare_jet(tj);
                     constexpr int resolution = 8;
                     std::array<float, resolution + 1> arc{};
                     auto previous = jets[tj - 1].position;
@@ -814,6 +852,8 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
                 break;
             }
         }
+        if (!arch || j > 1)
+            prepare_jet(j);
         constexpr int resolution = 8;
         std::array<float, resolution + 1> arc{};
         auto previous = jets[j - 1].position;
@@ -882,15 +922,14 @@ bool fit_fiber(const SourceAnalysis &a, ScalpPin pin, std::span<const DraftPoint
             if (j > join && q < steps && length(p - mix(jets[j - 1].position, jets[j].position, t)) >
                 profile.repair_reach)
                 return false;
-            if (!gap_span && !cavity_clear(a, last, p))
-                return fail_at(j);
             if (j > join && !profile.scalp_fill) {
+                if (!cavity_clear(a, last, p))
+                    return fail_at(j);
                 const auto face = point.sample.support.face;
                 const auto component = face >= 0 ? a.faces[face].component : invalid_id;
                 if (!supported_short_span && !source_span_supported(a, last, p, 4.5f * mm, component))
                     return false;
-            } else if (!gap_span && !scalp_approach_supported(a, last, p, false) &&
-                       !scalp_to_roof_supported(a, mix(last, p, .5f))) {
+            } else if (!gap_span && !launch_chord_supported(a, last, p)) {
                 return fail_at(j);
             }
             if (j <= join && q < steps)
@@ -1386,7 +1425,8 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
             const auto stem = position(a, exterior.front().sample.support);
             const auto root = scalp_pin_position(a.scalp, route.pin);
             const auto displacement = (front - stem) * .78f;
-            std::vector<Vec3f> core(route.core.begin() + 1, route.core.end());
+            thread_local std::vector<Vec3f> core;
+            core.assign(route.core.begin() + 1, route.core.end());
             for (auto &point : core)
                 point = point + displacement;
             if (const auto pin = region_pin(a, root + displacement, .12f * radius, {}, &route.pin);
@@ -1476,7 +1516,7 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
         // this same exterior; each trial owns independent prefix controls.
         std::optional<ScalpPin> best;
         float cost = INFINITY;
-        RootedFiber trial;
+        thread_local RootedFiber trial;
         unsigned successes = 0;
         for (unsigned k = 0; k < 5; ++k) {
             const bool planned = k == 0;
@@ -1689,9 +1729,11 @@ bool fiber_edit_span(const SourceAnalysis &a, const PathSample &from, const Path
     if (!probe(.5f) || !probe(.25f) || !probe(.75f))
         return false;
     const int density = int(std::ceil(length(span) / a.frame.scene_mm(22.f)));
-    for (int j = 0; density > 2 && j < density; ++j)
-        if (!probe((j + .5f) / density))
+    for (int j = 0; density > 2 && j < density; ++j) {
+        const float station = (j + .5f) / density;
+        if (station != .25f && station != .5f && station != .75f && !probe(station))
             return false;
+    }
     return true;
 }
 
@@ -1961,8 +2003,13 @@ std::vector<std::size_t> find_compact_route(const SourceAnalysis &a, std::span<c
     };
     const auto end = points.size() - 1;
     const float mm = a.frame.scene_mm(1.f);
-    std::vector<Arrival> arrivals;
-    std::vector<std::vector<std::size_t>> at(points.size());
+    thread_local std::vector<Arrival> arrivals;
+    thread_local std::vector<std::vector<std::size_t>> at;
+    arrivals.clear();
+    if (at.size() < points.size())
+        at.resize(points.size());
+    for (std::size_t j = 0; j < points.size(); ++j)
+        at[j].clear();
     const auto position = [&](std::size_t j) { return points[j].sample.position; };
     arrivals.push_back({0, 0, 2, unit(position(1) - position(0)), 0.f});
     at[1].push_back(0);
@@ -2483,7 +2530,8 @@ void fit_supported_corners(const SourceAnalysis &a, const FiberProfile &profile,
         std::size_t new_gather{};
         Corner corner;
     };
-    std::vector<std::array<Arrival, reach + 1>> arrivals(n);
+    thread_local std::vector<std::array<Arrival, reach + 1>> arrivals;
+    arrivals.assign(n, {});
     arrivals[0][0].score = 0.f;
     for (std::size_t j = 0; j + 1 < n; ++j) {
         const auto &current = arrivals[j];
@@ -2548,7 +2596,8 @@ void fit_supported_corners(const SourceAnalysis &a, const FiberProfile &profile,
     }
     if (!arrival)
         return;
-    std::vector<DraftPoint> fitted{path.back()};
+    thread_local std::vector<DraftPoint> fitted;
+    fitted.assign(1, path.back());
     const auto gather_at = arrivals.back()[arrival].new_gather;
     auto rail_from_tip = rail + 1 == n ? std::size_t(1) : 0;
     for (auto j = n - 1; j != 0;) {
@@ -2570,7 +2619,7 @@ void fit_supported_corners(const SourceAnalysis &a, const FiberProfile &profile,
             return;
     fiber.gather = std::uint32_t(gather_at);
     fiber.surface_rail_start = std::uint32_t(rail_at);
-    fiber.points = std::move(fitted);
+    fiber.points.swap(fitted);
 }
 // When the last cranial edge is very short, fitting the two sides of
 // emergence independently can leave a sharp turn at their common knot.
@@ -3131,8 +3180,11 @@ void geodesic_detail::compact_fiber(const SourceAnalysis &a, const SolveOptions 
             return std::pair{error, index} > std::pair{other.error, other.index};
         }
     };
-    std::vector<Control> controls(n);
-    std::vector<float> arc(n);
+    thread_local std::vector<Control> controls;
+    thread_local std::vector<float> arc;
+    controls.resize(n);
+    arc.resize(n);
+    arc[0] = 0.f;
     float turning = 0.f;
     for (std::size_t i = 0; i < n; ++i) {
         controls[i] = {i ? i - 1 : 0, std::min(i + 1, n - 1), 0,
@@ -3182,7 +3234,10 @@ void geodesic_detail::compact_fiber(const SourceAnalysis &a, const SolveOptions 
         return removed;
     };
     auto reduce = [&](std::size_t begin, std::size_t end, std::size_t budget, std::size_t &remaining) {
-        std::priority_queue<Removal> queue;
+        if (remaining <= budget)
+            return;
+        thread_local std::vector<Removal> queue;
+        queue.clear();
         auto enqueue = [&](std::size_t i) {
             if (i < begin || i >= end || controls[i].fixed)
                 return;
@@ -3191,14 +3246,17 @@ void geodesic_detail::compact_fiber(const SourceAnalysis &a, const SolveOptions 
             ++control.revision;
             // Cavity routing already resolved reversals in the dense path.
             // Avoid introducing a new one at either end of a replacement chord.
-            if (joint >= .84f)
-                queue.push({score, i, control.revision});
+            if (joint >= .84f) {
+                queue.push_back({score, i, control.revision});
+                std::push_heap(queue.begin(), queue.end());
+            }
         };
         for (auto i = begin; i < end; ++i)
             enqueue(i);
         while (remaining > budget && !queue.empty()) {
-            const auto next = queue.top();
-            queue.pop();
+            const auto next = queue.front();
+            std::pop_heap(queue.begin(), queue.end());
+            queue.pop_back();
             const auto i = next.index;
             auto &control = controls[i];
             if (control.fixed || control.revision != next.revision)
@@ -3242,7 +3300,8 @@ void geodesic_detail::compact_fiber(const SourceAnalysis &a, const SolveOptions 
         if (proximal)
             prefix -= removed;
     }
-    std::vector<DraftPoint> result;
+    thread_local std::vector<DraftPoint> result;
+    result.clear();
     result.reserve(std::max<std::size_t>(count, 52));
     auto recording_rail = true;
     const auto append = [&](auto i) {
@@ -3907,7 +3966,12 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
     const auto head = a.cranial.head_center;
     const float mm = a.frame.canonical_mm(1.f), r = a.cranial.skull_radius;
     const float pitch = 15.f * mm;
-    struct Site { std::size_t stream; unsigned station; Vec3f position, heading; };
+    struct Site {
+        std::size_t stream;
+        unsigned station;
+        int bundle;
+        Vec3f position, heading, outward;
+    };
     // Propagate successful fits through successive supported plait contacts.
     // Only newly rooted donors can improve an unresolved lane on the next pass.
     std::vector<unsigned char> frontier(streams.size());
@@ -3931,12 +3995,12 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                 const bool tracked = d.tracked_plaits && donor.curve.braid_bundle >= 0;
                 if (!posterior && !tracked && std::abs(p.y - head.y) < .47f * r)
                     continue;
-                field[cell_at(p, 1.f / pitch)].push_back({i, j, p, dir});
+                field[cell_at(p, 1.f / pitch)].push_back({i, j, donor.curve.braid_bundle, p, dir, points[j].sample.outward});
             }
         }
         if (field.empty())
             return;
-        std::fill(frontier.begin(), frontier.end(), 0);
+        std::fill(frontier.begin(), frontier.end(), std::uint8_t{0});
         // The lookup owns its immutable stations and refers only to streams
         // that were already valid at the beginning of this sweep.
         parallel_ranges(streams.size(), o.thread_count, 12, [&](std::size_t first, std::size_t last) {
@@ -3968,38 +4032,47 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                         continue;
                     struct Choice { const Site *site{}; unsigned local{}; float cost = INFINITY; };
                     std::array<Choice, 6> choices{};
+                    const bool relief = d.tracked_plaits && f.relief_lobe(curve.source_component);
+                    // Adjacent stations often share the same neighborhood. Keep
+                    // the original z/y/x and donor order for equal-cost choices.
+                    Cell previous{};
+                    std::array<const std::vector<Site> *, 27> neighbors;
+                    unsigned neighbor_count = 0;
                     for (unsigned j = 0; j + 3 < exterior.size() && j < 9; ++j) {
                         const auto &seat = exterior[j].sample;
                         const auto p = seat.position;
                         const auto cell = cell_at(p, 1.f / pitch);
                         const auto advance = unit(exterior[j + 1].sample.position - p);
-                        for (int dz = -1; dz <= 1; ++dz) {
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                for (int dx = -1; dx <= 1; ++dx) {
-                                    const auto near = field.find({cell.x + dx, cell.y + dy, cell.z + dz});
-                                    if (near == field.end())
-                                        continue;
-                                    for (const auto &site : near->second) {
-                                        const auto other = streams[site.stream].curve.braid_bundle;
-                                        if (d.tracked_plaits && other != curve.braid_bundle &&
-                                            (other >= 0 || f.relief_lobe(curve.source_component)))
-                                            continue;
-                                        const auto delta = p - site.position;
-                                        const float gap = length(delta);
-                                        const float align = dot(advance, site.heading);
-                                        const auto &donor = streams[site.stream].fiber.points[site.station].sample;
-                                        if (gap < 1.1f * mm || gap > 14.f * mm || align < .59f ||
-                                            dot(site.heading, delta) < .45f * gap || dot(advance, delta) < .43f * gap ||
-                                            dot(donor.outward, seat.outward) < .12f)
-                                            continue;
-                                        const float cost = gap + (1.f - align) * 9.f * mm + float(j) * .65f * mm;
-                                        if (cost < choices.back().cost) {
-                                            const auto at = std::upper_bound(choices.begin(), choices.end(), cost,
-                                                [](float value, const Choice &entry) { return value < entry.cost; });
-                                            std::move_backward(at, choices.end() - 1, choices.end());
-                                            *at = {&site, j, cost};
-                                        }
+                        if (j == 0 || !(cell == previous)) {
+                            previous = cell;
+                            neighbor_count = 0;
+                            for (int dz = -1; dz <= 1; ++dz)
+                                for (int dy = -1; dy <= 1; ++dy)
+                                    for (int dx = -1; dx <= 1; ++dx) {
+                                        const auto near = field.find({cell.x + dx, cell.y + dy, cell.z + dz});
+                                        if (near != field.end())
+                                            neighbors[neighbor_count++] = &near->second;
                                     }
+                        }
+                        for (unsigned bucket = 0; bucket < neighbor_count; ++bucket) {
+                            for (const auto &site : *neighbors[bucket]) {
+                                if (d.tracked_plaits && site.bundle != curve.braid_bundle && (site.bundle >= 0 || relief))
+                                    continue;
+                                const float align = dot(advance, site.heading);
+                                if (align < .59f)
+                                    continue;
+                                const auto delta = p - site.position;
+                                const float gap = length(delta);
+                                if (gap < 1.1f * mm || gap > 14.f * mm ||
+                                    dot(site.heading, delta) < .45f * gap || dot(advance, delta) < .43f * gap ||
+                                    dot(site.outward, seat.outward) < .12f)
+                                    continue;
+                                const float cost = gap + (1.f - align) * 9.f * mm + float(j) * .65f * mm;
+                                if (cost < choices.back().cost) {
+                                    const auto at = std::upper_bound(choices.begin(), choices.end(), cost,
+                                        [](float value, const Choice &entry) { return value < entry.cost; });
+                                    std::move_backward(at, choices.end() - 1, choices.end());
+                                    *at = {&site, j, cost};
                                 }
                             }
                         }
@@ -4013,7 +4086,7 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                         const auto &launch = donor.fiber.points[site.station].sample;
                         // A tangent match at contact does not license a return
                         // to an earlier station of the same descending trunk.
-                        if (plait && !f.relief_lobe(curve.source_component)) {
+                        if (plait && !relief) {
                             const auto tip = exterior.back().sample.position;
                             const auto up = unit(a.cranial.crown_center - head);
                             if (dot(tip - launch.position, up) > .16f * r &&
@@ -4025,8 +4098,11 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                              !source_span_supported(a, launch.position, seat.position, 3.1f * mm)))
                             continue;
                         auto &fiber = stream.fiber;
-                        fiber = donor.fiber;
-                        fiber.points.resize(site.station + 1);
+                        fiber.gather = donor.fiber.gather;
+                        fiber.surface_rail_start = donor.fiber.surface_rail_start;
+                        fiber.authored_shell_entry = donor.fiber.authored_shell_entry;
+                        fiber.points.reserve(site.station + 1 + exterior.size() - choice.local);
+                        fiber.points.assign(donor.fiber.points.begin(), donor.fiber.points.begin() + site.station + 1);
                         fiber.points.insert(fiber.points.end(), exterior.begin() + choice.local, exterior.end());
                         compact_fiber(a, o, profile, fiber);
                         if (fiber.points.size() < fiber.gather + 2 ||
@@ -4038,7 +4114,7 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                         stream.curve.pin = donor.curve.pin;
                         stream.curve.scalp_gather_end = fiber.gather;
                         stream.curve.authored_shell_entry = fiber.authored_shell_entry;
-                        stream.exterior = exterior;
+                        stream.exterior = std::move(exterior);
                         frontier[i] = 1;
                         // Sweeps consume geometry only. fit_root_masters
                         // restores the recipient profile before binding once.
@@ -4050,6 +4126,8 @@ void geodesic_detail::graft_distal_streams(const SourceAnalysis &a, const FlowAn
                 }
             }
         });
+        if (std::none_of(frontier.begin(), frontier.end(), [](auto rooted) { return rooted != 0; }))
+            break; // No new donor can change the next sweep.
     }
 }
 

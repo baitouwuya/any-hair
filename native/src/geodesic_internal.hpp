@@ -226,7 +226,25 @@ std::optional<ScalpPin> root_on_route(const SourceAnalysis &a, const ScalpRoute 
                                      const FiberProfile &profile, RootedFiber &fiber,
                                      const LaunchPlan &plan = {});
 std::size_t crown_return_end(const SourceAnalysis &, const DraftCurve &, std::span<const DraftPoint>);
-void settle_launches(const SourceAnalysis &, const FlowAndFeatures &, GroomDraft &);
+// Rebind one side of a gather independently. Donor stations and newly
+// interpolated controls need not share the recipient's parameterization.
+inline bool assign_arc_stations(std::span<DraftPoint> piece, float start_u, float end_u) {
+    const auto step = [&](std::size_t j) { return length(piece[j].sample.position - piece[j - 1].sample.position); };
+    float arc = 0.f;
+    for (std::size_t j = 1; j < piece.size(); ++j)
+        arc += step(j);
+    if (arc == 0.f)
+        return false;
+    piece.front().stream_u = start_u;
+    float distance = 0.f;
+    for (std::size_t j = 1; j + 1 < piece.size(); ++j) {
+        distance += step(j);
+        piece[j].stream_u = std::lerp(start_u, end_u, distance / arc);
+    }
+    piece.back().stream_u = end_u;
+    return true;
+}
+void settle_launches(const SourceAnalysis &, const FlowAndFeatures &, GroomDraft &, std::uint32_t thread_count);
 void compact_fiber(const SourceAnalysis &a, const SolveOptions &o, const FiberProfile &profile,
                    RootedFiber &fiber);
 bool offset_rooted_master(const SourceAnalysis &a, const RootedFiber &master, const DraftCurve &curve,

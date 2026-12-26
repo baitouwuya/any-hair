@@ -238,6 +238,7 @@ struct RefineDiagnostics {
     std::uint64_t silhouette_iters_total{}, sampling_donor_candidates_checked{};
     std::uint32_t adjusted{}, trimmed{}, blocked_roots{}, rejected{}, rejected_render{};
     std::uint32_t contact_launches{}, invalid_scalp_pins{}, surviving_scalp_roots{};
+    GpuAccelStats gpu;
 };
 extern thread_local RefineDiagnostics refine_diagnostics;
 
@@ -333,15 +334,33 @@ public:
                float depth, float root_radius, bool rooted = false, bool resume_bank = false) const;
 };
 
-class CurveRefiner {
+// The fit starts at the authored positions. Keep those and the original
+// normals before crown combing changes work[]. The support refs stay in work.
+struct FitPass1Point {
+    Vec3f position;
+    float return_reach;
+    Vec3f outward;
+    Vec3f comb;
+};
+static_assert(sizeof(FitPass1Point) == 40 && alignof(FitPass1Point) == 4);
+
+// Only the per-curve state crosses a GPU dispatch. The lattice, elastic
+// solver and resampling scratch belong to the batch worker.
+struct PreparedFit {
+    std::vector<DraftPoint> work;
+    std::vector<FitPass1Point> authored;
+    unsigned pass1_pre_{};
+    bool pass1_ribbon_{};
+    bool preserve_return_support{};
+};
+
+class CurveRefiner : private PreparedFit {
     const SourceAnalysis &source;
     const GeodesicField &geodesic;
     const float mm;
     ArcStations arc;
-    std::vector<DraftPoint> authored, work;
-    std::vector<Vec3f> proposal, comb, comb_target;
+    std::vector<Vec3f> proposal;
     std::vector<float> measure, bending, diagonal, lower, second, return_reach;
-    bool preserve_return_support{};
 
     bool return_supported(Vec3f position, float reach) const;
     std::vector<DraftPoint> controls;
@@ -423,6 +442,14 @@ class CurveRefiner {
 
 public:
     CurveRefiner(const SourceAnalysis &a, const GeodesicField &g);
+
+    void prepare_pass1(const DraftCurve &, std::span<const DraftPoint>, const CrownDirections &,
+                       bool preserve_hooks = true);
+    void run_pass1_cpu();
+    unsigned finish_pass1(const DraftCurve &, float base_spacing, std::vector<DraftPoint> &output);
+    [[nodiscard]] std::size_t pass1_size() const noexcept { return work.size(); }
+    void swap_prepared(PreparedFit &fit) noexcept { std::swap(static_cast<PreparedFit &>(*this), fit); }
+    void apply_pass1_positions(std::span<const Vec3f> positions);
 
     void resume_bending(std::span<DraftPoint> path, unsigned gather);
 

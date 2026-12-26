@@ -419,8 +419,8 @@ def apply_cinch(paths, labels, index, station, hold):
         hold[points] = 1. - t**3 * (10. + t * (-15. + 6. * t))
 
 
-def couple_card_guides(points, tangents, guides, radius):
-    """Match sustained, aligned downstream tracks in rest space."""
+def couple_card_guides(points, tangents, guides, radius, *, hanging_only=False):
+    """Resolve bundle followers from original donors, then build effective neighborhoods."""
     from mathutils.kdtree import KDTree
 
     starts = guides['first_point'].astype(np.intp)
@@ -437,9 +437,15 @@ def couple_card_guides(points, tangents, guides, radius):
     kind = guides['group_kind']
     groups = guides['motion_group_id']
     effective = guides.copy()
+    # A braid donor can run all the way back over the scalp. Proximity to
+    # its approach is useful for neighbors, but cannot make a cap a follower.
+    hanging = points[:, 2] < -.35 * radius if hanging_only else None
     neighbors = []
     for row, stations in enumerate(samples):
         tracks = {}
+        hanging_matches = {}
+        # Repeating a short guide's endpoint is not independent evidence.
+        stations = np.unique(stations)
         for i in stations:
             hits = {}
             for _, j, distance in tree.find_range(points[i], .22 * radius):
@@ -450,15 +456,26 @@ def couple_card_guides(points, tangents, guides, radius):
                     hits[other] = distance
             for other, distance in hits.items():
                 tracks.setdefault(other, []).append(distance / radius)
-        sustained = {other: float(np.mean(gaps)) for other, gaps in tracks.items() if len(gaps) >= 4}
+                if hanging is not None and hanging[i] and kind[other] == 2:
+                    hanging_matches[other] = hanging_matches.get(other, 0) + 1
+        required = max(2, (len(stations) + 1) // 2)
+        sustained = {other: float(np.mean(gaps)) for other, gaps in tracks.items() if len(gaps) >= required}
         neighbors.append(sustained)
         if kind[row] != 0:
             continue
-        bundles = [other for other in sustained if kind[other] > 0 and sustained[other] < (.19 if kind[other] == 2 else .14)]
+        bundles = [other for other in sustained if kind[other] > 0 and
+                   sustained[other] < (.19 if kind[other] == 2 else .14) and
+                   (kind[other] != 2 or hanging is None or hanging_matches.get(other, 0) >= 2)]
         if bundles:
             other = min(bundles, key=lambda j: (sustained[j], j))
             effective['group_kind'][row] = kind[other]
             effective['motion_group_id'][row] = groups[other]
+            # A follower has no inherited tail pin. Only a measured crossing
+            # in card_section_cages can establish a collar on its own path.
+            effective['throat_index'][row] = (guides['emergence_index'][row] if kind[other] == 2 else -1)
+    domain = effective['motion_group_id']
+    for i, matches in enumerate(neighbors):
+        neighbors[i] = {j: gap for j, gap in matches.items() if domain[i] == domain[j]}
     return effective, neighbors
 
 
@@ -584,7 +601,9 @@ def card_section_cages(points, guides, skull_radius, head_center, front_axis):
         for ids, fraction in group_sections:
             if len(ids) < 2:
                 continue
-            sample = points[ids] + fraction[:, None] * (points[ids + 1] - points[ids])
+            # A zero-fraction collar can coincide with the last guide point.
+            end = ids + (fraction > 0.)
+            sample = points[ids] + fraction[:, None] * (points[end] - points[ids])
             dist = np.linalg.norm(sample[:, None] - sample[None, :], axis=2)
             np.fill_diagonal(dist, np.inf)
             # Local ring bracing plus one nonlocal diagonal per station.

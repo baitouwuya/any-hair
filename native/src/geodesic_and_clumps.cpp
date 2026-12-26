@@ -1,6 +1,7 @@
 #include <cmath> // INFINITY in groom_internal.hpp
 
 #include "geodesic_internal.hpp"
+#include "tail_gather.hpp"
 #include <numbers>
 #if defined(MTG_BUILD_CARDS_V2)
 #include "structural_evidence.hpp"
@@ -2882,7 +2883,7 @@ void geodesic_detail::ScalpRouteTreeCache::build(const SourceAnalysis &a, const 
             raw_ready[idx] = 1u;
         };
 
-        // Raw chain assembly is just vector appends (no BVH queries) — ultra fast!
+        // Raw chain assembly only appends points and needs no BVH queries.
         for (const auto &lv : levels) {
             for (std::size_t slot : lv)
                 assemble_raw(slot);
@@ -3895,14 +3896,21 @@ namespace {
 // Hair Dynamics takes at least one proxy for every lock, so local clump
 // exemplars cannot each own a physical lock. Cluster whole trajectories while
 // keeping the representative rows for export, editing and guide selection.
-} // namespace
-
-void geodesic_detail::group_motion_locks(const SourceAnalysis &a, GroomDraft &draft) {
+void cluster_motion_locks(const SourceAnalysis &a, GroomDraft &draft, unsigned limit) {
     struct Signature {
         std::array<Vec3f, 4> points;
         int tier, region, side;
+        float distance_squared(const Signature &other) const {
+            float sum = 0.f;
+            for (std::size_t j = 0; j < points.size(); ++j) {
+                const auto delta = points[j] - other.points[j];
+                sum += dot(delta, delta);
+            }
+            return sum;
+        }
     };
     const auto count = draft.guide_curve_count;
+    float extent = 0.f;
     std::vector<Signature> signatures;
     signatures.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -3918,6 +3926,7 @@ void geodesic_detail::group_motion_locks(const SourceAnalysis &a, GroomDraft &dr
                         std::lower_bound(stations.begin() + 1, stations.end(), station) - stations.begin());
             const auto u = (station - stations[index - 1]) / (stations[index] - stations[index - 1]);
             sign.points[j] = mix(path[index - 1].sample.position, path[index].sample.position, u);
+            extent = std::max(extent, length(sign.points[j] - a.cranial.head_center));
         }
         sign.tier = curve.foreground_tier;
         sign.region = curve.updo_region;
@@ -3927,7 +3936,10 @@ void geodesic_detail::group_motion_locks(const SourceAnalysis &a, GroomDraft &dr
     }
     std::vector<LockId> lock_for_guide(count);
     float reach = .21f * a.cranial.skull_radius;
+    // A tiny caller budget may be smaller than the number of distinct
+    // tier/region/side tuples. Bound the radius search even in that case.
     for (;;) {
+        const bool full_span = reach >= 2.f * extent;
         std::vector<std::size_t> exemplars;
         std::unordered_multimap<Cell, LockId, CellHash> grid;
         const auto inverse = 1.f / reach;
@@ -3944,11 +3956,7 @@ void geodesic_detail::group_motion_locks(const SourceAnalysis &a, GroomDraft &dr
                             const auto &candidate = signatures[exemplars[it->second]];
                             if (candidate.tier != sign.tier || candidate.region != sign.region || candidate.side != sign.side)
                                 continue;
-                            float distance = 0;
-                            for (std::size_t j = 0; j < sign.points.size(); ++j) {
-                                const auto delta = sign.points[j] - candidate.points[j];
-                                distance += dot(delta, delta);
-                            }
+                            const float distance = sign.distance_squared(candidate);
                             if (distance < score) {
                                 score = distance;
                                 best = it->second;
@@ -3958,16 +3966,51 @@ void geodesic_detail::group_motion_locks(const SourceAnalysis &a, GroomDraft &dr
             if (best < 0) {
                 best = LockId(exemplars.size());
                 exemplars.push_back(i);
+                if (!full_span && exemplars.size() > limit)
+                    break; // Further insertions cannot bring this pass under budget.
                 grid.emplace(cell, best);
             }
             lock_for_guide[i] = best;
         }
-        if (exemplars.size() <= 768)
+        if (exemplars.size() <= limit)
             break;
+        if (full_span) {
+            // Merge entire groups, preserving the closest available semantic
+            // match. Never discard a guide or change a render's donor.
+            std::vector<LockId> remap(exemplars.size());
+            std::iota(remap.begin(), remap.end(), 0);
+            for (std::size_t k = limit; k < exemplars.size(); ++k) {
+                const auto &x = signatures[exemplars[k]];
+                std::pair<int, float> best{4, INFINITY};
+                for (unsigned j = 0; j < limit; ++j) {
+                    const auto &y = signatures[exemplars[j]];
+                    const int differences = (x.tier != y.tier) + (x.region != y.region) + (x.side != y.side);
+                    const std::pair score{differences, x.distance_squared(y)};
+                    if (score < best) {
+                        best = score;
+                        remap[k] = LockId(j);
+                    }
+                }
+            }
+            for (auto &id : lock_for_guide)
+                id = remap[id];
+            break;
+        }
         reach *= 1.24f;
     }
     for (auto &curve : draft.curves)
         curve.lock_id = lock_for_guide[curve.guide_curve_index];
+}
+} // namespace
+
+void geodesic_detail::group_motion_locks(const SourceAnalysis &a, GroomDraft &draft) {
+    cluster_motion_locks(a, draft, 768);
+}
+
+void motion_detail::enforce_motion_lock_budget(const SourceAnalysis &a, GroomDraft &draft, unsigned limit) {
+    const auto guides = std::span(draft.curves).first(draft.guide_curve_count);
+    if (std::ranges::any_of(guides, [limit](const auto &g) { return unsigned(g.lock_id) >= limit; }))
+        cluster_motion_locks(a, draft, limit);
 }
 
 

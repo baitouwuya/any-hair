@@ -276,7 +276,17 @@ export interface SolveStats extends Record<string, unknown> {
   wasm_mode?: 'wasm32' | 'wasm64';
 }
 
-export interface GroomBuffers {
+/** Optional native curve columns, restricted to the authored guide prefix. */
+export interface GuideSemantics {
+  guideForegroundTier?: Int32Array;
+  guideUpdoRegion?: Int32Array;
+  guideBraidBundle?: Int32Array;
+  guideSourceComponent?: Int32Array;
+  guideScalpGatherEnd?: Int32Array;
+  guideRootTriangle?: Int32Array;
+}
+
+export interface GroomBuffers extends GuideSemantics {
   facial: boolean;
   /** Total curves = guideCount + renderCount */
   guideCount: number;

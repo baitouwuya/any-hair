@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { inflateSync } from 'node:zlib';
+import { crc32, inflateSync } from 'node:zlib';
 import { encodeCardsAtlasPng, exportCardsAtlasPng, exportCardsGlb } from '../src/cardsGltfExport.ts';
 import { Texture, Vector3 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -277,6 +277,211 @@ test('XGen ZIP bakes the same scale and Maya basis into strand CVs, diameters an
     }
   }
   assert.throws(() => exportXGenBundleZip(groom, 'Scale', 'XGEN_GUIDES', { scaleMode: 'CUSTOM' }), /customScaleCm/);
+});
+
+function classicFixture(paths, strip = 0) {
+  const offsets = [0];
+  for (const path of paths) offsets.push(offsets.at(-1) + path.length);
+  const count = offsets.at(-1);
+  const groom = {
+    guideCount: paths.length, guidePointCount: count, guideOffsets: Int32Array.from(offsets),
+    guidePositions: Float32Array.from(paths.flat(2)), guideLockId: new Int32Array(paths.length),
+    guideRootUv: new Float32Array(2 * paths.length),
+    guideRadius: Float32Array.from({ length: count }, (_, i) => (count - i) / 128),
+    guideColor: Float32Array.from({ length: 4 * count }, (_, i) => Math.floor(i / 4) / 128),
+  };
+  if (strip) {
+    const vertices = Array.from({ length: strip+1 }, (_, x) => [x, 0, 0, x, 1, 0]).flat();
+    const faces = Array.from({ length: strip }, (_, i) => [0, 2, 3, 0, 3, 1].map(j => j + 2*i)).flat();
+    Object.assign(groom, {
+      scalpVertexCount: vertices.length / 3, scalpTriangleCount: faces.length / 3,
+      scalpPositions: Float32Array.from(vertices), scalpIndices: Int32Array.from(faces),
+      scalpUv: new Float32Array(vertices.length / 3 * 2),
+    });
+  }
+  return groom;
+}
+
+function captureClassic(t, build) {
+  const leaf = t.mock.method(OgawaWriter.prototype, 'leaf');
+  return (groom, options = {}) => {
+    leaf.mock.resetCalls();
+    build(groom, 'XGEN_GUIDES', 'Hair', 1, options);
+    const values = (name, Type = Float32Array) => leaf.mock.calls
+      .filter(call => call.arguments[0] === name)
+      .map(call => [...new Type(call.arguments[3].slice().buffer)]);
+    return { ids: values('groom_id', Int32Array).flat(), xyz: values('P'), width: values('width'), rgb: values('groom_color') };
+  };
+}
+
+// Independent de Boor evaluation on the clamped knot vector, in Maya Y-up space.
+function minCubicHeight(xyz) {
+  const n = xyz.length / 3, spans = n - 3;
+  const knot = i => Math.max(0, Math.min(spans, i - 3));
+  let lowest = Infinity;
+  for (let i = 0; i <= 4096; i++) {
+    const u = spans*i/4096, first = Math.min(Math.floor(u), spans-1);
+    const d = [0, 1, 2, 3].map(j => xyz[3*(first+j)+1]);
+    for (let r = 1; r <= 3; r++) for (let j = 3; j >= r; j--) {
+      const left = knot(first+j), right = knot(first+j+4-r);
+      const a = (u-left) / (right-left);
+      d[j] = (1-a)*d[j-1] + a*d[j];
+    }
+    lowest = Math.min(lowest, d[3]);
+  }
+  return lowest;
+}
+
+test('XGen Classic fits evaluated cubic launches with pinned endpoints, ray and scalp clearance', async t => {
+  const { buildXGenCurvesAbcBytes } = await xgenModule();
+  const read = captureClassic(t, buildXGenCurvesAbcBytes);
+  const path = [[0, 0], [.01, .1], [.1, .2], [.55, .02], [.85, .01], [1, .01], [1.4, .04],
+    [2, .02], [2.5, .01], [3, .1], [6, 1], [11, 2], [16, 3], [20, 2], [22, 1]].map(([x,z]) => [x, .25, z]);
+  const groom = classicFixture([path], 4);
+  assert.equal(read(groom).xyz[0].length, 30);
+  for (const count of [4, 8, 10]) {
+    const options = { guideCvCount: count };
+    const { xyz: [q], width: [w], rgb: [rgb] } = read(groom, options);
+    assert.equal(q.length, 3 * count);
+    assert.deepEqual(q.slice(0, 3), [0, 0, -.25]);
+    assert.deepEqual(q.slice(-3), [22, 1, -.25]);
+    assert.ok(q[4] > 0 && Math.hypot(q[3], q[4]) <= 1.200001);
+    assert.ok(Math.abs(q[3]/q[4] - .1) < 1e-6);
+    if (count > 4) assert.ok(minCubicHeight(read(classicFixture([path]), options).xyz[0]) < -.02);
+    assert.ok(minCubicHeight(q) >= -1e-5);
+    for (let i = 0; i < count; i++) {
+      assert.ok(!i || w[i] < w[i-1]);
+      assert.ok(Math.abs(w[i] / 2 + rgb[3*i] - path.length / 128) < 1e-7);
+    }
+  }
+  const full = read(groom, { maxCurves: 0, guideCvCount: 0 });
+  assert.deepEqual(full.xyz[0], [...Float32Array.from(path.flatMap(([x,y,z]) => [x,z,-y]))]);
+  for (const n of [3, 12]) {
+    const straight = classicFixture([Array.from({ length: n }, (_, i) => [i*i, .25, 1])]);
+    const k = n === 3 ? 2 : 5;
+    assert.deepEqual(read(straight, { guideCvCount: k }).xyz[0],
+      Array.from({ length: k }, (_, i) => [(n-1)**2*i/(k-1), 1, -.25]).flat());
+  }
+});
+
+test('XGen Classic protects structural layers and encodes face regions before Maya interpolation', async t => {
+  const { exportXGenBundleZip, buildXGenCurvesAbcBytes } = await xgenModule();
+  const paths = [-1,-1,1,1,1,1,1,1].map((sign, i) => [[i+.5,.25,0], [i+.5+sign,.25,.1]]);
+  for (const x of [8.5, 9.5]) paths.push([[x,.25,0], [x,.25,.1], [9,.25,1], [9,.25,3]]);
+  const groom = Object.assign(classicFixture(paths, 10), {
+    guideUpdoRegion: Int32Array.of(0,0,0,0,1,2,2,-1,-1,-1),
+    guideBraidBundle: Int32Array.of(-1,-1,-1,-1,-1,7,9,-1,-1,-1),
+    guideForegroundTier: Int32Array.of(0,0,0,0,0,0,0,2,0,0),
+    guideScalpGatherEnd: Int32Array.of(0,0,0,0,0,0,0,0,2,2),
+    guideRootTriangle: Int32Array.from(paths, (_, i) => 2*i),
+  });
+  const objects = t.mock.method(OgawaWriter.prototype, 'object');
+  const { blob } = exportXGenBundleZip(groom, 'Layered', 'XGEN_GUIDES', { scaleMode: 'RAW_CM' });
+  const files = await storedZipFiles(blob);
+  const script = files.get('Layered_xgen_guides_maya_xgen.py').toString();
+  const layout = script.split('\n').find(line => line.startsWith('CLASSIC_LAYOUT ='));
+  const topology = Buffer.from(Int32Array.from(Array.from({ length: 20 }, (_, i) =>
+    [3, ...groom.scalpIndices.slice(3*i, 3*i+3).sort()]).flat()).buffer);
+  assert.ok(layout.startsWith('CLASSIC_LAYOUT = ((20, ' + crc32(topology) + '), '));
+  assert.match(layout, /\('base_hair', \[1, 2, 3, 4\], \[1, 1, 2, 2\], \[\(4, 1\), \(4, 2\), \(12, 0\)\]\)/);
+  const childNames = name => objects.mock.calls.findLast(c => c.arguments[0] === name).arguments[3].map(({ header }) => {
+    const b = Buffer.from(header);
+    return b.toString('utf8', 4, 4+b.readUInt32LE());
+  });
+  assert.deepEqual(childNames('AnyHair_XGen_Layered_curves'),
+    ['base_hair', 'braid_01', 'braid_02', 'bun', 'fringe', 'tail_01']);
+  assert.deepEqual(childNames('tail_01'), ['guide_0009', 'guide_0010']);
+  assert.ok(script.includes('"${DESC}/paintmaps/anyhairRegions"'));
+  assert.ok(script.includes('b"Ptex"'));
+  assert.match(script, /xg\.setAttr\("regionMap"[\s\S]*xg\.setAttr\("regionMask", "1\.0"/);
+  assert.match(script, /_region_map\(xg, palette, description, scalp_transform, counts, labels\)\s+if not xg\.initInterpolation/);
+  const read = captureClassic(t, buildXGenCurvesAbcBytes);
+  const picks = read(groom, { maxCurves: 6 }).ids;
+  assert.equal(picks.length, 6);
+  assert.deepEqual(picks.slice(1,5), [4,5,6,7]);
+  assert.throws(() => read({ ...groom, guideRootTriangle: Int32Array.of(1) }), /one integer per guide/);
+  const partial = classicFixture([0,1,2].map(x => [[x,0,0],[x,0,.4],[1,0,1],[1,0,2],[x,0,3],[x,0,4]])
+    .concat([[[3,0,0],[3,0,1]]]));
+  partial.guideSourceComponent = Int32Array.of(0,0,0,1);
+  read(partial);
+  assert.deepEqual(childNames('Hair'), ['base_hair', 'tail_01']);
+});
+
+test('XGen Classic uses surface distance and stem flow, falling back to root and tip without a scalp', async t => {
+  const { buildXGenCurvesAbcBytes } = await xgenModule();
+  const read = captureClassic(t, buildXGenCurvesAbcBytes);
+  const paths = Array.from({ length: 8 }, (_, i) => {
+    const x = (i < 6 ? i : 0) + .5, z = i === 6 ? .01 : 0;
+    return [[x,.25,z], [x, i === 2 ? .15 : .35, z+.2], [x, i === 2 ? -1000 : 2, z+.3]];
+  });
+  const groom = classicFixture(paths, 6);
+  groom.scalpPositions = Float32Array.of(...groom.scalpPositions, 0,0,.01, 1,0,.01, 1,1,.01);
+  groom.scalpIndices = Int32Array.of(...groom.scalpIndices, 14,15,16);
+  groom.scalpTriangleCount++;
+  groom.scalpVertexCount += 3;
+  const pick = maxCurves => read(groom, { maxCurves }).ids;
+  assert.deepEqual(pick(2), [0,6]);
+  assert.deepEqual(pick(3), [0,5,6]);
+  assert.ok(!pick(4).includes(2));
+  assert.deepEqual(pick(7), [0,1,2,3,4,5,6]);
+  assert.deepEqual(read(classicFixture(paths), { maxCurves: 2 }).ids, [0,2]);
+  const shared = classicFixture([paths[0], paths[1], paths[0]], 3);
+  shared.guideUpdoRegion = Int32Array.of(0,0,1);
+  assert.deepEqual(read(shared, { maxCurves: 2 }).ids, [1,2]);
+});
+
+test('XGen worker copies only guide rows, transfers signed columns and accepts missing getters', async t => {
+  const base = 'https://xgen-wasm.invalid/';
+  const hooks = registerHooks({
+    resolve(url, context, next) {
+      if (!url.startsWith(base)) return next(url, context);
+      return { shortCircuit: true, url: 'data:text/javascript,export default () => self.wasm' };
+    },
+  });
+  t.after(() => { hooks.deregister(); delete globalThis.self; });
+  t.mock.method(WebAssembly, 'Memory', function () { throw new TypeError('wasm32'); });
+  const memory = new SharedArrayBuffer(2048);
+  const heap = new Int32Array(memory);
+  const wasm = {
+    HEAP32: heap, HEAPU8: new Uint8Array(memory), HEAPU32: new Uint32Array(memory), HEAPF32: new Float32Array(memory),
+    _mtg_wasm_last_error: () => 0, _mtg_wasm_gpu_physics_layout: () => 1,
+    _mtg_wasm_solve: () => 12, _mtg_wasm_destroy: () => heap.fill(0, 32, 64),
+    _mtg_wasm_stats_json_ptr: () => 64, _mtg_wasm_stats_json_len: () => 2,
+    _mtg_wasm_curve_count: () => 3, _mtg_wasm_guide_count: () => 2, _mtg_wasm_render_count: () => 1,
+    _mtg_wasm_curve_offsets: () => 4, _mtg_wasm_pack_gpu_budgeted: () => 0,
+  };
+  heap.set([0, 2, 4, 6], 1);
+  wasm.HEAPU8.set(new TextEncoder().encode('{}'), 64);
+  for (const key of ['frame_front_axis', 'frame_origin_x', 'frame_origin_y', 'frame_origin_z', 'frame_scale',
+    'gpu_point_count', 'gpu_curve_count', 'gpu_strip_index_count', 'gpu_guide_line_floats', 'gpu_xpbd_guide_count',
+    'scalp_vertex_count', 'scalp_triangle_count', 'elapsed_ms', 'gpu_ref_r', 'gpu_ref_g', 'gpu_ref_b',
+    'gpu_tip_radius_world']) wasm['_mtg_wasm_' + key] = () => 0;
+  for (const key of ['gpu_parent_pts', 'gpu_shade_pts', 'gpu_links', 'gpu_curves_meta', 'gpu_strip_indices',
+    'gpu_density_counts', 'gpu_guide_lines', 'gpu_xpbd_guides', 'gpu_xpbd_skin_binds', 'point_positions_xyz',
+    'point_radius', 'point_source_color_rgba', 'curve_root_uv', 'curve_lock_id', 'scalp_positions_xyz',
+    'scalp_triangle_indices', 'scalp_vertex_uv']) wasm['_mtg_wasm_' + key] = () => 512;
+  const messages = [];
+  globalThis.self = { crossOriginIsolated: true, wasm, postMessage: (msg, transfer) => messages.push({ msg, transfer }) };
+  await import('../src/solver.worker.ts?xgen-columns');
+  const columns = ['foreground_tier', 'updo_region', 'braid_bundle', 'source_component', 'scalp_gather_end', 'root_triangle'];
+  for (const mode of ['legacy', 'partial', 'full']) {
+    columns.forEach((key, i) => {
+      heap.set([-1, i+4, 999], 32+3*i);
+      if (mode !== 'legacy') wasm['_mtg_wasm_curve_' + key] = () => mode === 'partial' && i ? 0 : 128+12*i;
+    });
+    await self.onmessage({ data: { id: 1, wasmBaseUrl: base, mesh: { baseColorLinear: [1,1,1] },
+      params: { strandCount: 1, tipRadiusMm: .028 } } });
+    const { msg, transfer } = messages.at(-1);
+    assert.equal(msg.type, 'done', msg.error);
+    columns.forEach((key, i) => {
+      const field = 'guide' + key.replace(/(^|_)(.)/g, (_, sep, ch) => ch.toUpperCase());
+      const column = msg.groom[field];
+      if (mode === 'legacy' || (mode === 'partial' && i)) return assert.equal(column, undefined);
+      assert.deepEqual(column, Int32Array.of(-1, i+4));
+      assert.ok(transfer.includes(column.buffer));
+      assert.ok(column.buffer instanceof ArrayBuffer);
+    });
+  }
 });
 
 test('worker rejects ABI mismatch before pointer access, accepts 101 and legacy exports', async (t) => {
@@ -1004,4 +1209,94 @@ test('camera zoom bounds scale with model size instead of locking millimeter-sca
   assert.ok(tinyBase < 0.05);
   assert.ok(renderer.clampZoom(tinyBase * 0.5) < tinyBase, 'tiny model must be able to zoom in');
   renderer.dispose();
+});
+
+test('strand worker passes calibrated world units to both preview packing exports', async t => {
+  const base = 'https://strand-wasm.invalid/';
+  const hooks = registerHooks({
+    resolve(url, context, next) {
+      if (!url.startsWith(base)) return next(url, context);
+      return { shortCircuit: true, url: 'data:text/javascript,export default () => self.wasm' };
+    },
+  });
+  const messages = [];
+  const memory = new ArrayBuffer(1024);
+  const offsets = new Int32Array(memory);
+  offsets.set([0, 2, 4], 1);
+  const wasm = {
+    HEAP32: offsets, HEAPU8: new Uint8Array(memory),
+    _mtg_wasm_last_error: () => 0, _mtg_wasm_gpu_physics_layout: () => 1,
+    _mtg_wasm_solve: () => 12, _mtg_wasm_destroy() {},
+    _mtg_wasm_stats_json_ptr: () => 64, _mtg_wasm_frame_front_axis: () => 1,
+    _mtg_wasm_curve_count: () => 2, _mtg_wasm_guide_count: () => 1, _mtg_wasm_render_count: () => 1,
+    _mtg_wasm_curve_offsets: () => 4,
+  };
+  globalThis.self = { crossOriginIsolated: true, wasm, postMessage: m => messages.push(m) };
+  t.after(() => { hooks.deregister(); delete globalThis.self; });
+  t.mock.method(WebAssembly, 'Memory', function () { throw new TypeError('wasm32'); });
+  await import('../src/solver.worker.ts?strand-scale');
+  const request = { id: 1, wasmBaseUrl: base, mesh: { baseColorLinear: [1, 1, 1] },
+    params: { strandCount: 1, tipRadiusMm: .028 } };
+  for (const [frame, mm, skull, units, radius] of [
+    [.25, .001, undefined, 1, .095], [.08, .1, 8, 100, 8], [250, 1, undefined, 1000, 95],
+    [12, 0, undefined, 1, .095],
+  ]) {
+    const stats = new TextEncoder().encode(JSON.stringify({
+      cranial_center_world: [0, 0, 0], groom_mm_world: mm, skull_radius_world: skull,
+    }));
+    wasm.HEAPU8.set(stats, 64);
+    wasm._mtg_wasm_stats_json_len = () => stats.length;
+    wasm._mtg_wasm_frame_scale = () => frame;
+    for (const budgeted of [true, false]) {
+      // Stop at the native boundary before the worker reads any output buffers.
+      const pack = t.mock.fn(() => { throw new Error('preview arguments captured'); });
+      wasm._mtg_wasm_pack_gpu_budgeted = budgeted ? pack : undefined;
+      wasm._mtg_wasm_pack_gpu = budgeted ? undefined : pack;
+      await self.onmessage({ data: request });
+      assert.equal(messages.at(-1).error, 'preview arguments captured');
+      const args = pack.mock.calls[0].arguments;
+      assert.deepEqual(args.slice(0, 2), [12, .028]);
+      assert.deepEqual(args.slice(-2), [units, radius]);
+    }
+  }
+});
+
+// Check the native packing contract directly, independent of any cached WASM binary.
+const strandApi = readFileSync(new URL('../../native/src/wasm_api.cpp', import.meta.url), 'utf8');
+const strandPack = strandApi.slice(strandApi.indexOf('uint32_t mtg_wasm_pack_gpu_budgeted('),
+  strandApi.indexOf('void mtg_wasm_pack_gpu('));
+
+test('strand tips and core visibility use the calibrated metric scale, preserving facial radii', () => {
+  assert.match(strandPack, /tip_world = s->facial \? rad\[offsets\[guide_count \+ 1u\] - 1\] :\s*tip_radius_mm \* 0\.001f \* world_units_per_meter;/);
+  assert.match(strandPack, /core_thresh = s->facial \? 0\.f : tip_world \* 0\.01f;/);
+  assert.match(strandPack, /out\.tip_radius_world = tip_world;/);
+});
+
+test('guide overlay keeps the terminal segment across the 47, 48 and 49 control stride boundary', () => {
+  const overlay = strandPack.slice(strandPack.indexOf('const uint32_t guide_step'));
+  assert.match(overlay, /for \(uint32_t p = a; p \+ 1u < b; p \+= step\)/);
+  assert.match(overlay, /pn = std::min\(b - 1u, p \+ step\);/);
+  assert.match(overlay, /out\.guide_lines\.push_back\(pos\[3 \* pn \+ 2\]\)/);
+  const divisor = Number(overlay.match(/step = std::max\(1u, \(b - a\) \/ (\d+)u\)/)?.[1]);
+  for (const [controls, segments, lastSpan] of [[47, 46, 1], [48, 24, 1], [49, 24, 2]]) {
+    const step = Math.max(1, Math.floor(controls / divisor));
+    const count = Math.ceil((controls - 1) / step);
+    assert.equal(count, segments);
+    assert.equal(controls - 1 - (count - 1) * step, lastSpan);
+  }
+});
+
+test('braid compaction maps every simulation slot independently of authored guide membership', () => {
+  const limiter = strandApi.slice(strandApi.indexOf('limit_physics_guides('), strandApi.indexOf('static void pair_guide_stations'));
+  assert.match(limiter, /old_to_new\(count, -1\)/);
+  assert.match(limiter, /std::iota\(old_to_new\.begin\(\), old_to_new\.end\(\), 0\);\s*return old_to_new;/);
+  assert.match(limiter, /if \(!chosen\[i\]\) continue;\s*old_to_new\[i\] = int32_t\(kept\);/);
+  assert.match(limiter, /old_to_new\[nearest\[uint32_t\(slot\)\]\]/);
+  const remap = strandPack.slice(strandPack.indexOf('const auto old_to_new'), strandPack.indexOf('const auto physics_bytes'));
+  assert.match(remap, /for \(auto& bc : braid_clusters\)/);
+  assert.doesNotMatch(remap, /guide_curves/);
+  assert.match(remap, /bc\.sim_gi = slot >= 0 && uint32_t\(slot\) < old_to_new\.size\(\) \? old_to_new\[uint32_t\(slot\)\] : -1;/);
+  assert.match(strandPack, /slot = braid \? braid->sim_gi :/);
+  assert.match(strandPack, /sim_gi = slot >= 0 && uint32_t\(slot\) < sim_guides\.size\(\) \? slot : -1;/);
+  assert.match(strandPack, /if \(sim_gi >= 0\) \{\s*const auto& guide = sim_guides\[uint32_t\(sim_gi\)\];/);
 });

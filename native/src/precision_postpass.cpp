@@ -1,3 +1,7 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <cmath> // INFINITY in groom_internal.hpp
 #include <utility>
 
@@ -789,6 +793,83 @@ AuthoredClearance clear_authored_tube(const SourceAnalysis &a, const DraftCurve 
     }
     return {TubeClearance::no_clear_prefix};
 }
+
+// The fitted cap is an open triangle sheet, not the ellipsoid used to fit it.
+// Bound arc length between chord and control polygon. Only exempt a piece
+// wholly inside the seating interval, and stop only on the lower arc bound.
+struct InferredStem {
+    const SourceAnalysis &a;
+    const float mm = a.frame.canonical_mm(1);
+    float lower{}, upper{};
+
+    Vec3f normal(FaceId face) const {
+        const auto &mesh = a.scalp.mesh;
+        auto n = face_normal(mesh, face);
+        const auto v = mesh.vertices[mesh.triangles[face][0]];
+        return dot(n, v - a.cranial.head_center) < 0 ? n * -1.f : n;
+    }
+    bool span(const TubeSpan &s, unsigned depth = 0) {
+        if (lower >= 25.f * mm)
+            return true;
+        float arc = 0, radius = 0;
+        for (int i = 0; i < 4; ++i) {
+            radius = std::max(radius, s[i].radius);
+            if (i)
+                arc += length(s[i].center - s[i - 1].center);
+        }
+        const float end = upper + arc;
+        if (end > .05f * mm) {
+            const auto [left, right] = split_tube(s);
+            const auto mid = left.back().center;
+            float extent = 0;
+            for (const auto &p : s)
+                extent = std::max(extent, length(p.center - mid));
+            const float pad = .032f * mm * ease((end / mm - .05f) / .45f);
+            // Subdivide to <=0.22 mm chords across the full 25 mm stem so under-rim
+            // orthogonal triangle cones cannot slip between coarse midpoints.
+            if (arc > .22f * mm || (lower >= .35f * mm && near_scalp(a.scalp, mid, extent + pad)) ||
+                (lower < .35f * mm && extent > .004f * mm && near_scalp(a.scalp, mid, extent + .004f * mm))) {
+                if (depth >= 18)
+                    return false;
+                return span(left, depth + 1) && span(right, depth + 1);
+            }
+            if (lower >= .42f * mm && near_scalp(a.scalp, mid, .028f * mm))
+                return false;
+            // A rim-clamped foot has no signed half-space outside the chart.
+            // A normal projection into a triangle does, even after a rim exit.
+            if (const auto foot = pin_to_scalp(a.scalp, mid, 26.f * mm)) {
+                const auto delta = mid - scalp_pin_position(a.scalp, *foot);
+                const auto n = normal(foot->triangle);
+                const float h = dot(delta, n);
+                if (h < .002f * mm && length(delta - n * h) < .015f * mm)
+                    return false;
+            }
+        }
+        lower += length(s.back().center - s.front().center);
+        upper = end;
+        return true;
+    }
+    bool clear(const DraftCurve &curve, std::span<const DraftPoint> path) {
+        if (path.size() < 2 || unsigned(curve.pin.triangle) >= a.scalp.mesh.triangles.size() ||
+            length(path.front().sample.position - scalp_pin_position(a.scalp, curve.pin)) > .005f * mm ||
+            dot(path[1].sample.position - path[0].sample.position, normal(curve.pin.triangle)) <= 0)
+            return false;
+        lower = upper = 0;
+        if (path.size() < 4) {
+            for (unsigned i = 1; i < path.size(); ++i) {
+                const TubePoint p{path[i - 1].sample.position, path[i - 1].radius};
+                const TubePoint q{path[i].sample.position, path[i].radius};
+                if (!span({p, tube_mix(p, q, 1.f / 3), tube_mix(p, q, 2.f / 3), q}))
+                    return false;
+            }
+        } else {
+            for (unsigned i = 0; i + 3 < path.size() && lower < 25.f * mm; ++i)
+                if (!span(spline_span(path, i)))
+                    return false;
+        }
+        return true;
+    }
+};
 } // namespace
 
 std::array<Vec3f, 4> guide_bezier_span(std::span<const DraftPoint> path, unsigned span) {
@@ -796,7 +877,10 @@ std::array<Vec3f, 4> guide_bezier_span(std::span<const DraftPoint> path, unsigne
     return {b[0].center, b[1].center, b[2].center, b[3].center};
 }
 
-bool guide_tube_clear(const SourceAnalysis &a, const DraftCurve &curve, std::span<DraftPoint> path) {
+bool guide_tube_clear(const SourceAnalysis &a, const DraftCurve &curve, std::span<DraftPoint> path,
+                      bool check_inferred) {
+    if (!a.scalp.is_explicit && !a.explicit_head)
+        return !check_inferred || InferredStem{a}.clear(curve, path);
     if (a.scalp.is_explicit && (!cranial_follicle(a, path.front().sample.position) ||
         !supported_lower_launch(a, path.first(curve.scalp_gather_end + 1))))
         return false;
@@ -822,6 +906,18 @@ bool guide_tube_clear(const SourceAnalysis &a, const DraftCurve &curve, std::spa
 }
 
 void append_refinement_stats(std::ostream &json, const SourceAnalysis &a) {
+    const auto quote_json = [](const std::string &value) {
+        std::string out;
+        out.reserve(value.size() + 2);
+        out.push_back('"');
+        for (const char c : value) {
+            if (c == '"' || c == '\\')
+                out.push_back('\\');
+            out.push_back(c);
+        }
+        out.push_back('"');
+        return out;
+    };
     json << ",\"rejected_render_curves\":" << refine_diagnostics.rejected_render;
     if (a.scalp.is_explicit)
         json << ",\"explicit_scalp_surviving_pins\":" << refine_diagnostics.surviving_scalp_roots
@@ -841,7 +937,31 @@ void append_refinement_stats(std::ostream &json, const SourceAnalysis &a) {
          << ",\"silhouette_curves_active\":" << refine_diagnostics.silhouette_curves_active
          << ",\"silhouette_iters_total\":" << refine_diagnostics.silhouette_iters_total
          << ",\"sampling_unresolved_count\":" << refine_diagnostics.sampling_unresolved_count
-         << ",\"sampling_donor_candidates_checked\":" << refine_diagnostics.sampling_donor_candidates_checked;
+         << ",\"sampling_donor_candidates_checked\":" << refine_diagnostics.sampling_donor_candidates_checked
+         << ",\"gpu_active\":" << (refine_diagnostics.gpu.active ? "true" : "false")
+         << ",\"gpu_backend\":" << quote_json(refine_diagnostics.gpu.backend)
+         << ",\"gpu_adapter\":" << quote_json(refine_diagnostics.gpu.adapter_name)
+         << ",\"gpu_fallback_reason\":" << quote_json(refine_diagnostics.gpu.fallback_reason)
+         << ",\"gpu_upload_ms\":" << refine_diagnostics.gpu.upload_ms
+         << ",\"gpu_dispatch_ms\":" << refine_diagnostics.gpu.dispatch_ms
+         << ",\"gpu_dispatches\":" << refine_diagnostics.gpu.dispatches
+         << ",\"gpu_stages\":{\"fit_pass1_ms\":" << refine_diagnostics.gpu.fit_pass1_ms
+         << ",\"fit_pass1_dispatches\":" << refine_diagnostics.gpu.fit_pass1_dispatches
+         << ",\"silhouettes_ms\":" << refine_diagnostics.gpu.silhouettes_ms
+         << ",\"silhouettes_dispatches\":" << refine_diagnostics.gpu.silhouettes_dispatches
+         << ",\"reseat_pack_ms\":" << refine_diagnostics.gpu.reseat_pack_ms
+         << ",\"reseat_pack_dispatches\":" << refine_diagnostics.gpu.reseat_pack_dispatches
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+         << ",\"settle_launches_ms\":" << refine_diagnostics.gpu.settle_launches_ms
+         << ",\"settle_launches_dispatches\":" << refine_diagnostics.gpu.settle_launches_dispatches
+#endif
+         << ",\"root_streams_ms\":" << refine_diagnostics.gpu.root_streams_ms
+         << ",\"root_streams_dispatches\":" << refine_diagnostics.gpu.root_streams_dispatches
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+         << ",\"root_refill_ms\":" << refine_diagnostics.gpu.root_refill_ms
+         << ",\"root_refill_dispatches\":" << refine_diagnostics.gpu.root_refill_dispatches
+#endif
+         << '}';
     if (!a.explicit_head && !a.scalp.is_explicit)
         return;
     json << ",\"head_clearance_adjusted_curves\":" << refine_diagnostics.adjusted
@@ -885,6 +1005,9 @@ struct RootedRefinement {
     std::vector<CrownDirections> reference;
     std::vector<Refit> extras;
     std::unordered_map<SiblingKey, std::vector<unsigned>, SiblingHash> siblings;
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    std::shared_ptr<GpuSurfaceAccel> gpu;
+#endif
     Vec3f head{};
     bool has_plait{}, paired_tails{};
     double crown_ms{};
@@ -913,7 +1036,7 @@ struct RootedRefinement {
     void resolve_sampling();
     void align_families();
     void reseat_and_pack();
-    void clear_and_compact();
+    void clear_and_compact(bool head_groom);
 };
 
 // Interior geodesics and grafts can give hundreds of distal lanes the exact
@@ -1098,100 +1221,245 @@ void RootedRefinement::fit_and_comb() {
     });
     crown_ms = refine_elapsed(start);
     batches.resize(batch_count);
-    const auto fit = [&](std::size_t batch, float spacing) {
-        auto &out = batches[batch];
-        // A completed copy-only batch (notably the undercoat suffix) is
-        // independent of spacing. Mixed batches must rebuild their offsets.
-        if (!out.spans.empty() && !out.spacing_dependent)
-            return;
-        const auto first = batch * batch_size, last = std::min(first + batch_size, count);
-        out.points.clear();
-        out.spans.resize(last - first);
-        out.joins.resize(last - first);
-        out.points.reserve((last - first) * 30);
-        CurveRefiner refine(a, g);
+    struct PendingFit {
+        std::size_t row{};
+        float pitch{};
+        PreparedFit fit;
+    };
+    struct BatchWork {
+        bool active{};
+        std::vector<std::vector<DraftPoint>> row_outputs;
+        std::vector<PendingFit> pending;
+        std::size_t pending_count{}, pending_points{};
         std::vector<DraftPoint> continued;
-        for (auto i = first; i < last; ++i) {
-            const auto offset = out.points.size();
-            const auto &c = d.curves[i];
-            auto path = path_of(c);
-            if (c.kind == CurveKind::conformal_undercoat || c.thin_tier || keep_authored_path(c)) {
-                out.points.insert(out.points.end(), path.begin(), path.end());
-                out.joins[i - first] = c.scalp_gather_end;
-                out.spans[i - first] = {std::uint32_t(offset), std::uint32_t(path.size())};
-                continue;
-            }
-            const float radius = a.cranial.skull_radius;
-            const auto tip = path.back().sample.position;
-            const float crown_floor = a.cranial.head_center.z + .40f * radius;
-            if (!raised_curve(f, c) && c.braid_bundle < 0 && c.updo_region < 0 && tip.z > crown_floor) {
-                float arc = 0.f;
-                for (unsigned j = 1; j < path.size(); ++j)
-                    arc += length(path[j].sample.position - path[j - 1].sample.position);
-                const auto &part = a.parting;
-                const bool return_to_part = part.split() && on_part(a, tip) &&
-                    std::abs(part.distance(tip)) < 8.f * mm &&
-                    std::abs(part.distance(path[path.size() - 2].sample.position)) > std::abs(part.distance(tip));
-                const auto anterior = part.split() ? part.knots.back() : CrownPartKnot{};
-                const bool fringe_junction = part.split() &&
-                    length(tip - Vec3f{anterior.x, anterior.y, anterior.z}) < .47f * radius;
-                if (arc < (return_to_part ? 1.6f : 1.36f) * radius) {
-                    const unsigned join = c.scalp_gather_end;
-                    const auto stitch = [&](unsigned last, Vec3f advance, bool resume_bank) {
-                        const auto &seat = path[last];
-                        const bool bank = part.distance(seat.sample.position) >= 0.f;
-                        continued.assign(path.begin(), path.begin() + last + 1);
-                        return downstream.graft(continued, seat, advance, bank, seat.volume_depth,
-                                                path.front().radius, true, resume_bank);
-                    };
-                    bool attached = false;
-                    for (unsigned j = unsigned(path.size() - 1); j > join && (!attached); --j) {
-                        const auto &seat = path[j].sample;
-                        if (!return_to_part && j + 6 < path.size())
-                            break;
-                        const auto advance = unit(seat.position - path[j - 2].sample.position);
-                        if (!return_to_part || std::abs(part.distance(seat.position)) >=
-                            std::abs(part.distance(path[j - 2].sample.position)))
-                            attached = stitch(j, advance, return_to_part);
-                    }
-                    const bool short_bank = crown_station(a, c, tip) && arc < 1.06f * radius;
-                    if (!attached && (return_to_part || fringe_junction || short_bank)) {
-                        for (unsigned j = join; !attached && j < std::min(join + 6, unsigned(path.size() - 1)); ++j) {
-                            const auto &seat = path[j].sample;
-                            const auto side = std::copysign(1.f, part.distance(seat.position));
-                            const auto radial = fringe_junction ? Vec3f{.66f, .34f * side, -.62f} : Vec3f{-.10f, side, -.34f};
-                            const auto face = seat.support.face;
-                            const auto axis = face >= 0 ? f.flow[face].tangent_axis : Vec3f{};
-                            const auto forward = unit(mix(radial, axis, dot(radial, axis) > .2f ? .54f : 0.f));
-                            const auto bank_heading = unit(forward - seat.outward * dot(forward, seat.outward));
-                            attached = stitch(j, bank_heading, return_to_part || short_bank);
-                        }
-                    }
-                    if (attached) {
-                        const float enter = path[join].stream_u;
-                        float arc = 0.f;
-                        for (unsigned j = join + 1; j < continued.size(); ++j) {
-                            arc += length(continued[j].sample.position - continued[j - 1].sample.position);
-                            continued[j].stream_u = arc;
-                        }
-                        for (unsigned j = join + 1; j < continued.size(); ++j)
-                            continued[j].stream_u = std::lerp(enter, 1.f, continued[j].stream_u / arc);
-                        continued.back().stream_u = 1.f;
-                        path = std::span<const DraftPoint>(continued);
-                    }
-                }
-            }
-            out.spacing_dependent = true;
-            // Preserve the short lift and turn at each interlock, not only
-            // the endpoints of a chord spanning the entire lobe.
-            const float pitch = c.braid_bundle >= 0 && f.relief_lobe(c.source_component)
-                ? std::min(spacing, 5.f * mm) : spacing;
-            out.joins[i - first] = refine.run(c, path, pitch, reference[i], out.points);
-            out.spans[i - first] = {std::uint32_t(offset), std::uint32_t(out.points.size() - offset)};
+        CurveRefiner refiner;
+        BatchWork(const SourceAnalysis &a, const GeodesicField &g) : refiner(a, g) {}
+    };
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    const bool gpu_fit_candidate = gpu && count >= 4096u && !a.scalp.is_explicit && gpu->supports_curve_fit();
+#else
+    constexpr bool gpu_fit_candidate = false;
+#endif
+    // 112 x 192 = 21,504 curves. Bound long-curve uploads separately.
+    const std::size_t window_batches = gpu_fit_candidate ? 112u : 32u;
+    std::vector<BatchWork> batch_work;
+    batch_work.reserve(std::min(window_batches, batches.size()));
+    while (batch_work.size() < std::min(window_batches, batches.size()))
+        batch_work.emplace_back(a, g);
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    std::vector<std::size_t> batch_desc_base(batch_work.size() + 1), batch_pt_base(batch_work.size() + 1);
+    std::vector<GpuFitPass1Desc> gpu_descs;
+    std::vector<GpuFitPass1Result> gpu_results;
+    std::vector<FitPass1Point> gpu_points;
+    std::vector<Vec3f> gpu_positions;
+#endif
+    const auto finish_window = [&](std::span<BatchWork> slots, std::size_t base) {
+        const auto width = slots.size();
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+        for (std::size_t b = 0; b < width; ++b) {
+            batch_desc_base[b + 1] = batch_desc_base[b] + slots[b].pending_count;
+            batch_pt_base[b + 1] = batch_pt_base[b] + slots[b].pending_points;
         }
+        const auto total_pending = batch_desc_base[width];
+        const auto total_pts = batch_pt_base[width];
+        bool dispatched = false;
+        if (total_pending) {
+            gpu_descs.resize(total_pending);
+            gpu_positions.resize(total_pts);
+            // Reuse the high-water allocation. Each prepared curve already
+            // has the shader layout, so packing is one contiguous copy.
+            if (gpu_points.size() < total_pts)
+                gpu_points.resize(total_pts);
+            for_batches(width, [&](std::size_t b) {
+                const auto &bw = slots[b];
+                auto point = batch_pt_base[b];
+                for (std::size_t k = 0; k < bw.pending_count; ++k) {
+                    const auto &fit = bw.pending[k].fit;
+                    gpu_descs[batch_desc_base[b] + k] = {
+                        static_cast<std::uint32_t>(point), static_cast<std::uint32_t>(fit.authored.size()),
+                        fit.pass1_pre_, (fit.pass1_ribbon_ ? 1u : 0u) | (fit.preserve_return_support ? 2u : 0u)};
+                    std::copy(fit.authored.begin(), fit.authored.end(), gpu_points.data() + point);
+                    point += fit.authored.size();
+                }
+            });
+            dispatched = gpu->refine_fit_pass1_batch(
+                gpu_descs, std::span(gpu_points).first(total_pts), gpu_positions, gpu_results);
+            if (const char *v = std::getenv("MTG_GPU_VERBOSE"); v && v[0] == '1') {
+                std::size_t cpu_fallbacks = 0;
+                for (std::size_t k = 0; k < total_pending; ++k)
+                    if (!dispatched || gpu_results[k].packed != 0u)
+                        ++cpu_fallbacks;
+                const auto gs = this->gpu->stats();
+                std::fprintf(stderr, "[MTG-GPU] fit_pass1: curves=%zu cpu_fb=%zu ms=%.2f dispatches=%u\n",
+                             total_pending, cpu_fallbacks, gs.fit_pass1_ms, gs.fit_pass1_dispatches);
+                std::fflush(stderr);
+            }
+        }
+#endif
+        for_batches(width, [&](std::size_t slot) {
+            auto &bw = slots[slot];
+            if (!bw.active)
+                return;
+            const auto batch = base + slot;
+            auto &out = batches[batch];
+            out.points.clear();
+            out.spans.resize(bw.row_outputs.size());
+            out.points.reserve(bw.row_outputs.size() * 30);
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+            std::size_t k = 0;
+#endif
+            for (std::size_t row = 0; row < bw.row_outputs.size(); ++row) {
+                const auto offset = out.points.size();
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+                if (k < bw.pending_count && bw.pending[k].row == row) {
+                    auto &item = bw.pending[k];
+                    const auto gi = batch_desc_base[slot] + k++;
+                    auto &refine = bw.refiner;
+                    refine.swap_prepared(item.fit);
+                    if (!dispatched || gpu_results[gi].packed != 0u) {
+                        refine.run_pass1_cpu();
+                    } else {
+                        const auto &desc = gpu_descs[gi];
+                        refine.apply_pass1_positions(std::span(gpu_positions).subspan(desc.offset, desc.count));
+                    }
+                    out.joins[row] = refine.finish_pass1(d.curves[batch * batch_size + row], item.pitch, out.points);
+                    refine.swap_prepared(item.fit);
+                } else
+#endif
+                {
+                    const auto &ready = bw.row_outputs[row];
+                    out.points.insert(out.points.end(), ready.begin(), ready.end());
+                }
+                out.spans[row] = {std::uint32_t(offset), std::uint32_t(out.points.size() - offset)};
+            }
+        });
     };
     const auto parallel_fit = [&](float spacing) {
-        for_batches(batches.size(), [&](std::size_t batch) { fit(batch, spacing); });
+        for (std::size_t base = 0; base < batches.size(); base += window_batches) {
+            const auto width = std::min(window_batches, batches.size() - base);
+            for_batches(width, [&](std::size_t slot) {
+                auto &bw = batch_work[slot];
+                const auto batch = base + slot;
+                auto &out = batches[batch];
+                bw.pending_count = bw.pending_points = 0;
+                bw.active = out.spans.empty() || out.spacing_dependent;
+                if (!bw.active)
+                    return;
+                const auto first = batch * batch_size, last = std::min(first + batch_size, count);
+                bw.row_outputs.resize(last - first);
+                for (auto &row : bw.row_outputs)
+                    row.clear();
+                out.joins.resize(last - first);
+                if (gpu_fit_candidate)
+                    bw.pending.reserve(last - first);
+                auto &refine = bw.refiner;
+                auto &continued = bw.continued;
+                for (auto i = first; i < last; ++i) {
+                    const std::size_t row = i - first;
+                    const auto &c = d.curves[i];
+                    auto path = path_of(c);
+                    if (c.kind == CurveKind::conformal_undercoat || c.thin_tier || keep_authored_path(c)) {
+                        bw.row_outputs[row].assign(path.begin(), path.end());
+                        out.joins[row] = c.scalp_gather_end;
+                        continue;
+                    }
+                    const bool fixed_pitch = c.braid_bundle >= 0 && f.relief_lobe(c.source_component);
+                    if (fixed_pitch && !out.spans.empty()) {
+                        // Even in a mixed batch these rows already used the 5 mm cap.
+                        const auto prior = fitted_path(i);
+                        bw.row_outputs[row].assign(prior.begin(), prior.end());
+                        continue;
+                    }
+                    const float radius = a.cranial.skull_radius;
+                    const auto tip = path.back().sample.position;
+                    const float crown_floor = a.cranial.head_center.z + .40f * radius;
+                    if (!raised_curve(f, c) && c.braid_bundle < 0 && c.updo_region < 0 && tip.z > crown_floor) {
+                        float arc = 0.f;
+                        for (unsigned j = 1; j < path.size(); ++j)
+                            arc += length(path[j].sample.position - path[j - 1].sample.position);
+                        const auto &part = a.parting;
+                        const bool return_to_part = part.split() && on_part(a, tip) &&
+                            std::abs(part.distance(tip)) < 8.f * mm &&
+                            std::abs(part.distance(path[path.size() - 2].sample.position)) > std::abs(part.distance(tip));
+                        const auto anterior = part.split() ? part.knots.back() : CrownPartKnot{};
+                        const bool fringe_junction = part.split() &&
+                            length(tip - Vec3f{anterior.x, anterior.y, anterior.z}) < .47f * radius;
+                        if (arc < (return_to_part ? 1.6f : 1.36f) * radius) {
+                            const unsigned join = c.scalp_gather_end;
+                            const auto stitch = [&](unsigned last, Vec3f advance, bool resume_bank) {
+                                const auto &seat = path[last];
+                                const bool bank = part.distance(seat.sample.position) >= 0.f;
+                                continued.assign(path.begin(), path.begin() + last + 1);
+                                return downstream.graft(continued, seat, advance, bank, seat.volume_depth,
+                                                        path.front().radius, true, resume_bank);
+                            };
+                            bool attached = false;
+                            for (unsigned j = unsigned(path.size() - 1); j > join && (!attached); --j) {
+                                const auto &seat = path[j].sample;
+                                if (!return_to_part && j + 6 < path.size())
+                                    break;
+                                const auto advance = unit(seat.position - path[j - 2].sample.position);
+                                if (!return_to_part || std::abs(part.distance(seat.position)) >=
+                                    std::abs(part.distance(path[j - 2].sample.position)))
+                                    attached = stitch(j, advance, return_to_part);
+                            }
+                            const bool short_bank = crown_station(a, c, tip) && arc < 1.06f * radius;
+                            if (!attached && (return_to_part || fringe_junction || short_bank)) {
+                                for (unsigned j = join; !attached && j < std::min(join + 6, unsigned(path.size() - 1)); ++j) {
+                                    const auto &seat = path[j].sample;
+                                    const auto side = std::copysign(1.f, part.distance(seat.position));
+                                    const auto radial = fringe_junction ? Vec3f{.66f, .34f * side, -.62f} : Vec3f{-.10f, side, -.34f};
+                                    const auto face = seat.support.face;
+                                    const auto axis = face >= 0 ? f.flow[face].tangent_axis : Vec3f{};
+                                    const auto forward = unit(mix(radial, axis, dot(radial, axis) > .2f ? .54f : 0.f));
+                                    const auto bank_heading = unit(forward - seat.outward * dot(forward, seat.outward));
+                                    attached = stitch(j, bank_heading, return_to_part || short_bank);
+                                }
+                            }
+                            if (attached && geodesic_detail::assign_arc_stations(
+                                    std::span(continued).subspan(join), path[join].stream_u, 1.f))
+                                path = std::span<const DraftPoint>(continued);
+                        }
+                    }
+                    const float pitch = fixed_pitch ? std::min(spacing, 5.f * mm) : spacing;
+                    out.spacing_dependent |= !fixed_pitch;
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+                    if (gpu_fit_candidate) {
+                        if (bw.pending_count == bw.pending.size())
+                            bw.pending.emplace_back();
+                        auto &item = bw.pending[bw.pending_count];
+                        refine.swap_prepared(item.fit);
+                        refine.prepare_pass1(c, path, reference[i]);
+                        if (refine.pass1_size() > 384u) {
+                            refine.run_pass1_cpu();
+                            out.joins[row] = refine.finish_pass1(c, pitch, bw.row_outputs[row]);
+                        } else {
+                            item.row = row;
+                            item.pitch = pitch;
+                            ++bw.pending_count;
+                            bw.pending_points += refine.pass1_size();
+                        }
+                        refine.swap_prepared(item.fit);
+                        continue;
+                    }
+#endif
+                    out.joins[row] = refine.run(c, path, pitch, reference[i], bw.row_outputs[row]);
+                }
+            });
+
+            // Keep each structured upload at or below 120 MiB, including
+            // unusually long strands. Split only at complete batch boundaries.
+            constexpr std::size_t max_upload_points = 3u * 1024u * 1024u;
+            for (std::size_t lo = 0; lo < width;) {
+                auto hi = lo + 1;
+                auto window_points = batch_work[lo].pending_points;
+                while (hi < width && window_points + batch_work[hi].pending_points <= max_upload_points)
+                    window_points += batch_work[hi++].pending_points;
+                finish_window(std::span(batch_work).subspan(lo, hi - lo), base + lo);
+                lo = hi;
+            }
+        }
+
         // Each batch is packed without gaps. Exclude the guide prefix,
         // including the partial batch straddling the first render curve.
         const auto first = d.guide_curve_count / batch_size;
@@ -1219,6 +1487,12 @@ void RootedRefinement::fit_and_comb() {
         refine_diagnostics.fit_pass2_ms = refine_elapsed(pass2_start);
         refine_diagnostics.fit_second_pass_count = 1;
     }
+    // Release the prepared windows before constructing the comb field.
+    batch_work.clear();
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    std::vector<FitPass1Point>().swap(gpu_points);
+    std::vector<Vec3f>().swap(gpu_positions);
+#endif
     // Rectify the small number of fitted shafts that still enter a locally
     // coherent sheet at an angle. The field is read-only during each edit.
     const auto comb_start = std::chrono::steady_clock::now();
@@ -2437,149 +2711,130 @@ void RootedRefinement::refine_silhouettes() {
     }
     const auto tail_bank = std::min(tail_banks.front(), tail_banks.back());
     paired_tails = tail_bank >= 8 && tail_banks[1] * 8 <= tail_bank;
-    bool gpu_handled_main_envelope = false;
+    const auto needs_envelope = [&](const DraftCurve &curve) {
+        return curve.kind != CurveKind::conformal_undercoat && !curve.thin_tier && !keep_authored_path(curve);
+    };
+    const auto trim_retrace = [&](std::size_t i, std::vector<DraftPoint> &trimmed) {
+        const auto &curve = d.curves[i];
+        if (curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_COIL)
+            return;
+        const auto span = final_path(i);
+        const auto join = final_join(i);
+        const auto cap = distal_retrace_cap(a, span, join, mm);
+        if (cap + 1 < span.size()) {
+            trimmed.assign(span.begin(), span.begin() + cap + 1);
+            trimmed.back().stream_u = 1.f;
+            extras[i].path.swap(trimmed);
+            extras[i].join = join;
+        }
+    };
     std::vector<std::uint8_t> gpu_needs_cpu;
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
-    if (count >= 4096u) {
-        if (auto gpu = GpuSurfaceAccel::create(a)) {
-            // Prepare distal retrace cap in parallel first so GPU sees the exact same starting spans.
-            parallel_ranges(count, o.thread_count, 128, [&](auto first, auto last) {
-                std::vector<DraftPoint> trimmed;
-                for (auto i = first; i < last; ++i) {
-                    const auto &curve = d.curves[i];
-                    if (curve.kind == CurveKind::conformal_undercoat || curve.thin_tier || keep_authored_path(curve))
-                        continue;
-                    if (curve.braid_bundle < 0 && curve.updo_region != MTG_UPDO_COIL) {
-                        auto span = extras[i].path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extras[i].path);
-                        const unsigned cur_join = extras[i].path.empty() ? fitted_join(i) : extras[i].join;
-                        const auto cap = distal_retrace_cap(a, span, cur_join, mm);
-                        if (cap + 1 < span.size()) {
-                            trimmed.assign(span.begin(), span.begin() + cap + 1);
-                            trimmed.back().stream_u = 1.f;
-                            extras[i].path.swap(trimmed);
-                            extras[i].join = cur_join;
-                        }
-                    }
-                }
-            });
+    const bool prepare_gpu = count >= 4096u && gpu && gpu->supports_curve_fit();
+    if (prepare_gpu) {
+        parallel_ranges(count, o.thread_count, 128, [&](auto first, auto last) {
+            std::vector<DraftPoint> trimmed;
+            for (auto i = first; i < last; ++i)
+                if (needs_envelope(d.curves[i]))
+                    trim_retrace(i, trimmed);
+        });
 
-            std::vector<std::size_t> gpu_curve_indices;
-            std::vector<GpuCurveDesc> gpu_descs;
-            gpu_curve_indices.reserve(count);
-            gpu_descs.reserve(count);
-            std::uint32_t total_pts = 0u;
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto &curve = d.curves[i];
-                if (curve.kind == CurveKind::conformal_undercoat || curve.thin_tier || keep_authored_path(curve))
-                    continue;
-                const auto span = extras[i].path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extras[i].path);
-                const unsigned cur_join = extras[i].path.empty() ? fitted_join(i) : extras[i].join;
-                const bool raised = raised_curve(f, curve);
-                gpu_curve_indices.push_back(i);
-                gpu_descs.push_back({total_pts, static_cast<std::uint32_t>(span.size()), cur_join, raised ? 1u : 0u});
-                total_pts += static_cast<std::uint32_t>(span.size());
+        std::vector<std::size_t> gpu_curve_indices;
+        std::vector<GpuCurveDesc> gpu_descs;
+        gpu_curve_indices.reserve(count);
+        gpu_descs.reserve(count);
+        std::uint32_t total_pts = 0u;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &curve = d.curves[i];
+            if (!needs_envelope(curve))
+                continue;
+            const auto span = final_path(i);
+            const unsigned cur_join = final_join(i);
+            const bool raised = raised_curve(f, curve);
+            gpu_curve_indices.push_back(i);
+            gpu_descs.push_back({total_pts, static_cast<std::uint32_t>(span.size()), cur_join, raised ? 1u : 0u});
+            total_pts += static_cast<std::uint32_t>(span.size());
+        }
+
+        std::vector<Vec3f> positions(total_pts);
+        parallel_ranges(gpu_descs.size(), o.thread_count, 256, [&](auto first, auto last) {
+            for (auto k = first; k < last; ++k) {
+                const auto span = final_path(gpu_curve_indices[k]);
+                auto *dst = positions.data() + gpu_descs[k].offset;
+                for (std::size_t j = 0; j < span.size(); ++j)
+                    dst[j] = span[j].sample.position;
             }
+        });
 
-            std::vector<float> in_pos_xyz4(std::size_t(total_pts) * 4u, 0.f);
+        std::vector<GpuCurveResult> out_res;
+        if (gpu->fit_envelope_resident(gpu_descs, positions, out_res)) {
+            gpu_needs_cpu.assign(count, 0u);
             parallel_ranges(gpu_descs.size(), o.thread_count, 256, [&](auto first, auto last) {
+                std::vector<DraftPoint> cand;
                 for (auto k = first; k < last; ++k) {
                     const auto ci = gpu_curve_indices[k];
-                    const auto span = extras[ci].path.empty() ? fitted_path(ci) : std::span<const DraftPoint>(extras[ci].path);
-                    float *dst = in_pos_xyz4.data() + std::size_t(gpu_descs[k].offset) * 4u;
-                    for (std::size_t j = 0; j < span.size(); ++j) {
-                        const auto pos = span[j].sample.position;
-                        dst[j * 4u + 0u] = pos.x;
-                        dst[j * 4u + 1u] = pos.y;
-                        dst[j * 4u + 2u] = pos.z;
-                        dst[j * 4u + 3u] = 0.f;
+                    const auto &r = out_res[k];
+                    if ((r.packed & ((1u << 17) | gpu_replay_mask)) != 0u) {
+                        gpu_needs_cpu[ci] = 1u;
+                        continue;
                     }
+                    if ((r.packed & (1u << 16)) == 0u)
+                        continue;
+                    extras[ci].silhouette_iters += (r.packed & 0xffffu);
+                    if ((r.packed & (1u << 18)) == 0u)
+                        continue;
+                    const auto span = final_path(ci);
+                    const unsigned join = gpu_descs[k].join;
+                    cand.assign(span.begin(), span.end());
+                    const auto *src = positions.data() + gpu_descs[k].offset;
+                    for (std::size_t j = 0; j < cand.size(); ++j)
+                        cand[j].sample.position = src[j];
+                    if (r.initial_error < 4.5f) {
+                        const float initial_bend = curve_residual(span, join, mm);
+                        const float bending = curve_residual(cand, join, mm);
+                        if (bending > std::max(1.f, initial_bend) + .012f)
+                            continue;
+                    }
+                    extras[ci].path.swap(cand);
+                    extras[ci].join = join;
                 }
             });
-
-            std::vector<float> out_pos_xyz4;
-            std::vector<GpuCurveResult> out_res;
-            if (gpu->fit_envelope_resident(gpu_descs, in_pos_xyz4, out_pos_xyz4, out_res)) {
-                gpu_needs_cpu.assign(count, 0u);
-                parallel_ranges(gpu_descs.size(), o.thread_count, 256, [&](auto first, auto last) {
-                    std::vector<DraftPoint> cand;
-                    for (auto k = first; k < last; ++k) {
-                        const auto ci = gpu_curve_indices[k];
-                        const auto &r = out_res[k];
-                        if ((r.packed & (1u << 17)) != 0u) {
-                            gpu_needs_cpu[ci] = 1u;
-                            continue;
-                        }
-                        if ((r.packed & (1u << 16)) == 0u)
-                            continue;
-                        extras[ci].silhouette_iters += (r.packed & 0xffffu);
-                        if ((r.packed & (1u << 18)) == 0u)
-                            continue;
-                        const auto span = extras[ci].path.empty() ? fitted_path(ci) : std::span<const DraftPoint>(extras[ci].path);
-                        const unsigned join = gpu_descs[k].join;
-                        cand.assign(span.begin(), span.end());
-                        const float *src = out_pos_xyz4.data() + std::size_t(gpu_descs[k].offset) * 4u;
-                        for (std::size_t j = 0; j < cand.size(); ++j)
-                            cand[j].sample.position = {src[j * 4u + 0u], src[j * 4u + 1u], src[j * 4u + 2u]};
-                        if (r.initial_error < 4.5f) {
-                            const float initial_bend = curve_residual(span, join, mm);
-                            const float bending = curve_residual(cand, join, mm);
-                            if (bending > std::max(1.f, initial_bend) + .012f)
-                                continue;
-                        }
-                        extras[ci].path.swap(cand);
-                        extras[ci].join = join;
-                    }
-                });
-                gpu_handled_main_envelope = true;
-                if (const char *v = std::getenv("MTG_GPU_VERBOSE"); v && v[0] == '1') {
-                    std::size_t cpu_fallbacks = 0, accepted = 0, active_n = 0;
-                    for (std::size_t k = 0; k < out_res.size(); ++k) {
-                        if ((out_res[k].packed & (1u << 17)) != 0u) ++cpu_fallbacks;
-                        if ((out_res[k].packed & (1u << 16)) != 0u) ++active_n;
-                        if ((out_res[k].packed & (1u << 18)) != 0u) ++accepted;
-                    }
-                    const auto gs = gpu->stats();
-                    std::fprintf(stderr,
-                        "[MTG-GPU] resident_envelope: upload=%.2fms dispatch=%.2fms dispatches=%u curves=%zu active=%zu valid=%zu cpu_fb=%zu\n",
-                        gs.upload_ms, gs.dispatch_ms, gs.dispatches, gpu_descs.size(), active_n, accepted, cpu_fallbacks);
-                    std::fflush(stderr);
+            if (const char *v = std::getenv("MTG_GPU_VERBOSE"); v && v[0] == '1') {
+                std::size_t cpu_fallbacks = 0, accepted = 0, active_n = 0;
+                for (std::size_t k = 0; k < out_res.size(); ++k) {
+                    if ((out_res[k].packed & ((1u << 17) | gpu_replay_mask)) != 0u) ++cpu_fallbacks;
+                    if ((out_res[k].packed & (1u << 16)) != 0u) ++active_n;
+                    if ((out_res[k].packed & (1u << 18)) != 0u) ++accepted;
                 }
+                const auto gs = this->gpu->stats();
+                std::fprintf(stderr,
+                    "[MTG-GPU] resident_envelope: upload=%.2fms total=%.2fms total_dispatches=%u fit_pass1=%.2fms/%u silhouettes=%.2fms/%u curves=%zu active=%zu valid=%zu cpu_fb=%zu\n",
+                    gs.upload_ms, gs.dispatch_ms, gs.dispatches, gs.fit_pass1_ms, gs.fit_pass1_dispatches,
+                    gs.silhouettes_ms, gs.silhouettes_dispatches, gpu_descs.size(), active_n, accepted, cpu_fallbacks);
+                std::fflush(stderr);
             }
         }
     }
+#else
+    constexpr bool prepare_gpu = false;
 #endif
     parallel_ranges(count, o.thread_count, 128, [&](auto first, auto last) {
         std::vector<DraftPoint> repaired, polished;
         for (auto i = first; i < last; ++i) {
-            auto span = extras[i].path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extras[i].path);
-            const unsigned cur_join = extras[i].path.empty() ? fitted_join(i) : extras[i].join;
             const auto &curve = d.curves[i];
-            if (curve.kind == CurveKind::conformal_undercoat || curve.thin_tier || keep_authored_path(curve))
+            if (!needs_envelope(curve))
                 continue;
+            if (!prepare_gpu)
+                trim_retrace(i, repaired);
+            auto span = final_path(i);
+            const unsigned cur_join = final_join(i);
             const bool raised = raised_curve(f, curve);
             auto &iterations = extras[i].silhouette_iters;
-            if (!gpu_handled_main_envelope) {
-                if (curve.braid_bundle < 0 && curve.updo_region != MTG_UPDO_COIL) {
-                    const auto cap = distal_retrace_cap(a, span, cur_join, mm);
-                    if (cap + 1 < span.size()) {
-                        repaired.assign(span.begin(), span.begin() + cap + 1);
-                        repaired.back().stream_u = 1.f;
-                        extras[i].path.swap(repaired);
-                        extras[i].join = cur_join;
-                        span = extras[i].path;
-                    }
-                }
-                if (fit_envelope(span, cur_join, raised, repaired, iterations)) {
-                    extras[i].path.assign(repaired.begin(), repaired.end());
-                    extras[i].join = cur_join;
-                    span = extras[i].path;
-                }
-            } else if (gpu_needs_cpu[i]) {
-                if (fit_envelope(span, cur_join, raised, repaired, iterations)) {
-                    extras[i].path.assign(repaired.begin(), repaired.end());
-                    extras[i].join = cur_join;
-                    span = extras[i].path;
-                }
+            if ((gpu_needs_cpu.empty() || gpu_needs_cpu[i]) &&
+                fit_envelope(span, cur_join, raised, repaired, iterations)) {
+                extras[i].path.assign(repaired.begin(), repaired.end());
+                extras[i].join = cur_join;
+                span = extras[i].path;
             }
             unsigned new_join = cur_join;
             if (polish_residual_angles(span, cur_join, polished, new_join, raised)) {
@@ -3200,10 +3455,45 @@ void RootedRefinement::reseat_and_pack() {
         return q.z > .68f && q.z < 1.48f && std::hypot(q.x, q.y) < 1.04f &&
             (a.parting.split() ? std::abs(a.parting.distance(p)) < .32f * r : std::abs(q.y) < .30f);
     };
-    std::unordered_map<CellKey, std::vector<SeamStation>, CellHasher> shafts;
+    struct SeamEdge {
+        std::uint32_t row, edge;
+        bool operator==(const SeamEdge &) const = default;
+    };
+    std::unordered_map<CellKey, std::vector<SeamEdge>, CellHasher> shafts;
+    shafts.reserve(std::min<std::size_t>(count, 8192));
     const float relief_pitch = 3.6f * mm;
     const auto relief = [&](ComponentId component) {
         return !a.scalp.is_explicit && !a.explicit_head && f.relief_lobe(component);
+    };
+    const auto index_shaft = [&](std::size_t i, bool mounted, unsigned first_edge, std::size_t point_end, bool moved) {
+        const auto path = final_path(i);
+        for (unsigned j = first_edge; j + 1 < point_end; ++j) {
+            const auto x = path[j].sample.position, y = path[j + 1].sample.position;
+            const auto mid = mix(x, y, .5f);
+            const auto q = relative(mid);
+            if (!mounted && !rear(q) && !crown_seam(mid, q))
+                continue;
+            const auto stations = std::max(1u, unsigned(std::ceil(length(y - x) / (2.2f * mm))));
+            for (unsigned step = 0; step <= stations; ++step) {
+                const auto t = float(step) / stations;
+                const auto at = mix(x, y, t);
+                auto &cell = shafts[cell_at(at, mounted ? relief_pitch : pitch, mounted)];
+                // A moved edge needs a reference in each newly entered cell.
+                // Keep the original donor sample intact for later commits.
+                if (moved) {
+                    if (std::none_of(cell.begin(), cell.end(), [&](SeamEdge e) { return e.row == i && e.edge == j; }))
+                        cell.push_back({std::uint32_t(i), j});
+                } else if (cell.size() < (mounted ? 96u : 48u)) {
+                    cell.push_back({std::uint32_t(i), j});
+                } else {
+                    // Rotate the bounded sample through the occupied cell.
+                    // This retains contributions across multiple locks.
+                    const auto slot = (std::uint32_t(i) * 3299u + j * 3511u + step * 3019u) % 103u;
+                    if (slot < cell.size())
+                        cell[slot] = {std::uint32_t(i), j};
+                }
+            }
+        }
     };
     for (std::size_t i = d.guide_curve_count; i < count; ++i) {
         const auto &curve = d.curves[i];
@@ -3211,38 +3501,19 @@ void RootedRefinement::reseat_and_pack() {
         if (keep_authored_path(curve) || (curve.braid_bundle >= 0 && !mounted) || curve.updo_region == MTG_UPDO_COIL ||
             curve.thin_tier || raised_curve(f, curve))
             continue;
-        const auto path = final_path(i);
-        for (unsigned j = final_join(i) + 1; j + 1 < path.size(); ++j) {
-            const auto x = path[j].sample.position, y = path[j + 1].sample.position;
-            const auto q = relative(mix(x, y, .5f));
-            if (!mounted && !rear(q) && !crown_seam(mix(x, y, .5f), q))
-                continue;
-            const auto stations = std::max(1u, unsigned(std::ceil(length(y - x) / (2.2f * mm))));
-            for (unsigned step = 0; step <= stations; ++step) {
-                const auto t = float(step) / stations;
-                const auto at = mix(x, y, t);
-                auto &cell = shafts[cell_at(at, mounted ? relief_pitch : pitch, mounted)];
-                // Keep a spatially varied set of neighbors even in dense cells.
-                if (cell.size() < (mounted ? 96u : 48u)) {
-                    cell.push_back({std::uint32_t(i), j, at, t});
-                } else {
-                    // Rotate the bounded sample through the occupied cell.
-                    // This retains contributions across multiple locks.
-                    const auto slot = (std::uint32_t(i) * 3299u + j * 3511u + step * 3019u) % 103u;
-                    if (slot < cell.size())
-                        cell[slot] = {std::uint32_t(i), j, at, t};
-                }
-            }
-        }
+        index_shaft(i, mounted, final_join(i) + 1, final_path(i).size(), false);
     }
-    std::vector<bool> reseated(count);
+    // Sampling one edge at several stations can repeat it within a cell.
+    // Compact only after bounded donor selection, preserving first-visit
+    // order. Both coverage and a successful move count a row only once.
+    for (auto &[key, edges] : shafts)
+        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    std::vector<std::uint8_t> reseated(count);
     std::unordered_map<CellKey, unsigned, CellHasher> filled;
     std::vector<DraftPoint> seam;
     const auto shell_pitch = 1.8f * mm;
     const auto max_reseat = std::min(std::size_t(1050), (count - d.guide_curve_count) / 24);
     std::array<std::size_t, 2> stitched{};
-    std::vector<std::uint32_t> visited(count);
-    std::uint32_t sample_id = 0;
     // Small relief components are poorly represented by the global shell
     // cloud. Include their outward face centers in the same coverage pass.
     std::vector<SurfaceSample> relief_samples;
@@ -3257,74 +3528,117 @@ void RootedRefinement::reseat_and_pack() {
                 relief_samples.push_back({x,face.normal,ref});
         }
     }
-    for (std::size_t k=0; k<relief_samples.size()+a.exterior_cloud.samples.size(); ++k) {
-        const auto &sample = k < relief_samples.size() ? relief_samples[k] : a.exterior_cloud.samples[k-relief_samples.size()];
-        if (stitched[0] >= max_reseat && stitched[1] >= max_reseat)
-            break;
-        const auto q = relative(sample.position);
-        const auto component = a.faces[sample.ref.face].component;
-        const bool mounted = relief(component) && dot(unit(q),sample.normal) > .2f;
-        const bool back = rear(q) && sample.normal.x < -.35f;
-        if (stitched[back] >= max_reseat || (!mounted && !back && (!crown_seam(sample.position, q) || sample.normal.z < .27f)) ||
-            aperture_zone(a, sample.position))
-            continue;
-        const auto tile = cell_at(sample.position, shell_pitch, false);
-        if (const auto seen = filled.find(tile); seen != filled.end() && seen->second >= 12)
-            continue;
-        const auto cell = cell_at(sample.position, mounted ? relief_pitch : pitch, mounted);
-        const auto target = sample.position - sample.normal * (.24f * mm);
+    const std::size_t total_samples = relief_samples.size() + a.exterior_cloud.samples.size();
+    const auto sample_at = [&](std::size_t k) -> const SurfaceSample & {
+        return k < relief_samples.size() ? relief_samples[k] : a.exterior_cloud.samples[k - relief_samples.size()];
+    };
+    struct CandidateSample {
+        std::size_t k{};
+        ComponentId component{invalid_id};
+        bool mounted{};
+        bool back{};
+        bool allow_cross_component{};
+        CellKey cell{};
+        Vec3f target{};
         std::vector<std::pair<float, SeamStation>> neighbors;
-        unsigned covered = 0;
-        ++sample_id;
+    };
+    std::vector<CandidateSample> candidates(total_samples);
+    const auto &shafts_ro = std::as_const(shafts);
+    // Cell entries identify edges. Their current endpoints come from final_path,
+    // including after a previous sample has moved a shaft into or out of range.
+    const auto visit_edges = [&](const CandidateSample &cand, auto &&visit) {
+        const auto cell = cand.cell;
         for (int z = -1; z <= 1; ++z)
             for (int y = -1; y <= 1; ++y)
                 for (int x = -1; x <= 1; ++x) {
-                    const auto found = shafts.find({cell.x + x, cell.y + y, cell.z + z, mounted});
-                    if (found == shafts.end())
+                    const auto found = shafts_ro.find({cell.x + x, cell.y + y, cell.z + z, cand.mounted});
+                    if (found == shafts_ro.end())
                         continue;
                     for (const auto &site : found->second) {
-                        if (reseated[site.row])
-                            continue;
-                        const bool cross_component = d.curves[site.row].source_component != component;
-                        // A lock boundary is allowed to borrow a nearby rail
-                        // only at a measured crown/relief seam. This closes
-                        // the exposed root strip without letting refill cross
-                        // the parting or an unrelated surface.
-                        if (cross_component && !mounted && !crown_seam(sample.position, q))
+                        if (!cand.allow_cross_component && d.curves[site.row].source_component != cand.component)
                             continue;
                         const auto path = final_path(site.row);
                         const auto left = path[site.edge].sample.position;
                         const auto chord = path[site.edge + 1].sample.position - left;
-                        const auto t = std::clamp(dot(target - left, chord) / std::max(1e-20f, dot(chord, chord)), 0.f, 1.f);
+                        const auto t = std::clamp(dot(cand.target - left, chord) / std::max(1e-20f, dot(chord, chord)), 0.f, 1.f);
                         const auto on_edge = left + chord * t;
-                        const auto gap = length(target - on_edge);
-                        if (gap < (mounted ? 1.42f : .94f) * mm) {
-                            if (visited[site.row] != sample_id) {
-                                ++covered;
-                                visited[site.row] = sample_id;
-                            }
-                            continue;
-                        }
-                        if (gap > (back ? 8.4f : 6.1f) * mm)
-                            continue;
-                        if (dot(path[site.edge].sample.outward, sample.normal) < (mounted ? -.05f : .43f) ||
-                            (back && std::abs(path[site.edge + 1].sample.position.z - path[site.edge].sample.position.z) <
-                                .33f * length(path[site.edge + 1].sample.position - path[site.edge].sample.position)))
-                            continue;
-                        neighbors.emplace_back(gap + (d.curves[site.row].kind == CurveKind::conformal_undercoat ? 0.f : .35f * mm),
-                                               SeamStation{site.row, site.edge, on_edge, t});
+                        if (!visit(SeamStation{site.row, site.edge, on_edge, t}, length(cand.target - on_edge), path, chord))
+                            return;
                     }
                 }
-        if (covered >= (mounted ? 2u : 8u) || neighbors.empty())
+    };
+    const auto coverage_radius = [&](bool mounted) { return (mounted ? 1.42f : .94f) * mm; };
+    parallel_ranges(total_samples, o.thread_count, 256, [&](std::size_t first_k, std::size_t last_k) {
+        for (std::size_t k = first_k; k < last_k; ++k) {
+            const auto &sample = sample_at(k);
+            const auto q = relative(sample.position);
+            const auto component = a.faces[sample.ref.face].component;
+            const bool mounted = relief(component) && dot(unit(q), sample.normal) > .2f;
+            const bool back = rear(q) && sample.normal.x < -.35f;
+            const bool crown = !mounted && crown_seam(sample.position, q);
+            if ((!mounted && !back && (!crown || sample.normal.z < .27f)) ||
+                aperture_zone(a, sample.position))
+                continue;
+            auto &out_c = candidates[k];
+            out_c.k = k;
+            out_c.component = component;
+            out_c.mounted = mounted;
+            out_c.back = back;
+            out_c.allow_cross_component = mounted || crown;
+            out_c.cell = cell_at(sample.position, mounted ? relief_pitch : pitch, mounted);
+            out_c.target = sample.position - sample.normal * (.24f * mm);
+            auto &neighbors = out_c.neighbors;
+            visit_edges(out_c, [&](SeamStation site, float gap, auto path, Vec3f chord) {
+                if (gap < coverage_radius(mounted) || gap > (back ? 8.4f : 6.1f) * mm ||
+                    dot(path[site.edge].sample.outward, sample.normal) < (mounted ? -.05f : .43f) ||
+                    (back && std::abs(chord.z) < .33f * length(chord)))
+                    return true;
+                const float penalty = d.curves[site.row].kind == CurveKind::conformal_undercoat ? 0.f : .35f * mm;
+                neighbors.emplace_back(gap + penalty, site);
+                return true;
+            });
+            if (neighbors.empty())
+                continue;
+            std::stable_sort(neighbors.begin(), neighbors.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+        }
+    });
+    // Coverage changes after each committed move. Check only the spans
+    // that survive the ordered CPU geometry and residual tests.
+    std::vector<std::size_t> covered_at(count, total_samples);
+    ArcStations arc;
+    for (const auto &cand : candidates) {
+        if (cand.neighbors.empty())
             continue;
-        std::stable_sort(neighbors.begin(), neighbors.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+        const auto &sample = sample_at(cand.k);
+        if (stitched[0] >= max_reseat && stitched[1] >= max_reseat)
+            break;
+        const auto component = cand.component;
+        const bool mounted = cand.mounted;
+        const bool back = cand.back;
+        if (stitched[back] >= max_reseat)
+            continue;
+        const auto tile = cell_at(sample.position, shell_pitch, false);
+        if (const auto seen = filled.find(tile); seen != filled.end() && seen->second >= 12)
+            continue;
+        const auto target = cand.target;
+        const unsigned threshold = mounted ? 2u : 8u;
+        unsigned covered = 0;
+        visit_edges(cand, [&](SeamStation site, float gap, auto, Vec3f) {
+            if (gap < coverage_radius(mounted) && covered_at[site.row] != cand.k) {
+                covered_at[site.row] = cand.k;
+                ++covered;
+            }
+            return covered < threshold;
+        });
+        if (covered >= threshold)
+            continue;
         unsigned accepted = 0;
-        for (const auto &[distance, site] : neighbors) {
+        for (const auto &neighbor : cand.neighbors) {
+            const auto &site = neighbor.second;
             if (reseated[site.row])
                 continue;
             const auto path = final_path(site.row);
             const auto join = final_join(site.row);
-            ArcStations arc;
             arc.set(path);
             const float station = std::lerp(arc.distance[site.edge], arc.distance[site.edge + 1], site.t);
             const float width = std::min({35.f * mm, station - arc.distance[join], arc.distance.back() - station + 4.f * mm});
@@ -3355,11 +3669,11 @@ void RootedRefinement::reseat_and_pack() {
             if (!valid || last == 0 || sampling_fault(seam, join, mm).error > 0.f ||
                 curve_residual(seam, join, mm) > std::max(1.015f, curve_residual(path, join, mm)))
                 continue;
-            for (unsigned j = first; j <= std::min(last + 1, unsigned(path.size() - 1)); ++j) {
+            const unsigned seg_end = std::min(last + 1, unsigned(path.size() - 1));
+            const auto filter = d.curves[site.row].source_component == component ? component : invalid_id;
+            for (unsigned j = first; j <= seg_end; ++j) {
                 const auto from = seam[j - 1].sample.position, to = seam[j].sample.position;
-                const bool cross_component = d.curves[site.row].source_component != component;
-                if (crosses_cavity(a, from, to) ||
-                    !source_span_supported(a, from, to, 4.2f * mm, cross_component ? invalid_id : component) ||
+                if (crosses_cavity(a, from, to) || !source_span_supported(a, from, to, 4.2f * mm, filter) ||
                     open_head_edit_blocked(a, to)) {
                     valid = false;
                     break;
@@ -3370,6 +3684,7 @@ void RootedRefinement::reseat_and_pack() {
             extras[site.row].path.swap(seam);
             extras[site.row].join = join;
             reseated[site.row] = true;
+            index_shaft(site.row, mounted, std::max(join + 1u, first - 1u), seg_end + 1u, true);
             ++stitched[back];
             if (++accepted >= (mounted ? 2u : 12u) - covered || stitched[back] >= max_reseat)
                 break;
@@ -3395,12 +3710,58 @@ void RootedRefinement::reseat_and_pack() {
     d.points.swap(packed);
 }
 
-void RootedRefinement::clear_and_compact() {
+void RootedRefinement::clear_and_compact(bool head_groom) {
+    if (head_groom && !a.explicit_head && !a.scalp.is_explicit && a.strips.empty()) {
+        // These guides also serve as the atomic fallback for a small solve.
+        // Never compact a render family because its original driver failed.
+        parallel_ranges(d.guide_curve_count, o.thread_count, 64, [&](auto first, auto last) {
+            InferredStem stem{a};
+            std::vector<DraftPoint> trial;
+            for (auto i = first; i < last; ++i) {
+                const auto &curve = d.curves[i];
+                auto path = std::span(d.points).subspan(curve.points.first, curve.points.count);
+                if (unsigned(curve.pin.triangle) >= a.scalp.mesh.triangles.size())
+                    throw SolveError(MTG_INTERNAL_ERROR, "Missing inferred guide pin");
+                if (stem.clear(curve, path))
+                    continue;
+                const auto n = stem.normal(curve.pin.triangle);
+                for (float lift : {.25f, .5f, 1.f, 2.f, 4.f, 8.f}) {
+                    trial.assign(path.begin(), path.end());
+                    float arc = 0;
+                    for (unsigned j = 1; j < path.size() && arc < 32.f * mm; ++j) {
+                        arc += length(path[j].sample.position - path[j - 1].sample.position);
+                        auto &p = trial[j].sample.position;
+                        const auto pin = pin_to_scalp(a.scalp, p, 25.f * mm);
+                        if (!pin)
+                            continue;
+                        const auto axis = j == 1 ? n : stem.normal(pin->triangle);
+                        const auto foot = j == 1 ? path.front().sample.position : scalp_pin_position(a.scalp, *pin);
+                        const auto move = axis * std::max(0.f, lift * mm - dot(p - foot, axis));
+                        if (dot(move, move) > 0 && !crosses_part(a, p, p + move) && !crosses_cavity(a, p, p + move))
+                            p = p + move;
+                    }
+                    if (!stem.clear(curve, trial))
+                        continue;
+                    bool smooth = true;
+                    for (unsigned j = 2; j < path.size(); ++j) {
+                        const auto v = trial[j - 1].sample.position;
+                        smooth &= dot(unit(v - trial[j - 2].sample.position),
+                                      unit(trial[j].sample.position - v)) > .709f;
+                    }
+                    if (smooth) {
+                        std::copy(trial.begin(), trial.end(), path.begin());
+                        break;
+                    }
+                }
+            }
+        });
+        return;
+    }
     if (a.explicit_head || a.scalp.is_explicit) {
         const auto clearance_start = PostpassClock::now();
         const bool authored_clearance = a.scalp.is_explicit || !a.explicit_head->closed_oriented;
         std::vector<TubeClearance> results(count);
-        std::vector<std::uint8_t> pin_diagnostics(authored_clearance ? count : 0);
+        std::vector<std::uint8_t> pin_diagnostics(a.scalp.is_explicit ? count : 0);
         std::vector<unsigned> keeps(count);
         parallel_ranges(count, o.thread_count, 128, [&](auto first, auto last) {
             std::vector<Vec3f> offsets;
@@ -3440,20 +3801,23 @@ void RootedRefinement::clear_and_compact() {
                         if (!supported_lower_launch(a, path.first(join + 1)))
                             results[i] = TubeClearance::no_clear_prefix;
                     }
-                    pin_diagnostics[i] = std::uint8_t(result.invalid_pin) | (std::uint8_t(result.head_launch) << 1);
+                    if (a.scalp.is_explicit)
+                        pin_diagnostics[i] = std::uint8_t(result.invalid_pin) | (std::uint8_t(result.head_launch) << 1);
                 } else {
                     results[i] = clear_curve_tube(a, o, path, offsets, votes, keeps[i]);
                 }
             }
         });
+        const auto blocked = [](TubeClearance result) {
+            return result == TubeClearance::blocked_pin || result == TubeClearance::no_clear_prefix;
+        };
+        bool reject = false;
         for (const auto result : results) {
+            reject |= blocked(result);
             refine_diagnostics.adjusted += result == TubeClearance::adjusted;
             refine_diagnostics.trimmed += result == TubeClearance::trimmed;
             refine_diagnostics.blocked_roots += result == TubeClearance::blocked_pin;
         }
-        const auto blocked = [](TubeClearance result) {
-            return result == TubeClearance::blocked_pin || result == TubeClearance::no_clear_prefix;
-        };
         if (a.scalp.is_explicit) {
             for (std::size_t i = 0; i < count; ++i) {
                 refine_diagnostics.invalid_scalp_pins += (pin_diagnostics[i] & 1) != 0;
@@ -3463,7 +3827,6 @@ void RootedRefinement::clear_and_compact() {
                 refine_diagnostics.surviving_scalp_roots += d.curves[i].pin.triangle >= 0;
             }
         }
-        const bool reject = std::any_of(results.begin(), results.end(), blocked);
         if (refine_diagnostics.trimmed || reject) {
             std::vector<CurveId> guide_remap(d.guide_curve_count, invalid_id);
             std::vector<LockId> lock_remap(d.guide_curve_count, invalid_id);
@@ -3507,13 +3870,25 @@ void RootedRefinement::clear_and_compact() {
 } // namespace
 
 double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
-                           const SolveOptions &o, GroomDraft &d) {
+                           const SolveOptions &o, GroomDraft &d, bool head_groom) {
     refine_diagnostics = {};
     RootedRefinement work{a, f, g, o, d};
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    if (work.count >= 4096u && a.strips.empty()) {
+        if (!d.gpu_accel && d.gpu_attempt.backend.empty())
+            d.gpu_accel = GpuSurfaceAccel::create(a, d.gpu_attempt);
+        work.gpu = d.gpu_accel;
+    }
+    refine_diagnostics.gpu = d.gpu_accel ? d.gpu_accel->stats() : d.gpu_attempt;
+    if (refine_diagnostics.gpu.backend.empty()) {
+        refine_diagnostics.gpu.backend = "none";
+        refine_diagnostics.gpu.fallback_reason = a.strips.empty() ? "below_gpu_threshold" : "authored_strips";
+    }
+#endif
     if (!a.strips.empty()) {
         // These lanes are already sampled and pinned in their own chart.
         // Volume combing/refill would transfer them across UV seams and masks.
-        work.clear_and_compact();
+        work.clear_and_compact(head_groom);
         return 0.;
     }
     work.fit_and_comb();
@@ -3527,12 +3902,29 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     work.resolve_sampling();
     refine_diagnostics.sampling_ms = refine_elapsed(stage);
     stage = PostpassClock::now();
+    const auto t_align = PostpassClock::now();
     work.align_families();
+    const double align_ms = refine_elapsed(t_align);
+    const auto t_reseat = PostpassClock::now();
     work.reseat_and_pack();
-    geodesic_detail::settle_launches(a, f, d);
+    const double reseat_only_ms = refine_elapsed(t_reseat);
+    const auto t_settle = PostpassClock::now();
+    geodesic_detail::settle_launches(a, f, d, o.thread_count);
+    const double settle_ms = refine_elapsed(t_settle);
+    const auto t_win = PostpassClock::now();
     finish_launch_windows(a, f, o, d);
+    const double win_ms = refine_elapsed(t_win);
     refine_diagnostics.reseat_pack_ms = refine_elapsed(stage);
-    work.clear_and_compact();
+    if (const char *v = std::getenv("MTG_GPU_VERBOSE"); v && v[0] == '1') {
+        std::fprintf(stderr, "[MTG-GPU] reseat_pack breakdown: align=%.1fms reseat=%.1fms settle=%.1fms launch_win=%.1fms\n",
+                     align_ms, reseat_only_ms, settle_ms, win_ms);
+        std::fflush(stderr);
+    }
+    work.clear_and_compact(head_groom);
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    if (d.gpu_accel)
+        refine_diagnostics.gpu = d.gpu_accel->stats();
+#endif
     return work.crown_ms;
 }
 } // namespace mtg

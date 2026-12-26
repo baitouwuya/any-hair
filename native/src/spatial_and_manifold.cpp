@@ -1,6 +1,7 @@
 #include "groom_internal.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <ostream>
 #include <cmath>
@@ -529,7 +530,7 @@ void traverse_slots(const TriangleBvh &b, Distance distance, Leaf visit, float &
         unsigned node;
         float distance;
     };
-    std::array<Entry, 64> stack{};
+    std::array<Entry, 64> stack;
     int top = 1;
     stack[0] = {0, distance(b.nodes[0].bounds)};
     while (top) {
@@ -559,7 +560,25 @@ struct Entry4 {
     float dist;
 };
 
-inline void push_sorted4(std::array<Entry4, 128> &stack, int &top, Entry4 *hits, int nhit) noexcept {
+// Only entries below top are live. Enumerate set bits in lane order so
+// equal distances retain the same front-to-back traversal order.
+inline void push_sorted4(std::array<Entry4, 128> &stack, int &top, const Bvh4Node &node,
+                         unsigned mask, const float distances[4]) noexcept {
+    if (!mask)
+        return;
+    if (std::has_single_bit(mask)) {
+        const auto k = std::countr_zero(mask);
+        if (node.child[k] != ~0u)
+            stack[top++] = {node.child[k], node.count[k], distances[k]};
+        return;
+    }
+    Entry4 hits[4];
+    int nhit = 0;
+    for (; mask; mask &= mask - 1) {
+        const auto k = std::countr_zero(mask);
+        if (node.child[k] != ~0u)
+            hits[nhit++] = {node.child[k], node.count[k], distances[k]};
+    }
     // Sort ascending by dist, then push farthest first so closest sits on top of stack.
     for (int i = 1; i < nhit; ++i) {
         const auto key = hits[i];
@@ -684,6 +703,30 @@ inline int ray_box4_entry(const Bvh4Node &n, Vec3f origin, Vec3f dir, Vec3f inv_
         _mm_storeu_ps(out_t, tmin);
         return _mm_movemask_ps(_mm_cmple_ps(tmin, tmax));
     }
+    // Axis-aligned roof and cavity rays still clip four boxes at once.
+    // Keep the scalar division path for overflowing reciprocals.
+    if (std::isfinite(inv_dir.x) && std::isfinite(inv_dir.y) && std::isfinite(inv_dir.z) &&
+        std::isfinite(dir.x) && std::isfinite(dir.y) && std::isfinite(dir.z) &&
+        std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z)) {
+        __m128 lo = _mm_setzero_ps(), hi = _mm_set1_ps(limit);
+        __m128 valid = _mm_cmpeq_ps(lo, lo);
+        const auto clip = [&](const float *lower, const float *upper, float x, float d, float inv) {
+            const auto a = _mm_load_ps(lower), b = _mm_load_ps(upper), o = _mm_set1_ps(x);
+            if (d == 0.f) {
+                valid = _mm_and_ps(valid, _mm_and_ps(_mm_cmple_ps(a, o), _mm_cmple_ps(o, b)));
+                return;
+            }
+            const auto u = _mm_mul_ps(_mm_sub_ps(a, o), _mm_set1_ps(inv));
+            const auto v = _mm_mul_ps(_mm_sub_ps(b, o), _mm_set1_ps(inv));
+            lo = _mm_max_ps(lo, _mm_min_ps(u, v));
+            hi = _mm_min_ps(hi, _mm_max_ps(u, v));
+        };
+        clip(n.min_x, n.max_x, origin.x, dir.x, inv_dir.x);
+        clip(n.min_y, n.max_y, origin.y, dir.y, inv_dir.y);
+        clip(n.min_z, n.max_z, origin.z, dir.z, inv_dir.z);
+        _mm_storeu_ps(out_t, lo);
+        return _mm_movemask_ps(_mm_and_ps(valid, _mm_cmple_ps(lo, hi)));
+    }
 #endif
     int mask = 0;
     for (int k = 0; k < 4; ++k) {
@@ -740,7 +783,7 @@ bool has_within(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float rea
         return false;
     };
     if (!b.nodes4.empty()) {
-        std::array<Entry4, 128> stack{};
+        std::array<Entry4, 128> stack;
         int top = 1;
         stack[0] = {0u, 0u, root_d};
         while (top) {
@@ -755,14 +798,7 @@ bool has_within(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float rea
             const auto &n = b.nodes4[e.idx];
             float d2[4];
             const int mask = box4_distance2(n, p, limit, d2);
-            if (!mask)
-                continue;
-            Entry4 hits[4];
-            int nhit = 0;
-            for (int k = 0; k < 4; ++k)
-                if ((mask & (1 << k)) && n.child[k] != ~0u)
-                    hits[nhit++] = {n.child[k], n.count[k], d2[k]};
-            push_sorted4(stack, top, hits, nhit);
+            push_sorted4(stack, top, n, mask, d2);
         }
         return false;
     }
@@ -770,7 +806,7 @@ bool has_within(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float rea
         unsigned node;
         float distance;
     };
-    std::array<Entry, 64> stack{};
+    std::array<Entry, 64> stack;
     int top = 1;
     stack[0] = {0, root_d};
     while (top) {
@@ -798,7 +834,7 @@ bool has_within(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float rea
 Vec3f closest_scalp_weights(Vec3f a, Vec3f b, Vec3f c, Vec3f p) noexcept;
 Vec3f scalp_interpolant(const std::vector<Vec3f> &vertices, Triangle t, Vec3f w) noexcept;
 
-template <bool ExplicitScalp = false, class Accept>
+template <bool ExplicitScalp = false, bool PinOnly = false, class Accept>
 std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, Vec3f p, float reach,
                                   Accept accept, FaceId seed_face = invalid_id) {
     std::optional<SurfaceHit> hit;
@@ -865,7 +901,7 @@ std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, 
     if (!b.nodes4.empty()) {
         const float root_d = box_distance2(b.root_bounds, p);
         if (root_d <= limit && std::isfinite(root_d)) {
-            std::array<Entry4, 128> stack{};
+            std::array<Entry4, 128> stack;
             int top = 1;
             stack[0] = {0u, 0u, root_d};
             while (top) {
@@ -880,20 +916,13 @@ std::optional<SurfaceHit> nearest(const CanonicalMesh &m, const TriangleBvh &b, 
                 const auto &n = b.nodes4[e.idx];
                 float d2[4];
                 const int mask = box4_distance2(n, p, limit, d2);
-                if (!mask)
-                    continue;
-                Entry4 hits[4];
-                int nhit = 0;
-                for (int k = 0; k < 4; ++k)
-                    if ((mask & (1 << k)) && n.child[k] != ~0u)
-                        hits[nhit++] = {n.child[k], n.count[k], d2[k]};
-                push_sorted4(stack, top, hits, nhit);
+                push_sorted4(stack, top, n, mask, d2);
             }
         }
     } else {
         traverse_slots(b, [&](const Aabb &box) { return box_distance2(box, p); }, visit_slot, limit);
     }
-    if (hit) {
+    if (hit && !PinOnly) {
         hit->distance = std::sqrt(limit);
         hit->normal = unit(face_cross(m, hit->ref.face));
     }
@@ -1107,7 +1136,7 @@ bool ray_any_hit(const CanonicalMesh &m, const TriangleBvh &tree, Vec3f origin, 
         return false;
     };
     if (!tree.nodes4.empty()) {
-        std::array<Entry4, 128> stack{};
+        std::array<Entry4, 128> stack;
         int top = 1;
         stack[0] = {0u, 0u, root_t};
         while (top) {
@@ -1122,14 +1151,7 @@ bool ray_any_hit(const CanonicalMesh &m, const TriangleBvh &tree, Vec3f origin, 
             const auto &n = tree.nodes4[e.idx];
             float t_ent[4];
             const int mask = ray_box4_entry(n, origin, dir, inv_dir, max_distance, t_ent);
-            if (!mask)
-                continue;
-            Entry4 hits[4];
-            int nhit = 0;
-            for (int k = 0; k < 4; ++k)
-                if ((mask & (1 << k)) && n.child[k] != ~0u)
-                    hits[nhit++] = {n.child[k], n.count[k], t_ent[k]};
-            push_sorted4(stack, top, hits, nhit);
+            push_sorted4(stack, top, n, mask, t_ent);
         }
         return false;
     }
@@ -1137,7 +1159,7 @@ bool ray_any_hit(const CanonicalMesh &m, const TriangleBvh &tree, Vec3f origin, 
         unsigned node;
         float distance;
     };
-    std::array<Entry, 64> stack{};
+    std::array<Entry, 64> stack;
     int top = 1;
     stack[0] = {0, root_t};
     while (top) {
@@ -1219,7 +1241,7 @@ std::optional<SurfaceHit> ray_cast(const CanonicalMesh &m, const TriangleBvh &tr
     if (!tree.nodes4.empty()) {
         const float root_t = ray_box_entry(origin, dir, inv_dir, tree.root_bounds, limit);
         if (root_t <= limit && std::isfinite(root_t)) {
-            std::array<Entry4, 128> stack{};
+            std::array<Entry4, 128> stack;
             int top = 1;
             stack[0] = {0u, 0u, root_t};
             while (top) {
@@ -1234,14 +1256,7 @@ std::optional<SurfaceHit> ray_cast(const CanonicalMesh &m, const TriangleBvh &tr
                 const auto &n = tree.nodes4[e.idx];
                 float t_ent[4];
                 const int mask = ray_box4_entry(n, origin, dir, inv_dir, limit, t_ent);
-                if (!mask)
-                    continue;
-                Entry4 hits[4];
-                int nhit = 0;
-                for (int k = 0; k < 4; ++k)
-                    if ((mask & (1 << k)) && n.child[k] != ~0u)
-                        hits[nhit++] = {n.child[k], n.count[k], t_ent[k]};
-                push_sorted4(stack, top, hits, nhit);
+                push_sorted4(stack, top, n, mask, t_ent);
             }
         }
     } else {
@@ -1308,8 +1323,10 @@ bool scalp_approach_supported(const SourceAnalysis &s, Vec3f from, Vec3f to, boo
             if (first_axis && std::abs(dot(*first_axis, axis)) >= .94f)
                 continue;
             const auto front = ray_cast(s.mesh, s.exterior_bvh, p, axis, channel);
+            if (!front || !(dot(front->normal, axis) > .22f))
+                continue;
             const auto back = ray_cast(s.mesh, s.exterior_bvh, p, axis * -1.f, channel);
-            if (front && back && dot(front->normal, axis) > .22f && dot(back->normal, axis) < -.22f) {
+            if (back && dot(back->normal, axis) < -.22f) {
                 // One pair can straddle an open crescent or a neighboring
                 // lock. Require a second independent witness of enclosure.
                 if (first_axis)
@@ -1321,14 +1338,17 @@ bool scalp_approach_supported(const SourceAnalysis &s, Vec3f from, Vec3f to, boo
     };
     if (!supported(.50f))
         return false;
-    if (length(delta) <= 2.f * shell_reach)
+    const float span = length(delta);
+    if (span <= 2.f * shell_reach)
         return true;
     if (!supported(.25f) || !supported(.75f))
         return false;
-    const int extra = int(std::ceil(length(delta) / (4.f * shell_reach)));
-    for (int i = 0; extra > 2 && i < extra; ++i)
-        if (!supported((i + .5f) / extra))
+    const int extra = int(std::ceil(span / (4.f * shell_reach)));
+    for (int i = 0; extra > 2 && i < extra; ++i) {
+        const float station = (i + .5f) / extra;
+        if (station != .25f && station != .50f && station != .75f && !supported(station))
             return false;
+    }
     return true;
 }
 
@@ -1389,8 +1409,8 @@ float local_sheet_side(Vec3f point, Vec3f seat, Vec3f normal) noexcept {
 
 std::optional<ScalpPin> pin_to_scalp(const ScalpSurface &s, Vec3f p, float max_reach) {
     const auto any_face = [](FaceId) { return true; };
-    const auto h = s.is_explicit ? nearest<true>(s.mesh, s.bvh, p, max_reach, any_face)
-                                 : nearest(s.mesh, s.bvh, p, max_reach, any_face);
+    const auto h = s.is_explicit ? nearest<true, true>(s.mesh, s.bvh, p, max_reach, any_face)
+                                 : nearest<false, true>(s.mesh, s.bvh, p, max_reach, any_face);
     if (!h)
         return {};
     const auto t = s.mesh.triangles[h->ref.face];

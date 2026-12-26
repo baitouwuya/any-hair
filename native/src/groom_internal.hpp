@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -23,6 +24,31 @@
 // Only the fixed C views in mesh_to_groom_c_api.h cross the DLL boundary.
 #pragma pack(push, 8)
 namespace mtg {
+
+class GpuSurfaceAccel;
+
+struct GpuAccelStats {
+    bool active{};
+    std::string backend;
+    std::string adapter_name;
+    std::string fallback_reason;
+    double upload_ms{};
+    double dispatch_ms{};
+    double fit_pass1_ms{};
+    double silhouettes_ms{};
+    double reseat_pack_ms{};
+    double root_streams_ms{};
+    double root_refill_ms{};
+    std::uint64_t queries{};
+    std::uint32_t dispatches{};
+    std::uint32_t fit_pass1_dispatches{};
+    std::uint32_t silhouettes_dispatches{};
+    std::uint32_t reseat_pack_dispatches{};
+    double settle_launches_ms{};
+    std::uint32_t settle_launches_dispatches{};
+    std::uint32_t root_streams_dispatches{};
+    std::uint32_t root_refill_dispatches{};
+};
 
 using VertexId = std::int32_t;
 using FaceId = std::int32_t;
@@ -819,6 +845,10 @@ struct GroomDraft {
     std::uint32_t thin_shell_curves{};
     std::uint32_t unresolved_sampling_curves{};
     bool tracked_plaits{}; // Groom-only section tracking; cards retain the original local feature IDs.
+    // Solve-local accelerator ownership. BVH upload is shared by root_groom and
+    // rooted_refinement when a later stage opts into the same GPU context.
+    std::shared_ptr<GpuSurfaceAccel> gpu_accel;
+    GpuAccelStats gpu_attempt;
     PostpassProfile postpass;
 };
 
@@ -900,12 +930,13 @@ void bridge_crown_gaps(const SourceAnalysis&, const FlowAndFeatures&, const Solv
 
 // Refine rooted rest geometry while preserving curve order, lock IDs and scalp pins.
 [[nodiscard]] double refine_rooted_curves(const SourceAnalysis&, const FlowAndFeatures&, const GeodesicField&,
-    const SolveOptions&, GroomDraft&);
+    const SolveOptions&, GroomDraft&, bool head_groom = false);
 
 // Head hair only, after all dense lane and follower edits. Reuse the exact
 // clamped spline and swept-radius tests used by the rooted refinement pass.
 [[nodiscard]] std::array<Vec3f, 4> guide_bezier_span(std::span<const DraftPoint>, unsigned span);
-[[nodiscard]] bool guide_tube_clear(const SourceAnalysis&, const DraftCurve&, std::span<DraftPoint>);
+[[nodiscard]] bool guide_tube_clear(const SourceAnalysis&, const DraftCurve&, std::span<DraftPoint>,
+                                    bool check_inferred = true);
 void synthesize_macro_guides(const SourceAnalysis&, const FlowAndFeatures&, const SolveOptions&, GroomDraft&);
 
 // Flat owning arrays to back the C views. Final-stage pack writes native float

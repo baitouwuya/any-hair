@@ -3,6 +3,29 @@
 
 #include "precision_internal.hpp"
 
+// Internal head-hair handoff between reduction, final grouping and emission.
+namespace mtg::motion_detail {
+struct MacroReduction {
+    const char *status;
+    const char *reason;
+    unsigned before, after;
+};
+enum class DriverMatch : unsigned char { exact, component_fallback, incompatible };
+
+// Domain boundaries are mandatory. A component mismatch can drive motion
+// only when no exact match exists. Only exact bindings can attract fibers.
+inline DriverMatch driver_match(const DraftCurve &curve, const DraftCurve &guide, bool same_domain) {
+    if (!same_domain || guide.points.count < 2)
+        return DriverMatch::incompatible;
+    return curve.source_component == guide.source_component ? DriverMatch::exact : DriverMatch::component_fallback;
+}
+
+[[nodiscard]] MacroReduction reduce_macro_guides(const SourceAnalysis &, const FlowAndFeatures &,
+                                                const SolveOptions &, GroomDraft &, std::vector<int> *basins = nullptr);
+[[nodiscard]] std::vector<DriverMatch> classify_drivers(const SourceAnalysis &, const GroomDraft &, std::span<const int>);
+void enforce_motion_lock_budget(const SourceAnalysis &, GroomDraft &, unsigned limit);
+} // namespace mtg::motion_detail
+
 namespace mtg::tail_detail {
 using namespace precision_detail;
 using Path = std::vector<DraftPoint>;
@@ -106,12 +129,19 @@ struct Basin {
 
     std::optional<ScalpPin> follicle(Vec3f q) const {
         const auto &skin = a.scalp;
-        if (skin.is_explicit || a.explicit_head)
+        if (skin.is_explicit) {
+            if (auto seat = project_explicit_scalp(skin, q, .43f * r))
+                return seat->pin;
+            return std::nullopt;
+        }
+        if (a.explicit_head)
             return pin_to_scalp(skin, q, .43f * r);
         // Nearest-point projection has finite-area preimages at convex
         // vertices. A radial intersection keeps distinct seeds distinct.
         if (auto h = ray_cast(skin.mesh, skin.bvh, head, unit(q - head), 1.55f * r)) {
-            const auto [face, w] = h->ref;
+            auto [face, w] = h->ref;
+            w = {std::max(0.f, w.x), std::max(0.f, w.y), std::max(0.f, w.z)};
+            w = w * (1.f / (w.x + w.y + w.z));
             return ScalpPin{face, w, scalp_pin_uv(skin, face, w)};
         }
         return std::nullopt;
@@ -374,17 +404,23 @@ inline bool bundle_lane(const Basin &b, const Arch &arch, DraftCurve &curve, Pat
     return true;
 }
 
-inline bool certify(const SourceAnalysis &a, const DraftCurve &curve, Path &path, std::span<const DraftPoint> old) {
+inline bool certify(const SourceAnalysis &a, const DraftCurve &curve, Path &path,
+                    const DraftCurve &original, std::span<const DraftPoint> old) {
     const float r = a.cranial.skull_radius;
     const auto join = curve.scalp_gather_end;
-    if (join < 2 || join + 1 >= path.size())
+    if (join < 2 || join + 1 >= path.size() ||
+        unsigned(curve.pin.triangle) >= a.scalp.mesh.triangles.size())
         return false;
+    if (a.scalp.is_explicit && a.scalp.face_binding[curve.pin.triangle].island !=
+                                   a.scalp.face_binding[original.pin.triangle].island)
+        return false;
+    path.front().stream_u = 0.f;
     float arc = 0.f, turn = 0.f;
     Vec3f previous{};
     for (std::size_t i = 1; i < path.size(); ++i) {
         const auto d = path[i].sample.position - path[i - 1].sample.position;
         const float distance = length(d);
-        if (distance < 1.e-4f * r)
+        if (!(distance >= 1.e-4f * r) || !std::isfinite(distance))
             return false;
         const auto tangent = d * (1.f / distance);
         if (i > 1) {
@@ -400,6 +436,9 @@ inline bool certify(const SourceAnalysis &a, const DraftCurve &curve, Path &path
     }
     if (turn > 2.07f)
         return false;
+    const auto root = scalp_pin_position(a.scalp, curve.pin);
+    if (!(length(root - path.front().sample.position) <= a.frame.scene_mm(.005f)))
+        return false;
     ArcStations stations;
     stations.set(old);
     std::size_t k = 0;
@@ -409,11 +448,13 @@ inline bool certify(const SourceAnalysis &a, const DraftCurve &curve, Path &path
         point.radius = source.radius;
         point.volume_depth = source.volume_depth;
     }
-    return guide_tube_clear(a, curve, path);
+    // A failed inferred master must not discard a render's certified tail
+    // trace. Authored scalp and head barriers still apply to both populations.
+    return guide_tube_clear(a, curve, path, curve.kind == CurveKind::macro_guide);
 }
 
 inline void trace_tail_basins(const SourceAnalysis &a, const FlowAndFeatures &flow, const SolveOptions &o,
-                              GroomDraft &d) {
+                              GroomDraft &d, std::span<int> owner) {
     // Resolve only after the ordinary solver has separated and fitted
     // the distal locks. A sink trace owns its own seeds, pins and order;
     // no downward attachment gradient or follower edit acts on it later.
@@ -434,7 +475,6 @@ inline void trace_tail_basins(const SourceAnalysis &a, const FlowAndFeatures &fl
     }
     const auto count = d.curves.size();
     const auto r = a.cranial.skull_radius;
-    std::vector<int> owner(count, -1);
     std::vector<float> angle(count);
     std::vector<std::vector<std::pair<float, unsigned>>> crossings(basins.size());
     auto original = [&](std::size_t i) {
@@ -506,7 +546,7 @@ inline void trace_tail_basins(const SourceAnalysis &a, const FlowAndFeatures &fl
                 const bool ok = bundle[i] ? bundle_lane(basins[k], arches[k], trial, path, old, seed, angle[i], attempt)
                                           : cap_lane(basins[k], trial, path, seed);
                 trial.authored_shell_entry = 0;
-                if (ok && certify(a, trial, path, old)) {
+                if (ok && certify(a, trial, path, d.curves[i], old)) {
                     // New section samples need their own material witness.
                     // The old index can now be far down the waving trunk.
                     if (bundle[i]) {
@@ -539,5 +579,23 @@ inline void trace_tail_basins(const SourceAnalysis &a, const FlowAndFeatures &fl
         points.insert(points.end(), path.begin(), path.end());
     }
     d.points.swap(points);
+    // Include lanes that already entered a measured collar without needing a
+    // retrace. Choose the closest collar deterministically when they overlap.
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto &c = d.curves[i];
+        if (owner[i] >= 0 || c.braid_bundle >= 0 || c.updo_region >= 0 ||
+            (c.feature >= 0 && flow.features[c.feature].kind == FeatureKind::ahoge))
+            continue;
+        const auto exit = original(i)[c.scalp_gather_end].sample.position - a.cranial.head_center;
+        float best = INFINITY;
+        for (int k = 0; k < int(flow.tail_ties.size()); ++k) {
+            const auto &tie = flow.tail_ties[k];
+            const float distance = sq(exit - tie.center);
+            if (distance <= tie.radius * tie.radius && distance < best) {
+                best = distance;
+                owner[i] = k;
+            }
+        }
+    }
 }
 } // namespace mtg::tail_detail

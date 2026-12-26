@@ -86,6 +86,12 @@ interface MtgWasmModule extends Partial<CardsWasmApi> {
   _mtg_wasm_curve_offsets(s: WasmPtr): WasmPtr;
   _mtg_wasm_curve_root_uv(s: WasmPtr): WasmPtr;
   _mtg_wasm_curve_lock_id(s: WasmPtr): WasmPtr;
+  _mtg_wasm_curve_foreground_tier?(s: WasmPtr): WasmPtr;
+  _mtg_wasm_curve_updo_region?(s: WasmPtr): WasmPtr;
+  _mtg_wasm_curve_braid_bundle?(s: WasmPtr): WasmPtr;
+  _mtg_wasm_curve_source_component?(s: WasmPtr): WasmPtr;
+  _mtg_wasm_curve_scalp_gather_end?(s: WasmPtr): WasmPtr;
+  _mtg_wasm_curve_root_triangle?(s: WasmPtr): WasmPtr;
   _mtg_wasm_point_positions_xyz(s: WasmPtr): WasmPtr;
   _mtg_wasm_point_radius(s: WasmPtr): WasmPtr;
   _mtg_wasm_point_source_color_rgba(s: WasmPtr): WasmPtr;
@@ -563,15 +569,16 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) =>
         ? [fittedCenter[0], fittedCenter[1], fittedCenter[2]]
         : [mod._mtg_wasm_frame_origin_x(session), mod._mtg_wasm_frame_origin_y(session), mod._mtg_wasm_frame_origin_z(session)];
       const frameScale = mod._mtg_wasm_frame_scale(session);
+      // The head frame normalizes geometry. Only the solver's calibrated millimeter is a metric scale.
+      const mm = facial ? stats.world_units_per_mm ?? frameScale : stats.groom_mm_world;
+      const worldUnitsPerMeter = typeof mm === 'number' && Number.isFinite(mm) && mm > 0 ? 1000 * mm : 1;
       // Facial packing uses a characteristic strand length for adaptive spline
       // subdivision, not a fitted skull. Rendering uses the actual packed bounds.
-      const mm = facial ? stats.world_units_per_mm ?? frameScale : stats.groom_mm_world;
       const medianMm = stats.strand_length_mm_p50;
       const headRadius = facial
         ? frameScale * (typeof medianMm === 'number' && medianMm > 0 ? medianMm : 1)
         : typeof stats.skull_radius_world === 'number' && stats.skull_radius_world > 0
-          ? stats.skull_radius_world : 0.095 * frameScale;
-      const worldUnitsPerMeter = typeof mm === 'number' && Number.isFinite(mm) && mm > 0 ? 1000 * mm : 1;
+          ? stats.skull_radius_world : 0.095 * worldUnitsPerMeter;
 
       const totalCurves = mod._mtg_wasm_curve_count(session);
       const guideCount = mod._mtg_wasm_guide_count(session);
@@ -642,6 +649,19 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) =>
       const guideColor = sliceWords(mod.HEAPF32, pColOut, guidePtStart * 4, guidePointCount * 4);
       const guideRootUv = sliceWords(mod.HEAPF32, mod._mtg_wasm_curve_root_uv(session), 0, guideCount * 2);
       const guideLockId = sliceWords(mod.HEAP32, mod._mtg_wasm_curve_lock_id(session), 0, guideCount);
+      // Older builds may expose only a subset. Never read address zero as a column.
+      const column = (getter?: (s: WasmPtr) => WasmPtr) => {
+        const ptr = typeof getter === 'function' && getter(session);
+        return ptr ? sliceWords(mod.HEAP32, ptr, 0, guideCount) : undefined;
+      };
+      const guideColumns = {
+        guideForegroundTier: column(mod._mtg_wasm_curve_foreground_tier),
+        guideUpdoRegion: column(mod._mtg_wasm_curve_updo_region),
+        guideBraidBundle: column(mod._mtg_wasm_curve_braid_bundle),
+        guideSourceComponent: column(mod._mtg_wasm_curve_source_component),
+        guideScalpGatherEnd: column(mod._mtg_wasm_curve_scalp_gather_end),
+        guideRootTriangle: column(mod._mtg_wasm_curve_root_triangle),
+      };
 
       const scalpVertexCount = mod._mtg_wasm_scalp_vertex_count(session);
       const scalpTriangleCount = mod._mtg_wasm_scalp_triangle_count(session);
@@ -679,6 +699,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) =>
         guideColor,
         guideRootUv,
         guideLockId,
+        ...guideColumns,
         scalpVertexCount,
         scalpTriangleCount,
         scalpPositions,
@@ -717,6 +738,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest | CardsWorkerRequest>) =>
         guideColor.buffer,
         guideRootUv.buffer,
         guideLockId.buffer,
+        ...Object.values(guideColumns).flatMap(values => values ? [values.buffer] : []),
         scalpPositions.buffer,
         scalpIndices.buffer,
         scalpUv.buffer,

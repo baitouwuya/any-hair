@@ -207,6 +207,48 @@ def _xgen_groom(stats):
 
 
 class TestAnyHairCliContract(unittest.TestCase):
+    def test_classic_limits_are_export_only_and_keep_three_file_bundle(self):
+        from anyhair.cli import _dispatch, build_parser
+
+        xgen = import_addon_core("xgen_export")
+        groom = _xgen_groom({})
+        t = np.linspace(0, 1, 12)
+        paths = [np.column_stack((1 + i*.1 + .05*t*t, 2 + .1*t, 3 + t)) for i in range(5)]
+        groom.curves.update(offsets=np.arange(6)*12, groom_guide=np.array([1]*4 + [0]),
+                            lock_id=np.arange(5), root_uv=np.zeros((5, 2)),
+                            updo_region=np.array([0, 1, 0, 1, -1]), root_triangle=np.zeros(5, int))
+        groom.points.update(positions_xyz=np.concatenate(paths), radius=np.full(60, .003),
+                            source_color_rgba=np.ones((60, 4)))
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+                xgen, "_write_archive", wraps=xgen._write_archive) as write:
+            root = Path(folder)
+            files = export_xgen_bundle(groom, root)
+            self.assertEqual(set(root.iterdir()), set(files))
+            self.assertEqual(len(files), 3)
+            full = write.call_args.args[1]
+            np.testing.assert_array_equal(full.n_vertices, [12]*4)
+            np.testing.assert_array_equal(full.points, xgen.blender_to_maya_cm(np.concatenate(paths[:4]), 25.).astype("<f4"))
+            self.assertIn("'bun'", files[-1].read_text(encoding="ascii"))
+            hair, _, _ = _write_groom_fixture(root)
+            parser = build_parser()
+            for command in ("groom", "convert"):
+                argv = [command, str(hair), str(root / command), "--format", "xgen", "--strand-count", "750",
+                        "--params-json", '{"xgen_max_curves":2,"xgen_guide_cv_count":6}']
+                with patch.object(commands, "find_native_library", return_value=root / "unused"), \
+                     patch.object(commands, "solve_groom_mesh", return_value=groom) as solve:
+                    result = _dispatch(parser.parse_args(argv))
+                self.assertFalse(any(k.startswith("xgen") for k in solve.call_args.args[1]))
+                self.assertEqual(len(result["artifacts"]), 3)
+                reduced = write.call_args.args[1]
+                np.testing.assert_array_equal(reduced.n_vertices, [6, 6])
+                self.assertEqual(set(reduced.layout.layers), {"base_hair", "bun"})
+                np.testing.assert_array_equal(reduced.points[::6], full.points[reduced.groom_id*12])
+                script = Path(result["artifacts"][2]["path"]).read_text(encoding="ascii")
+                self.assertIn("EXPECTED_CURVES = 2\n", script)
+                self.assertIn("'base_hair'", script)
+                with self.assertRaisesRegex(CliError, "xgen_guide_cv_count"):
+                    _dispatch(parser.parse_args([*argv[:-1], '{"xgen_guide_cv_count":3}', "--dry-run"]))
+
     def test_xgen_scale_modes_head_and_facial_curve_width_and_scalp(self):
         xgen = import_addon_core("xgen_export")
         with tempfile.TemporaryDirectory() as folder:

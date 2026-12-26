@@ -38,6 +38,7 @@ MTG_FACIAL_FLAG_FORCE_OPEN_SHELL = 1 << 0
 MTG_FACIAL_FLAG_FORCE_CLOSED_VOLUME = 1 << 1
 MTG_FACIAL_FLAG_REQUIRE_EXPLICIT_FRONT = 1 << 2
 ATTR_XPBD_BIND_U = 'xpbd_bind_u'
+ATTR_FINISH_STRUCTURE = 'finish_structure'
 U32, I32, U64, F32, F64 = C.c_uint32, C.c_int32, C.c_uint64, C.c_float, C.c_double
 PF, PI = C.POINTER(F32), C.POINTER(I32)
 
@@ -1858,20 +1859,24 @@ def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_lengt
         end = np.asarray(scalp_gather_end, dtype=np.int64)
         if end.shape != first.shape or np.any(end < 2) or np.any(end >= tip - first):
             raise ValueError('Invalid scalp gather boundaries')
-    station = arc if reuse_station and arc.dtype == np.float32 else None
-    if station is not None:
-        if np.any(arc[first].view(np.uint32) != 0) or np.any(arc[tip] != 1.):
-            station = None
-        else:
-            for i in range(0, len(arc), _HOLD_BATCH_POINTS):
-                block = arc[i:i + _HOLD_BATCH_POINTS]
-                if not ((block >= 0.) & (block <= 1.)).all():
-                    station = None
-                    break
-    if station is None:
-        station = np.empty(len(arc), dtype=np.float32)
-        np.clip(arc, 0., 1., out=station)
-        station[first], station[tip] = 0., 1.
+        _validate_bind_stations(arc, offsets)
+        station = arc.astype(np.float32, copy=not reuse_station)
+    else:
+        # Legacy grooms supply an ombre factor instead of authored bind knots.
+        station = arc if reuse_station and arc.dtype == np.float32 else None
+        if station is not None:
+            if np.any(arc[first].view(np.uint32) != 0) or np.any(arc[tip] != 1.):
+                station = None
+            else:
+                for i in range(0, len(arc), _HOLD_BATCH_POINTS):
+                    block = arc[i:i + _HOLD_BATCH_POINTS]
+                    if not ((block >= 0.) & (block <= 1.)).all():
+                        station = None
+                        break
+        if station is None:
+            station = np.empty(len(arc), dtype=np.float32)
+            np.clip(arc, 0., 1., out=station)
+            station[first], station[tip] = 0., 1.
 
     hold = np.empty(len(points), dtype=np.float32)
     carry = 0.
@@ -1915,6 +1920,19 @@ def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_lengt
     return station, hold
 
 
+def _validate_bind_stations(station, offsets):
+    """Authored knots must be usable for interpolation on every open curve."""
+    import numpy as np
+
+    if (not np.isfinite(station).all() or np.any(station[offsets[:-1]] != 0.)
+            or np.any(station[offsets[1:] - 1] != 1.)):
+        raise ValueError('Native groom requires finite bind stations from 0 to 1')
+    unordered = station[1:] <= station[:-1]
+    unordered[offsets[1:-1] - 1] = False
+    if np.any(unordered):
+        raise ValueError('Native groom has nonmonotone bind stations')
+
+
 def facial_dynamics_fields(station, offsets, gather_end=None):
     """Keep the native guide stations and hold the first part of every bristle."""
     import numpy as np
@@ -1923,13 +1941,7 @@ def facial_dynamics_fields(station, offsets, gather_end=None):
     if gather_end is not None and (gather_end.shape != roots.shape or np.any(gather_end < 2)
                                    or np.any(gather_end >= tips - roots)):
         raise ValueError('Native facial groom has invalid gather boundaries')
-    if (not np.isfinite(station).all() or np.any((station < 0.) | (station > 1.))
-            or np.any(station[roots] != 0.) or np.any(station[tips] != 1.)):
-        raise ValueError('Native facial groom has invalid bind stations')
-    decreases = station[1:] < station[:-1]
-    decreases[roots[1:] - 1] = False
-    if np.any(decreases):
-        raise ValueError('Native facial groom has nonmonotone bind stations')
+    _validate_bind_stations(station, offsets)
     t = np.clip((station - .14) / .51, 0., 1.)
     hold = 1. - t * t * (3. - 2. * t)
     return station, hold
@@ -1942,28 +1954,74 @@ _GUIDE_RENDER_FIELDS = frozenset(('clump_offset_xyz', 'finish_allowance', 'outwa
 
 
 def _read_diagnostics(out):
+    if not out.stats_json or not out.stats_json_byte_count:
+        raise ValueError('Missing native groom diagnostics')
     info = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
     if not isinstance(info, dict):
         raise ValueError('Native groom diagnostics must be a JSON object')
     return info
 
 
-def write_curves(hair, out, *, guides, diagnostics=None):
+def _validate_guide_invariants(out, *, facial):
+    """Check both halves of the native output before mutating either Curves datablock."""
     import numpy as np
+
     split, total = out.stats.guide_curve_count, out.curve_count
     if not 0 < split < total or total - split != out.stats.render_curve_count:
         raise ValueError('Invalid guide/render partitions in native groom')
-    a, b = (0, split) if guides else (split, total)
     off = _view(out.curves.offsets, total + 1).ravel()
+    if off[0] != 0 or off[-1] != out.point_count or np.any(np.diff(off.astype(np.int64)) < 4):
+        raise ValueError('Invalid native curve offsets (cubic curves require at least four controls)')
+
+    def column(name):
+        return _view(getattr(out.curves, name), total).ravel()
+
+    flags = column('groom_guide')
+    if np.any(flags[:split] != 1) or np.any(flags[split:] != 0):
+        raise ValueError('Native groom_guide flags disagree with the guide prefix')
+    donor = column('guide_curve_index')
+    if not np.array_equal(donor[:split], np.arange(split)):
+        raise ValueError('Each native guide must reference itself')
+    if np.any((donor[split:] < 0) | (donor[split:] >= split)):
+        raise ValueError('Native render donor is outside the guide prefix')
+
+    locks = column('lock_id')
+    count = out.stats.macro_lock_count
+    if facial:
+        # Facial parents name macro centers, never attachments or motion donors.
+        centers = column('parent_lock_id')
+        if not np.array_equal(locks, donor):
+            raise ValueError('Facial lock_id must equal guide_curve_index')
+        if (not 0 < count <= split or np.any((centers < 0) | (centers >= count))
+                or not np.array_equal(centers[:count], np.arange(count))
+                or not np.array_equal(centers, centers[donor])):
+            raise ValueError('Invalid facial macro center in parent_lock_id')
+        if np.any(column('parent_u') != -1) or np.any(_view(out.points.parent_point_u, out.point_count) != -1):
+            raise ValueError('Facial macro groups require scalp-pinned parent stations')
+    elif (not 0 < count <= split or np.any((locks < 0) | (locks >= count))
+          or not np.array_equal(locks[split:], locks[donor[split:]])):
+        raise ValueError('Invalid head-hair motion lock or donor mismatch')
+
+    station = _view(out.points.xpbd_bind_u, out.point_count).ravel()
+    _validate_bind_stations(station, off)
+    return off, station
+
+
+def write_curves(hair, out, *, guides, diagnostics=None):
+    import numpy as np
+    info = diagnostics if diagnostics is not None else getattr(out, 'diagnostics', None)
+    if info is None:
+        # Direct callers may construct an output without using solve().
+        out.diagnostics = info = _read_diagnostics(out)
+    facial = info.get('solver_mode') == 'facial'
+    off, stations = _validate_guide_invariants(out, facial=facial)
+    split, total = out.stats.guide_curve_count, out.curve_count
+    a, b = (0, split) if guides else (split, total)
     lengths = np.diff(off[a:b + 1])
-    if off[0] != 0 or off[-1] != out.point_count or lengths.min() < 2:
-        raise ValueError('Invalid native curve offsets')
     start, stop = int(off[a]), int(off[b])
     hair.add_curves(lengths.tolist())
     # An endpoint-clamped cubic B-spline gives every emitted render fiber
     # and master guide C2 continuity and passes through its UV-pinned root.
-    if lengths.min() < 4:
-        raise ValueError('A full-span cubic groom requires at least four controls per curve')
     hair.set_types(type='NURBS')
     _attribute(hair, 'nurbs_order', 'CURVE', 'INT8', np.full(len(lengths), 4, dtype=np.int32))
     _attribute(hair, 'knots_mode', 'CURVE', 'INT8', np.ones(len(lengths), dtype=np.int32))
@@ -1993,14 +2051,10 @@ def write_curves(hair, out, *, guides, diagnostics=None):
             reference = np.median(values[::max(1, len(values) // 4096), :3], axis=0).tolist()
         if field == 'radius' and guides:
             _attribute(hair, 'groom_width', 'POINT', 'FLOAT', values * 2)
-    info = diagnostics if diagnostics is not None else getattr(out, 'diagnostics', None)
-    if info is None:
-        # Direct callers may construct an output without using solve().
-        out.diagnostics = info = _read_diagnostics(out)
     regions = _view(out.curves.updo_region, total)[a:b, 0]
     gather_end = _view(out.curves.scalp_gather_end, total)[a:b, 0]
-    station = _view(out.points.xpbd_bind_u, out.point_count)[start:stop, 0]
-    if info.get('solver_mode') == 'facial':
+    station = stations[start:stop]
+    if facial:
         bind_u, hold = facial_dynamics_fields(station, local, gather_end)
     else:
         bind_u, hold = dynamics_fields(
