@@ -42,7 +42,7 @@ XGEN_SCALE_RAW_CM = "RAW_CM"
 XGEN_SCALE_CALIBRATED = "GROOM_CALIBRATED"
 XGEN_SCALE_CUSTOM = "CUSTOM"
 DEFAULT_GUIDE_CAP = 320
-DEFAULT_GUIDE_CV_COUNT = 10
+DEFAULT_GUIDE_CV_COUNT = 24
 MAYA_BASIS = np.array(((1., 0., 0.), (0., 0., 1.), (0., -1., 0.)))
 MAYA_BASIS.flags.writeable = False
 
@@ -580,7 +580,8 @@ def _arc_stations(points: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarra
 
 
 def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: int,
-                  scalp: XGenScalpData | None = None) -> XGenCurveData:
+                  scalp: XGenScalpData | None = None, *, render_groups=None, render_points=None,
+                  render_offsets=None) -> XGenCurveData:
     n = len(data.n_vertices)
     if min(operator.index(cap), operator.index(guide_cv_count)) < 0:
         raise ValueError("XGen curve and CV limits must be nonnegative")
@@ -590,11 +591,16 @@ def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: i
     reduce_count = 0 < cap < n
     offsets = np.r_[0, np.cumsum(data.n_vertices, dtype=np.int64)]
     prep = None
+    # A positive Classic limit is a ceiling. Even a small groom can contain
+    # coincident shafts with different root IDs. Zero keeps the authored set.
+    screen = profile == XGEN_GUIDES and scalp is not None and data.degree == 3 and cap > 0 and n > 1
     if profile == XGEN_GUIDES and (data.semantics or scalp is not None):
-        prep = xgen_guides.Preparation(data, offsets, scalp)
-    if not reduce_count and (not cv_limit or np.all(data.n_vertices <= cv_limit)):
+        detail = screen and cv_limit
+        prep = xgen_guides.Preparation(data, offsets, scalp, render_groups,
+                                       render_points if detail else None, render_offsets)
+    if not reduce_count and not screen and (not cv_limit or np.all(data.n_vertices <= cv_limit)):
         return data if prep is None else replace(data, layout=prep.layout(np.arange(n)))
-    if not reduce_count:
+    if not reduce_count and not screen:
         rows = np.arange(n)
     elif profile == XGEN_GUIDES:
         rows = (prep.select(cap) if scalp is not None else
@@ -604,9 +610,11 @@ def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: i
         rows = np.arange(cap, dtype=np.int64) * n // cap
     fits = {}
     if prep is not None and scalp is not None and data.degree == 3 and cv_limit:
-        prep.comb(rows)
-        if reduce_count:
+        if np.any(data.n_vertices[rows] > cv_limit):
+            prep.comb(rows)
+        if screen or reduce_count:
             rows, fits = prep.fit_selection(data, offsets, rows, cv_limit)
+            rows = prep.fitted_rows(rows, fits)
     counts = data.n_vertices[rows]
     if cv_limit:
         counts = np.minimum(counts, cv_limit)
@@ -626,6 +634,8 @@ def _limit_curves(data: XGenCurveData, profile: str, cap: int, guide_cv_count: i
         if count == stop - first:
             for source, dest in buffers:
                 dest[out:end] = source[first:stop]
+            if fits.get(row) is not None:
+                points[out:end] = fits[row][0]
         else:
             source_points = data.points[first:stop]
             fitted = fits.get(row)
@@ -1055,7 +1065,7 @@ def _binding_topology(scalp, expected):
     return list(counts)
 
 
-def _region_ptex(counts, labels):
+def _region_ptex(counts, labels, mask=None):
     # Ptex v1, one constant RGB8 texel per Catmull-Clark face. A non-quad
     # has one subface per corner. Clamp each edge to avoid color bleeding.
     import struct
@@ -1066,17 +1076,33 @@ def _region_ptex(counts, labels):
         repeats = 1 if corners == 4 else corners
         flags = 5 if corners == 4 else 13  # constant, constant neighborhood, optional subface
         info.append(struct.pack("<4B4i", 0, 0, 0, flags, -1, -1, -1, -1) * repeats)
-        rgb = region * 0x9e3779
-        colors.append(struct.pack("<3B", rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255) * repeats)
+        if mask is None:
+            rgb = region * 0x9e3779
+            pixel = struct.pack("<3B", rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255)
+        else:
+            pixel = struct.pack("<f", mask[region])
+        colors.append(pixel * repeats)
     pixels = b"".join(colors)
-    n = len(pixels) // 3
+    n = len(pixels) // (3 if mask is None else 4)
     faces = zlib.compress(b"".join(info))
     data = zlib.compress(pixels)
     level = zlib.compress(b"\0" * (4 * n))
-    header = struct.pack("<4sIIIiHH6IQII", b"Ptex", 1, 1, 0, -1, 3, 1, n, 40,
+    dtype, channels = (0, 3) if mask is None else (3, 1)
+    header = struct.pack("<4sIIIiHH6IQII", b"Ptex", 1, 1, dtype, -1, channels, 1, n, 40,
                          len(faces), len(data), 16, 4, len(level), 0, 0)
     return (header + b"\0"*40 + faces + data + struct.pack("<QII", len(level), len(level), n)
             + level + b"\0"*8)
+
+
+def _write_ptex(xg, description, scalp_transform, relative, data):
+    directory = xg.expandFilepath(relative, description)
+    if not directory or not os.path.isabs(directory) or "$" in directory:
+        raise ValueError("Cannot resolve the XGen description data path")
+    if not os.path.isdir(directory):
+        os.makedirs(directory)
+    patch = scalp_transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+    with open(os.path.join(directory, patch + ".ptx"), "wb") as stream:
+        stream.write(data)
 
 
 def _region_map(xg, palette, description, scalp_transform, counts, labels):
@@ -1084,15 +1110,7 @@ def _region_map(xg, palette, description, scalp_transform, counts, labels):
         return
     try:
         relative = "${DESC}/paintmaps/anyhairRegions"
-        directory = xg.expandFilepath(relative, description)
-        if not directory or not os.path.isabs(directory) or "$" in directory:
-            raise ValueError("Cannot resolve the XGen description data path")
-        if not os.path.isdir(directory):
-            os.makedirs(directory)
-        patch = scalp_transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-        path = os.path.join(directory, patch + ".ptx")
-        with open(path, "wb") as stream:
-            stream.write(_region_ptex(counts, labels))
+        _write_ptex(xg, description, scalp_transform, relative, _region_ptex(counts, labels))
         if not xg.setAttr("regionMap", relative, palette, description, "SplinePrimitive"):
             raise RuntimeError("XGen refused regionMap")
         if not xg.setAttr("regionMask", "1.0", palette, description, "SplinePrimitive"):
@@ -1100,6 +1118,25 @@ def _region_map(xg, palette, description, scalp_transform, counts, labels):
     except (ImportError, AttributeError, IOError, OSError, TypeError, RuntimeError, ValueError) as exc:
         cmds.warning("AnyHair: Ptex region isolation unavailable for {}. Check the description data path "
                      "and set Region Map and Region Mask manually. {}".format(description, exc))
+
+
+def _classic_density(xg, palette, description, scalp, counts, labels, density, rates):
+    if not rates:
+        return density
+    average, values = rates
+    if labels and len(values) > 2:
+        # The Random generator samples the mask as a multiplier in [0,1].
+        peak = float(max(values))
+        try:
+            relative = "${DESC}/paintmaps/anyhairDensity"
+            mask = [v / peak for v in values]
+            _write_ptex(xg, description, scalp, relative, _region_ptex(counts, labels, mask))
+            if not xg.setAttr("mask", "map('" + relative + "')", palette, description, "RandomGenerator"):
+                raise RuntimeError("XGen refused the density mask")
+            return density * (peak / 10000.0)
+        except (AttributeError, IOError, OSError, TypeError, RuntimeError, ValueError) as exc:
+            cmds.warning("AnyHair: using average lock density for {}. {}".format(description, exc))
+    return density * (average / 10000.0)
 
 
 def _classic(scalp, shapes, name, arnold):
@@ -1122,10 +1159,12 @@ def _classic(scalp, shapes, name, arnold):
             raise RuntimeError("Duplicate Classic guide names in Alembic.")
     area = _scalp_preflight(scalp)
     # Refuse implausible densities before creating a collection or binding patches.
-    if area < 8000.0 / 1000000.0:
+    population = 32000.0 if CLASSIC_DENSITY else 8000.0
+    peak = max([1.] + [max(v) / 10000.0 for _, v in (CLASSIC_DENSITY or {}).values()])
+    if area < population * peak / 1000000.0:
         raise RuntimeError("Binding area is too small for Classic XGen (over 1,000,000 hairs/cm^2). "
                            "Check the export scale mode before binding.")
-    density = 8000.0 / area
+    density = population / area
     scalp_transform = _parent(scalp)
     namespace = scalp_transform.rsplit("|", 1)[-1].rpartition(":")[0]
     prefix = namespace + ":" if namespace else ""
@@ -1174,7 +1213,8 @@ def _classic(scalp, shapes, name, arnold):
             if not faces or len(labels) != len(counts) or set(labels) - {0} != set(regions):
                 raise RuntimeError("Invalid Classic region assignment for " + requested)
         description = _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions,
-                                    faces, curves, density, arnold, counts, labels)
+                                    faces, curves, density, arnold, counts, labels,
+                                    (CLASSIC_DENSITY or {}).get(layer))
         previous_descriptions.add(description)
         descriptions.append(description)
     cmds.hide(sources)
@@ -1184,7 +1224,7 @@ def _classic(scalp, shapes, name, arnold):
 
 
 def _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions,
-                  faces, curves, density, arnold, counts, labels):
+                  faces, curves, density, arnold, counts, labels, rates=None):
     description = requested
     try:
         cmds.select(faces, replace=True)
@@ -1217,10 +1257,18 @@ def _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions
                 cmds.warning("AnyHair: Using FileRenderer. Load MtoA before XGen to enable Arnold in Preview/Output.")
         if not arnold and not xg.setActive(palette, description, "FileRenderer"):
             raise RuntimeError("XGen refused its FileRenderer output mode.")
+        density = _classic_density(xg, palette, description, scalp_transform, counts, labels, density, rates)
         if not xg.setAttr("density", str(density), palette, description, "RandomGenerator"):
             raise RuntimeError("XGen could not set the initial density.")
         if not xg.setAttr("width", "0.015", palette, description, "SplinePrimitive"):
             raise RuntimeError("XGen could not set the initial width.")
+        # Keep enough primitive samples for curled guides. Do not create an
+        # uninitialized ClumpingFXModule: it requires project-specific maps.
+        try:
+            if xg.attrExists("fxCVCount", palette, description, "SplinePrimitive"):
+                xg.setAttr("fxCVCount", "32", palette, description, "SplinePrimitive")
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            cmds.warning("AnyHair: check Modifier CV Count on {}. {}".format(description, exc))
         cmds.select(curves, replace=True)
         # xgmCurveToGuide uses the selected transforms and a description name.
         cmds.xgmCurveToGuide(description=description, deleteCurve=False)
@@ -1461,6 +1509,7 @@ def _maya_loader_script(path: Path, *, profile: str, scalp_path: Path | None, gr
         f"BINDING_WARNING = {py_literal(binding_warning)}\n"
         f"EXPECTED_CURVES = {curve_count}\n"
         f"CLASSIC_LAYOUT = {layout.payload() if layout is not None else None!r}\n"
+        f"CLASSIC_DENSITY = {layout.density if layout is not None else None!r}\n"
         f"HIDE_IMPORTED_SCALP = {hide_imported_scalp!r}\n"
         + _MAYA_LOADER
     )
@@ -1493,7 +1542,7 @@ def export_xgen_groom(
     fallback. The result records "authored_guides" or "render_fallback" for
     Classic and None for Interactive. Interactive uses the evaluated viewport
     strands, including Finish, when evaluate_modifiers is enabled. The default
-    Classic budget is 320 guides with at most 10 CVs each. A positive guide_cv_count
+    Classic budget is 320 guides with at most 24 CVs each. A positive guide_cv_count
     must exceed the curve degree and only applies to Classic. Set max_curves=0 to keep
     every strand and guide_cv_count=0 to keep every original CV on exported guides.
     Count reduction selects at most one guide per exact root. Curved cubic guides
@@ -1571,7 +1620,19 @@ def export_xgen_groom(
                                                               geometry_only=not export_scalp))
         else:
             scalp = None
-        curves = _limit_curves(authored, profile, cap, cv_limit, scalp)
+        render_groups = render_points = render_offsets = None
+        if profile == XGEN_GUIDES and source != groom_obj and scalp is not None:
+            hair = groom_obj.data
+            render_groups = _attribute(hair, "lock_id", "CURVE", "INT")
+            if (render_groups is not None and cv_limit and 0 < cap < len(authored.n_vertices)
+                    and "scalp_gather_end" in (authored.semantics or {})):
+                render_offsets = _collection_values(hair.curve_offset_data, "value", np.int32)
+                local = _collection_values(hair.position_data, "vector", np.float32, 3)
+                if len(render_offsets) == len(render_groups):
+                    render_offsets = np.append(render_offsets, np.int32(len(local)))
+                render_points = _world_points(local, _world_matrix(groom_obj), scale_cm)
+        curves = _limit_curves(authored, profile, cap, cv_limit, scalp, render_groups=render_groups,
+                               render_points=render_points, render_offsets=render_offsets)
         if not export_scalp:
             scalp = None
 

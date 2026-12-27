@@ -90,6 +90,8 @@ underscore field names.
 Use `--format xgen` with `groom` or `--groom-format xgen` with `convert`. The bundle includes curve Alembic, a UV-mapped scalp OBJ and a Python loader for a Y-up Maya scene in centimetres.
 
 - `--xgen-profile guides` (default) exports Classic guides. Use `interactive` for Interactive Groom render strands.
+- Classic exports keep up to 320 guides and 24 CVs per guide. Shorter guides keep their authored counts. Override either ceiling with `--params-json '{"xgen_max_curves":320,"xgen_guide_cv_count":18}'`. Set a ceiling to `0` to disable it. Set both to `0` to keep every original guide and CV.
+- The Maya loader uses separate descriptions and Ptex regions for locks that diverge after the root. When each native guide has identifiable render followers, the loader also distributes a target of 32,000 hairs by lock population. Check Maya warnings if the project data path is unavailable or a density map is rejected.
 - `--xgen-scale-mode scene` (default) converts metres per input unit to centimetres by multiplying by 100. Use `raw-cm` for a 1:1 Maya round trip or `calibrated` for the solver’s physical head or facial scale.
 - `--xgen-scale-mode custom` requires `--xgen-scale-cm` with a positive finite number of centimetres per world unit.
 

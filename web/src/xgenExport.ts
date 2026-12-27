@@ -24,7 +24,7 @@ export type XGenProfile = 'XGEN_GUIDES' | 'XGEN_INTERACTIVE';
 export type XGenScaleMode = 'SCENE_METERS_TO_CM' | 'RAW_CM' | 'GROOM_CALIBRATED' | 'CUSTOM';
 
 export const DEFAULT_GUIDE_CAP = 320;
-export const DEFAULT_GUIDE_CV_COUNT = 10;
+export const DEFAULT_GUIDE_CV_COUNT = 24;
 
 export interface XGenExportOptions {
   scaleMode?: XGenScaleMode;
@@ -33,7 +33,7 @@ export interface XGenExportOptions {
   /** Defaults to 320 for Classic and unlimited for Interactive. Zero keeps all curves.
    * Reducing the Classic count selects at most one guide per exact root. */
   maxCurves?: number;
-  /** Classic only. Zero preserves CVs. Curved cubic guides are fitted to their evaluated shape.
+  /** Classic only. Defaults to 24. Zero preserves CVs. Curved cubic guides are fitted to their evaluated shape.
    * Positive limits must exceed the curve degree. */
   guideCvCount?: number;
 }
@@ -356,6 +356,31 @@ function solveControls(design: Basis[], targets: Vec[], n: number, tip: Vec, tan
 
 type Comb = { normal: Vec; direction: Vec };
 
+// Keep successive distal derivatives forward relative to the source's
+// Greville chords, including the unconstrained least-squares tip handle.
+function guardTip(q: Vec[], reference: Vec[], exit: Vec) {
+  const first = Math.max(2, q.length - 1 - Math.ceil(.25 * (q.length - 1)));
+  const original = q.slice();
+  for (const scale of [1,.5,.25,.125,0]) {
+    for (let i = first; i < q.length-1; i++) {
+      q[i] = add(reference[i],mul(sub(original[i],reference[i]),scale));
+    }
+    let previous: Vec | undefined, clear = true;
+    for (let i = first; i < q.length; i++) {
+      const edge = unit(sub(q[i],q[i-1]));
+      if (dot(edge,unit(sub(reference[i],reference[i-1]))) < .35 ||
+          (previous && dot(previous,edge) < 0)) clear = false;
+      previous = edge;
+    }
+    if (clear && dot(previous!,exit) >= .35) return;
+  }
+  const k = q.length-1;
+  if (dot(unit(sub(q[k],q[k-1])),exit) < .35) {
+    const handle = Math.min(distance(q[k],q[k-1]),.35*distance(q[k],q[k-2]));
+    q[k-1] = sub(q[k],mul(exit,handle));
+  }
+}
+
 function fitCubic(points: Vec[], count: number, gather: number, surface?: Surface, comb?: Comb) {
   const p = points.map(v => sub(v, points[0]));
   let tangent = unit(p.find(v => norm(v) > 0)!);
@@ -366,12 +391,25 @@ function fitCubic(points: Vec[], count: number, gather: number, surface?: Surfac
   }
   if (deviation <= 1e-6 * extent) return undefined;
   const spans = Math.max(192, 12 * (p.length - 3));
-  const arc = arcLengths(samples(p, spans)), length = arc[spans];
-  const extra = Math.min(.32, .055 * (count - 3)) * length;
+  const path = samples(p, spans), arc = arcLengths(path), length = arc[spans];
+  const budget = count - 3;
+  const extra = Math.min(.32, .055 * budget, 2.2 / budget) * length;
   const source = greville(p.length);
   const throat = gather > 1 && gather < p.length-1 ? interpolate(arc, source[gather] * spans) : undefined;
   const metric = arc.map(s => s + extra * (1 - Math.exp(-s / 1.45)) +
-    (throat === undefined ? 0 : .16 * length * (1 + Math.tanh((s - throat) / 1.2)) * .5));
+    (throat === undefined ? 0 : Math.min(.16, 1/budget) * length * (1 + Math.tanh((s - throat) / 1.2)) * .5));
+  if (budget >= 8) {
+    const bends = new Float64Array(spans + 1);
+    let prev = unit(sub(path[1], path[0]));
+    for (let i = 1; i < spans; i++) {
+      const next = unit(sub(path[i+1], path[i]));
+      bends[i] = bends[i-1] + distance(next, prev);
+      prev = next;
+    }
+    bends[spans] = bends[spans-1];
+    const factor = length / (3 * Math.max(budget, bends[spans]));
+    for (let i = 0; i <= spans; i++) metric[i] += factor * bends[i];
+  }
   const start = metric[0], total = metric[spans] - start;
   for (let i = 0; i <= spans; i++) metric[i] = (metric[i] - start) / total;
   const sourceU = (v: number) => station(v, metric) / spans;
@@ -401,7 +439,10 @@ function fitCubic(points: Vec[], count: number, gather: number, surface?: Surfac
   q[0] = points[0];
   q[count-1] = points[points.length-1];
   const clear = !surface || clearLaunch(q, surface, !!comb);
-  return { q, clear, stations: greville(count).map(v => station(sourceU(v), source)) };
+  const parameter = greville(count).map(sourceU);
+  guardTip(q,Array.from(parameter,u => add(evaluate(p,basis(p.length,u)),points[0])),
+    unit(sub(path[path.length-1],path[path.length-2])));
+  return { q, clear, stations: parameter.map(u => station(u,source)) };
 }
 
 // Project the worst violated evaluated sample while keeping both pins fixed.
@@ -502,6 +543,7 @@ function before(a: QueueEntry, b: QueueEntry): boolean {
 
 class Surface {
   readonly graph: Link[][];
+  readonly centers: Vec[] = [];
   readonly area: number[] = [];
   readonly outward: Vec[] = [];
   readonly topology: [number, number];
@@ -513,7 +555,7 @@ class Surface {
     const n = faces.length / 3;
     this.graph = Array.from({ length: n }, () => []);
     const vertices = indices(verts.length/3).map(i => point(verts, i));
-    const centers: Vec[] = [], midpoints: Vec[] = [];
+    const centers = this.centers, midpoints: Vec[] = [];
     const edges = new Map<number, number>();
     const topology = new DataView(new ArrayBuffer(n * 16));
     for (let i = 0; i < n; i++) {
@@ -561,6 +603,31 @@ class Surface {
     this.tree = build(indices(n));
   }
 
+  // A signed projection can jump across a concave fold. Test actual intersections.
+  crosses(q: Vec[]): boolean {
+    const path = samples(q, 64 * (q.length-3)), arc = arcLengths(path);
+    const hit = (a: Vec, b: Vec, box: Box): boolean => {
+      for (let k = 0; k < 3; k++) {
+        if (Math.max(a[k], b[k]) < box.low[k] || Math.min(a[k], b[k]) > box.high[k]) return false;
+      }
+      if (!('faces' in box)) return hit(a, b, box.left) || hit(a, b, box.right);
+      for (const i of box.faces) {
+        const tri = this.triangles[i], n = this.normals[i];
+        const h = dot(sub(a, tri[0]), n), g = dot(sub(b, tri[0]), n);
+        if (h*g > 0 || Math.abs(h-g) <= 1e-12) continue;
+        const p = add(a, mul(sub(b, a), h/(h-g)));
+        if (distance(p, closestPoint(p, tri, n)) < 1e-7) return true;
+      }
+      return false;
+    };
+    for (let i = 1; i < path.length && arc[i-1] < 3; i++) {
+      if (arc[i] <= .005) continue;
+      const at = (d: number) => add(path[i-1], mul(sub(path[i], path[i-1]), (d-arc[i-1])/(arc[i]-arc[i-1])));
+      if (hit(arc[i-1] < .005 ? at(.005) : path[i-1], arc[i] > 3 ? at(3) : path[i], this.tree)) return true;
+    }
+    return false;
+  }
+
   closest(p: Vec, hint = 0) {
     let face = hint >= 0 && hint < this.graph.length ? hint : 0;
     let best = Infinity, nearest: Vec = p;
@@ -584,6 +651,20 @@ class Surface {
     visit(this.tree);
     const normal = this.outward[face];
     return { face, normal, signed: dot(sub(p, nearest), normal) };
+  }
+
+  // Either adjacent face may win an edge tie after float32 scene conversion.
+  pinEdges(field: Int32Array, picked: number[], faces: number[], roots: Vec[]) {
+    const occupied = new Set(picked.map(i => faces[i]));
+    for (const i of picked) for (const [j] of this.graph[faces[i]]) {
+      if (occupied.has(j)) continue;
+      const foot = closestPoint(roots[i], this.triangles[j], this.normals[j]);
+      if (distance(foot, roots[i]) <= 2e-5) {
+        field[j] = i;
+        occupied.add(j);
+      }
+    }
+    return occupied;
   }
 
   // Reusing distances makes each FPS update visit only the newly covered cells.
@@ -661,26 +742,8 @@ function structuralLayers(data: CurveData, columns: GuideSemantics, roots: Vec[]
       return braids.get(key)!;
     }
     if (updo?.[i] === 1) return 'bun';
-    return tier?.[i] === 2 || updo?.[i] === 3 ? 'fringe' : 'base_hair';
+    return tier?.[i] === 1 || tier?.[i] === 2 || updo?.[i] === 3 ? 'fringe' : 'base_hair';
   });
-  const fringe = indices(roots.length).filter(i => names[i] === 'fringe');
-  if (fringe.length >= 6 && fringe.length < roots.length) {
-    const lo: Vec = [...roots[0]], hi: Vec = [...roots[0]];
-    for (const r of roots) for (const k of [0,2]) {
-      lo[k] = Math.min(lo[k], r[k]);
-      hi[k] = Math.max(hi[k], r[k]);
-    }
-    const span = Math.max(hi[0]-lo[0], hi[2]-lo[2]);
-    const radial = roots.map<Vec>(r => [r[0]-(hi[0]+lo[0])/2, 0, r[2]-(hi[2]+lo[2])/2]);
-    const median = (k: number) => {
-      const values = fringe.map(i => radial[i][k]).sort(numeric);
-      return (values[(values.length-1) >> 1] + values[values.length >> 1])/2;
-    };
-    const front: Vec = [median(0), 0, median(2)];
-    if (norm(front) > .1*span) for (const i of fringe) {
-      if (dot(radial[i], unit(front)) <= .18*span) names[i] = 'base_hair';
-    }
-  }
   const base = indices(roots.length).filter(i => names[i] === 'base_hair' && (updo?.[i] ?? -1) < 0);
   const departure = gather?.slice() ?? new Int32Array(roots.length);
   const at = (i: number, j: number) => point(data.xyz, data.offsets[i]+j);
@@ -725,11 +788,32 @@ function structuralLayers(data: CurveData, columns: GuideSemantics, roots: Vec[]
       for (const i of rows) names[i] = name;
     }
   }
+  const fringe = indices(roots.length).filter(i => names[i] === 'fringe');
+  if (fringe.length >= 6) {
+    const lo: Vec = [...roots[0]], hi: Vec = [...roots[0]];
+    for (const r of roots) for (const k of [0,2]) {
+      lo[k] = Math.min(lo[k], r[k]);
+      hi[k] = Math.max(hi[k], r[k]);
+    }
+    const span = Math.max(hi[0]-lo[0], hi[2]-lo[2]);
+    const tips = roots.map((_,i) => at(i, data.counts[i]-1));
+    const bearing = tips.map<Vec>(t => [t[0]-(hi[0]+lo[0])/2, 0, t[2]-(hi[2]+lo[2])/2]);
+    const falling = fringe.filter(i => tips[i][1] < roots[i][1] - .1*span);
+    const bank = falling.length >= 6 ? falling : fringe;
+    const axis = mul(bank.reduce<Vec>((sum,i) => add(sum, unit(bearing[i])), [0,0,0]), 1/bank.length);
+    if (span > 0 && norm(axis) > .45) for (const i of base) {
+      if (names[i] === 'base_hair' && dot(bearing[i], unit(axis)) > .32*span &&
+          tips[i][1] < roots[i][1] - .1*span) names[i] = 'fringe';
+    }
+    if (span > 0 && norm(axis) > .45) for (const i of fringe) {
+      if ((columns.guideUpdoRegion?.[i] ?? -1) < 0 && tips[i][1] > roots[i][1] &&
+          dot(bearing[i],unit(axis)) < -.12*span) names[i] = 'base_hair';
+    }
+  }
   return names;
 }
 
-function stemFlow(data: CurveData, row: number, normal: Vec): Vec {
-  const p = curvePoints(data, row);
+function trajectory(data: CurveData, p: Vec[], normal: Vec) {
   const path = data.degree === 3 ? samples(p, Math.max(32, 3*p.length)-1) : p;
   const arc = arcLengths(path), length = arc[path.length-1];
   const at = (s: number) => {
@@ -737,13 +821,16 @@ function stemFlow(data: CurveData, row: number, normal: Vec): Vec {
     return add(path[i], mul(sub(path[i+1], path[i]), t-i));
   };
   const heading = (d: number) => unit(sub(at(Math.min(d, .85*length)), at(Math.min(.3, .2*length))));
-  const stem = unit(add(heading(1.5), mul(heading(4.5), .55)));
-  const projected = sub(stem, mul(normal, dot(stem, normal)));
-  return norm(projected) > .15 ? unit(projected) : stem;
+  const project = (v: Vec) => {
+    const flat = sub(v,mul(normal,dot(v,normal)));
+    return norm(flat) > .15 ? unit(flat) : v;
+  };
+  const launch = heading(1.5);
+  const stem = unit(add(launch, mul(heading(4.5), .55)));
+  return { flow: project(stem), launch: project(launch), body: indices(24).map(i => at((i+1)*length/24)) };
 }
 
-function flowPatches(surface: Surface, rows: number[], faces: number[], roots: Vec[], flow: Vec[],
-                     components: Int32Array | undefined, quality: Float64Array, regions: Int32Array) {
+function adjacentCells(surface: Surface, rows: number[], faces: number[]) {
   const cells = groupRows(rows, i => faces[i]);
   const distances = new Float64Array(surface.graph.length).fill(Infinity);
   const field = surface.flood(Array.from(cells, ([f, group]) => [f, group[0]]), distances);
@@ -763,10 +850,14 @@ function flowPatches(surface: Surface, rows: number[], faces: number[], roots: V
       if (j !== i && j >= 0) near.set(j, Math.min(near.get(j) ?? Infinity, distances[f]+cost+distances[g]));
     }
   }
-  const smooth = new Map<number, Vec>();
+  return { neighbors, field };
+}
+
+function launchQuality(surface: Surface, rows: number[], faces: number[], roots: Vec[], flow: Vec[],
+                       quality: Float64Array) {
+  const { neighbors } = adjacentCells(surface, rows, faces);
   for (const [i, near] of neighbors) {
     const local = [...near.keys()].filter(j => near.get(j)! <= 2.5 && distance(roots[i], roots[j]) <= 2.5).sort(numeric);
-    smooth.set(i, flow[i]);
     if (!local.length) continue;
     const mean = mul(local.reduce<Vec>((a, j) => add(a, flow[j]), [0,0,0]), 1/local.length);
     const agreement = dot(flow[i], mean);
@@ -778,11 +869,54 @@ function flowPatches(surface: Surface, rows: number[], faces: number[], roots: V
       return t > 0 && t < 1.5 && distance(delta, mul(relative, t)) < .12 && speed2 > .25;
     })) quality[i] *= .5;
     if (local.length >= 2 && agreement < -.5) {
-      smooth.set(i, unit(mean));
       quality[i] = .15;
     }
   }
+}
+
+// Measure both relative and absolute separation over the whole lock. For
+// parallel spans, allow longitudinal staggering without relaxing lateral error.
+function lockGap(a: Vec[], b: Vec[], rootDelta: Vec): number {
+  let gap2 = 0;
+  for (let k = 0; k < a.length; k++) {
+    const delta = sub(a[k], b[k]), relative = sub(delta, rootDelta);
+    let axis: Vec = [0,0,0];
+    if (k) {
+      const ta = unit(sub(a[k], a[k-1])), tb = unit(sub(b[k], b[k-1]));
+      if (dot(ta, tb) > .5) axis = unit(add(ta, tb));
+    }
+    const width = (v: Vec) => dot(v, v) - .75*dot(v, axis)**2;
+    gap2 = Math.max(gap2, Math.min(width(delta), width(relative)));
+  }
+  return Math.sqrt(gap2);
+}
+
+function patchGap(a: Vec[], b: Vec[], rootDelta: Vec, layer: string, relaxed = false) {
+  const gap = lockGap(a,b,rootDelta);
+  let total = 0, distal = 0, la = 0, lb = 0, peak = 0;
+  for (let k = 1; k < a.length; k++) {
+    const da = sub(a[k],a[k-1]), db = sub(b[k],b[k-1]);
+    const ta = unit(da), tb = unit(db), agreement = dot(ta,tb);
+    la += norm(da); lb += norm(db);
+    total += agreement;
+    if (k >= a.length-6) distal += agreement;
+    const axis = unit(add(ta,tb)), delta = sub(a[k],b[k]);
+    const width = (v: Vec) => Math.sqrt(Math.max(0,dot(v,v)-(agreement > .5 ? .94*dot(v,axis)**2 : 0)));
+    peak = Math.max(peak,Math.min(width(delta),width(sub(delta,rootDelta))));
+  }
+  total /= a.length-1;
+  distal /= 6;
+  if (layer.startsWith('fringe')) return distal < .40 || total < .65 ? Infinity : gap * 1.12;
+  const allowance = 1 + clamp((Math.min(la,lb)-8)/35,0,.85);
+  const width = total >= .76 && distal >= .45 ? Math.min(gap,Math.max(peak,.76*gap)/allowance) : gap;
+  return relaxed && total > .68 && distal > .4 ? width * (4.25/5.4) : width;
+}
+
+function flowPatches(surface: Surface, rows: number[], faces: number[], roots: Vec[], flow: Vec[], launch: Vec[],
+                     components: Int32Array | undefined, body: Vec[][], regions: Int32Array, layer: string) {
+  const { field, neighbors } = adjacentCells(surface, rows, faces);
   const parent = new Map(rows.map(i => [i, i]));
+  const groups = new Map(rows.map(i => [i, [i]]));
   function find(i: number): number {
     while (parent.get(i) !== i) {
       parent.set(i, parent.get(parent.get(i)!)!);
@@ -790,107 +924,291 @@ function flowPatches(surface: Surface, rows: number[], faces: number[], roots: V
     }
     return i;
   }
-  const clusterSum = new Map<number, Vec>(rows.map(i => [i, [...smooth.get(i)!] as Vec]));
-  const clusterMembers = new Map<number, number[]>(rows.map(i => [i, [i]]));
+  const edges: [number, number, number, boolean, number][] = [];
   for (const [i, near] of neighbors) {
-    const sortedNear = [...near.entries()].sort((a, b) => a[0] - b[0]);
-    for (const [j, gap] of sortedNear) {
-      if (i >= j) continue;
-      const ra = find(i), rb = find(j);
-      if (ra === rb) continue;
+    const extended = new Set(near.keys());
+    for (const k of near.keys()) for (const j of neighbors.get(k)!.keys()) extended.add(j);
+    for (const j of extended) {
+      if (j <= i) continue;
+      const shared = faces[i] === faces[j];
+      const d = Math.max(near.get(j) ?? 0, distance(roots[i], roots[j]));
+      if (!shared && d > 5.5) continue;
+      const gap = patchGap(body[i], body[j], sub(roots[i], roots[j]), layer);
+      if (!shared && gap > 5.4) continue;
       const same = !components || components[i] < 0 || components[j] < 0 || components[i] === components[j];
-      const d = Math.max(gap, distance(roots[i], roots[j]));
-      const sameFace = faces[i] === faces[j];
-      if (!sameFace) {
-        if (!(d <= (same ? 4 : 2.5) && dot(smooth.get(i)!, smooth.get(j)!) >= (same ? .55 : .70))) continue;
-        const mergedSum = add(clusterSum.get(ra)!, clusterSum.get(rb)!);
-        const mergedNorm = norm(mergedSum);
-        if (mergedNorm <= 1e-12) continue;
-        const mergedDir = mul(mergedSum, 1 / mergedNorm);
-        const memA = clusterMembers.get(ra)!, memB = clusterMembers.get(rb)!;
-        if (memA.some(m => dot(smooth.get(m)!, mergedDir) < .58) ||
-            memB.some(m => dot(smooth.get(m)!, mergedDir) < .58)) continue;
+      let agreement = dot(flow[i], flow[j]);
+      if (distance(roots[i],roots[j]) <= 1.6 && dot(launch[i],launch[j]) < .36)
+        agreement = Math.min(agreement,dot(launch[i],launch[j]));
+      const cost = d + gap + 2*(1-agreement) + (near.has(j) ? 0 : 1);
+      const coherent = near.has(j) && d <= (same ? 4.5 : 3.5) && agreement >= (same ? .55 : .70);
+      edges.push([shared ? -1 : cost, i, j, coherent, d]);
+    }
+  }
+  edges.sort((a,b) => a[0]-b[0] || a[1]-b[1] || a[2]-b[2]);
+  for (const [pairing,relax] of [[true,false],[true,true],[false,false],[false,true]]) {
+    if (relax && rows.length < 3) continue;
+    for (const [cost,i,j,coherent,d] of edges) {
+      const a = find(i), b = find(j);
+      if (a === b) continue;
+      const left = groups.get(a)!, right = groups.get(b)!;
+      if (cost >= 0) {
+        const minimum = Math.min(left.length, right.length);
+        if (relax ? minimum >= 3 || d > 5.5 : !coherent) continue;
+        if (pairing && Math.max(left.length,right.length) > 1) continue;
+        let opposite = dot(flow[i], flow[j]) < .36;
+        // Guard the whole proposed union against chains across a part.
+        if (left.some(k => right.some(l => {
+          const delta = sub(roots[k], roots[l]);
+          const distance = norm(delta);
+          if (distance <= 1.6 && dot(launch[k],launch[l]) < .36) opposite = true;
+          if (distance < 2.5 && dot(flow[k], flow[l]) < (distance <= 1.6 ? .50 : .36)) opposite = true;
+          return patchGap(body[k],body[l],delta,layer,relax) > (relax ? 4.25 : 3.6);
+        }))) continue;
+        if (opposite && (!relax || (rows.length < 6 && d > 1.5) || minimum > 1 ||
+            left.concat(right).some(k => distance(roots[k], body[k].at(-1)!) > 1.5))) continue;
       }
-      parent.set(rb, ra);
-      clusterSum.set(ra, add(clusterSum.get(ra)!, clusterSum.get(rb)!));
-      clusterMembers.get(ra)!.push(...clusterMembers.get(rb)!);
+      parent.set(b, a);
+      for (const k of right) left.push(k);
+    }
+  }
+  const owners = new Map(rows.map(i => [i,find(i)]));
+  for (const [cost,u,v,coherent] of edges) {
+    if (!coherent || cost < 0) continue;
+    const [i,j] = groups.get(owners.get(v)!)!.length === 1 ? [v,u] : [u,v];
+    const solo = groups.get(owners.get(i)!)!, group = groups.get(owners.get(j)!)!;
+    if (solo.length !== 1 || group.length < 3 || group.some(k => k !== j && faces[k] === faces[j])) continue;
+    if (patchGap(body[i],body[j],sub(roots[i],roots[j]),layer) <= 3.6) {
+      group.splice(group.indexOf(j),1);
+      solo.push(j);
+      owners.set(j,owners.get(i)!);
     }
   }
   const labels = new Map<number, number>();
   for (const i of rows) {
-    const key = find(i);
+    const key = owners.get(i)!;
     if (!labels.has(key)) labels.set(key, labels.size+1);
     regions[i] = labels.get(key)!;
   }
-  const edges: PatchEdge[] = [];
-  for (const [i, near] of neighbors) for (const [j, gap] of near) if (i < j) {
-    const cost = Math.max(gap, distance(roots[i], roots[j])) + 2*(1-dot(smooth.get(i)!, smooth.get(j)!));
-    edges.push([cost, i, j]);
-  }
-  edges.sort((a,b) => a[0]-b[0] || a[1]-b[1] || a[2]-b[2]);
-  if (rows.length >= 6) consolidate(regions, rows, rows, edges, 6);
-  return { field, edges };
+  return field;
 }
 
-type PatchEdge = [cost: number, a: number, b: number];
+// Point-to-segment coverage catches staggered shafts, without vetoing a
+// local crossing or a shared braid socket. The 24 samples are arc spaced.
+function coincident(a: Vec[], b: Vec[]) {
+  for (let axis = 0; axis < 3; axis++) {
+    let lo = Infinity, hi = -Infinity;
+    for (const p of a) { lo = Math.min(lo,p[axis]); hi = Math.max(hi,p[axis]); }
+    if (b.every(p => p[axis] < lo-.21) || b.every(p => p[axis] > hi+.21)) return false;
+  }
+  function covered(p: Vec[], q: Vec[]) {
+    let matches = 0;
+    for (let i = 6; i < p.length && matches + p.length-i >= 9; i++) {
+      for (let j = 5; j < q.length; j++) {
+        const d = sub(p[i],q[j-1]), v = sub(q[j],q[j-1]);
+        const t = clamp(dot(v,d)/Math.max(dot(v,v),1e-20),0,1);
+        const gap = sub(d,mul(v,t));
+        if (dot(gap,gap) < .21**2) {
+          if (++matches >= 9) return true;
+          break;
+        }
+      }
+    }
+    return false;
+  }
+  return covered(a,b) || covered(b,a);
+}
 
-function consolidate(regions: Int32Array, rows: number[], picked: number[], edges: PatchEdge[], minimum: number) {
-  const counts = new Int32Array(rows.length + 1), parent = indices(counts.length);
-  for (const i of picked) counts[regions[i]]++;
-  function find(i: number): number {
-    while (parent[i] !== i) {
-      parent[i] = parent[parent[i]];
-      i = parent[i];
+// Estimate room for root-relative growth in the same scalp frame as the
+// addon. No direction is inferred when the foreground is sparse or radial.
+function jawClearance(centers: Vec[], body: Vec[][], tier?: Int32Array) {
+  if (!tier) return;
+  const bounds = (axis: Vec) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const p of centers) {
+      const v = dot(p,axis);
+      lo = Math.min(lo,v);
+      hi = Math.max(hi,v);
     }
-    return i;
+    return { mid:.5*(lo+hi), radius:.5*(hi-lo), hi };
+  };
+  const mid: Vec = [bounds([1,0,0]).mid,0,bounds([0,0,1]).mid];
+  let bearing: Vec = [0,0,0], count = 0;
+  for (let i = 0; i < tier.length; i++) {
+    if (tier[i] !== 2) continue;
+    const ray = sub(body[i].at(-1)!,mid);
+    ray[1] = 0;
+    bearing = add(bearing,unit(ray));
+    count++;
   }
-  for (const [, i, j] of edges) {
-    const a = find(regions[i]), b = find(regions[j]);
-    if (a !== b && Math.min(counts[a], counts[b]) < minimum) {
-      parent[b] = a;
-      counts[a] += counts[b];
+  if (count < 6 || norm(bearing) < .45*count) return;
+  const front = unit(bearing), side: Vec = [-front[2],0,front[0]];
+  const { radius, mid: lateral } = bounds(side);
+  if (radius < 1e-6) return;
+  const center = add(mul(side,lateral),mul(front,bounds(front).mid+.10*radius));
+  center[1] = bounds([0,1,0]).hi-1.12*radius;
+  return (path: Vec[], move: Vec = [0,0,0]) => Math.min(...path.map(point => {
+    const p = mul(sub(add(point,move),center),1/radius), z = p[1];
+    const jaw = clamp((z+1.35)/.82,0,1);
+    const x = (dot(p,front)+.07-.26*jaw)/(.60+.20*jaw);
+    const y = dot(p,side)/(.565+.10*jaw);
+    return Math.max(.60*(Math.hypot(x,y)-1),z+.37,-z-2.25)*radius;
+  }));
+}
+
+// The cap may be translated across a tie or a part by relative interpolation.
+// Bound its height by the native cloud, retaining the original pin faces.
+class Crown {
+  readonly island: Int32Array;
+  private readonly ceiling = new Map<string,number>();
+  private readonly low: number;
+  private readonly origin: Vec;
+
+  constructor(surface: Surface, body: Vec[][]) {
+    const { centers, graph } = surface;
+    this.island = new Int32Array(centers.length).fill(-1);
+    for (let i = 0; i < centers.length; i++) {
+      if (this.island[i] >= 0) continue;
+      const queue = [i];
+      this.island[i] = i;
+      for (const face of queue) for (const [j] of graph[face]) {
+        if (this.island[j] >= 0) continue;
+        this.island[j] = i;
+        queue.push(j);
+      }
+    }
+    this.origin = mul(centers.reduce(add,[0,0,0]),1/centers.length);
+    this.low = centers.reduce((h,p) => Math.max(h,p[1]),-Infinity)-2;
+    for (const path of body) for (const p of path) {
+      if (p[1] < this.low-1) continue;
+      const x = Math.floor(2*(p[0]-this.origin[0])), z = Math.floor(2*(p[2]-this.origin[2]));
+      for (let i = x-1; i <= x+1; i++) for (let j = z-1; j <= z+1; j++) {
+        const key = i+','+j;
+        this.ceiling.set(key,Math.max(this.ceiling.get(key) ?? -Infinity,p[1]+.55));
+      }
     }
   }
-  const labels = new Map<number, number>();
+
+  unsupported(path: Vec[], move: Vec) {
+    return path.some(p => {
+      const y = p[1]+move[1];
+      if (y < this.low) return false;
+      const x = Math.floor(2*(p[0]+move[0]-this.origin[0]));
+      const z = Math.floor(2*(p[2]+move[2]-this.origin[2]));
+      return y > (this.ceiling.get(x+','+z) ?? -Infinity);
+    });
+  }
+}
+
+function fringeCrossings(body: Vec[][], rows: number[]) {
+  const result = new Map<number,Set<number>>();
+  if (rows.length < 2) return result;
+  const center: Vec = [0,0,0];
+  for (const k of [0,2]) {
+    let lo = Infinity, hi = -Infinity;
+    for (const p of body) { lo = Math.min(lo,p[0][k]); hi = Math.max(hi,p[0][k]); }
+    center[k] = .5*(lo+hi);
+  }
+  let front: Vec = [0,0,0], low = Infinity, high = -Infinity;
   for (const i of rows) {
-    const key = find(regions[i]);
-    if (!labels.has(key)) labels.set(key, labels.size + 1);
-    regions[i] = labels.get(key)!;
+    const bearing = sub(body[i].at(-1)!,center);
+    bearing[1] = 0;
+    front = add(front,unit(bearing));
+    for (const p of body[i].slice(8)) { low = Math.min(low,p[1]); high = Math.max(high,p[1]); }
   }
+  if (norm(front) < .45*rows.length) return result;
+  const side = unit([-front[2],0,front[0]]), step = (high-low)/128;
+  const depth = unit(front);
+  const cuts = new Map<number,{sample:number[]; depths:number[]}>();
+  for (const i of rows) {
+    const p = body[i].slice(8).reverse();
+    if (p.at(-1)![1]-p[0][1] < 2 || p.some((v,k) => k && p[k-1][1]-v[1] > .05)) continue;
+    const y = Float64Array.from(p,v => v[1]), x = Float64Array.from(p,v => dot(v,side));
+    const z = Float64Array.from(p,v => dot(v,depth));
+    const depths = indices(129).map(k => interpolate(z,station(low+k*step,y)));
+    const sample = indices(129).map(k => {
+      const h = low + k*step;
+      return h < y[0] || h > y[y.length-1] ? NaN : interpolate(x,station(h,y));
+    });
+    const conflicts = new Set<number>();
+    for (const [j,other] of cuts) {
+      let previous = NaN;
+      for (let k = 0; k < sample.length; k++) {
+        const diff = sample[k]-other.sample[k];
+        if (diff*previous <= 0 && Math.abs(diff-previous) > .48*step &&
+            Math.abs(depths[k]-other.depths[k]) < 1.8 &&
+            (sample[k]-sample[k-1])*(other.sample[k]-other.sample[k-1]) <= 0) {
+          conflicts.add(j); result.get(j)!.add(i); break;
+        }
+        previous = diff;
+      }
+    }
+    cuts.set(i,{sample,depths}); result.set(i,conflicts);
+  }
+  return result;
 }
 
 function selectGuides(surface: Surface, cap: number, roots: Vec[], body: Vec[][], faces: number[], layers: string[],
-                      regions: Int32Array, quality: Float64Array, owner: Int32Array): number[] {
+                      eligible: boolean[], crossings: Map<number,Set<number>>,
+                      cubic: boolean, quality: Float64Array, owner: Int32Array, tier?: Int32Array,
+                      support?: Float64Array): number[] {
   const keys = roots.map(p => p.join(','));
-  const available = new Set(keys), free = (i: number) => available.has(keys[i]);
-  const area = new Float64Array(roots.length), patchArea = area.slice(), used = area.slice();
-  let totalArea = 0;
+  const available = new Set(keys), free = (i: number) => eligible[i] && available.has(keys[i]);
+  const area = new Float64Array(roots.length), radius = area.slice(), importance = area.slice().fill(1);
+  let totalArea = 0, crown = -Infinity;
   owner.forEach((i, f) => {
+    crown = Math.max(crown, surface.centers[f][1]);
     if (i >= 0) {
       area[i] += surface.area[f];
       totalArea += surface.area[f];
+      radius[i] = Math.max(radius[i], distance(surface.centers[f], roots[i]));
     }
   });
-  const meanArea = totalArea / Math.max(1, roots.length);
+  const meanArea = totalArea / roots.length, totalVotes = support?.reduce((a,b) => a+b, 0) ?? 0;
+  const reach = body.map((path,i) => Math.max(...path.map(p => distance(roots[i], p))));
+  const drop = body.map((path,i) => roots[i][1] - Math.min(...path.map(p => p[1])));
   const groups = Array.from(groupRows(indices(roots.length), i => layers[i]), ([name, rows]) => {
-    const sizes = new Float64Array(rows.length+1);
-    for (const i of rows) sizes[regions[i]] += area[i];
-    for (const i of rows) patchArea[i] = sizes[regions[i]];
-    const layerArea = sizes.reduce((a, b) => a+b, 0);
-    const w = name.startsWith('tail_')
-      ? .65 * layerArea
-      : name.startsWith('braid_')
-        ? .58 * layerArea + .42 * rows.length * meanArea
-        : layerArea;
-    const weight = Math.max(1e-9, w);
-    return { name, rows, seats: 0, weight };
+    const layerArea = rows.reduce((sum,i) => sum+area[i], 0);
+    const complexity = clamp((rows.reduce((sum,i) => sum+reach[i], 0)/rows.length-1.5)/5, 0, 1);
+    let mass = rows.length*meanArea;
+    if (support) mass = .65*mass + .35*rows.reduce((sum,i) => sum+support[i], 0)*totalArea/totalVotes;
+    let w = layerArea + .82*complexity*(mass-layerArea);
+    if (name !== 'base_hair') w *= 1 + complexity*(name === 'fringe' ? 1.35 : name === 'bun' ? .85 : .55);
+    const maxDrop = rows.reduce((high,i) => Math.max(high,drop[i]), 12);
+    for (const i of rows) {
+      if (name.startsWith('braid_')) importance[i] += 3*(Math.max(drop[i],0)/maxDrop)**2;
+      if ((name === 'base_hair' || name === 'fringe' || name === 'ahoge') && drop[i] < 3 &&
+          body[i].some(p => p[1] > crown+2)) importance[i] += 4;
+      if (name === 'fringe') {
+        importance[i] += clamp((20-reach[i])/8, 0, 1);
+        if (tier?.[i] === 2) importance[i] *= 1.6;
+        importance[i] /= 1 + .5*(crossings.get(i)?.size ?? 0);
+      }
+      importance[i] *= 1 + clamp((radius[i]-1.6)*2, 0, 2);
+    }
+    return { name, rows, seats: 0, weight: Math.max(1e-9,w) };
   });
+  const base = groups.find(group => group.name === 'base_hair');
+  if (base) base.weight = Math.max(base.weight, .9*groups.reduce((v,g) => v+(g===base ? 0 : g.weight), 0));
   const dist = new Float64Array(surface.graph.length).fill(Infinity);
   const nearest = new Float64Array(roots.length).fill(Infinity);
-  const bodyNearest = new Float64Array(roots.length).fill(Infinity);
-  const selected: number[] = [];
-  while (selected.length < cap && available.size) {
-    const active = groups.filter(group => group.rows.some(free));
+  const bodyNearest = nearest.slice(), selected: number[] = [];
+  while (true) {
+    const active = selected.length < cap ? groups.filter(group => group.rows.some(free)) : [];
+    if (!active.length) {
+      if (!cubic) break;
+      // Recheck the curtain in the inferred frame of the surviving roots.
+      // A retired root stays unavailable, so refill always terminates.
+      const ids = selected.slice().sort(numeric);
+      const conflicts = fringeCrossings(ids.map(i => body[i]), indices(ids.length).filter(k => layers[ids[k]] === 'fringe'));
+      const bad = [...conflicts.keys()].filter(k => conflicts.get(k)!.size);
+      if (!bad.length) break;
+      bad.sort((a,b) => conflicts.get(b)!.size - conflicts.get(a)!.size ||
+        (support ? support[ids[a]] - support[ids[b]] : 0) || a - b);
+      const i = ids[bad[0]];
+      selected.splice(selected.indexOf(i),1);
+      groups.find(group => group.name === layers[i])!.seats--;
+      continue;
+    }
     const layer = active.reduce((a, b) => {
       const diff = Math.min(3, a.seats) - Math.min(3, b.seats);
       if (diff) return diff < 0 ? a : b;
@@ -907,26 +1225,24 @@ function selectGuides(surface: Surface, cap: number, roots: Vec[], body: Vec[][]
       const unreserved = candidates.filter(i => !reserved.has(keys[i]));
       if (unreserved.length) candidates = unreserved;
     }
-    const effDist = (i: number) => {
-      const dr = nearest[i];
-      if (!layer.name.startsWith('braid_') || layer.seats <= 0 || dr < .08) return dr;
-      const db = Number.isFinite(bodyNearest[i]) ? bodyNearest[i] : 0;
-      return .35 * dr + .65 * db;
-    };
-    const radius = .55 * candidates.reduce((max, i) => Math.max(max, effDist(i)), 0);
-    const demand = (i: number) => patchArea[i] / (1 + used[i]);
-    const peak = candidates.reduce((max, i) => Math.max(max, demand(i)), 1e-9);
+    const blend = layer.name === 'base_hair' ? .30 : .67;
+    const metric = (i: number) => cubic && layer.seats
+      ? (1-blend)*nearest[i] + blend*Math.min(5,bodyNearest[i]) : nearest[i];
+    const cutoff = .55*candidates.reduce((max, i) => Math.max(max, metric(i)), 0);
     let best = -1, chosen = candidates[0];
     for (const i of candidates) {
-      const d = effDist(i);
-      if (d < radius) continue;
-      const score = (d === Infinity ? 1 : d) * Math.sqrt(quality[i]) * (1 + .18*demand(i)/peak);
+      const d = metric(i);
+      if (d < cutoff/importance[i]) continue;
+      let score = (d === Infinity ? 1 : d)*Math.sqrt(quality[i])*importance[i];
+      if (support) score *= .83 + .17*Math.sqrt(Math.min(6,support[i]*roots.length/totalVotes));
       if (score > best) { best = score; chosen = i; }
     }
     selected.push(chosen);
     layer.seats++;
-    for (const i of layer.rows) if (regions[i] === regions[chosen]) used[i]++;
     available.delete(keys[chosen]);
+    if (cubic) for (let i = 0; i < body.length; i++) {
+      if (free(i) && (crossings.get(chosen)?.has(i) || coincident(body[chosen],body[i]))) eligible[i] = false;
+    }
     const face = faces[chosen];
     surface.flood([[face, chosen]], dist);
     for (let i = 0; i < roots.length; i++) {
@@ -935,13 +1251,18 @@ function selectGuides(surface: Surface, cap: number, roots: Vec[], body: Vec[][]
       nearest[i] = Math.min(nearest[i], d);
     }
     for (const i of layer.rows) {
-      let sum = 0;
-      for (let q = 0; q < 4; q++) sum += distance(body[i][q], body[chosen][q]);
-      bodyNearest[i] = Math.min(bodyNearest[i], .25 * sum);
+      let sum = 0, peak = 0;
+      for (let q = 0; q < body[i].length; q++) {
+        const delta = distance(body[i][q], body[chosen][q]);
+        sum += delta;
+        peak = Math.max(peak, delta);
+      }
+      bodyNearest[i] = Math.min(bodyNearest[i], .55 * sum/body[i].length + .45*peak);
     }
   }
   return selected.sort(numeric);
 }
+
 
 function combBank(picked: number[], regions: Int32Array, roots: Vec[], normals: Vec[], flow: Vec[],
                   quality: Float64Array, combs: Map<number, Comb>) {
@@ -969,115 +1290,484 @@ function combBank(picked: number[], regions: Int32Array, roots: Vec[], normals: 
 interface ClassicLayout {
   layers: string[];
   payload: string;
+  density?: string;
 }
 
-function prepareClassic(data: CurveData, columns: GuideSemantics, cap: number, cvLimit: number, surface?: Surface) {
+// Recover bends from a matching native render strand without moving CV0,
+// the two launch controls, or the tip. Match the two splines by arc length.
+function restoreDetail(path: Vec[], witness: Vec[]): Vec[] {
+  if (path.length < 8 || witness.length < 8) return path;
+  const original = samples(path, 128), arc = arcLengths(original), other = arcLengths(samples(witness, 128));
+  const length = arc[128];
+  if (length < 8 || other[128] <= .8*length || other[128] >= 1.4*length) return path;
+  const delta: Vec[] = [];
+  for (let i = 0; i <= 128; i++) {
+    const u = station(arc[i]/length*other[128], other)/128;
+    const d = sub(evaluate(witness, basis(witness.length, u)), original[i]);
+    if (norm(d) > 4) return path;
+    delta.push(d);
+  }
+  // Remove length/endpoint drift over the whole stroke, not at its tip.
+  const start = delta[0], drift = sub(delta[128],start);
+  for (let i = 0; i <= 128; i++) {
+    const fade = clamp((arc[i]-3)/3, 0, 1);
+    delta[i] = mul(sub(delta[i],add(start,mul(drift,arc[i]/length))), fade*fade*(3-2*fade));
+  }
+  const stations = Array.from(greville(path.length));
+  const target = stations.map(u => {
+    const i = Math.min(127, Math.floor(128*u));
+    return add(delta[i], mul(sub(delta[i+1], delta[i]), 128*u-i));
+  });
+  let correction = path.map<Vec>(() => [0,0,0]);
+  const design = stations.map(u => basis(path.length, u));
+  for (let iter = 0; iter < 3; iter++) {
+    correction = correction.map((x,i) => i < 3 || i >= path.length-2 ? x
+      : add(x, sub(target[i], evaluate(correction, design[i]))));
+  }
+  correction = correction.map(v => mul(v,1/Math.max(1,norm(v)/2)));
+  const directions = (p: Vec[]) => p.slice(1).map((v,i) => unit(sub(v,p[i])));
+  const base = directions(path);
+  for (let pass = 0; pass < 16; pass++) {
+    const trial = path.map((p,i) => add(p,correction[i]));
+    const edges = directions(trial), bad = new Set<number>();
+    for (const [i,e] of edges.entries()) {
+      if (dot(e,base[i]) < .65) { bad.add(i); bad.add(i+1); }
+      if (i && dot(edges[i-1],e) < Math.min(.71,dot(base[i-1],base[i])-1e-6)) {
+        bad.add(i-1); bad.add(i); bad.add(i+1);
+      }
+    }
+    if (!bad.size) return trial;
+    for (const i of bad) correction[i] = mul(correction[i],.7);
+  }
+  return path;
+}
+
+function lockSupport(data: CurveData, groom: GroomBuffers, scale: number, detail: boolean,
+                     restored: Map<number, Vec[]>, eligible: boolean[]) {
+  const n = data.counts.length, groups = groom.renderLockId;
+  if (!groups || groups.length <= n) return;
+  const owners = new Map(Array.from(data.groups, (key,i) => [key,i]));
+  if (owners.size !== n) return;
+  const support = new Float64Array(n);
+  for (const key of groups) {
+    const i = owners.get(key);
+    if (i === undefined) return;
+    support[i]++;
+  }
+  if (support.includes(0)) return;
+  const off = groom.renderOffsets, xyz = groom.renderPositions;
+  if (detail && groom.guideScalpGatherEnd && off?.length === groups.length+1 && xyz?.length === off[groups.length]*3) {
+    const at = (j: number): Vec => [Math.fround(xyz[3*j]*scale), Math.fround(xyz[3*j+2]*scale),
+      Math.fround(-xyz[3*j+1]*scale)];
+    const error = new Float64Array(n).fill(3), best = new Int32Array(n).fill(-1);
+    const crest = new Float64Array(n).fill(-Infinity);
+    for (let j = 0; j < groups.length; j++) {
+      const i = owners.get(groups[j])!;
+      for (let k = off[j]; k < off[j+1]; k++) crest[i] = Math.max(crest[i],Math.fround(xyz[3*k+2]*scale));
+      if (off[j+1]-off[j] < 8) continue;
+      const e = distance(at(off[j]), point(data.xyz,data.offsets[i])) +
+        distance(at(off[j+1]-1), point(data.xyz,data.offsets[i+1]-1));
+      if (e < error[i]) { error[i] = e; best[i] = j; }
+    }
+    best.forEach((j,i) => {
+      eligible[i] = curvePoints(data,i).every(p => p[1] <= crest[i]+1.25);
+      if (j < 0) return;
+      const witness = indices(off[j+1]-off[j]).map(k => at(off[j]+k));
+      if (witness.every(p => p.every(Number.isFinite))) restored.set(i,restoreDetail(curvePoints(data,i),witness));
+    });
+  }
+  return support;
+}
+
+function classicBanks(surface: Surface, rows: number[], faces: number[], roots: Vec[], flow: Vec[], launch: Vec[],
+                      layers: string[], body: Vec[][], columns: GuideSemantics, supported: boolean) {
+  const names = layers.slice(), regions = new Int32Array(layers.length).fill(1);
+  const cells = new Map<string, number[][]>();
+  const footprints = new Map<string, number[][]>();
+  for (const i of rows) {
+    // Reuse overlapping fringe descriptions where pins are far enough apart.
+    let budget = 1;
+    if (names[i] === 'fringe' && supported) {
+      budget = columns.guideForegroundTier?.[i] === 2 ? 3 : 2;
+      if (budget === 2) names[i] = 'fringe_under';
+    }
+    const drop = roots[i][1]-Math.min(...body[i].map(p => p[1]));
+    const plait = supported && names[i].startsWith('braid_') && drop > 14;
+    if (plait) {
+      budget = 3;
+      if (drop > 24) names[i] += '_hanging';
+    }
+    const key = names[i] + ':' + faces[i];
+    const lanes = cells.get(key) ?? [], centers = footprints.get(names[i]) ?? [];
+    let best = -1, index = 0;
+    for (let rank = 0; rank < Math.max(budget,lanes.length+1); rank++) {
+      if (!((lanes[rank] ?? []).every(j =>
+        patchGap(body[i],body[j],sub(roots[i],roots[j]),names[i]) <= 3.6 && (
+          (dot(flow[i],flow[j]) >= (distance(roots[i],roots[j]) <= 1.6 ? .50 : .36) &&
+            (distance(roots[i],roots[j]) > 1.6 || dot(launch[i],launch[j]) >= .36)) ||
+          Math.max(distance(roots[i],body[i].at(-1)!),distance(roots[j],body[j].at(-1)!)) <= 1.5)))) continue;
+      let space = 3;
+      if (plait) {
+        const near = (centers[rank] ?? []).filter(j => distance(roots[i],roots[j]) < 2);
+        if (near.length) {
+          const gap = Math.min(...near.map(j => patchGap(body[i],body[j],sub(roots[i],roots[j]),names[i])));
+          space = 4-Math.min(3,gap/3)-(near.length >= 3 ? .75 : 0);
+        }
+      } else if (budget > 1) for (const j of centers[rank] ?? []) {
+        const d = distance(roots[i],roots[j]);
+        if (d < 3) {
+          const gap = patchGap(body[i],body[j],sub(roots[i],roots[j]),names[i]);
+          if (gap < 2.8 && dot(flow[i],flow[j]) > .55) { space = 6-gap; break; }
+          space = Math.min(space,d);
+        }
+      }
+      if (space > best) { best = space; index = rank; }
+      if ((!plait && space > 3) || rank >= budget-1) break;
+    }
+    (lanes[index] ??= []).push(i);
+    (centers[index] ??= []).push(i);
+    cells.set(key, lanes);
+    footprints.set(names[i], centers);
+    if (index) names[i] += '_part_' + String(index+1).padStart(2,'0');
+  }
+  const fields = new Map<string, Int32Array>();
+  for (const [name, picked] of groupRows(rows, i => names[i])) {
+    fields.set(name, flowPatches(surface,picked,faces,roots,flow,launch,columns.guideSourceComponent,body,regions,name));
+  }
+  return { names, regions, fields };
+}
+
+function transferVotes(support: Float64Array, rows: number[], layers: string[], roots: Vec[], body: Vec[][]) {
+  const votes = support.slice(), present = new Set(rows);
+  const byLayer = groupRows(rows, i => layers[i]);
+  for (let i = 0; i < layers.length; i++) {
+    if (present.has(i)) continue;
+    const picked = byLayer.get(layers[i]);
+    if (!picked) continue;
+    let best = Infinity, dest = picked[0];
+    for (const j of picked) {
+      const cost = body[i].reduce((sum,p,k) => sum+distance(p,body[j][k]), 0)/body[i].length +
+        .35 * distance(roots[i],roots[j]);
+      if (cost < best) { best = cost; dest = j; }
+    }
+    votes[dest] += votes[i];
+  }
+  return votes;
+}
+
+function prepareClassic(data: CurveData, columns: GroomBuffers, cap: number, cvLimit: number, scale: number,
+                        surface?: Surface) {
   const all = indices(data.counts.length);
   const roots = all.map(i => point(data.xyz, data.offsets[i]));
-  const body = all.map(i => [.25, .5, .75, 1].map(t =>
-    point(data.xyz, data.offsets[i] + roundEven((data.counts[i] - 1) * t))));
   const layers = structuralLayers(data, columns, roots);
-  const regions = new Int32Array(all.length).fill(1);
   const quality = new Float64Array(all.length).fill(1);
-  const fields = new Map<string, Int32Array>(), edges = new Map<string, PatchEdge[]>();
-  const faces: number[] = [], normals: Vec[] = [], flow: Vec[] = [];
-  const members = groupRows(all, i => layers[i]);
+  const faces: number[] = [], normals: Vec[] = [], flow: Vec[] = [], launch: Vec[] = [], body: Vec[][] = [];
   const combs = new Map<number, Comb>();
   const fits = new Map<number, ReturnType<typeof fitCubic>>();
+  const thinning = cap > 0 && (cap < all.length || (!!surface && data.degree === 3 && all.length > 1));
+  const restored = new Map<number, Vec[]>();
+  const eligible = all.map(() => true);
+  const support = surface && lockSupport(data, columns, scale, thinning && !!cvLimit && data.degree === 3, restored,eligible);
+  const path = (i: number) => restored.get(i) ?? curvePoints(data,i);
   if (surface) {
-    roots.forEach((root, i) => {
+    roots.forEach((root,i) => {
       const hit = surface.closest(root, columns.guideRootTriangle?.[i]);
       faces.push(hit.face);
       normals.push(hit.normal);
-      flow.push(stemFlow(data, i, hit.normal));
+      const track = trajectory(data, path(i), hit.normal);
+      flow.push(track.flow);
+      launch.push(track.launch);
+      body.push(track.body);
     });
-    for (const [name, ids] of members) {
-      const patch = flowPatches(surface, ids, faces, roots, flow, columns.guideSourceComponent, quality, regions);
-      fields.set(name, patch.field);
-      edges.set(name, patch.edges);
+    if (support) {
+      const peaks = body.map(path => Math.max(...path.map(p => p[1])));
+      const roof = Math.max(surface.centers.reduce((m,p) => Math.max(m,p[1]),-Infinity)+2.8,
+        peaks.slice().sort(numeric)[Math.floor(.98*(peaks.length-1))]+1.4);
+      for (const i of all) {
+        if (layers[i] === 'base_hair' && (columns.guideUpdoRegion?.[i] ?? -1) < 0 &&
+            peaks[i] > roof && body[i].every(p => p[1] > roots[i][1]-3)) layers[i] = 'ahoge';
+      }
     }
   }
-  const thinning = cap > 0 && cap < all.length;
+  const room = support && surface && data.degree === 3
+    ? jawClearance(surface.centers,body,columns.guideForegroundTier) : undefined;
+  const clearance = room && body.map(path => room(path));
+  if (clearance && all.some(i => eligible[i] && clearance[i] >= .55)) {
+    for (const i of all) eligible[i] &&= clearance[i] >= .55;
+  }
+  const members = groupRows(all, i => layers[i]);
+  if (surface) for (const ids of members.values()) launchQuality(surface, ids, faces, roots, flow, quality);
+  const crossings = surface && thinning && data.degree === 3 ? fringeCrossings(body,members.get('fringe') ?? [])
+    : new Map<number,Set<number>>();
   const owner = surface?.flood(faces.map((face, i) => [face, i]));
   const rows = thinning
-    ? surface ? selectGuides(surface, cap, roots, body, faces, layers, regions, quality, owner!) : guideRows(data, cap)
-    : all;
-  const banks = regions.slice();
-  if (surface) {
-    for (const [name, picked] of groupRows(rows, i => layers[i])) {
-      const ids = members.get(name)!;
-      if (ids.length >= 6 || picked.length < ids.length) consolidate(banks, ids, picked, edges.get(name)!, 3);
-      if (ids.length >= 6 && cvLimit && data.degree === 3) combBank(picked, banks, roots, normals, flow, quality, combs);
+    ? surface ? selectGuides(surface,cap,roots,body,faces,layers,eligible.slice(),crossings,data.degree === 3,quality,owner!,
+                             columns.guideForegroundTier,support)
+      : guideRows(data,cap) : all;
+  const banks = () => classicBanks(surface!, rows, faces, roots, flow, launch, layers, body, columns, !!support);
+  let bank = surface && banks();
+  if (surface && bank && cvLimit && data.degree === 3) {
+    if (rows.some(i => data.counts[i] > cvLimit)) {
+      for (const picked of groupRows(rows, i => bank!.names[i]).values()) {
+        if (picked.length >= 6) combBank(picked,bank.regions,roots,normals,flow,quality,combs);
+      }
     }
-    if (thinning && cvLimit && data.degree === 3) {
+    if (thinning) {
       const taken = new Set(rows.map(i => roots[i].join(',')));
+      const valid = (q: Vec[]) => {
+        const a = sub(q[1],q[0]), b = sub(q[2],q[1]);
+        return dot(a,b) >= .71 * norm(a) * norm(b) && !surface.crosses(q);
+      };
       const fit = (i: number) => {
-        if (!fits.has(i)) fits.set(i, data.counts[i] > cvLimit
-          ? fitCubic(curvePoints(data, i), cvLimit, columns.guideScalpGatherEnd?.[i] ?? 0, surface, combs.get(i))
-          : undefined);
+        if (!fits.has(i)) {
+          const source = path(i);
+          const fitted = source.length > cvLimit
+            ? fitCubic(source,cvLimit,columns.guideScalpGatherEnd?.[i] ?? 0,undefined,combs.get(i))
+            : { q:source.slice(), stations:new Float64Array(0) };
+          if (!fitted) {
+            fits.set(i,undefined);
+            return;
+          }
+          let {q} = fitted;
+          const {stations} = fitted;
+          let clear = valid(q);
+          if (!clear) {
+            const initial = q.slice();
+            clearLaunch(q,surface,true);
+            clear = valid(q);
+            if (!clear) {
+              // Reuse the original socket exit before considering a swap.
+              q = initial;
+              for (let k = 2; k < Math.min(5,q.length-1); k++) {
+                for (let j = 1; j <= k; j++) {
+                  q[j] = source[j];
+                  if (stations.length) stations[j] = Math.min(j,stations[k+1]);
+                }
+                clear = valid(q);
+                if (clear) break;
+              }
+            }
+          }
+          fits.set(i, { q, clear, stations });
+        }
         return fits.get(i);
       };
-      rows.forEach((i, k) => {
+      let changed = false;
+      rows.forEach((i,k) => {
         const fitted = fit(i);
         if (!fitted || fitted.clear) return;
-        const bank = members.get(layers[i])!.filter(j => regions[j] === regions[i])
-          .sort((a,b) => distance(roots[i], roots[a]) - distance(roots[i], roots[b]));
-        for (const j of bank) {
+        const gap = (j: number) => lockGap(body[j],body[i],sub(roots[j],roots[i]));
+        const cost = (j: number) => gap(j) + distance(roots[i],roots[j]);
+        const choices = members.get(layers[i])!.filter(j => gap(j) <= 3.2 && dot(flow[j],flow[i]) >= .36)
+          .sort((a,b) => cost(a)-cost(b));
+        for (const j of choices) {
           const key = roots[j].join(',');
-          if (taken.has(key)) continue;
+          if (!eligible[j] || taken.has(key)) continue;
+          if (rows.some(r => r !== i && (crossings.get(j)?.has(r) || coincident(body[j],body[r])))) continue;
           const comb = combs.get(i);
           if (comb) {
-            const n = normals[j], flat = sub(comb.direction, mul(n, dot(comb.direction, n)));
-            combs.set(j, { normal: n, direction: unit(flat) });
+            const n = normals[j], flat = sub(comb.direction, mul(n,dot(comb.direction,n)));
+            combs.set(j, { normal:n, direction:unit(flat) });
           }
           if (fit(j)?.clear) {
             taken.add(key);
             rows[k] = j;
+            changed = true;
             break;
           }
         }
       });
-      rows.sort(numeric);
+      const edited = new Set<number>();
+      for (const i of rows) {
+        const fitted = fits.get(i);
+        if (!fitted) continue;
+        const track = trajectory(data,fitted.q,normals[i]);
+        if (track.body.every((p,j) => p.every((v,k) => Math.abs(v-body[i][j][k]) <= 1e-6))) continue;
+        body[i] = track.body;
+        flow[i] = track.flow;
+        launch[i] = track.launch;
+        edited.add(i);
+      }
+      if (edited.size) {
+        const conflicts = fringeCrossings(body,rows.filter(i => layers[i] === 'fringe'));
+        const kept = rows.filter(i => !edited.has(i));
+        for (const i of rows) {
+          if (edited.has(i) && !kept.some(j => conflicts.get(i)?.has(j) || coincident(body[i],body[j]))) kept.push(i);
+        }
+        rows.splice(0,rows.length,...kept);
+        changed = true;
+      }
+      if (changed) {
+        rows.sort(numeric);
+        bank = banks();
+      }
     }
-    regions.set(banks);
   }
-  const names = rows.map(i => layers[i]);
+  const names = rows.map(i => bank?.names[i] ?? layers[i]);
   const groups = groupRows(indices(rows.length), i => names[i]);
   let topology = 'None';
+  const votes = support && transferVotes(support,rows,layers,roots,body);
+  if (votes) {
+    const wisps = rows.filter(i => layers[i] === 'ahoge');
+    const mass = wisps.reduce((sum,i) => sum+votes[i],0);
+    if (mass > 0) {
+      const fraction = Math.min(1,.0014*rows.reduce((sum,i) => sum+votes[i],0)/mass);
+      for (const i of wisps) votes[i] *= fraction;
+    }
+  }
+  const total = votes ? rows.reduce((sum,i) => sum+votes[i],0) : 0;
+  const meanSupport = support ? support.reduce((a,b) => a+b,0)/support.length : 0;
+  const area = surface?.area.reduce((a,b) => a+b,0) ?? 0;
+  const patches: { name: string; mass: Float64Array; sizes: Float64Array; activeArea: number }[] = [];
+  const masks = new Map<string, Int32Array>();
+  if (surface && bank) {
+    const covered = new Uint8Array(surface.area.length);
+    const crown = clearance && new Crown(surface,body);
+    for (const [name, positions] of groups) {
+      const picked = positions.map(j => rows[j]);
+      const field = bank.fields.get(name)!;
+      const occupied = surface.pinEdges(field, picked, faces, roots);
+      const mask = new Int32Array(field.length);
+      for (let f = 0; f < field.length; f++) {
+        const o = owner![f];
+        let i = field[f];
+        let active = groups.size === 1 || layers[o] === name;
+        if (groups.size > 1 && support) {
+          if (name === 'fringe' || name === 'fringe_under') {
+            active = layers[o] === 'fringe' && (columns.guideForegroundTier?.[o] === 2) === (name === 'fringe');
+          }
+          if (i >= 0) {
+            let radius = clamp(.55+.75*Math.sqrt(support[i]/meanSupport), .65, 2);
+            if (name.startsWith('fringe')) radius = Math.min(3,1.8*radius);
+            else if (name === 'base_hair') radius = 2.2;
+            else if (name.startsWith('ahoge')) {
+              active = false;
+              radius = .36;
+            } else if (/^(bun|tail_|braid_)/.test(name)) {
+              active = false;
+              if (name.startsWith('braid_')) {
+                const drop = roots[i][1]-Math.min(...body[i].map(p => p[1]));
+                radius = drop > 24 ? 2.25 : drop > 14 ? 2.15 : Math.min(radius,1.1);
+              } else radius = Math.min(radius,name.startsWith('bun') ? .72 : 1.15);
+            }
+            const reach = distance(surface.centers[f],roots[i]);
+            if (reach <= radius) active = true;
+            if (name.startsWith('tail_') && surface.centers[f][1]-roots[i][1] > .35) active = false;
+            if (room && clearance && (name.startsWith('fringe') || name.startsWith('braid_')) && reach > .45) {
+              const margin = name.startsWith('fringe') ? 1.2 : .6;
+              active = active && reach <= radius && room(body[i],sub(surface.centers[f],roots[i])) >= margin;
+            }
+            const base = name === 'base_hair';
+            if (crown && clearance && (active || base) && !occupied.has(f) && reach > .45) {
+              const center = surface.centers[f], shift = sub(center,roots[i]);
+              if (crown.unsupported(body[i],shift) || (base &&
+                  (reach > Math.max(.8,.7*clearance[i]) || shift[1] > 1.25))) {
+                const alternate = base && picked.slice().sort((a,b) =>
+                  distance(center,roots[a])-distance(center,roots[b])).slice(0,8).find(j => {
+                    const move = sub(center,roots[j]);
+                    return bank!.regions[j] !== bank!.regions[i] && move[1] <= 1.25 &&
+                      crown.island[faces[j]] === crown.island[f] && norm(move) <= Math.min(5,.7*clearance[j]) &&
+                      !crown.unsupported(body[j],move);
+                  });
+                if (typeof alternate === 'number') i = field[f] = alternate;
+                else active = false;
+              }
+            }
+          }
+        }
+        if (i >= 0 && (active || occupied.has(f))) {
+          mask[f] = bank.regions[i];
+          covered[f] = 1;
+        }
+      }
+      masks.set(name,mask);
+    }
+    const base = masks.get('base_hair'), owners = bank.fields.get('base_hair');
+    if (base && owners && support) {
+      // Do not fill a collar hole by lifting a distant tail arch. Account
+      // for the three nearest drivers in each candidate's actual region.
+      const {names,regions} = bank;
+      const tails = rows.filter(i => names[i].startsWith('tail_'));
+      const candidates = rows.filter(i => names[i] === 'base_hair' || names[i].startsWith('tail_'));
+      if (tails.length && crown) for (let f = 0; f < base.length; f++) {
+        if (covered[f] || owners[f] < 0) continue;
+        const p = surface.centers[f];
+        if (!tails.some(i => distance(p,roots[i]) <= 3)) continue;
+        const ids = candidates.filter(i => crown.island[faces[i]] === crown.island[f]);
+        ids.sort((a,b) => distance(p,roots[a]) - distance(p,roots[b]));
+        let best = Infinity, chosen = -1;
+        for (const i of ids.slice(0,16)) {
+          const shift = sub(p,roots[i]);
+          let total = 0, lift = 0;
+          for (const j of ids.filter(j => names[i] === names[j] && regions[i] === regions[j]).slice(0,3)) {
+            const weight = 1/Math.max(.01,distance(p,roots[j])**2);
+            total += weight;
+            lift += weight*(p[1]-roots[j][1]);
+          }
+          const cost = norm(shift) + 3*Math.max(0,shift[1]-.3) + (crown.unsupported(body[i],shift) ? 4 : 0)
+            + 3*Math.max(0,lift/total-.3);
+          if (cost < best) { best = cost; chosen = i; }
+        }
+        if (chosen >= 0) {
+          masks.get(names[chosen])![f] = regions[chosen];
+          covered[f] = 1;
+        }
+      }
+      for (let f = 0; f < base.length; f++)
+        if (!covered[f] && owners[f] >= 0) base[f] = bank.regions[owners[f]];
+    }
+  }
   const payload = [...groups.keys()].sort().map(name => {
     const positions = groups.get(name)!, picked = positions.map(j => rows[j]);
-    const labels = picked.map(i => regions[i]), retained = new Set(labels);
-    const runs: [number, number][] = [];
-    if (surface && (groups.size > 1 || retained.size > 1)) {
-      const occupied = new Set(picked.map(i => faces[i]));
-      const field = fields.get(name)!;
-      for (let f = 0; f < field.length; f++) {
-        const region = regions[field[f]];
-        const active = groups.size === 1 || layers[owner![f]] === name || occupied.has(f);
-        const label = active && retained.has(region) ? region : 0;
+    const labels = picked.map(i => bank?.regions[i] ?? 1);
+    const runs: [number,number][] = [];
+    if (surface && bank) {
+      const sizes = new Float64Array(picked.length+1), mask = masks.get(name)!;
+      for (let f = 0; f < mask.length; f++) {
+        const label = mask[f];
+        sizes[label] += surface.area[f];
         const last = runs.at(-1);
         if (last?.[1] === label) last[0]++;
-        else runs.push([1, label]);
+        else runs.push([1,label]);
       }
-      if (runs.length === 1 && runs[0][1] !== 0) runs.length = 0;
-      if (runs.length) topology = '(' + surface.topology.join(', ') + ')';
+      if (runs.length === 1 && runs[0][1] !== 0 && !(support && groups.size > 1)) runs.length = 0;
+      if (runs.length) {
+        topology = '(' + surface.topology.join(', ') + ')';
+        if (votes) {
+          const mass = new Float64Array(labels.reduce((a,b) => Math.max(a,b),0)+1);
+          for (const i of picked) mass[bank.regions[i]] += votes[i];
+          patches.push({name, mass, sizes, activeArea: sizes.subarray(1).reduce((a,b) => a+b,0)});
+        }
+      }
     }
-    // Only internally generated layer names and integer arrays enter this Python literal.
     return "('" + name + "', [" + positions.map(j => j+1).join(', ') + '], [' + labels.join(', ') +
       '], [' + runs.map(run => '(' + run.join(', ') + ')').join(', ') + '])';
   });
-  const layout: ClassicLayout = { layers: names, payload: groups.size === 1 && topology === 'None'
-    ? 'None' : '(' + topology + ', [' + payload.join(', ') + '])' };
+  const ordinary = patches.reduce((a,p) => a+(p.name.startsWith('ahoge') ? 0 : p.activeArea),0);
+  const floor = .10 * area / Math.max(ordinary,1e-9);
+  const density = patches.map(({name, mass, sizes, activeArea}) => {
+    const base = name.startsWith('ahoge') ? 0 : floor;
+    const rate = (count: number,size: number) =>
+      roundEven(10000*(base+(ordinary ? .90 : 1)*(area/total)*count/Math.max(size,1e-9)));
+    const avg = rate(mass.reduce((a,b) => a+b,0),activeArea);
+    const values = Array.from(mass,(v,i) => i ? rate(v,sizes[i]) : 0);
+    return "'" + name + "': (" + avg + ", [" + values.join(', ') + '])';
+  });
+  const layout: ClassicLayout = { layers:names, payload:groups.size === 1 && topology === 'None'
+    ? 'None' : '(' + topology + ', [' + payload.join(', ') + '])',
+    density: density.length ? '{' + density.join(', ') + '}' : 'None' };
   return { rows, layout, combs, fits };
 }
 
-function limitCurves(data: CurveData, cap: number, cvLimit: number, columns?: GuideSemantics, surface?: Surface): CurveData {
+
+function limitCurves(data: CurveData, cap: number, cvLimit: number, columns?: GroomBuffers, surface?: Surface, scale = 1): CurveData {
   const { offsets, counts } = data;
   const n = counts.length;
   const reduceCount = cap > 0 && cap < n;
-  const classic = columns && prepareClassic(data, columns, cap, cvLimit, surface);
+  const classic = columns && prepareClassic(data, columns, cap, cvLimit, scale, surface);
   const layout = classic?.layout;
-  if (!reduceCount && (!cvLimit || counts.every(count => count <= cvLimit))) return { ...data, layout };
+  if (!reduceCount && !classic?.fits.size && (!classic || classic.rows.length === n) &&
+      (!cvLimit || counts.every(count => count <= cvLimit))) return { ...data, layout };
   const count = reduceCount ? cap : n;
   const rows = classic?.rows ?? Array.from(
     { length: count }, (_, i) => Math.floor(i * n / count),
@@ -1105,6 +1795,8 @@ function limitCurves(data: CurveData, cap: number, cvLimit: number, columns?: Gu
       for (const { src, dest, extent } of buffers) {
         dest.set(src.subarray(first * extent, stop * extent), out * extent);
       }
+      const fitted = classic?.fits.get(row);
+      if (fitted) for (const [k, cv] of fitted.q.entries()) xyz.set(cv, 3*(out+k));
       continue;
     }
 
@@ -1224,7 +1916,7 @@ function prepareCurves(groom: GroomBuffers, profile: XGenProfile, scaleCm: numbe
     }
   }
   if (!scalp && groom.scalpTriangleCount > 0) scalp = scalpGeometry(groom, scaleCm);
-  return limitCurves(data, cap, cvCount, groom, scalp && new Surface(scalp));
+  return limitCurves(data, cap, cvCount, groom, scalp && new Surface(scalp), scaleCm);
 }
 
 function curveObject(w: OgawaWriter, name: string, data: CurveData, row?: number): AbcObject {
@@ -1631,7 +2323,7 @@ def _binding_topology(scalp, expected):
     return list(counts)
 
 
-def _region_ptex(counts, labels):
+def _region_ptex(counts, labels, mask=None):
     # Ptex v1, one constant RGB8 texel per Catmull-Clark face. A non-quad
     # has one subface per corner. Clamp each edge to avoid color bleeding.
     import struct
@@ -1642,17 +2334,33 @@ def _region_ptex(counts, labels):
         repeats = 1 if corners == 4 else corners
         flags = 5 if corners == 4 else 13  # constant, constant neighborhood, optional subface
         info.append(struct.pack("<4B4i", 0, 0, 0, flags, -1, -1, -1, -1) * repeats)
-        rgb = region * 0x9e3779
-        colors.append(struct.pack("<3B", rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255) * repeats)
+        if mask is None:
+            rgb = region * 0x9e3779
+            pixel = struct.pack("<3B", rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255)
+        else:
+            pixel = struct.pack("<f", mask[region])
+        colors.append(pixel * repeats)
     pixels = b"".join(colors)
-    n = len(pixels) // 3
+    n = len(pixels) // (3 if mask is None else 4)
     faces = zlib.compress(b"".join(info))
     data = zlib.compress(pixels)
     level = zlib.compress(b"\0" * (4 * n))
-    header = struct.pack("<4sIIIiHH6IQII", b"Ptex", 1, 1, 0, -1, 3, 1, n, 40,
+    dtype, channels = (0, 3) if mask is None else (3, 1)
+    header = struct.pack("<4sIIIiHH6IQII", b"Ptex", 1, 1, dtype, -1, channels, 1, n, 40,
                          len(faces), len(data), 16, 4, len(level), 0, 0)
     return (header + b"\0"*40 + faces + data + struct.pack("<QII", len(level), len(level), n)
             + level + b"\0"*8)
+
+
+def _write_ptex(xg, description, scalp_transform, relative, data):
+    directory = xg.expandFilepath(relative, description)
+    if not directory or not os.path.isabs(directory) or "$" in directory:
+        raise ValueError("Cannot resolve the XGen description data path")
+    if not os.path.isdir(directory):
+        os.makedirs(directory)
+    patch = scalp_transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+    with open(os.path.join(directory, patch + ".ptx"), "wb") as stream:
+        stream.write(data)
 
 
 def _region_map(xg, palette, description, scalp_transform, counts, labels):
@@ -1660,15 +2368,7 @@ def _region_map(xg, palette, description, scalp_transform, counts, labels):
         return
     try:
         relative = "${DESC}/paintmaps/anyhairRegions"
-        directory = xg.expandFilepath(relative, description)
-        if not directory or not os.path.isabs(directory) or "$" in directory:
-            raise ValueError("Cannot resolve the XGen description data path")
-        if not os.path.isdir(directory):
-            os.makedirs(directory)
-        patch = scalp_transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-        path = os.path.join(directory, patch + ".ptx")
-        with open(path, "wb") as stream:
-            stream.write(_region_ptex(counts, labels))
+        _write_ptex(xg, description, scalp_transform, relative, _region_ptex(counts, labels))
         if not xg.setAttr("regionMap", relative, palette, description, "SplinePrimitive"):
             raise RuntimeError("XGen refused regionMap")
         if not xg.setAttr("regionMask", "1.0", palette, description, "SplinePrimitive"):
@@ -1676,6 +2376,25 @@ def _region_map(xg, palette, description, scalp_transform, counts, labels):
     except (ImportError, AttributeError, IOError, OSError, TypeError, RuntimeError, ValueError) as exc:
         cmds.warning("AnyHair: Ptex region isolation unavailable for {}. Check the description data path "
                      "and set Region Map and Region Mask manually. {}".format(description, exc))
+
+
+def _classic_density(xg, palette, description, scalp, counts, labels, density, rates):
+    if not rates:
+        return density
+    average, values = rates
+    if labels and len(values) > 2:
+        # The Random generator samples the mask as a multiplier in [0,1].
+        peak = float(max(values))
+        try:
+            relative = "${DESC}/paintmaps/anyhairDensity"
+            mask = [v / peak for v in values]
+            _write_ptex(xg, description, scalp, relative, _region_ptex(counts, labels, mask))
+            if not xg.setAttr("mask", "map('" + relative + "')", palette, description, "RandomGenerator"):
+                raise RuntimeError("XGen refused the density mask")
+            return density * (peak / 10000.0)
+        except (AttributeError, IOError, OSError, TypeError, RuntimeError, ValueError) as exc:
+            cmds.warning("AnyHair: using average lock density for {}. {}".format(description, exc))
+    return density * (average / 10000.0)
 
 
 def _classic(scalp, shapes, name, arnold):
@@ -1698,10 +2417,12 @@ def _classic(scalp, shapes, name, arnold):
             raise RuntimeError("Duplicate Classic guide names in Alembic.")
     area = _scalp_preflight(scalp)
     # Refuse implausible densities before creating a collection or binding patches.
-    if area < 8000.0 / 1000000.0:
+    population = 32000.0 if CLASSIC_DENSITY else 8000.0
+    peak = max([1.] + [max(v) / 10000.0 for _, v in (CLASSIC_DENSITY or {}).values()])
+    if area < population * peak / 1000000.0:
         raise RuntimeError("Binding area is too small for Classic XGen (over 1,000,000 hairs/cm^2). "
                            "Check the export scale mode before binding.")
-    density = 8000.0 / area
+    density = population / area
     scalp_transform = _parent(scalp)
     namespace = scalp_transform.rsplit("|", 1)[-1].rpartition(":")[0]
     prefix = namespace + ":" if namespace else ""
@@ -1750,7 +2471,8 @@ def _classic(scalp, shapes, name, arnold):
             if not faces or len(labels) != len(counts) or set(labels) - {0} != set(regions):
                 raise RuntimeError("Invalid Classic region assignment for " + requested)
         description = _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions,
-                                    faces, curves, density, arnold, counts, labels)
+                                    faces, curves, density, arnold, counts, labels,
+                                    (CLASSIC_DENSITY or {}).get(layer))
         previous_descriptions.add(description)
         descriptions.append(description)
     cmds.hide(sources)
@@ -1760,7 +2482,7 @@ def _classic(scalp, shapes, name, arnold):
 
 
 def _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions,
-                  faces, curves, density, arnold, counts, labels):
+                  faces, curves, density, arnold, counts, labels, rates=None):
     description = requested
     try:
         cmds.select(faces, replace=True)
@@ -1793,10 +2515,18 @@ def _bind_classic(xg, scalp_transform, palette, requested, previous_descriptions
                 cmds.warning("AnyHair: Using FileRenderer. Load MtoA before XGen to enable Arnold in Preview/Output.")
         if not arnold and not xg.setActive(palette, description, "FileRenderer"):
             raise RuntimeError("XGen refused its FileRenderer output mode.")
+        density = _classic_density(xg, palette, description, scalp_transform, counts, labels, density, rates)
         if not xg.setAttr("density", str(density), palette, description, "RandomGenerator"):
             raise RuntimeError("XGen could not set the initial density.")
         if not xg.setAttr("width", "0.015", palette, description, "SplinePrimitive"):
             raise RuntimeError("XGen could not set the initial width.")
+        # Keep enough primitive samples for curled guides. Do not create an
+        # uninitialized ClumpingFXModule: it requires project-specific maps.
+        try:
+            if xg.attrExists("fxCVCount", palette, description, "SplinePrimitive"):
+                xg.setAttr("fxCVCount", "32", palette, description, "SplinePrimitive")
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            cmds.warning("AnyHair: check Modifier CV Count on {}. {}".format(description, exc))
         cmds.select(curves, replace=True)
         # xgmCurveToGuide uses the selected transforms and a description name.
         cmds.xgmCurveToGuide(description=description, deleteCurve=False)
@@ -2043,7 +2773,7 @@ export function buildMayaLoaderScript(
     `SCALP_FORMAT = u'abc'\n` +
     `GROUP_NAME = ${pyStr(groupName)}\n` +
     `EXPORT_DIR_HINT = None\nBINDING_WARNING = None\nEXPECTED_CURVES = ${curveCount}\n` +
-    `CLASSIC_LAYOUT = ${layout?.payload ?? 'None'}\nHIDE_IMPORTED_SCALP = False\n\n` +
+    `CLASSIC_LAYOUT = ${layout?.payload ?? 'None'}\nCLASSIC_DENSITY = ${layout?.density ?? 'None'}\nHIDE_IMPORTED_SCALP = False\n\n` +
     MAYA_LOADER_BODY
   );
 }

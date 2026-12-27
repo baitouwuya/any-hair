@@ -256,6 +256,9 @@ float shape_quality(const Line &q, int join, Vec3f normal, bool coil) {
 }
 
 bool certify_master(const Chart &c, Master &m) {
+    if (c.basins && !c.a.explicit_head && !c.a.scalp.is_explicit &&
+        inferred_free_end(c.a, m.curve, m.path) + 1 < m.path.size())
+        return false;
     Line samples;
     evaluate(c, m.path, 18, samples);
     const auto side = c.bank(samples.front());
@@ -280,6 +283,15 @@ bool finish_master(const Chart &c, const DraftCurve &source, std::span<const Dra
     m.quality = shape_quality(q, join, normal, source.updo_region == MTG_UPDO_COIL);
     if (!m.quality)
         return false;
+    if (c.basins && source.braid_bundle >= 0 && !c.a.explicit_head && !c.a.scalp.is_explicit) {
+        // A rare plait can start on the opposite bank. A radial detour may
+        // clear the part but lift the entire approach above its real lobe.
+        float roof = -INFINITY;
+        for (const auto &point : donor)
+            roof = std::max(roof, c.local(point.sample.position).z);
+        if (std::ranges::any_of(q, [&](Vec3f p) { return p.z > std::max(1.f, roof) + 11.f * c.mm; }))
+            return false;
+    }
     m.curve = source;
     m.curve.kind = CurveKind::macro_guide;
     m.curve.pin = pin;
@@ -574,13 +586,17 @@ struct Population {
         for (auto [distance, face] : sites) {
             const ScalpPin pin{face, {1.f / 3, 1.f / 3, 1.f / 3}};
             const auto root = c.local(scalp_pin_position(c.a.scalp, pin));
-            for (float shell : {1.37f, 1.45f, 1.53f}) {
+            for (float shell : {1.335f, 1.36f, 1.39f}) {
                 for (int handoff : {1, 4, 6, 9}) {
                     auto line = x.p;
                     for (int i = 0; i < handoff; ++i)
                         line[i] = mix(root, x.p[handoff], float(i) / handoff);
-                    for (int i = 1; i < stations; ++i)
-                        line[i] = unit(line[i]) * std::max(shell, length(line[i]));
+                    // Clearance is needed only where the approach crosses
+                    // the part. Inflating the entire plait makes a halo.
+                    for (int i = 1; i < stations; ++i) {
+                        if (c.bank(line[i]) != bank || (i + 1 < stations && c.bank(line[i + 1]) != bank))
+                            line[i] = unit(line[i]) * std::max(shell, length(line[i]));
+                    }
                     const auto q = fair(line, c.normal(pin));
                     Master trial;
                     if (!finish_master(c, curve, path(row), pin, q, fraction, trial))
@@ -609,7 +625,11 @@ struct Population {
                                  unsigned(i) < d.guide_curve_count ? 2.6f : 1.f;
             order.emplace_back(-std::log(draw(o.seed + unsigned(i))) * std::sqrt(float(groups[lane.group].size())) / weight, i);
         }
-        const auto size = std::min(order.size(), std::size_t(budget * 19));
+        // Many converging launch sites share a single admissible shaft.
+        // Draw a wider pool for gathers before applying the tube constraint.
+        const bool tied = c.basins && c.flow && !c.flow->tail_ties.empty();
+        const bool updo = c.basins && c.flow && c.flow->has_updo_bun;
+        const auto size = std::min(order.size(), std::size_t(budget * (tied ? 64 : updo ? 32 : 19)));
         std::partial_sort(order.begin(), order.begin() + size, order.end());
         std::vector<Master> pool(size);
         parallel_ranges(size, o.thread_count, 32, [&](auto first, auto last) {
@@ -1044,11 +1064,20 @@ struct Selection {
                 }
             }
         }
+        // Integrate near-coincident shaft length on the actual cubic chords.
+        // Stations need not agree: two roots can feed the very same stroke
+        // several centimeters apart. Count a chord once per neighbor, even
+        // when it overlaps multiple subdivisions of that neighbor.
+        struct Coverage { float arc{}; const Segment *last{}; };
+        std::vector<Coverage> coverage(chosen.size());
+        float walked = 0.f;
         // Legacy whole-curve guard is in scene mm across all layers. All-angle
         // calibrated stem gauge applies within the same interpolation group so
         // overlapping updo/braid/fringe layers do not block each other's roots.
         for (const auto &s : segments) {
             auto k = cell(s);
+            const auto mid = s.start + s.direction * (.5f * s.size);
+            walked += s.size;
             for (int x = -1; x <= 1; ++x)
                 for (int y = -1; y <= 1; ++y)
                     for (int z = -1; z <= 1; ++z) {
@@ -1064,6 +1093,22 @@ struct Selection {
                                     return false;
                                 if (co <= .001f && co >= -.767f && contact(s, other, 1.51f * mm))
                                     return false;
+                                if (chart.basins && walked > .24f * m.track.arc) {
+                                    auto &hit = coverage[other.owner];
+                                    const auto offset = mid - other.start;
+                                    const auto t = std::clamp(dot(offset, other.direction), 0.f, other.size);
+                                    // Both flattened curves contribute chord error. Keep
+                                    // the same 0.1 mm allowance as the export filter.
+                                    const float radius = 2.1f * chart.mm;
+                                    if (hit.last != &s && sq(offset - other.direction * t) < radius * radius) {
+                                        hit.last = &s;
+                                        hit.arc += s.size;
+                                        // Half of the distal three quarters, with a
+                                        // small margin for the end chords of a run.
+                                        if (hit.arc > .34f * std::min(m.track.arc, chosen[other.owner].track.arc))
+                                            return false;
+                                    }
+                                }
                             }
                     }
         }
@@ -1250,6 +1295,10 @@ void select_spines(const Population &pop, int budget, const FlowAndFeatures &flo
                 const float gap_mm = std::sqrt(s.root) / pop.c.mm;
                 value *= .78f + .22f * std::min(1.f, gap_mm / 8.f);
                 value += .42f * std::clamp((gap_mm - 12.f) / 10.f, 0.f, 2.f);
+                // A full cap can still have a large hole within a tier:
+                // roots from another tier cannot drive its followers.
+                if (!flow.tail_ties.empty() && covered[k])
+                    value += 1.8f * std::clamp((std::sqrt(s.regional) - .22f) / .18f, 0.f, 1.f);
             }
             if (pool[i].forward)
                 value *= 1.48f;
@@ -1621,7 +1670,7 @@ float binding_cost(const Track &x, const Track &y, float launch_weight) {
     // Keep close but counter-winding tracks from winning on positions alone.
     const float drift = tangent / edges;
     const float opposition = std::max(0.f, .5f * drift - .42f);
-    return position / stations + .2025f * (drift + sq(x.p[0] - y.p[0])) +
+    return position / stations + .2025f * sq(x.p[0] - y.p[0]) + .32f * drift +
         launch_weight * std::max(0.f, drift - .20f) + 3.f * opposition * opposition;
 }
 

@@ -1832,12 +1832,49 @@ class BlenderTests(unittest.TestCase):
                             delta = stems[ii, 4*station] - stems[jj, 4*station]
                             self.assertGreaterEqual(dot(delta, lat_oriented).min(), -.15, (name, key, station))
             from test_facial_groom import evaluated_cubic
+            # Test the evaluated shaft independently of CV spacing, lock IDs
+            # and pins. Staggered samples can miss a shared tube on long
+            # guides, so measure points against finite segments in both orders.
+            samples = 193
+            shafts = np.empty((split, samples, 3))
             for count in np.unique(counts[:split]):
                 rows = np.flatnonzero(counts[:split] == count)
                 controls = points[starts[rows, None] + np.arange(count)].astype(float)
                 q = evaluated_cubic(controls, samples=18*(count-3)+1)
                 self.assertFalse(np.any((bank(q) != labels[rows, 0, None]) &
                                         (np.linalg.norm(q - head, axis=2) < 1.32 * radius)))
+                for row, path in zip(rows, q):
+                    ds = np.linalg.norm(np.diff(path, axis=0), axis=1)
+                    arc_length = np.r_[0., ds.cumsum()]
+                    stations = np.linspace(.25, 1., samples) * arc_length[-1]
+                    shafts[row] = np.column_stack([np.interp(stations, arc_length, xyz) for xyz in path.T])
+                    # Restrict both tangents to the final quarter and the
+                    # comparison window to 30 mm, so a broad coil survives.
+                    midpoints = arc_length[1:] - .5 * ds
+                    distal = midpoints >= .75 * arc_length[-1]
+                    t = unit(np.diff(path, axis=0)[distal])
+                    gap = np.abs(np.subtract.outer(midpoints[distal], midpoints[distal]))
+                    self.assertFalse(np.any((t @ t.T < -.5) & (gap <= 30 * mm)), (name, row))
+            shaft_tree = KDTree(split * samples)
+            for i, p in enumerate(shafts.reshape(-1, 3)):
+                shaft_tree.insert(p, i // samples)
+            shaft_tree.balance()
+            steps = np.diff(shafts, axis=1)
+            # If a segment is within 2 mm, at least one endpoint is within
+            # this radius. Use those hits only to shortlist candidate pairs.
+            radius2 = (2 * mm)**2
+            search = np.sqrt(radius2 + .25 * (steps**2).sum(axis=2).max())
+            for i, path in enumerate(shafts):
+                hits = np.zeros(split, dtype=int)
+                for p in path:
+                    hits[list({j for _, j, _ in shaft_tree.find_range(p, search) if i != j})] += 1
+                for j in np.flatnonzero(hits > samples // 2):
+                    delta = path[:, None] - shafts[j, :-1]
+                    v = steps[j]
+                    t = np.clip((delta * v).sum(2) / np.maximum((v*v).sum(1), 1.e-24), 0., 1.)
+                    gap = delta - t[:, :, None] * v
+                    covered = np.count_nonzero((gap*gap).sum(2).min(1) < radius2)
+                    self.assertLessEqual(covered, samples // 2, (name, i, j, covered))
             if name == 'Blue_Hair_No_Headband_P2':
                 self.assertEqual(stats['macro_throats'], 0)
                 self.assertEqual(stats['forward_gathers'], 0)

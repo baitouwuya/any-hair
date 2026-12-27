@@ -414,6 +414,11 @@ inline bool certify(const SourceAnalysis &a, const DraftCurve &curve, Path &path
     if (a.scalp.is_explicit && a.scalp.face_binding[curve.pin.triangle].island !=
                                    a.scalp.face_binding[original.pin.triangle].island)
         return false;
+    // The collar is retraced after rooted refinement. A short splice can
+    // create a new return at the free end. Retain the measured ring and
+    // shorten only the suffix before transferring taper and arc stations.
+    if (!a.explicit_head && !a.scalp.is_explicit)
+        path.resize(inferred_free_end(a, curve, path) + 1);
     path.front().stream_u = 0.f;
     float arc = 0.f, turn = 0.f;
     Vec3f previous{};

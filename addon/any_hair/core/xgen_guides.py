@@ -59,6 +59,29 @@ def _arc(points):
     return np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
 
 
+def _guard_tip(q, reference, exit_direction):
+    """Keep the fitted derivative in the forward half-space of each distal chord."""
+    # A clamped cubic's derivative is a positive combination of consecutive
+    # control edges. A least-squares handle can point backwards even when
+    # every sampled position has small error. Retreat to the sampled polygon
+    # only where necessary, without changing the pinned launch or endpoint.
+    first = max(2, len(q) - 1 - math.ceil(.25 * (len(q) - 1)))
+    axis = _unit(np.diff(reference[first-1:], axis=0))
+    original = q[first:-1].copy()
+    for scale in (1., .5, .25, .125, 0.):
+        q[first:-1] = reference[first:-1] + scale * (original - reference[first:-1])
+        edges = _unit(np.diff(q[first-1:], axis=0))
+        if (edges[-1] @ exit_direction >= .35 and
+                np.all(np.sum(edges * axis, axis=1) >= .35) and
+                np.all(np.sum(edges[:-1] * edges[1:], axis=1) >= 0.)):
+            return
+    # With very few CVs the last Greville chord can span a whole curl.
+    # Anchor the derivative to the actual incoming tangent in that case.
+    if edges[-1] @ exit_direction < .35:
+        handle = min(np.linalg.norm(q[-1] - q[-2]), .35 * np.linalg.norm(q[-1] - q[-3]))
+        q[-2] = q[-1] - exit_direction * handle
+
+
 def fit_cubic(points, count, gather=0, surface=None, comb=None):
     """Return controls, fractional CV stations and clearance status, or None for lines."""
     p = points.astype(np.float64) - points[0]
@@ -75,12 +98,21 @@ def fit_cubic(points, count, gather=0, surface=None, comb=None):
     samples = evaluate(p, u)
     arc = _arc(samples)
     length = arc[-1]
-    extra = min(.32, .055 * (count - 3)) * length
+    # Budget the launch and throat in spans. A percentage of total length
+    # over-samples long straight ramps at the expense of plait and curl turns.
+    spans = count - 3
+    extra = min(.32, .055 * spans, 2.2 / spans) * length
     metric = arc + extra * (1. - np.exp(-arc / 1.45))
     source_stations = _greville(len(p))
     if 1 < gather < len(p) - 1:
         throat = np.interp(source_stations[gather], u, arc)
-        metric += .16 * length * (1. + np.tanh((arc - throat) / 1.2)) * .5
+        metric += min(.16, 1. / spans) * length * (1. + np.tanh((arc - throat) / 1.2)) * .5
+    # A third of a local span per radian, bounded so noisy tiny wiggles
+    # cannot consume the arc-length budget.
+    if spans >= 8:
+        dirs = _unit(np.diff(samples, axis=0))
+        bends = np.linalg.norm(np.diff(dirs, axis=0), axis=1).cumsum()
+        metric += np.r_[0., bends, bends[-1]] * length / max(3. * spans, 3. * bends[-1])
     metric -= metric[0]
     metric /= metric[-1]
     # Uniform target samples keep the normal equations well conditioned even
@@ -119,7 +151,9 @@ def fit_cubic(points, count, gather=0, surface=None, comb=None):
     q = np.vstack((np.zeros(3), alpha * tangent, base - alpha * slope, p[-1])) + points[0]
     q[-1] = points[-1]
     clear = surface is None or _clear_launch(q, surface, comb is not None)
-    stations = np.interp(np.interp(_greville(count), metric, u), source_stations, np.arange(len(p)))
+    parameter = np.interp(_greville(count), metric, u)
+    _guard_tip(q, evaluate(p, parameter) + points[0], _unit(samples[-1] - samples[-2]))
+    stations = np.interp(parameter, source_stations, np.arange(len(p)))
     return q, stations, clear
 
 
@@ -268,6 +302,41 @@ class Surface:
             return lo, hi, build(ids[:mid]), build(ids[mid:])
         self.tree = build(np.arange(len(self.tri)))
 
+    def crosses(self, q):
+        """Test the launch polyline against actual triangles, including concave folds."""
+        path = evaluate(q, np.linspace(0., 1., 64 * (len(q) - 3) + 1))
+        arc = _arc(path)
+        if arc[-1] <= .005:
+            return False
+        stations = np.r_[.005, arc[(arc > .005) & (arc < 3.)], min(3., arc[-1])]
+        path = np.stack([np.interp(stations, arc, axis) for axis in path.T], axis=1)
+        low, high = path.min(0), path.max(0)
+        cells = []
+
+        def visit(node):
+            lo, hi, left, right = node
+            if np.any(hi < low) or np.any(lo > high):
+                return
+            if right is None:
+                cells.append(left)
+            else:
+                visit(left)
+                visit(right)
+        visit(self.tree)
+        if not cells:
+            return False
+        ids = np.concatenate(cells)
+        tri, normal = self.tri[ids], self.normals[ids]
+        height = path @ normal.T - np.sum(tri[:, 0] * normal, axis=1)
+        hit = (height[:-1] * height[1:] <= 0.) & (np.abs(np.diff(height, axis=0)) > 1.e-12)
+        i, j = np.nonzero(hit)
+        if not len(i):
+            return False
+        t = height[i, j] / (height[i, j] - height[i+1, j])
+        point = path[i] + t[:, None] * (path[i+1] - path[i])
+        foot = _triangle_points(point, tri[j], normal[j])
+        return bool(np.any(np.linalg.norm(point - foot, axis=1) < 1.e-7))
+
     def closest(self, points, hints=None):
         points = np.asarray(points, np.float64)
         ids = np.zeros(len(points), dtype=np.int64)
@@ -303,6 +372,28 @@ class Surface:
         visit(self.tree, np.arange(len(points)))
         return nearest, ids
 
+    def pin_edges(self, field, picked, faces, roots):
+        """Cover both faces of a shared edge when float32 cannot resolve the pin."""
+        occupied = set(faces[picked])
+        pairs = [(i, j) for i in picked for j, _ in self.graph[faces[i]] if j not in occupied]
+        if not pairs:
+            return list(occupied)
+        # The reader may choose the other face after transforming cm to scene
+        # units. Never change the root or overwrite another selected pin.
+        ids, neighbors = np.asarray(pairs).T
+        lo = np.searchsorted(self.owner, neighbors)
+        hi = np.searchsorted(self.owner, neighbors, side="right")
+        tri = np.concatenate([np.arange(a, b) for a, b in zip(lo, hi)])
+        ids = np.repeat(ids, hi - lo)
+        p = roots[ids]
+        foot = _triangle_points(p, self.tri[tri], self.normals[tri])
+        touch = np.linalg.norm(foot - p, axis=1) <= 2.e-5
+        for i, j in zip(ids[touch], self.owner[tri[touch]]):
+            if j not in occupied:
+                field[j] = i
+                occupied.add(j)
+        return list(occupied)
+
     def flood(self, seeds, distances=None):
         """Multi-source Dijkstra. A prior distance field prunes incremental FPS updates."""
         if distances is None:
@@ -335,16 +426,9 @@ def _layers(points, offsets, columns):
     gather = columns.get("scalp_gather_end", missing)
     names = np.full(n, "base_hair", dtype=object)
     roots = points[offsets[:-1]].astype(np.float64)
-    fringe = (tier == 2) | (updo == 3)
-    # Tier is a foreground hint, not an anatomical label. Infer the front
-    # from the dominant footprint in the Maya horizontal plane (any yaw).
-    if fringe.sum() >= 6 and not fringe.all():
-        horizontal = roots[:, [0, 2]]
-        span = np.ptp(horizontal, axis=0)
-        radial = horizontal - (horizontal.min(0) + .5 * span)
-        front = np.median(radial[fringe], axis=0)
-        if np.linalg.norm(front) > .1 * span.max():
-            fringe &= (radial @ _unit(front) > .18 * span.max())
+    # MTG_TIER_CHEEK and MTG_TIER_FRINGE are both foreground. A side
+    # part, yaw or a swept root behind the ear must not change that label.
+    fringe = (tier == 1) | (tier == 2) | (updo == 3)
     names[fringe] = "fringe"
     names[updo == 1] = "bun"
     braids = {}
@@ -396,23 +480,183 @@ def _layers(points, offsets, columns):
         if spread >= min_spread and np.linalg.norm(np.ptp(throat, axis=0)) < max_ratio * spread:
             tail += 1
             names[rows] = f"tail_{tail:02d}"
+    # Find untagged bangs by their distal envelope, never by clipping
+    # tagged roots. Averaging unit bearings limits the leverage of long
+    # asymmetric cheek locks. Leave ambiguous or sparse streams alone.
+    fringe = names == "fringe"
+    if fringe.sum() >= 6:
+        horizontal = roots[:, [0, 2]]
+        span = np.ptp(horizontal, axis=0)
+        center = horizontal.min(0) + .5 * span
+        tips = points[offsets[1:] - 1]
+        bearing = tips[:, [0, 2]] - center
+        falling = fringe & (tips[:, 1] < roots[:, 1] - .1 * span.max())
+        axis = _unit(bearing[falling if falling.sum() >= 6 else fringe]).mean(0)
+        if span.max() > 0. and np.linalg.norm(axis) > .45:
+            front = bearing @ _unit(axis)
+            framing = (front > .32 * span.max()) & (tips[:, 1] < roots[:, 1] - .1 * span.max())
+            names[framing & (names == "base_hair") & (updo < 0)] = "fringe"
+            # A swept tier can end at a rear tie. Growing that stroke on
+            # an overlapping bangs patch sprays another tuft above the tie.
+            swept = (front < -.12 * span.max()) & (tips[:, 1] > roots[:, 1])
+            names[fringe & swept & (updo < 0)] = "base_hair"
     return names
 
 
-def _stem(points, degree):
+def _trajectory(points, degree):
+    """Launch directions in physical cm and the evaluated lock at equal arc fractions."""
     if degree == 3:
         points = evaluate(points, np.linspace(0., 1., max(32, 3 * len(points))))
     arc = _arc(points)
-    # Short strands use their middle section. Never compare the distant tips.
     a = min(.3, .2 * arc[-1])
-    def heading(distance):
-        b = min(distance, .85 * arc[-1])
-        return _unit(np.array([np.interp(b, arc, axis) - np.interp(a, arc, axis) for axis in points.T]))
-    return heading(1.5) + .55 * heading(4.5)
+    stations = np.r_[a, min(1.5, .85 * arc[-1]), min(4.5, .85 * arc[-1]),
+                     arc[-1] * np.arange(1, 25) / 24.]
+    sample = np.stack([np.interp(stations, arc, axis) for axis in points.T], axis=1)
+    launch = _unit(sample[1]-sample[0])
+    stem = launch + .55 * _unit(sample[2]-sample[0])
+    return _unit(stem), sample[3:], launch
 
 
-def _flow_patches(surface, rows, faces, roots, flow, components, quality):
-    """Connect neighboring surface Voronoi cells across coherent stem directions."""
+def _project_flow(direction, normal):
+    flat = direction - normal * np.sum(direction * normal, axis=-1, keepdims=True)
+    return np.where(np.linalg.norm(flat, axis=-1, keepdims=True) > .15, _unit(flat), direction)
+
+
+def _coincident(path, others):
+    """Test both shafts against finite segments, independent of root/arc alignment."""
+    # A short contact (a crossover, tie or braid) is harmless. Suppress a
+    # second driver if half the mid-to-distal stroke occupies the same tube.
+    radius = .21  # cm, includes 0.1 mm for chordal sampling error
+    hit = np.zeros(len(others), bool)
+    near = np.flatnonzero(np.all((others.max(1) >= path.min(0)-radius) &
+                                 (others.min(1) <= path.max(0)+radius), axis=1))
+    if not len(near):
+        return hit
+
+    def covered(a, b):
+        # Ignore the socket on both curves. A long scalp approach can pass
+        # under every short lock in a different anatomical layer.
+        b = b[:, 4:]
+        v = np.diff(b, axis=1)[:, None]
+        d = a[:, 6:, None] - b[:, None, :-1]
+        t = np.clip(np.sum(d*v, axis=-1) / np.maximum(np.sum(v*v, axis=-1), 1.e-20), 0., 1.)
+        gap = d - v * t[..., None]
+        return (np.sum(gap*gap, axis=-1).min(-1) < radius**2).sum(1) >= 9
+
+    for start in range(0, len(near), 128):
+        ids = near[start:start+128]
+        hit[ids] = covered(path[None], others[ids]) | covered(others[ids], path[None])
+    return hit
+
+
+def _jaw_clearance(centers, body, tier, paths=None):
+    """Estimate room for XGen's root-relative translation on a populated scalp."""
+    tips = body[tier == 2, -1]
+    if len(tips) < 6:
+        return None
+    rays = tips - .5 * (centers.max(0) + centers.min(0))
+    rays[:, 1] = 0.
+    bearing = _unit(rays).mean(0)
+    if np.linalg.norm(bearing) < .45:
+        return None
+    front = _unit(bearing)
+    side = np.array([-front[2], 0., front[0]])
+    across, along = centers @ side, centers @ front
+    radius = .5 * np.ptp(across)
+    if radius < 1.e-6:
+        return None
+    # The inferred cap stops above the temples. Use its breadth and roof
+    # rather than the midpoint of its (often cropped) vertical extent.
+    center = side * (.5 * (across.max() + across.min()))
+    center += front * (.5 * (along.max() + along.min()) + .10 * radius)
+    center[1] = centers[:, 1].max() - 1.12 * radius
+    p = ((body if paths is None else paths) - center) / radius
+    z = p[:, :, 1]
+    jaw = np.clip((z + 1.35) / .82, 0., 1.)
+    x = (p @ front + .07 - .26 * jaw) / (.60 + .20 * jaw)
+    y = (p @ side) / (.565 + .10 * jaw)
+    return np.maximum.reduce([.60 * (np.hypot(x, y)-1.), z+.37, -z-2.25]).min(1) * radius
+
+
+class _Crown:
+    """Upper support of the native curves, in 5 mm cells in the scalp plane."""
+
+    def __init__(self, surface, body):
+        centers = surface.centers
+        self.island = np.full(len(centers), -1)
+        for i in range(len(centers)):
+            if self.island[i] >= 0:
+                continue
+            queue = [i]
+            self.island[i] = i
+            for face in queue:
+                for j, _ in surface.graph[face]:
+                    if self.island[j] < 0:
+                        self.island[j] = i
+                        queue.append(j)
+        self.origin = centers.mean(0)
+        self.low = centers[:, 1].max() - 2.
+        heights = {}
+        for x, y, z in body[body[:, :, 1] >= self.low - 1.] - self.origin:
+            cell = math.floor(2*x), math.floor(2*z)
+            heights[cell] = max(heights.get(cell, -np.inf), y)
+        # Allow for sub-cell motion and the space between neighboring locks.
+        self.ceiling = {}
+        for (x, z), y in heights.items():
+            for i in range(x-1, x+2):
+                for j in range(z-1, z+2):
+                    self.ceiling[i, j] = max(self.ceiling.get((i, j), -np.inf), y + .55)
+
+    def unsupported(self, points):
+        high = np.where(points[:, :, 1] >= self.low)
+        p = points[high] - self.origin
+        keys = np.floor(p[:, [0, 2]] * 2.).astype(np.int64)
+        limit = np.fromiter((self.ceiling.get((i, j), -np.inf) for i, j in keys), float, len(p))
+        bad = np.zeros(len(points), bool)
+        bad[high[0][p[:, 1] > limit]] = True
+        return bad
+
+
+def _fringe_crossings(body, rows):
+    """Opposing diagonals through the same descending curtain, in the front view."""
+    conflicts = {}
+    if len(rows) < 2:
+        return conflicts
+    paths = body[rows, 8:]
+    # Estimate the width axis from the distal bearings of the foreground.
+    # Only sample below the crest. Comparing equal parameters on different
+    # lengths can mistake two parallel, staggered prongs for a crossing.
+    center = .5 * (body[:, 0].max(0) + body[:, 0].min(0))
+    front = _unit(paths[:, -1, [0, 2]] - center[[0, 2]]).mean(0)
+    if np.linalg.norm(front) < .45:
+        return conflicts
+    side = _unit(np.array([-front[1], 0., front[0]]))
+    depth = _unit(np.array([front[0], 0., front[1]]))
+    # About 1 mm per level on a typical curtain. A coarser grid
+    # straddles the final bend of a short prong and averages out its slope.
+    height = np.linspace(paths[:, :, 1].min(), paths[:, :, 1].max(), 129)
+    cuts = np.full((len(rows), len(height)), np.nan)
+    depths = np.full_like(cuts, np.nan)
+    for k, path in enumerate(paths):
+        if np.any(np.diff(path[:, 1]) > .05) or path[0, 1] - path[-1, 1] < 2.:
+            continue
+        cuts[k] = np.interp(height, path[::-1, 1], path[::-1] @ side, left=np.nan, right=np.nan)
+        depths[k] = np.interp(height, path[::-1, 1], path[::-1] @ depth, left=np.nan, right=np.nan)
+    slopes = np.diff(cuts, axis=1)
+    for k, i in enumerate(rows):
+        diff = cuts - cuts[k]
+        # A projected crossing of two distinct curtains, or strokes swept
+        # together over the crown, is not a diagonal through the fringe.
+        cross = ((diff[:, 1:] * diff[:, :-1] <= 0.) &
+                 (np.abs(depths[:, 1:] - depths[k, 1:]) < 1.8) &
+                 (slopes * slopes[k] <= 0.) &
+                 (np.abs(np.diff(diff, axis=1)) > .48 * (height[1] - height[0]))).any(1)
+        conflicts[i] = rows[cross]
+    return conflicts
+
+
+def _neighbors(surface, rows, faces):
+    """Adjacent cells and geodesic distances on the scalp dual graph."""
     cells = {}
     for i in rows:
         cells.setdefault(faces[i], []).append(i)
@@ -435,19 +679,12 @@ def _flow_patches(surface, rows, faces, roots, flow, components, quality):
                 neighbors[i].add(j)
                 gaps[i, j] = min(gaps.get((i, j), np.inf), distances[f] + cost + distances[g])
 
-    parent = {i: i for i in rows}
+    return field, neighbors, gaps
 
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
 
-    # A single counter-flow hair should not earn a protected region of its own.
-    smooth = {}
+def _launch_quality(neighbors, gaps, roots, flow, quality):
     for i, near in neighbors.items():
         local = [j for j in sorted(near) if gaps.get((i, j), 0.) <= 2.5 and math.dist(roots[i], roots[j]) <= 2.5]
-        smooth[i] = flow[i]
         if not local:
             continue
         mean = flow[local].mean(0)
@@ -463,48 +700,60 @@ def _flow_patches(surface, rows, faces, roots, flow, components, quality):
         if np.any((t > 0.) & (t < 1.5) & (misses < .12) & (speed2 > .25)):
             quality[i] *= .5
         if len(local) >= 2 and agreement < -.5:
-            smooth[i] = _unit(mean)
             quality[i] = .15
-    cluster_sum = {i: np.asarray(smooth[i], dtype=np.float64).copy() for i in rows}
-    cluster_members = {i: [i] for i in rows}
-    for i, near in neighbors.items():
-        for j in sorted(near):
-            if i >= j:
-                continue
-            ra, rb = find(i), find(j)
-            if ra == rb:
-                continue
-            same = components[i] < 0 or components[j] < 0 or components[i] == components[j]
-            distance = max(gaps.get((i, j), 0.), math.dist(roots[i], roots[j]))
-            same_face = faces[i] == faces[j]
-            if not same_face:
-                if not (distance <= (4. if same else 2.5) and float(smooth[i] @ smooth[j]) >= (.55 if same else .70)):
-                    continue
-                merged_sum = cluster_sum[ra] + cluster_sum[rb]
-                merged_norm = float(np.linalg.norm(merged_sum))
-                if merged_norm <= 1e-12:
-                    continue
-                merged_dir = merged_sum / merged_norm
-                if (any(float(smooth[m] @ merged_dir) < .58 for m in cluster_members[ra]) or
-                        any(float(smooth[m] @ merged_dir) < .58 for m in cluster_members[rb])):
-                    continue
-            parent[rb] = ra
-            cluster_sum[ra] = cluster_sum[ra] + cluster_sum[rb]
-            cluster_members[ra].extend(cluster_members[rb])
-    # Keep the dual edges for a second pass with the actual export counts.
-    # Prefer short, aligned boundaries. A distant matching lock across a part
-    # cannot annex a cell on the other side of the head.
-    edges = sorted((max(gaps.get((i, j), 0.), math.dist(roots[i], roots[j])) +
-                    2. * (1. - float(smooth[i] @ smooth[j])), i, j)
-                   for i, near in neighbors.items() for j in near if i < j)
-    labels = {}
-    return [labels.setdefault(find(i), len(labels) + 1) for i in rows], field, edges
 
 
-def _consolidate(regions, rows, picked, edges, minimum):
-    """Union entire neighboring cells, including cells with no surviving seed."""
-    counts = np.bincount(regions[picked], minlength=int(regions[rows].max()) + 1)
-    parent = list(range(len(counts)))
+def _lock_gap(a, b, root_delta):
+    # Parallel translates and converging gathers are both legitimate. Compare
+    # each cross section in world and root-relative coordinates, so matching
+    # endpoints cannot hide a loop which separates in the middle.
+    delta = a - b
+    relative = delta - root_delta[..., None, :]
+    # Unequal lengths stagger the ends of otherwise parallel locks. Discount
+    # separation *along* their shared tangent, never across the lock.
+    ta = _unit(np.diff(a, axis=-2))
+    tb = _unit(np.diff(b, axis=-2))
+    axis = _unit(ta + tb)
+    axis *= (np.sum(ta * tb, axis=-1) > .5)[..., None]
+
+    def width(v):
+        squared = np.sum(v*v, axis=-1)
+        squared[..., 1:] -= .75 * np.sum(v[..., 1:, :] * axis, axis=-1)**2
+        return squared
+    return np.sqrt(np.maximum(0., np.minimum(width(delta), width(relative)).max(axis=-1)))
+
+
+def _patch_gap(a, b, root_delta, layer):
+    """Measure cross-lock width separately from stagger along a flowing sheet."""
+    gap = _lock_gap(a, b, root_delta)
+    da, db = np.diff(a, axis=-2), np.diff(b, axis=-2)
+    ta, tb = _unit(da), _unit(db)
+    agreement = np.sum(ta * tb, axis=-1)
+    # Similar tips alone are ambiguous. A shared bend must also agree in the
+    # middle, and sustained counterflow at the ends marks separate branches.
+    if layer.startswith("fringe"):
+        return np.where((agreement[..., -6:].mean(-1) < .40) | (agreement.mean(-1) < .65),
+                        np.inf, gap * 1.12)
+    length = np.minimum(np.linalg.norm(da, axis=-1).sum(-1), np.linalg.norm(db, axis=-1).sum(-1))
+    coherent = (agreement.mean(-1) >= .76) & (agreement[..., -6:].mean(-1) >= .45)
+    along = _unit(ta + tb)
+    delta = a[..., 1:, :] - b[..., 1:, :]
+    def width(v):
+        return np.sqrt(np.maximum(0., np.sum(v*v, axis=-1) -
+                                  .94 * np.sum(v*along, axis=-1)**2 * (agreement > .5)))
+    transverse = np.minimum(width(delta), width(delta - root_delta[..., None, :]))
+    # Long parallel locks can diverge gradually. Bound the peak as well as
+    # the mean so an isolated loop or a distant curl cannot bridge a part.
+    allowance = 1. + np.clip((length - 8.) / 35., 0., .85)
+    width_cost = np.maximum(transverse.max(-1), .76 * gap) / allowance
+    return np.where(coherent, np.minimum(gap, width_cost), gap)
+
+
+def _flow_patches(surface, rows, faces, roots, flow, launch, components, body, layer):
+    """Join the most similar neighboring locks first, without single-link chaining."""
+    field, neighbors, gaps = _neighbors(surface, rows, faces)
+    parent = {i: i for i in rows}
+    members = {i: [i] for i in rows}
 
     def find(i):
         while parent[i] != i:
@@ -512,13 +761,93 @@ def _consolidate(regions, rows, picked, edges, minimum):
             i = parent[i]
         return i
 
-    for _, i, j in edges:
-        a, b = find(regions[i]), find(regions[j])
-        if a != b and min(counts[a], counts[b]) < minimum:
+    edges = []
+    for i, near in neighbors.items():
+        # A thin intervening Voronoi sliver can separate two parallel locks.
+        # Consider the next ring for consolidation only.
+        extended = near.union(*(neighbors[k] for k in near))
+        for j in extended:
+            if j <= i:
+                continue
+            d = max(gaps.get((i, j), 0.), math.dist(roots[i], roots[j]))
+            if d > 5.5 and faces[i] != faces[j]:
+                continue
+            gap = _patch_gap(body[i], body[j], roots[i]-roots[j], layer)
+            if gap > 5.4 and faces[i] != faces[j]:
+                continue
+            # Two locks can agree at 45 mm but leave the scalp in opposite
+            # directions. Check the local exits even when pairing singletons.
+            agreement = float(flow[i] @ flow[j])
+            if math.dist(roots[i], roots[j]) <= 1.6 and launch[i] @ launch[j] < .36:
+                agreement = min(agreement, float(launch[i] @ launch[j]))
+            same = components[i] < 0 or components[j] < 0 or components[i] == components[j]
+            cost = d + gap + 2. * (1. - agreement) + (0. if j in near else 1.)
+            # A constant Ptex face is indivisible. Incompatible guides on
+            # one face have already been put into different descriptions.
+            shared = faces[i] == faces[j]
+            coherent = j in near and d <= (4.5 if same else 3.5) and agreement >= (.55 if same else .70)
+            edges.append((-1. if shared else cost, i, j, coherent, d))
+
+    edges.sort()
+    # Give isolated strokes a compatible partner before growing larger
+    # regions. Certify every cross-pair, including in the wider pass.
+    for pairing, relax in ((True, False), (True, True), (False, False), (False, True)):
+        if relax and len(rows) < 3:
+            continue
+        for cost, i, j, coherent, d in edges:
+            a, b = find(i), find(j)
+            if a == b:
+                continue
+            left, right = members[a], members[b]
+            if cost >= 0.:
+                if pairing and max(len(left), len(right)) > 1:
+                    continue
+                if relax:
+                    if min(len(left), len(right)) >= 3 or d > 5.5:
+                        continue
+                elif not coherent:
+                    continue
+                # Short stubble can have a noisy tangent. Significant locks
+                # must also agree locally at the launch, including after union.
+                l, r = np.asarray(left)[:, None], np.asarray(right)
+                delta = roots[l] - roots[r]
+                width = _patch_gap(body[l], body[r], delta, layer)
+                limit = 4.25 if relax else 3.6
+                if relax and not layer.startswith("fringe"):
+                    # Residual pairs in a long sheet or curl may lie on
+                    # opposite edges of the lock. Require a common heading.
+                    ta, tb = _unit(np.diff(body[l], axis=-2)), _unit(np.diff(body[r], axis=-2))
+                    aligned = np.sum(ta * tb, axis=-1)
+                    limit = np.where((aligned.mean(-1) > .68) & (aligned[..., -6:].mean(-1) > .4), 5.4, limit)
+                if np.any(width > limit):
+                    continue
+                distance = np.linalg.norm(delta, axis=-1)
+                close = distance < 2.5
+                opposite = np.sum(flow[l] * flow[r], axis=-1) < np.where(distance <= 1.6, .50, .36)
+                opposite |= (distance <= 1.6) & (np.sum(launch[l] * launch[r], axis=-1) < .36)
+                if np.any(close & opposite) or float(flow[i] @ flow[j]) < .36:
+                    if (not relax or (len(rows) < 6 and d > 1.5) or min(len(left), len(right)) > 1 or
+                            any(math.dist(roots[k], body[k, -1]) > 1.5 for k in left + right)):
+                        continue
             parent[b] = a
-            counts[a] += counts[b]
+            left.extend(right)
+    # A complete-link merge can strand a compatible neighbor of a large
+    # patch. Lend it one independent pin without splitting a Ptex face.
+    owners = {i: find(i) for i in rows}
+    for cost, i, j, coherent, _ in edges:
+        if not coherent or cost < 0.:
+            continue
+        if len(members[owners[j]]) == 1:
+            i, j = j, i
+        solo, group = members[owners[i]], members[owners[j]]
+        if len(solo) != 1 or len(group) < 3 or any(k != j and faces[k] == faces[j] for k in group):
+            continue
+        if _patch_gap(body[i], body[j], roots[i]-roots[j], layer) <= 3.6:
+            group.remove(j)
+            solo.append(j)
+            owners[j] = owners[i]
     labels = {}
-    regions[rows] = [labels.setdefault(find(regions[i]), len(labels)+1) for i in rows]
+    return np.array([labels.setdefault(owners[i], len(labels) + 1) for i in rows]), field
 
 
 @dataclass(frozen=True)
@@ -527,6 +856,7 @@ class Layout:
     regions: np.ndarray
     face_regions: dict[str, np.ndarray]
     topology: tuple[int, int] | None
+    density: dict[str, tuple[int, list[int]]] | None = None
 
     def payload(self):
         """Run-length encode zero (inactive) and positive per-face region labels."""
@@ -554,43 +884,137 @@ def _topology(faces):
     return len(faces), checksum & 0xffffffff
 
 
+def _restore_detail(path, witness):
+    """Recover sub-lock bends suppressed by macro fairing, with a fixed launch and tip."""
+    if len(path) < 8 or len(witness) < 8:
+        return path
+    u = np.linspace(0., 1., 129)
+    original, donor = evaluate(path, u), evaluate(witness, u)
+    arc, other = _arc(original), _arc(donor)
+    if arc[-1] < 8. or not .8 * arc[-1] < other[-1] < 1.4 * arc[-1]:
+        return path
+    # Match physical stations, not control indices. Reject stale lock IDs or
+    # artist-edited masters whose render followers no longer track the guide.
+    match = np.interp(arc / arc[-1] * other[-1], other, u)
+    delta = evaluate(witness, match) - original
+    if np.max(np.linalg.norm(delta, axis=1)) > 4.:
+        return path
+    # Remove the affine drift of a different-length follower over the whole
+    # lock. Forcing that drift to zero in the last 2 cm can reverse the tip.
+    delta -= delta[0] + (arc / arc[-1])[:, None] * (delta[-1] - delta[0])
+    fade = np.clip((arc - 3.) / 3., 0., 1.)
+    delta *= (fade**2 * (3. - 2.*fade))[:, None]
+    # Fit the residual on the original knot vector. Three Jacobi corrections
+    # at Greville stations recover curvature without amplifying high frequencies.
+    stations = _greville(len(path))
+    target = np.stack([np.interp(stations, u, axis) for axis in delta.T], axis=1)
+    correction = np.zeros_like(target)
+    design = _matrix(len(path), stations)
+    for _ in range(3):
+        correction[3:-2] += (target - design @ correction)[3:-2]
+    correction /= np.maximum(1., np.linalg.norm(correction, axis=1, keepdims=True) / 2.)
+    # The last two controls fix the exact exit derivative. Limit only the
+    # offending neighborhood so a socket constraint cannot erase a plait.
+    base = _unit(np.diff(path, axis=0))
+    threshold = np.minimum(.71, np.sum(base[:-1] * base[1:], axis=1) - 1.e-6)
+    for _ in range(16):
+        trial = path + correction
+        edges = _unit(np.diff(trial, axis=0))
+        bad = np.sum(edges * base, axis=1) < .65
+        sharp = np.sum(edges[:-1] * edges[1:], axis=1) < threshold
+        bad[:-1] |= sharp
+        bad[1:] |= sharp
+        if not bad.any():
+            return trial
+        correction[np.r_[bad, False] | np.r_[False, bad]] *= .7
+    return path
+
+
 class Preparation:
-    def __init__(self, data, offsets, scalp):
+    def __init__(self, data, offsets, scalp, render_groups=None, render_points=None, render_offsets=None):
         self.roots = data.points[offsets[:-1]].astype(np.float64)
-        q_idx = offsets[:-1, None] + np.rint((np.diff(offsets)[:, None] - 1) * np.array([.25, .5, .75, 1.])).astype(np.int64)
-        self.body = data.points[q_idx].astype(np.float64)
         columns = data.semantics or {}
         self.layers = _layers(data.points, offsets, columns)
         n = len(self.roots)
         self.quality = np.ones(n)
         self.regions = np.ones(n, int)
         self.surface = None
-        self.fields = {}
         self.combs = {}
+        self.support = None
+        self.clearance = None
+        self.eligible = np.ones(n, bool)
+        self.witnesses = {}
         if scalp is None:
             return
+        # Only a one-to-one motion lock stream can identify a guide's actual
+        # followers. Never infer votes from repeated macro lock IDs.
+        if render_groups is not None and len(render_groups) > n:
+            ids = data.groom_group_id
+            groups, counts = np.unique(render_groups, return_counts=True)
+            order = np.argsort(ids)
+            if len(groups) == n and np.array_equal(ids[order], groups):
+                self.support = np.empty(n, dtype=np.float64)
+                self.support[order] = counts
+                if (render_points is not None and render_offsets is not None and
+                        len(render_offsets) == len(render_groups) + 1 and "scalp_gather_end" in columns):
+                    # Pick an actual representative by both endpoints, not an
+                    # average of different winding phases in the lock.
+                    bound = order[np.searchsorted(groups, render_groups)]
+                    crest = np.full(n, -np.inf)
+                    np.maximum.at(crest, bound, np.maximum.reduceat(render_points[:, 1], render_offsets[:-1]))
+                    self.eligible &= np.maximum.reduceat(data.points[:, 1], offsets[:-1]) <= crest + 1.25
+                    tail = data.points[offsets[1:] - 1]
+                    error = np.linalg.norm(render_points[render_offsets[:-1]] - self.roots[bound], axis=1)
+                    error += np.linalg.norm(render_points[render_offsets[1:] - 1] - tail[bound], axis=1)
+                    error[np.diff(render_offsets) < 8] = np.inf
+                    best = np.full(n, np.inf)
+                    np.minimum.at(best, bound, error)
+                    for j in np.flatnonzero((error == best[bound]) & (error < 3.)):
+                        i = bound[j]
+                        if i not in self.witnesses:
+                            self.witnesses[i] = render_points[render_offsets[j]:render_offsets[j+1]]
         self.surface = surface = Surface(scalp)
         _, triangles = surface.closest(self.roots, columns.get("root_triangle"))
         self.faces = surface.owner[triangles]
         self.normals = normals = surface.outward[triangles]
-        stems = _unit(np.array([_stem(data.points[a:b], data.degree) for a, b in pairwise(offsets)]))
-        projected = stems - normals * np.sum(stems * normals, axis=1)[:, None]
-        flow = np.where(np.linalg.norm(projected, axis=1)[:, None] > .15, _unit(projected), stems)
-        self.flow = flow
-        self.edges = {}
+        for i, witness in self.witnesses.items():
+            self.witnesses[i] = _restore_detail(data.points[offsets[i]:offsets[i+1]], witness)
+        paths = (_trajectory(self.witnesses.get(i, data.points[a:b]), data.degree)
+                 for i, (a, b) in enumerate(pairwise(offsets)))
+        stems, body, launch = zip(*paths)
+        self.body = np.array(body)
+        if self.support is not None:
+            # A high, free crest has a tiny growth footprint even if the
+            # motion solver attached a whole fan of followers to its spine.
+            height = self.body[:, :, 1]
+            peaks = height.max(1)
+            roof = max(surface.centers[:, 1].max() + 2.8, np.sort(peaks)[int(.98 * (n-1))] + 1.4)
+            wisp = ((self.layers == "base_hair") & (columns.get("updo_region", np.full(n, -1)) < 0) &
+                    (peaks > roof) &
+                    (height.min(1) > self.roots[:, 1] - 3.))
+            self.layers[wisp] = "ahoge"
+        self.flow = _project_flow(np.array(stems), normals)
+        self.launch = _project_flow(np.array(launch), normals)
         self.owner = surface.flood(zip(self.faces, range(n)))
-        components = columns.get("source_component", np.full(n, -1))
+        self.components = columns.get("source_component", np.full(n, -1))
+        self.tier = columns.get("foreground_tier", np.full(n, -1))
+        self.cubic = data.degree == 3
+        if self.support is not None and self.cubic:
+            self.clearance = _jaw_clearance(surface.centers, self.body, self.tier)
+            if self.clearance is not None:
+                safe = self.eligible & (self.clearance >= .55)
+                if safe.any():
+                    self.eligible = safe
         for name in sorted(set(self.layers)):
             rows = np.flatnonzero(self.layers == name)
-            self.regions[rows], self.fields[name], self.edges[name] = _flow_patches(
-                surface, rows, self.faces, self.roots, flow, components, self.quality)
-            if len(rows) >= 6:
-                _consolidate(self.regions, rows, rows, self.edges[name], 6)
+            _, neighbors, gaps = _neighbors(surface, rows, self.faces)
+            _launch_quality(neighbors, gaps, self.roots, self.flow, self.quality)
 
     def select(self, cap):
-        """Area-weighted coverage with distal plait reach and per-description floor."""
+        """Balance scalp coverage against foreground and gathered lock diversity."""
         _, root_ids = np.unique(self.roots, axis=0, return_inverse=True)
-        available = np.ones(len(self.roots), bool)
+        available = self.eligible.copy()
+        self.crossings = _fringe_crossings(self.body, np.flatnonzero(self.layers == "fringe")) if self.cubic else {}
         layers = {}
         for i, name in enumerate(self.layers):
             layers.setdefault(name, []).append(i)
@@ -598,21 +1022,47 @@ class Preparation:
         area = np.bincount(self.owner[valid], self.surface.area[valid], minlength=len(self.roots))
         mean_area = area.sum() / max(1, len(self.roots))
         weights = {}
-        patch_area = np.zeros(len(area))
+        reach = np.linalg.norm(self.body - self.roots[:, None], axis=2).max(1)
+        drop = self.roots[:, 1] - self.body[:, :, 1].min(1)
+        # A returning ahoge may end at crown height. Measure the whole arc.
+        peak = self.body[:, :, 1].max(1) - self.surface.centers[:, 1].max()
+        importance = np.ones(len(area))
         for name, rows in layers.items():
             layers[name] = rows = np.array(rows)
-            sizes = np.bincount(self.regions[rows], area[rows])
-            patch_area[rows] = sizes[self.regions[rows]]
-            layer_area = sizes.sum()
-            if name.startswith("tail_"):
-                w = .65 * layer_area
-            elif name.startswith("braid_"):
-                w = .58 * layer_area + .42 * len(rows) * mean_area
-            else:
-                w = layer_area
+            layer_area = area[rows].sum()
+            structural = name != "base_hair"
+            complexity = min(1., max(0., (reach[rows].mean() - 1.5) / 5.))
+            # Small sockets can drive a large fraction of the visible volume.
+            # Native donor count measures detail even without render followers.
+            mass = len(rows) * mean_area
+            if self.support is not None:
+                mass = .65 * mass + .35 * self.support[rows].sum() * area.sum() / self.support.sum()
+            w = layer_area + .82 * complexity * (mass - layer_area)
+            if structural:
+                w *= 1. + complexity * (1.35 if name == "fringe" else .85 if name == "bun" else .55)
             weights[name] = max(1.e-9, w)
+            if name.startswith("braid_"):
+                # Plait phases are often pinned only millimeters apart.
+                importance[rows] += 3. * (np.maximum(drop[rows], 0.) / max(12., drop[rows].max()))**2
+            if name in ("base_hair", "fringe", "ahoge"):
+                importance[rows] += 4. * ((peak[rows] > 2.) & (drop[rows] < 3.))
+            if name == "fringe":
+                # Short locks finish over the forehead, while the longer
+                # side locks already score well by distal separation.
+                importance[rows] += np.clip((20. - reach[rows]) / 8., 0., 1.)
+                importance[rows] *= np.where(self.tier[rows] == 2, 1.6, 1.)
+                for i in rows:
+                    importance[i] /= 1. + .5 * len(self.crossings.get(i, ()))
+        if "base_hair" in layers and len(layers) > 1:
+            others = sum(w for name, w in weights.items() if name != "base_hair")
+            weights["base_hair"] = max(weights["base_hair"], .9 * others)
+        # Protect donors at exposed boundaries. Root-to-root distances alone
+        # cannot see the empty margin beyond the last row of pins.
+        radius = np.zeros(len(area))
+        delta = self.surface.centers[valid] - self.roots[self.owner[valid]]
+        np.maximum.at(radius, self.owner[valid], np.linalg.norm(delta, axis=1))
+        importance *= 1. + np.clip((radius - 1.6) * 2., 0., 2.)
         seats = {name: 0 for name in layers}
-        used = np.zeros(len(area))
         selected = []
         dist = np.full(len(self.surface.faces), np.inf)
         nearest = np.full(len(self.roots), np.inf)
@@ -621,7 +1071,23 @@ class Preparation:
         def priority(name):
             return (min(3, seats[name]), (seats[name] + 1) / weights[name])
 
-        while len(selected) < cap and available.any():
+        while True:
+            if len(selected) >= cap or not available.any():
+                # Thinning can shift the inferred front and uncover a crossing
+                # in the remaining curtain. Retire the less supported stroke
+                # and refill only from unused roots. Each root is tried once.
+                ids = np.sort(np.asarray(selected, dtype=int))
+                if not self.cubic:
+                    break
+                conflicts = _fringe_crossings(self.body[ids], np.flatnonzero(self.layers[ids] == "fringe"))
+                bad = [k for k, others in conflicts.items() if len(others)]
+                if not bad:
+                    break
+                k = min(bad, key=lambda k: (-len(conflicts[k]), self.support[ids[k]] if self.support is not None else 0, k))
+                i = ids[k]
+                selected.remove(i)
+                seats[self.layers[i]] -= 1
+                continue
             # Depleted strata (including roots shared with another layer) give
             # their seats back to the pool. Ties follow the first source row.
             active = [name for name, rows in layers.items() if available[rows].any()]
@@ -640,21 +1106,26 @@ class Preparation:
                 if len(free):
                     candidates = free
             d = nearest[candidates]
-            if name.startswith("braid_") and seats[name] > 0:
-                db = np.where(np.isinf(body_nearest[candidates]), 0., body_nearest[candidates])
-                d = np.where(d < .08, d, .35 * d + .65 * db)
-            # Prefer disconnected components, then progressively relax the
-            # exclusion radius as the remaining uncovered area shrinks.
-            radius = .55 * d.max()
-            demand = patch_area[candidates] / (1. + used[candidates])
-            coverage = 1. + .18 * demand / max(1.e-9, demand.max())
-            scores = np.where(d >= radius, np.where(np.isinf(d), 1., d) *
-                              np.sqrt(self.quality[candidates]) * coverage, -1.)
+            if self.cubic and seats[name]:
+                # Use a bounded body term so one long outlier cannot displace
+                # a disconnected sheet or open a large crown hole.
+                blend = .30 if name == "base_hair" else .67
+                d = (1. - blend) * d + blend * np.minimum(5., body_nearest[candidates])
+            scores = np.where(np.isinf(d), 1., d) * np.sqrt(self.quality[candidates])
+            scores *= importance[candidates]
+            if self.support is not None:
+                votes = self.support[candidates] / self.support.mean()
+                scores *= .83 + .17 * np.sqrt(np.minimum(votes, 6.))
+            scores[d < .55 * d.max() / importance[candidates]] = -1.
             i = candidates[scores.argmax()]
             selected.append(i)
             seats[name] += 1
-            used[members[self.regions[members] == self.regions[i]]] += 1
             available[root_ids == root_ids[i]] = False
+            if self.cubic:
+                if i in self.crossings:
+                    available[self.crossings[i]] = False
+                free = np.flatnonzero(available)
+                available[free[_coincident(self.body[i], self.body[free])]] = False
             face = self.faces[i]
             self.surface.flood([(face, i)], dist)
             # The graph measures center-to-center steps. Blend the chord in
@@ -664,17 +1135,87 @@ class Preparation:
             same = self.faces == face
             distance[same] = chord[same]
             np.minimum(nearest, distance, out=nearest)
-            np.minimum(body_nearest[members], np.linalg.norm(self.body[members] - self.body[i], axis=2).mean(1),
-                       out=body_nearest[members])
+            delta = np.linalg.norm(self.body[members] - self.body[i], axis=2)
+            body_nearest[members] = np.minimum(body_nearest[members], .55 * delta.mean(1) + .45 * delta.max(1))
         return np.sort(selected)
 
-    def comb(self, rows):
+    def _banks(self, rows):
+        # One face cannot have two Ptex colors. Put conflicting trajectories
+        # on that face in another description, retaining both exact CV0s.
+        names = self.layers.copy()
+        cells = {}
+        footprints = {}
+        for i in rows:
+            name = names[i]
+            # Neighboring bangs fan out over overlapping scalp patches. A
+            # single Voronoi partition cuts those patches into narrow strips.
+            # Reuse descriptions once pins are 3 cm apart. Reserve up to three
+            # overlapping patches for bangs and two for longer framing locks.
+            budget = 1
+            if name == "fringe" and self.support is not None:
+                budget = 3 if self.tier[i] == 2 else 2
+                if self.tier[i] != 2:
+                    name = names[i] = "fringe_under"
+            plait = (self.support is not None and name.startswith("braid_") and
+                     self.roots[i, 1] - self.body[i, :, 1].min() > 14.)
+            if plait:
+                budget = 3
+                if self.roots[i, 1] - self.body[i, :, 1].min() > 24.:
+                    # A long hanging section and its wrapped cap can share
+                    # the same pins. Keep the cap from clipping its socket.
+                    name = names[i] = name + "_hanging"
+            lanes = cells.setdefault((name, self.faces[i]), {})
+            centers = footprints.setdefault(name, {})
+            best = -1.
+            for rank in range(max(budget, max(lanes, default=-1) + 2)):
+                if not all(_patch_gap(self.body[i], self.body[j], self.roots[i]-self.roots[j], name) <= 3.6
+                           and ((self.flow[i] @ self.flow[j] >= (.50 if math.dist(self.roots[i], self.roots[j]) <= 1.6 else .36)
+                                 and (math.dist(self.roots[i], self.roots[j]) > 1.6 or self.launch[i] @ self.launch[j] >= .36)) or
+                                max(math.dist(self.roots[k], self.body[k, -1]) for k in (i, j)) <= 1.5)
+                           for j in lanes.get(rank, ())):
+                    continue
+                space = 3.
+                if plait:
+                    # Distinct winding phases share a tiny socket. One
+                    # Voronoi partition there averages the braid to a cord.
+                    # Keep local groups of two or three like-running lanes.
+                    near = [j for j in centers.get(rank, ()) if math.dist(self.roots[i], self.roots[j]) < 2.]
+                    if near:
+                        gap = min(_patch_gap(self.body[i], self.body[j], self.roots[i]-self.roots[j], name)
+                                  for j in near)
+                        space = 4. - min(3., gap / 3.) - .75 * (len(near) >= 3)
+                elif budget > 1:
+                    # Keep neighboring guides on the same prong in one
+                    # description. Only distinct bangs need overlapping masks.
+                    for j in centers.get(rank, ()):
+                        distance = math.dist(self.roots[i], self.roots[j])
+                        if distance < 3.:
+                            gap = _patch_gap(self.body[i], self.body[j], self.roots[i]-self.roots[j], name)
+                            if gap < 2.8 and self.flow[i] @ self.flow[j] > .55:
+                                space = 6. - gap
+                                break
+                            space = min(space, distance)
+                if space > best:
+                    best, chosen = space, rank
+                if (not plait and space > 3.) or rank >= budget-1:
+                    break
+            lanes.setdefault(chosen, []).append(i)
+            centers.setdefault(chosen, []).append(i)
+            if chosen:
+                names[i] = f"{name}_part_{chosen+1:02d}"
         regions = self.regions.copy()
-        for name in sorted(set(self.layers[rows])):
-            members = np.flatnonzero(self.layers == name)
-            picked = rows[self.layers[rows] == name]
-            if len(members) >= 6:
-                _consolidate(regions, members, picked, self.edges[name], 3)
+        fields = {}
+        for name in sorted(set(names[rows])):
+            picked = rows[names[rows] == name]
+            regions[picked], fields[name] = _flow_patches(
+                self.surface, picked, self.faces, self.roots, self.flow, self.launch, self.components, self.body, name)
+        return names, regions, fields
+
+    def comb(self, rows):
+        names, regions, _ = self._banks(rows)
+        for name in sorted(set(names[rows])):
+            picked = rows[names[rows] == name]
+            if len(picked) >= 6:
                 self._comb(picked, regions)
 
     def _comb(self, picked, regions):
@@ -703,11 +1244,41 @@ class Preparation:
         gather = (data.semantics or {}).get("scalp_gather_end")
         taken = set(map(tuple, self.roots[rows]))
 
+        def clear(q):
+            a, b = np.diff(q[:3], axis=0)
+            return a @ b >= .71 * np.linalg.norm(a) * np.linalg.norm(b) and not self.surface.crosses(q)
+
         def fit(i):
             if i not in fits:
-                path = data.points[offsets[i]:offsets[i+1]]
-                fits[i] = (fit_cubic(path, limit, 0 if gather is None else gather[i], self.surface,
-                                     self.combs.get(i)) if len(path) > limit else None)
+                path = self.witnesses.get(i, data.points[offsets[i]:offsets[i+1]])
+                stations = None
+                if len(path) > limit:
+                    fitted = fit_cubic(path, limit, 0 if gather is None else gather[i], comb=self.combs.get(i))
+                    if fitted is None:
+                        fits[i] = None
+                        return None
+                    q, stations, _ = fitted
+                else:
+                    q = path.astype(np.float64)
+                # A signed nearest projection can flip to the opposite wall
+                # of a fold. Test the actual spline before and after lifting.
+                valid = clear(q)
+                if not valid:
+                    initial = q.copy()
+                    _clear_launch(q, self.surface, True)
+                    valid = clear(q)
+                    if not valid:
+                        # Recover the master's exit from a tight socket before
+                        # considering any swap. Preserve distal spans and tip.
+                        q = initial
+                        for k in range(2, min(5, len(q)-1)):
+                            q[1:k+1] = path[1:k+1]
+                            if stations is not None:
+                                stations[1:k+1] = np.minimum(np.arange(1, k+1), stations[k+1])
+                            valid = clear(q)
+                            if valid:
+                                break
+                fits[i] = (q, stations, valid)
             return fits[i]
 
         rows = rows.copy()
@@ -717,9 +1288,14 @@ class Preparation:
                 continue
             # A narrow concavity may impose contradictory lift constraints.
             # Do not let an oscillating projection escape to the archive.
-            bank = np.flatnonzero((self.layers == self.layers[i]) & (self.regions == self.regions[i]))
-            for j in sorted(bank, key=lambda j: math.dist(self.roots[i], self.roots[j])):
-                if tuple(self.roots[j]) in taken:
+            gap = _lock_gap(self.body, self.body[i], self.roots - self.roots[i])
+            bank = np.flatnonzero((self.layers == self.layers[i]) & (gap <= 3.2) & (self.flow @ self.flow[i] >= .36))
+            for j in sorted(bank, key=lambda j: gap[j] + math.dist(self.roots[i], self.roots[j])):
+                if not self.eligible[j] or tuple(self.roots[j]) in taken:
+                    continue
+                if j in self.crossings and np.isin(self.crossings[j], rows[rows != i]).any():
+                    continue
+                if _coincident(self.body[j], self.body[rows[rows != i]]).any():
                     continue
                 if i in self.combs:
                     n = self.normals[j]
@@ -732,31 +1308,203 @@ class Preparation:
                     break
         return np.sort(rows), fits
 
-    def layout(self, rows):
-        names = self.layers[rows]
-        regions = self.regions.copy()
-        maps = {}
-        if self.surface is not None:
-            multiple = len(set(names)) > 1
-            owner = self.owner
-            for name in sorted(set(names)):
-                picked = rows[names == name]
-                members = np.flatnonzero(self.layers == name)
-                if len(members) >= 6 or len(picked) < len(members):
-                    _consolidate(regions, members, picked, self.edges[name], 3)
-                field = self.fields[name]
-                labels = np.where(field >= 0, regions[field], 0)
-                labels[~np.isin(labels, regions[picked])] = 0
-                if multiple:
-                    # Partition by the original root footprint. Overlapping
-                    # structures always retain their own occupied root faces.
-                    mask = (owner >= 0) & (self.layers[owner] == name)
-                    mask[self.faces[picked]] = True
-                    labels[~mask] = 0
-                elif len(set(regions[picked])) == 1:
-                    continue
-                if np.any(labels == 0) or labels.max() != labels.min():
-                    maps[name] = labels
-        topology = _topology(self.surface.faces) if maps else None
-        return Layout(names, regions[rows], maps, topology)
+    def fitted_rows(self, rows, fits):
+        """Account for actual emitted strokes after CV reduction or socket repair."""
+        changed = set()
+        for i in rows:
+            fitted = fits.get(i)
+            if fitted is None:
+                continue
+            stem, path, launch = _trajectory(fitted[0], 3)
+            if np.max(np.abs(self.body[i] - path)) <= 1.e-6:
+                continue
+            self.body[i] = path
+            normal = self.normals[i]
+            self.flow[i] = _project_flow(stem, normal)
+            self.launch[i] = _project_flow(launch, normal)
+            changed.add(i)
+        if not changed:
+            return rows
+        # A fit can erase the sole bend separating two plait phases. Prefer
+        # undisturbed paths, then keep at most one of the collapsed pair.
+        crossings = _fringe_crossings(self.body, rows[self.layers[rows] == "fringe"])
+        kept = [i for i in rows if i not in changed]
+        for i in rows:
+            if i in changed and not np.isin(crossings.get(i, ()), kept).any() and (
+                    not kept or not _coincident(self.body[i], self.body[kept]).any()):
+                kept.append(i)
+        return np.sort(kept)
 
+    def _guard_growth(self, crown, field, mask, occupied, distance, picked, regions, base):
+        """Check a relative stroke translated to a face, preserving all pin and edge ties."""
+        check = (mask | base) & (field >= 0) & (distance > .45)
+        check[occupied] = False
+        centers = self.surface.centers
+        faces = np.flatnonzero(check)
+        ids = field[faces]
+        shift = centers[faces] - self.roots[ids]
+        unsafe = crown.unsupported(self.body[ids] + shift[:, None])
+        if base:
+            unsafe |= distance[faces] > np.maximum(.8, .7 * self.clearance[ids])
+            unsafe |= shift[:, 1] > 1.25
+        bad = faces[unsafe]
+        if not base:
+            mask[bad] = False
+            return
+        # Try a nearby patch at its actual height before leaving a cap
+        # cell to the overlapping descriptions. Never cross scalp islands.
+        for start in range(0, len(bad), 128):
+            pending = bad[start:start+128]
+            delta = centers[pending, None] - self.roots[picked]
+            nearest = picked[np.argsort(np.sum(delta*delta, axis=2), kind="stable")[:, :8]]
+            for rank in range(nearest.shape[1]):
+                j = nearest[:, rank]
+                move = centers[pending] - self.roots[j]
+                valid = ((regions[j] != regions[field[pending]]) & (move[:, 1] <= 1.25) &
+                         (crown.island[self.faces[j]] == crown.island[pending]) &
+                         (np.linalg.norm(move, axis=1) <= np.minimum(5., .7 * self.clearance[j])))
+                valid &= ~crown.unsupported(self.body[j] + move[:, None])
+                field[pending[valid]] = j[valid]
+                pending, nearest = pending[~valid], nearest[~valid]
+                if not len(pending):
+                    break
+            mask[pending] = False
+
+    def layout(self, rows):
+        if self.surface is None:
+            return Layout(self.layers[rows], self.regions[rows], {}, None)
+        names, regions, fields = self._banks(rows)
+        maps = {}
+        crown = _Crown(self.surface, self.body) if self.clearance is not None else None
+        for name, field in fields.items():
+            picked = rows[names[rows] == name]
+            occupied = self.surface.pin_edges(field, picked, self.faces, self.roots)
+            labels = np.where(field >= 0, regions[field], 0)
+            if len(fields) > 1:
+                # Grow only on this structure's native footprint. Extra lanes
+                # occupy the shared faces, never the rest of the scalp.
+                owners = self.layers[self.owner]
+                mask = (self.owner >= 0) & (owners == name)
+                if self.support is not None and name in ("fringe", "fringe_under"):
+                    mask = (self.owner >= 0) & (owners == "fringe") & (
+                        (self.tier[self.owner] == 2) == (name == "fringe"))
+                if self.support is not None:
+                    # Gathered locks and fringe grow over the underlying cap.
+                    # A single triangle at a pin is much smaller than the
+                    # footprint of a lock with hundreds of render followers.
+                    radius = np.clip(.55 + .75 * np.sqrt(self.support[field] / self.support.mean()), .65, 2.)
+                    distance = np.linalg.norm(self.surface.centers - self.roots[field], axis=1)
+                    if name.startswith("fringe"):
+                        radius = np.minimum(3., 1.8 * radius)
+                    elif name == "base_hair":
+                        radius = 2.2
+                    elif name.startswith("ahoge"):
+                        mask[:] = False
+                        radius = .36
+                    elif name.startswith(("bun", "tail_", "braid_")):
+                        mask[:] = False
+                        if name.startswith("braid_"):
+                            drop = self.roots[field, 1] - self.body[field, :, 1].min(1)
+                            radius = np.where(drop > 24., 2.25, np.where(drop > 14., 2.15, np.minimum(radius, 1.1)))
+                        else:
+                            radius = np.minimum(radius, .72 if name.startswith("bun") else 1.15)
+                    mask |= distance <= radius
+                    if name.startswith("tail_"):
+                        # A cap cell directly above a collar lifts the entire
+                        # relative arch. Leave it for the coverage pass below.
+                        mask &= self.surface.centers[:, 1] - self.roots[field, 1] <= .35
+                    if self.clearance is not None and name.startswith(("fringe", "braid_")):
+                        # A valid guide can still translate through the chin
+                        # when it is copied onto a distant scalp polygon.
+                        check = np.flatnonzero(mask & (field >= 0) & (distance > .45))
+                        if len(check):
+                            # Allow lateral fan-out around the forehead when
+                            # the actual translated stroke still clears the jaw.
+                            shift = self.surface.centers[check] - self.roots[field[check]]
+                            moved = self.body[field[check]] + shift[:, None]
+                            room = _jaw_clearance(self.surface.centers, self.body, self.tier, moved)
+                            margin = 1.2 if name.startswith("fringe") else .6
+                            mask[check] = (room >= margin) & (distance[check] <= radius[check])
+                    if crown is not None:
+                        self._guard_growth(crown, field, mask, occupied, distance, picked, regions,
+                                           name == "base_hair")
+                        labels = np.where(field >= 0, regions[field], 0)
+                mask[occupied] = True
+                labels[~mask] = 0
+            # A full-surface, single-color layer still consumes its share of
+            # the common density budget when another description overlaps it.
+            if (self.support is not None and len(fields) > 1) or np.any(labels == 0) or labels.max() != labels.min():
+                maps[name] = labels
+        if "base_hair" in maps and self.support is not None:
+            # An uncovered collar still needs a driver. The nearest root
+            # alone can translate an entire tied arch above the crown.
+            field = fields["base_hair"]
+            blank = (np.maximum.reduce(list(maps.values())) == 0) & (field >= 0)
+            centers = self.surface.centers
+            tied = np.array([name.startswith("tail_") for name in names[rows]])
+            tails = rows[tied]
+            if len(tails) and crown is not None:
+                candidates = rows[(names[rows] == "base_hair") | tied]
+                for face in np.flatnonzero(blank):
+                    p = centers[face]
+                    if np.linalg.norm(self.roots[tails] - p, axis=1).min() > 3.:
+                        continue
+                    # Penalize vertical displacement of the region, including
+                    # the other two guides which contribute at the same face.
+                    ids = candidates[crown.island[self.faces[candidates]] == crown.island[face]]
+                    shift = p - self.roots[ids]
+                    distance = np.linalg.norm(shift, axis=1)
+                    near = np.argsort(distance, kind="stable")[:16]
+                    if not len(near):
+                        continue
+                    cost = distance + 3. * np.maximum(0., shift[:, 1] - .3)
+                    cost[near] += 4. * crown.unsupported(self.body[ids[near]] + shift[near, None])
+                    for k in near:
+                        same = (names[ids] == names[ids[k]]) & (regions[ids] == regions[ids[k]])
+                        group = np.flatnonzero(same)
+                        group = group[np.argsort(distance[group], kind="stable")[:3]]
+                        weight = 1. / np.maximum(.01, distance[group]**2)
+                        lift = weight @ shift[group, 1] / weight.sum()
+                        cost[k] += 3. * max(0., lift - .3)
+                    i = ids[near[cost[near].argmin()]]
+                    maps[names[i]][face] = regions[i]
+                    blank[face] = False
+            maps["base_hair"][blank] = regions[field[blank]]
+        topology = _topology(self.surface.faces) if maps else None
+        density = self._density(rows, names, regions, maps) if maps and self.support is not None else None
+        return Layout(names[rows], regions[rows], maps, topology, density)
+
+    def _density(self, rows, names, regions, maps):
+        """Transfer render population to retained trajectories, then divide by active area."""
+        votes = self.support.copy()
+        missing = np.ones(len(votes), bool)
+        missing[rows] = False
+        for name in set(self.layers[rows]):
+            picked = rows[self.layers[rows] == name]
+            for i in np.flatnonzero(missing & (self.layers == name)):
+                error = np.linalg.norm(self.body[picked] - self.body[i], axis=2).mean(1)
+                error += .35 * np.linalg.norm(self.roots[picked] - self.roots[i], axis=1)
+                votes[picked[error.argmin()]] += votes[i]
+        # Keep a lone crest slim at the default 32k preview population.
+        wisp = rows[self.layers[rows] == "ahoge"]
+        if len(wisp):
+            votes[wisp] *= min(1., .0014 * votes[rows].sum() / votes[wisp].sum())
+        total = votes[rows].sum()
+        result = {}
+        # Overlapping growth patches share a single population budget.
+        active_area = sum(self.surface.area[labels > 0].sum() for name, labels in maps.items()
+                          if not name.startswith("ahoge"))
+        floor = .10 * self.surface.area.sum() / max(active_area, 1.e-9)
+        for name, labels in maps.items():
+            picked = rows[names[rows] == name]
+            mass = np.bincount(regions[picked], votes[picked])
+            area = np.bincount(labels, self.surface.area, minlength=len(mass))
+            # Store multipliers in ten-thousandths to keep the loader portable.
+            # A small uniform floor preserves the scalp under very sparse locks.
+            multiplier = self.surface.area.sum() / total
+            def rate(count, size):
+                base = 0. if name.startswith("ahoge") else floor
+                return round(10000 * (base + (.90 if active_area else 1.) * multiplier * count / max(size, 1.e-9)))
+            result[name] = (rate(mass.sum(), area[1:].sum()),
+                            [0] + [rate(m, a) for m, a in zip(mass[1:], area[1:])])
+        return result

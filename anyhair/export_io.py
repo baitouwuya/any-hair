@@ -226,8 +226,8 @@ def validate_xgen_scale(mode, cm):
 
 
 def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", profile="XGEN_GUIDES",
-                       xgen_scale_mode="scene", xgen_scale_cm=None, max_curves=0, guide_cv_count=0) -> list[Path]:
-    """Export the three-file Maya bundle. Classic reduction is opt-in for CLI clients."""
+                       xgen_scale_mode="scene", xgen_scale_cm=None, max_curves=None, guide_cv_count=None) -> list[Path]:
+    """Export the three-file Maya bundle using the add-on's Classic limits unless overridden."""
     abc, obj, loader = xgen_paths(output_dir, stem)
     xgen = import_addon_core("xgen_export")
     if profile not in (xgen.XGEN_GUIDES, xgen.XGEN_INTERACTIVE):
@@ -263,7 +263,12 @@ def export_xgen_bundle(groom: GroomResult, output_dir: Path, *, stem="groom", pr
             normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
             normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
             scalp = xgen.XGenScalpData(xyz, faces, scalp_uv, np.repeat(normals, 3, axis=0), faces.ravel())
-            curves = xgen._limit_curves(curves, profile, max_curves, guide_cv_count, scalp)
+            cap = xgen.DEFAULT_GUIDE_CAP if max_curves is None else max_curves
+            limit = xgen.DEFAULT_GUIDE_CV_COUNT if guide_cv_count is None else guide_cv_count
+            detail = limit and 0 < cap < split and "scalp_gather_end" in columns
+            render = xgen._world_points(points[offsets[split]:], np.eye(4), cm) if detail else None
+            curves = xgen._limit_curves(curves, profile, cap, limit, scalp, render_groups=groups[split:],
+                                        render_points=render, render_offsets=offsets[split:] - offsets[split])
         group = "AnyHair_XGen_" + (re.sub(r"[^A-Za-z0-9_]+", "_", abc.stem).strip("_") or "Groom")
         script = xgen._maya_loader_script(abc, profile=profile, scalp_path=obj, scalp_format="obj",
                                           group_name=group, curve_count=len(curves.n_vertices),

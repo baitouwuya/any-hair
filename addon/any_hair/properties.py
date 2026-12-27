@@ -321,7 +321,7 @@ class AnyHairSettings(bpy.types.PropertyGroup):
     )
     xgen_guide_cv_count: IntProperty(
         name="导发控制点数 (CV)",
-        description="Classic XGen 每根导向曲线的弧长重采样控制点数（建议 8-12 点便于 Maya 手调；大于原点数时保持原样）",
+        description="Classic XGen 每根导向曲线的控制点上限（默认 24 点，保留卷发和辫子细节；原点数较少时保持原样）",
         default=DEFAULT_GUIDE_CV_COUNT,
         min=4,
         max=32,

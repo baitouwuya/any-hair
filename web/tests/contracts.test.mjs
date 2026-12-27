@@ -333,13 +333,50 @@ function minCubicHeight(xyz) {
   return lowest;
 }
 
+test('Classic filters coincident plait shafts across distinct pins, even below the cap', async t => {
+  const { buildXGenCurvesAbcBytes } = await xgenModule();
+  const read = captureClassic(t, buildXGenCurvesAbcBytes);
+  const lane = (start, x) => Array.from({length:20}, (_,i) =>
+    [x+(start-x)*Math.max(1-5*i/19,0), .4, 14*i/19]);
+  const groom = Object.assign(classicFixture([lane(.3,.5),lane(.6,.55),lane(1.4,1.45),lane(2.4,2.4)],3), {
+    guideBraidBundle: new Int32Array(4).fill(4), guideUpdoRegion: new Int32Array(4).fill(2),
+  });
+  for (const maxCurves of [3,320]) {
+    const { ids } = read(groom, { maxCurves, guideCvCount:12 });
+    assert.equal(ids.length,3);
+    assert.equal(ids.filter(i => i < 2).length,1);
+    assert.ok(ids.includes(2) && ids.includes(3));
+  }
+  assert.deepEqual(read(groom, { maxCurves:0, guideCvCount:0 }).ids, [0,1,2,3]);
+});
+
+test('Classic restores a longer follower without folding back the tip handle', async t => {
+  const { buildXGenCurvesAbcBytes } = await xgenModule();
+  const read = captureClassic(t, buildXGenCurvesAbcBytes);
+  const path = x => Array.from({length:28}, (_,i) => [x+.6*Math.sin(5*i/27),.4,14*i/27]);
+  const master = path(.5), neighbor = path(2.5);
+  const witness = master.map(([x,y,z],i) => [x+.45*Math.sin(12*i/27),y,z+2.8*i/27]);
+  const groom = Object.assign(classicFixture([master,neighbor],3), {
+    guideLockId: Int32Array.of(4,8), guideScalpGatherEnd: Int32Array.of(1,1),
+    renderLockId: Int32Array.of(4,4,8), renderOffsets: Int32Array.of(0,28,56,84),
+    renderPositions: Float32Array.from([witness,witness,neighbor].flat(2)),
+  });
+  const q = read(groom,{maxCurves:320,guideCvCount:28}).xyz[0];
+  assert.ok(Math.abs(q[30]-master[10][0]) > .1);
+  assert.equal(q.at(-5),Math.fround(master.at(-2)[2]));
+  assert.equal(q.at(-2),14);
+  for (let i = 4; i < q.length; i+=3) assert.ok(q[i] > q[i-3]);
+});
+
 test('XGen Classic fits evaluated cubic launches with pinned endpoints, ray and scalp clearance', async t => {
   const { buildXGenCurvesAbcBytes } = await xgenModule();
   const read = captureClassic(t, buildXGenCurvesAbcBytes);
   const path = [[0, 0], [.01, .1], [.1, .2], [.55, .02], [.85, .01], [1, .01], [1.4, .04],
     [2, .02], [2.5, .01], [3, .1], [6, 1], [11, 2], [16, 3], [20, 2], [22, 1]].map(([x,z]) => [x, .25, z]);
   const groom = classicFixture([path], 4);
-  assert.equal(read(groom).xyz[0].length, 30);
+  assert.equal(read(groom).xyz[0].length, 3 * path.length);
+  const long = Array.from({ length: 36 }, (_, i) => [i*.2, Math.sin(i*.6), i*.15]);
+  assert.equal(read(classicFixture([long])).xyz[0].length, 3 * 24);
   for (const count of [4, 8, 10]) {
     const options = { guideCvCount: count };
     const { xyz: [q], width: [w], rgb: [rgb] } = read(groom, options);
@@ -406,6 +443,28 @@ test('XGen Classic protects structural layers and encodes face regions before Ma
   partial.guideSourceComponent = Int32Array.of(0,0,0,1);
   read(partial);
   assert.deepEqual(childNames('Hair'), ['base_hair', 'tail_01']);
+});
+
+test('XGen separates loops sharing a scalp face and weights locks only with unambiguous followers', async () => {
+  const { exportXGenBundleZip } = await xgenModule();
+  const paths = [.4, .7, 1.6, 2.6].map((x, i) => {
+    const bend = i === 1 ? -5 : 5;
+    return [[x,.1,0],[x,.1,1],[x,.1,3],[x,.1,6],[x+bend,.1,9],[x+bend,.1,12],[x,.1,15]];
+  });
+  const groom = Object.assign(classicFixture(paths, 3), {
+    guideLockId: Int32Array.of(3, 6, 9, 12),
+    renderLockId: Int32Array.of(3, 3, 3, 3, 6, 6, 9, 12),
+    guideForegroundTier: Int32Array.of(2, 2, 1, 0),
+  });
+  const script = async () => {
+    const { blob } = exportXGenBundleZip(groom, 'Locks', 'XGEN_GUIDES', { scaleMode: 'RAW_CM' });
+    return (await storedZipFiles(blob)).get('Locks_xgen_guides_maya_xgen.py').toString();
+  };
+  const supported = await script();
+  assert.match(supported, /CLASSIC_LAYOUT = .*'fringe', \[1\].*'fringe_part_02', \[2\].*'fringe_under', \[3\]/);
+  assert.match(supported, /CLASSIC_DENSITY = \{.*'fringe': .*'fringe_part_02': .*'fringe_under': /);
+  groom.guideLockId[1] = 3;
+  assert.match(await script(), /CLASSIC_DENSITY = None/);
 });
 
 test('XGen Classic uses surface distance and stem flow, falling back to root and tip without a scalp', async t => {

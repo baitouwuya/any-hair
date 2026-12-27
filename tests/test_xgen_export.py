@@ -214,23 +214,24 @@ class _GeometryAssertions:
         self.assertEqual(list(root.children), [name])
         return self.shape_geometry(root.children[name], schema)
 
-    def guide_geometries(self, path, count):
+    def guide_geometries(self, path, count, layout=None):
         root = self.archive_root(path)
         self.assert_identity(root)
-        self.assertEqual(list(root.children), ["Guides"])
-        guides = root.children["Guides"]
-        self.assert_identity(guides)
+        layers = layout.layers if layout is not None and len(set(layout.layers)) > 1 else ["Guides"] * count
+        self.assertEqual(list(root.children), sorted(set(layers)))
         names = [f"guide_{i + 1:04d}" for i in range(count)]
-        self.assertEqual(list(guides.children), names)
-        for name in names:
-            transform = guides.children[name]
+        for layer, group in root.children.items():
+            self.assert_identity(group)
+            self.assertEqual(list(group.children), [name for name, key in zip(names, layers) if key == layer])
+        for name, layer in zip(names, layers):
+            transform = root.children[layer].children[name]
             self.assert_identity(transform)
             self.assertEqual(list(transform.children), [name + "Shape"])
             yield self.shape_geometry(transform.children[name + "Shape"], "AbcGeom_Curve_v2")
 
     def assert_guides(self, path, data):
         start = 0
-        for i, geom in enumerate(self.guide_geometries(path, len(data.n_vertices))):
+        for i, geom in enumerate(self.guide_geometries(path, len(data.n_vertices), data.layout)):
             count = int(data.n_vertices[i])
             station, row = slice(start, start + count), slice(i, i + 1)
             self.assert_curves(geom, xgen.XGenCurveData(
@@ -305,6 +306,147 @@ def _guides(paths, degree=1, **columns):
 
 
 class ClassicPreparationTests(_GeometryAssertions, unittest.TestCase):
+    def test_distinct_pins_cannot_drive_one_shaft_twice(self):
+        t = np.linspace(0., 1., 20)
+        def path(start, lane):
+            return np.column_stack((lane + (start-lane)*np.maximum(1.-5*t, 0.), .4+0*t, 14*t))
+        data = _guides([path(.3, .5), path(.6, .55), path(1.4, 1.45), path(2.4, 2.4)],
+                       degree=3, braid_bundle=[4]*4, updo_region=[2]*4)
+        for cap in (3, 320):
+            result = xgen._limit_curves(data, xgen.XGEN_GUIDES, cap, 12, _strip(3))
+            self.assertEqual(len(result.n_vertices), 3)
+            self.assertEqual(len(set(result.groom_id) & {10, 11}), 1)
+            self.assertEqual(len(set(result.layout.regions)), 1)
+        complete = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0, _strip(3))
+        np.testing.assert_array_equal(complete.points, data.points)
+
+    def test_shifted_longer_witness_and_low_cv_fit_keep_forward_tip(self):
+        t = np.linspace(0., 1., 28)
+        master = np.column_stack((.6*np.sin(5*t), 0*t, 14*t))
+        witness = master + np.column_stack((.45*np.sin(12*t), .4*t, 3.6*t))
+        recovered = guides._restore_detail(master, witness)
+        np.testing.assert_array_equal(recovered[[-2, -1]], master[[-2, -1]])
+        self.assertGreater(np.max(np.abs(recovered - master)), .15)
+        for count in (4, 8, 16):
+            q, _, _ = guides.fit_cubic(recovered, count)
+            self.assertGreater((q[-1]-q[-2]) @ (master[-1]-master[-2]), 0.)
+            samples = guides.evaluate(q, np.linspace(.75, 1., 129))
+            self.assertGreater(np.diff(samples[:, 2]).min(), 0.)
+
+    def test_distant_crossing_is_not_a_duplicate_or_a_shared_fringe_lock(self):
+        t = np.linspace(0., 1., 24)
+        bodies = np.array([np.column_stack((x, 8.-12*t, 1.+8*t)) for x in (6*t-4, 4-6*t, 6*t-3)])
+        self.assertFalse(guides._coincident(bodies[0], bodies[1:]).any())
+        conflicts = guides._fringe_crossings(bodies, np.arange(3))
+        self.assertIn(1, conflicts[0])
+        self.assertNotIn(2, conflicts[0])
+        # A second curtain may project across the first at a different depth.
+        bodies[1, :, 2] += 3.
+        self.assertNotIn(1, guides._fringe_crossings(bodies, np.arange(3))[0])
+
+    def test_growth_checks_translated_canopy_and_anterior_clearance(self):
+        t = np.linspace(0., 1., 24)
+        surface = guides.Surface(_strip(4))
+        swept = np.array([np.column_stack((.5+2*t, 1.+np.sin(np.pi*t), .5*t))])
+        canopy = guides._Crown(surface, swept)
+        self.assertFalse(canopy.unsupported(swept)[0])
+        self.assertTrue(canopy.unsupported(swept+[0., 1.8, 0.])[0])
+        centers = np.array([[-10., 0., 0.], [8., 0., 0.], [0., 11., -9.5], [0., 11., 9.5]])
+        paths = np.array([np.column_stack((x+0*t, 10.-18*t, t*0.)) for x in (4., 10., 12., 13., 14., 15.)])
+        room = guides._jaw_clearance(centers, paths, np.full(6, 2))
+        self.assertLess(room[0], 0.)
+        self.assertGreater(room[-1], 3.)
+        self.assertIsNone(guides._jaw_clearance(centers, paths, np.zeros(6)))
+
+    def test_forehead_coverage_and_single_crest_mass(self):
+        t = np.linspace(0., 1., 12)
+        paths = [np.column_stack((x+0*t, .5+0*t, 8*t)) for x in (.5, 1.5, 2.5, 3.5, 4.5)]
+        paths[-1][:, 1] += 6*t
+        data = _guides(paths, degree=3, foreground_tier=[0, 2, 2, 0, 0])
+        groups = np.repeat(data.groom_group_id, [1000, 200, 200, 1000, 100])
+        layout = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0, _strip(5), render_groups=groups).layout
+        self.assertTrue(np.all(np.maximum.reduce(list(layout.face_regions.values())) > 0))
+        counts = {k: np.asarray(layout.density[k][1])[mask].sum() for k, mask in layout.face_regions.items()}
+        population = 32000 * counts['ahoge'] / sum(counts.values())
+        self.assertGreater(population, 20)
+        self.assertLess(population, 50)
+
+    def test_hanging_plait_keeps_separate_sockets_and_multi_guide_lanes(self):
+        t = np.linspace(0., 1., 20)
+        paths = [np.column_stack((1.1+.25*i+(2. if i < 3 else -2.)*np.sin(9*t), .5-drop*t, 2*t))
+                 for i, drop in enumerate([32.]*6+[7., 8.])]
+        data = _guides(paths, degree=3, braid_bundle=[1]*8, updo_region=[2]*8)
+        groups = np.repeat(data.groom_group_id, 20)
+        layout = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0, _strip(5), render_groups=groups).layout
+        self.assertTrue(all('hanging' in name for name in layout.layers[:6]))
+        self.assertTrue(all('hanging' not in name for name in layout.layers[6:]))
+        self.assertGreaterEqual(len(set(layout.layers[:6])), 2)
+        for name in set(layout.layers[:6]):
+            self.assertGreaterEqual(np.count_nonzero(layout.layers == name), 2)
+
+    def test_asymmetric_fringe_and_cheeks_keep_both_sides(self):
+        # A side part can place most forehead pins on one side of the skull.
+        x = [-8, -7, -6, -5, -4, -3, 6, 8, 0]
+        paths = [[(a, 8, 1), (a, 4, 5), (a, -3, 7)] for a in x]
+        data = _guides(paths, foreground_tier=[2]*7 + [1, 0], updo_region=[-1]*8 + [1])
+        result = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0)
+        self.assertEqual(result.layout.layers.tolist(), ["fringe"]*8 + ["bun"])
+
+    def test_same_stem_and_tip_do_not_merge_opposing_loops_or_returning_wisp(self):
+        paths = []
+        for x, bend, lift in ((.25, 5, 0), (.75, -5, 0), (1.25, 5, 0), (2.25, 5, 9)):
+            paths.append([(x, .5, 0), (x, .5, 5), (x+bend, .5+lift, 10), (x, .5, 15)])
+        result = xgen._limit_curves(_guides(paths), xgen.XGEN_GUIDES, 0, 0, _strip(3))
+        keys = list(zip(result.layout.layers, result.layout.regions))
+        self.assertEqual(keys[0], keys[2])
+        self.assertNotEqual(keys[0][0], keys[1][0])  # same face needs two descriptions
+        self.assertNotEqual(keys[0], keys[3])
+        for name, labels in result.layout.face_regions.items():
+            self.assertEqual(set(labels) - {0}, set(result.layout.regions[result.layout.layers == name]))
+
+    def test_pin_on_shared_edge_and_follower_density_budget(self):
+        scalp = _strip(4)
+        paths = [[(x, .5, 0), (x, .5, 8)] for x in (1., 1.8, 2.6, 3.8)]
+        data = _guides(paths, foreground_tier=[2, 0, 0, 0], root_triangle=[0, 2, 4, 6])
+        # Even without growth-radius expansion, either adjacent face can be
+        # returned by Maya for the x=1 pin. Neither face can lose its label.
+        plain = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0, scalp).layout
+        np.testing.assert_array_equal(plain.face_regions["fringe"][:2], [1, 1])
+        groups = np.repeat(data.groom_group_id, [18, 3, 4, 5])
+        layout = xgen._limit_curves(data, xgen.XGEN_GUIDES, 0, 0, scalp, render_groups=groups).layout
+        np.testing.assert_array_equal(layout.face_regions["fringe"][:2], [1, 1])
+        total = sum(np.asarray(layout.density[key][1])[mask].sum()
+                    for key, mask in layout.face_regions.items())
+        self.assertAlmostEqual(total / 10000., 4., delta=.001)
+        # A repeated or ambiguous lock ID is not a one-to-one follower assignment.
+        wrong = replace(data, groom_group_id=np.full(4, 20))
+        self.assertIsNone(xgen._limit_curves(wrong, xgen.XGEN_GUIDES, 0, 0, scalp, render_groups=groups).layout.density)
+
+    def test_render_sibling_recovers_bends_but_never_moves_the_exit_or_tip(self):
+        t = np.linspace(0., 1., 20)
+        master = np.column_stack((0.*t, 0.*t, 35.*t))
+        witness = master.copy()
+        witness[:, 0] = np.sin(6.*np.pi*t)
+        restored = guides._restore_detail(master, witness)
+        np.testing.assert_array_equal(restored[[0, 1, 2, -1]], master[[0, 1, 2, -1]])
+        u = np.linspace(.25, .85, 129)
+        target = guides.evaluate(witness, u)
+        self.assertLess(np.linalg.norm(guides.evaluate(restored, u) - target),
+                        .25 * np.linalg.norm(guides.evaluate(master, u) - target))
+        np.testing.assert_array_equal(guides._restore_detail(master, witness + [8., 0., 0.]), master)
+
+    def test_default_preserves_distal_plait_turns_and_explicit_cap(self):
+        t = np.linspace(0., 1., 96)
+        path = np.column_stack((np.sin(12*np.pi*t), .6*np.cos(12*np.pi*t), 42*t))
+        data = _guides([path], degree=3, scalp_gather_end=[12])
+        reduced = xgen._limit_curves(data, xgen.XGEN_GUIDES, 320, xgen.DEFAULT_GUIDE_CV_COUNT)
+        self.assertEqual(len(reduced.points), 24)
+        trace = guides.evaluate(reduced.points, np.linspace(0., 1., 513))[:, 0]
+        extrema = trace[1:-1][np.diff(np.sign(np.diff(trace))) != 0]
+        self.assertGreaterEqual(np.count_nonzero(abs(extrema) > .45), 11)
+        self.assertEqual(len(xgen._limit_curves(data, xgen.XGEN_GUIDES, 320, 10).points), 10)
+        np.testing.assert_array_equal(reduced.points[[0, -1]], data.points[[0, -1]])
+
     def test_socket_density_and_selected_ptex_support_follow_footprint(self):
         # Half the donors occupy just two faces. Counterflow noise on the
         # long strip must not get a protected region for every isolated root.
@@ -730,7 +872,7 @@ for (const prefix of ['guide', 'render']) {
                        scalpPositions=vertices.ravel().tolist(), scalpUv=scalp.uv.ravel().tolist(),
                        columns={"guide" + key.title().replace("_", ""): value for key, value in columns.items()})
         caps = [0, 6, 8]
-        bundles = self._web_bundles(fixture, [(xgen.XGEN_GUIDES, dict(scaleMode="RAW_CM", maxCurves=cap))
+        bundles = self._web_bundles(fixture, [(xgen.XGEN_GUIDES, dict(scaleMode="RAW_CM", maxCurves=cap, guideCvCount=10))
                                               for cap in caps])
         self.assertEqual(len(bundles), len(caps))
         stem = "Wavy_Hair_xgen_guides"
@@ -766,7 +908,9 @@ for (const prefix of ['guide', 'render']) {
                 topology, layers = scope["CLASSIC_LAYOUT"]
                 self.assertEqual(topology, guides._topology(faces))
                 name, rows, regions, runs = layers[0]
-                self.assertEqual((name, rows, regions), ("base_hair", [1, 2, 3, 4], [1, 1, 2, 2]))
+                # The 22 cm loop cannot interpolate with the 1 cm neighbor,
+                # even though their initial directions agree.
+                self.assertEqual((name, rows, regions), ("base_hair", [1, 2, 3, 4], [1, 1, 2, 3]))
                 labels = [label for count, label in runs for _ in range(count)]
                 ptex = scope["_region_ptex"]([3]*len(faces), labels)
                 self.assertEqual(ptex[:4], b"Ptex")
@@ -912,6 +1056,24 @@ class MayaLoaderTests(unittest.TestCase):
         if cwd is not None:
             scope["os"] = SimpleNamespace(path=os.path, sep=os.sep, getcwd=lambda: str(cwd))
         return scope
+
+    def test_density_texels_are_normalized_and_unsupported_mask_keeps_average(self):
+        cmds, xg = Mock(), Mock()
+        with _scratch() as scratch:
+            scope = self._loader(scratch / "hair.abc", xgen.XGEN_GUIDES, None, cmds)
+            xg.expandFilepath.return_value = str(scratch / "maps")
+            args = (xg, "Hair", "Fringe", "|Scalp", [3, 4, 4], [1, 2, 0], 50., (15000, [0, 10000, 20000]))
+            self.assertEqual(scope["_classic_density"](*args), 100.)
+            ptex = (scratch / "maps" / "Scalp.ptx").read_bytes()
+            count, ext, info, colors = struct.unpack_from("<4I", ptex, 24)
+            self.assertEqual(count, 5)
+            start = 64 + ext + info
+            texels = np.frombuffer(zlib.decompress(ptex[start:start+colors]), "<f4")
+            np.testing.assert_array_equal(texels, [.5, .5, .5, 1., 0.])
+            self.assertEqual(xg.setAttr.call_args.args[0], "mask")
+            xg.setAttr.return_value = False
+            self.assertEqual(scope["_classic_density"](*args), 75.)
+            cmds.warning.assert_called_once()
 
     def test_layered_conversion_selects_faces_and_writes_ptex_before_interpolation(self):
         scalp = _strip(4)
@@ -1522,9 +1684,9 @@ class BlenderRoundTripTests(_GeometryAssertions, unittest.TestCase):
             bpy.context.view_layer.update()
             options = dict(export_scalp=False, export_maya_script=False)
             limited = xgen.export_xgen_groom(bpy.context, obj, scratch / "limited.abc", **options)
-            self.assertEqual((limited.curve_count, limited.point_count), (320, 3200))
+            self.assertEqual((limited.curve_count, limited.point_count), (320, 320 * xgen.DEFAULT_GUIDE_CV_COUNT))
             for geometry in self.guide_geometries(limited.abc_path, 320):
-                self.array(geometry["nVertices"], [10], 6, "<i4")
+                self.array(geometry["nVertices"], [xgen.DEFAULT_GUIDE_CV_COUNT], 6, "<i4")
                 row, = np.frombuffer(geometry[".arbGeomParams"].children["groom_id"].raw, "<i4")
                 xyz = np.frombuffer(geometry["P"].raw, "<f4").reshape(-1, 3)
                 np.testing.assert_array_equal(xyz[[0, -1]], self._maya_expected(points[[row * cv, (row + 1) * cv - 1]].astype(np.float64)).astype("<f4"))

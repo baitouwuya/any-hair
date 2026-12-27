@@ -207,6 +207,17 @@ def _xgen_groom(stats):
 
 
 class TestAnyHairCliContract(unittest.TestCase):
+    def test_classic_limits_distinguish_explicit_zero_from_defaults(self):
+        xgen = import_addon_core("xgen_export")
+        defaults = {k: v["default"] for k, v in commands._CLASSIC_LIMITS.items()}
+        self.assertEqual(defaults, {"xgen_max_curves": xgen.DEFAULT_GUIDE_CAP,
+                                    "xgen_guide_cv_count": xgen.DEFAULT_GUIDE_CV_COUNT})
+        self.assertEqual(commands._xgen_export_options("scene", None, "guides", {}), {})
+        values = dict.fromkeys(defaults, 0)
+        options = commands._xgen_export_options("scene", None, "guides", values)
+        self.assertEqual((options["max_curves"], options["guide_cv_count"]), (0, 0))
+        self.assertEqual(values, {})
+
     def test_classic_limits_are_export_only_and_keep_three_file_bundle(self):
         from anyhair.cli import _dispatch, build_parser
 

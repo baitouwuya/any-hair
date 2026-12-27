@@ -1035,7 +1035,7 @@ struct RootedRefinement {
     void refine_silhouettes();
     void resolve_sampling();
     void align_families();
-    void reseat_and_pack();
+    void reseat_and_pack(bool head_groom);
     void clear_and_compact(bool head_groom);
 };
 
@@ -3440,7 +3440,7 @@ void RootedRefinement::align_families() {
     }
 }
 
-void RootedRefinement::reseat_and_pack() {
+void RootedRefinement::reseat_and_pack(bool head_groom) {
     // Retain local coverage where a recessed shell patch falls between the
     // refined lanes. Move a few nearby filaments through that measured patch
     // while keeping their roots, handoff tangents, and lock silhouettes.
@@ -3699,12 +3699,22 @@ void RootedRefinement::reseat_and_pack() {
         throw SolveError(MTG_LIMIT_EXCEEDED, "Refined groom exceeds Blender's point domain");
     std::vector<DraftPoint> packed;
     packed.reserve(points);
+    std::vector<DraftPoint> trimmed;
+    ArcStations terminal;
     for (std::size_t i = 0; i < count; ++i) {
         auto &c = d.curves[i];
         const auto &extra = extras[i];
-        const auto span = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
-        c.points = {std::uint32_t(packed.size()), std::uint32_t(span.size())};
+        auto span = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
         c.scalp_gather_end = extra.path.empty() ? fitted_join(i) : extra.join;
+        if (head_groom && !a.explicit_head && !a.scalp.is_explicit) {
+            const auto end = inferred_free_end(a, c, span);
+            if (end + 1 < span.size()) {
+                terminal.set(span);
+                if (trim_free_tip(span, terminal, c.scalp_gather_end, terminal.distance[end], mm, trimmed, true))
+                    span = trimmed;
+            }
+        }
+        c.points = {std::uint32_t(packed.size()), std::uint32_t(span.size())};
         packed.insert(packed.end(), span.begin(), span.end());
     }
     d.points.swap(packed);
@@ -3869,6 +3879,85 @@ void RootedRefinement::clear_and_compact(bool head_groom) {
 }
 } // namespace
 
+unsigned precision_detail::inferred_free_end(const SourceAnalysis &a, const DraftCurve &curve,
+                                             std::span<const DraftPoint> path) {
+    const auto first = curve.scalp_gather_end + 1;
+    unsigned end = unsigned(path.size() - 1);
+    const float r = a.cranial.skull_radius;
+    const auto at = [&](unsigned j) { return (path[j].sample.position - a.cranial.head_center) * (1.f / r); };
+    const bool plait = curve.braid_bundle >= 0 || curve.updo_region == MTG_UPDO_PLAIT;
+    const bool coil = curve.updo_region == MTG_UPDO_COIL;
+    // The open scalp ends at the occiput. Following the underside of a
+    // watertight cap from there can put a perfectly smooth arc in the throat.
+    // Keep the descending stroke, including the pinned gather, and taper it
+    // before it reaches the jaw/neck or starts sweeping across the nape.
+    for (unsigned j = first + 1; j <= end; ++j) {
+        const auto p = at(j);
+        const auto t = unit(p - at(j - 1));
+        if (p.z < -.37f && p.z > -2.25f) {
+            const float jaw = std::clamp((p.z + 1.35f) / .82f, 0.f, 1.f);
+            const float x = (p.x + .07f - .26f * jaw) / (.60f + .20f * jaw);
+            const float y = p.y / (.565f + .10f * jaw);
+            if (x*x + y*y < 1.f ||
+                (!plait && !coil && p.x < -.30f && std::abs(p.y) < .81f && p.z < -.80f &&
+                 at(first).z > p.z + .35f && t.z > -.37f && (std::abs(t.y) > .66f || t.x > .64f))) {
+                end = j - 1;
+                break;
+            }
+        }
+        // End a descending bang at the lip instead of walking around the
+        // pointed end onto the other wall, even on a wide, gradual return.
+        if (!plait && !coil && p.x > .72f && std::abs(p.y) < .87f && p.z < .42f &&
+            at(first).z > p.z + .20f && ((t.z > -.28f && (t.x < -.35f || std::abs(t.y) > .70f)) ||
+             (p.z > -.85f && t.z > -.62f && std::abs(t.y) > .72f && std::abs(p.y) < .57f))) {
+            end = j - 1;
+            break;
+        }
+    }
+    // Accumulate the bend over a physical distance. A per-joint angle bound
+    // misses a tight U made of many individually smooth edges. Large curls
+    // and the repeated turns in a braid have a different radius or pitch.
+    float arc = 0.f;
+    for (unsigned j = 1; j <= end; ++j)
+        arc += length(at(j) - at(j - 1));
+    const float window = a.frame.canonical_mm(33) / r;
+    float suffix = 0.f;
+    unsigned j = end;
+    while (j > first + 1 && suffix < .25f * arc) {
+        const auto out = unit(at(j) - at(j - 1));
+        // The tangent at either end of a clamped cubic is already exact.
+        // Count the gap *between* the two edges. Charging an entire end
+        // handle here missed returns with a long straight exit.
+        float walked = 0.f;
+        const auto previous_end = end;
+        for (unsigned k = j - 1; k > first && walked < window; --k) {
+            const auto step = at(k) - at(k - 1);
+            const auto in = unit(step);
+            const float arc_between = walked + length(step) + length(at(j) - at(j - 1));
+            if (dot(in, out) < -.40f && length(at(j) - at(k - 1)) < .88f * arc_between) {
+                unsigned peak = k;
+                while (peak + 1 < j && dot(at(peak + 1) - at(peak), in) > 0.f)
+                    ++peak;
+                end = peak;
+                break;
+            }
+            walked += length(step);
+        }
+        if (end < previous_end) {
+            // Retest the shortened suffix: a second fold can be exposed by
+            // removing the first. Each step strictly reduces the prefix.
+            for (unsigned k = previous_end; k > end; --k)
+                arc -= length(at(k) - at(k - 1));
+            suffix = 0.f;
+            j = end;
+        } else {
+            suffix += length(at(j) - at(j - 1));
+            --j;
+        }
+    }
+    return end;
+}
+
 double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, const GeodesicField &g,
                            const SolveOptions &o, GroomDraft &d, bool head_groom) {
     refine_diagnostics = {};
@@ -3906,7 +3995,7 @@ double refine_rooted_curves(const SourceAnalysis &a, const FlowAndFeatures &f, c
     work.align_families();
     const double align_ms = refine_elapsed(t_align);
     const auto t_reseat = PostpassClock::now();
-    work.reseat_and_pack();
+    work.reseat_and_pack(head_groom);
     const double reseat_only_ms = refine_elapsed(t_reseat);
     const auto t_settle = PostpassClock::now();
     geodesic_detail::settle_launches(a, f, d, o.thread_count);

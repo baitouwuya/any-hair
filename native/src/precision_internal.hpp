@@ -147,6 +147,10 @@ struct ArcStations {
     }
 };
 
+// Index of the last usable control before a free end rolls under the shell.
+unsigned inferred_free_end(const SourceAnalysis &a, const DraftCurve &curve,
+                           std::span<const DraftPoint> path);
+
 // The snapshot is limited to the crown portion of each authored curve.
 // A circular segment supplies a finite-radius alternative when a single
 // cubic cannot enter and leave a tight curl with the measured tangents.

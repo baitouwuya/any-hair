@@ -279,9 +279,9 @@ def _validated(params, properties, *, apply_defaults=True):
 
 
 _CLASSIC_LIMITS = {
-    "xgen_max_curves": dict(type="integer", minimum=0, default=0,
+    "xgen_max_curves": dict(type="integer", minimum=0, default=320,
                             description="Classic guide budget. Zero keeps all guides."),
-    "xgen_guide_cv_count": dict(type="integer", minimum=0, default=0, not_values=(1, 2, 3),
+    "xgen_guide_cv_count": dict(type="integer", minimum=0, default=24, not_values=(1, 2, 3),
                                 description="Classic cubic CV limit must be zero (lossless) or at least four."),
 }
 
@@ -918,11 +918,13 @@ def _xgen_export_options(mode, cm, profile, params):
     _name(profile, export.XGEN_PROFILES, "xgen_profile")
     limits = {}
     for key, rule in _CLASSIC_LIMITS.items():
-        value = _check_value(key, params.pop(key, 0), rule)
-        if value:
-            if profile != "guides":
-                raise _param_error(key, "requires Classic XGen guides")
+        if key not in params:
+            continue
+        value = _check_value(key, params.pop(key), rule)
+        if profile == "guides":
             limits[key.removeprefix("xgen_")] = value
+        elif value:
+            raise _param_error(key, "requires Classic XGen guides")
     if mode == "scene" and profile == "guides" and not limits:
         return {}  # Keep the default plan and manifest unchanged.
     return dict(profile=export.XGEN_PROFILES[profile], xgen_scale_mode=mode, xgen_scale_cm=cm, **limits)
