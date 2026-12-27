@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.4.2';
+export const CORE_VERSION = '1.4.3';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.27-0145';
+export const WEB_VERSION = '2026.12.27-1825';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -170,27 +170,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次小版本全面升级引导线求解与 Maya XGen Classic 导发质量，并扩展原生 D3D11 GPU 加速与 Cycles GPU 自动开启：',
+    subtitle: '本次小版本重点升级 Beta 版发片流程与 WebGPU 发片物理，同时清零引导线三维重叠与发梢回勾缺陷：',
     items: [
       {
+        badge: '发片 Beta',
+        title: 'Realistic Hair Cards v2（Beta）立体层次、编发绳结与刘海重做',
+        desc: '为长波浪补齐中层与内层立体交错层次，恢复丸子头斜向麻花编发、8 节垂辫立体绳结与齐眉内扣刘海，压低发片穿插率（最高 9.94%），发片流程仍保持 Beta 持续打磨。',
+      },
+      {
+        badge: '物理',
+        title: 'WebGPU 发片宏引导线 XPBD 重拟合 & 聚焦写实发片界面',
+        desc: '新增发片 128 宏引导线重拟合与内衬跟随绑定（相邻耦合度升至 78%–86%、零冻结内衬顶点），精简发片面板聚焦写实分层发片体验。',
+      },
+      {
         badge: '导发',
-        title: '引导线全链路重构 & Maya XGen Classic 导发质量飞跃',
-        desc: '重写引导线弧长归一化、CPU/GPU 容差与 BVH 溢出回放、仿真槽位映射；彻底消除 XGen Ptex 单根微分区、双马尾扎口刺猬扎堆、穿头皮与 >45° 急折，补齐多站点编发三维股瓣引导线抽样。',
+        title: '引导线与 Maya XGen 像素级精修（重叠 / 回勾 / 异常走向清零）',
+        desc: '从 C++ 原生求解器到 Python/Web XGen 导出器彻查并清零三维长段严重重叠、发梢 150°–180° 鱼钩回折、穿入面部下巴回绕线及头顶悬空飞弧。',
       },
       {
-        badge: 'GPU',
-        title: '原生 D3D11 GPU 加速扩展至 6 阶段 & Blender Cycles GPU 自动开启',
-        desc: '新增底层毛囊匹配与落点发射 GPU 计算着色器（单次 BVH4 上传复用，常规发型加速 0.3–1.0 秒），Blender 插件生成时显示 GPU/CPU 耗时并在可用时自动启用 Cycles GPU 渲染。',
-      },
-      {
-        badge: 'MAYA',
-        title: '延续 v1.4.1 Maya 四模式导出缩放与防崩溃保护',
-        desc: '保留四端统一的 Maya 导出比例（场景单位 / 原始厘米 / 按毛发校准 / 自定义）、实时 cm 高度预览与 Interactive/Classic 面积归一化防 OOM 保护。',
-      },
-      {
-        badge: '文档',
-        title: '中英文 README 排版精修 & CLI/MCP 完整导发选项',
-        desc: '更新中英文 README 首屏徽章与快速开始，CLI 新增可选 Classic 导发数量与控制点预算参数，全面覆盖桌面端、CLI、MCP 与 WebGPU 四语言体验。',
+        badge: '全端',
+        title: '延续 v1.4.2 原生 D3D11 GPU 加速与 Maya 四模式缩放导出',
+        desc: '完整保留 6 阶段 D3D11 GPU 加速、Cycles GPU 自动启用、Maya 四种导出比例模式与中/英/日/韩四语界面。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -203,27 +203,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'v1.4.2 overhauls the guide curve pipeline and Maya XGen Classic guide quality, expands native D3D11 GPU acceleration to 6 stages, and auto-enables Cycles GPU:',
+    subtitle: 'v1.4.3 upgrades the Beta Hair Cards v2 pipeline and WebGPU cards XPBD motion, and eliminates 3D guide overlaps and tip fishhooks:',
     items: [
       {
+        badge: 'CARDS BETA',
+        title: 'Realistic Hair Cards v2 (Beta) Layering, Braid Knots & Curved Bangs',
+        desc: 'Adds volumetric mid/inner wavy layers, restores diagonal crown braids, segmented hanging braid knots, and curved forehead bangs with lower interpenetration (<=9.94%) — remaining in Beta.',
+      },
+      {
+        badge: 'MOTION',
+        title: 'WebGPU Cards Macro-Guide XPBD Refit & Streamlined Realistic UI',
+        desc: 'Rebuilds curved card centerlines into <=128 macro guides with smooth root release and zero frozen lining vertices (neighbor coupling 78%–86%), focusing the Web cards UI on realistic layered cards.',
+      },
+      {
         badge: 'GUIDES',
-        title: 'Guide Curve Pipeline Overhaul & XGen Classic Guide Quality',
-        desc: 'Unifies guide arc-length normalization, CPU/GPU tolerances, BVH stack overflow replay, and simulation slot mapping; eliminates XGen Ptex singleton fragments, ponytail tie clumping, scalp penetrations, and >45° kinks while adding multi-station braid lobe sampling.',
+        title: 'Pixel-Level Guide & Maya XGen Cleanup (Zero Overlaps / Fishhooks)',
+        desc: 'Eliminates long 3D guide-shaft overlaps, 150°–180° tip fishhooks, chin-looping stray strands, and floating crown arcs across native C++, Blender, CLI, and Web XGen exports.',
       },
       {
-        badge: 'GPU',
-        title: '6-Stage Native D3D11 GPU Acceleration & Auto Cycles GPU',
-        desc: 'Expands D3D11 compute shaders to undercoat follicle matching and settle launch trials with single BVH4 upload reuse (0.3–1.0 s faster on standard meshes), reports GPU/CPU stats in Blender, and auto-selects Cycles GPU when enabled.',
-      },
-      {
-        badge: 'MAYA',
-        title: 'Builds on v1.4.1 4-Mode Maya Scale & Loader Crash Protection',
-        desc: 'Keeps unified Maya scale modes (Scene / Raw cm / Groom calibration / Custom), live cm height preview, and Interactive/Classic area-normalized OOM protection across all surfaces.',
-      },
-      {
-        badge: 'DOCS',
-        title: 'Refreshed Bilingual READMEs & Optional CLI XGen Budgets',
-        desc: 'Updates English & Chinese READMEs with cleaner badges and quickstart guides, and adds opt-in Classic guide/CV budgets to standalone CLI exports.',
+        badge: 'CORE',
+        title: 'Includes v1.4.2 6-Stage D3D11 GPU Accel & 4-Mode Maya Scale',
+        desc: 'Carries forward native D3D11 GPU acceleration, auto Cycles GPU selection, Maya 4-mode export scaling, and 4-language Studio UI.',
       },
     ],
     noticeLabel: 'Note',
@@ -236,27 +236,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ja: {
     kicker: `コア更新 · v${CORE_VERSION}`,
     title: `AnyHair コアを v${CORE_VERSION} へ更新しました`,
-    subtitle: 'v1.4.2 ではガイドカーブ全工程と Maya XGen Classic ガイド品質を大幅強化し、ネイティブ D3D11 GPU 6 段階高速化と Cycles GPU 自動切替を追加しました：',
+    subtitle: 'v1.4.3 では Beta 版ヘアカード v2 と WebGPU 物理連携を刷新し、ガイドの 3D 重複・毛先折り返しを徹底修正しました：',
     items: [
       {
+        badge: 'カード BETA',
+        title: 'Realistic Hair Cards v2（Beta）立体レイヤー・編み込み・前髪刷新',
+        desc: 'ウェーブ中層/内層の立体ボリューム、斜め編み込み・8 節垂れ三つ編み・眉ライン内巻き前髪を再現し貫通率を低減（最大 9.94%）。引き続き Beta として提供します。',
+      },
+      {
+        badge: '物理',
+        title: 'WebGPU ヘアカード XPBD 再フィット & 写実カード UI 簡素化',
+        desc: '最大 128 本のマクロガイドへ再フィットし内張り固定頂点をゼロ化（近傍連動 78%–86%）。Web カード UI を写実多層カードへ集約しました。',
+      },
+      {
         badge: 'ガイド',
-        title: 'ガイドライン全工程刷新 & Maya XGen Classic 品質向上',
-        desc: '弧長正規化・CPU/GPU 誤差統一・BVH 溢れ再評価を整備し、XGen Ptex 微細断片・結び目集中・頭皮貫通・>45° 急折を解消。編み込み多地点サンプリングも補完しました。',
+        title: 'ガイド & Maya XGen の 3D 重複・毛先フック・逸脱軌道を根絶',
+        desc: 'C++ コアから Python / Web XGen 出力まで一貫して長区間 3D 重複、150°–180° 毛先フック、顔面回り込み線、頭頂浮遊アークを解消しました。',
       },
       {
-        badge: 'GPU',
-        title: 'ネイティブ D3D11 GPU 6 段階高速化 & Cycles GPU 自動有効化',
-        desc: 'アンダーコート毛根照合と発射試行を D3D11 コンピュートシェーダーへ拡張（BVH4 単一アップロード再利用）。Blender で GPU/CPU 統計を表示し Cycles GPU を自動選択します。',
-      },
-      {
-        badge: 'MAYA',
-        title: 'v1.4.1 の Maya 4 種倍率モードとクラッシュ防止を継承',
-        desc: '4 種の Maya 書き出し倍率・リアルタイム全高プレビュー・Interactive/Classic 面積正規化 OOM ガードを全環境で維持しています。',
-      },
-      {
-        badge: '改善',
-        title: 'README 刷新 & CLI XGen ガイド数/CV 上限オプション',
-        desc: '英中 README の構成とクイックスタートを刷新し、CLI の Classic XGen 書き出しに任意ガイド数・CV 数制限を追加しました。',
+        badge: 'コア',
+        title: 'v1.4.2 の D3D11 GPU 6 段階高速化と Maya 4 種倍率を維持',
+        desc: 'ネイティブ D3D11 GPU 高速化、Cycles GPU 自動選択、Maya 4 種書き出し倍率、4 言語 UI をそのまま継承します。',
       },
     ],
     noticeLabel: 'ご案内',
@@ -269,27 +269,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   ko: {
     kicker: `코어 업데이트 · v${CORE_VERSION}`,
     title: `AnyHair 코어가 v${CORE_VERSION}(으)로 업데이트되었습니다`,
-    subtitle: 'v1.4.2는 가이드 커브 파이프라인과 Maya XGen Classic 가이드 품질을 전면 개선하고, 네이티브 D3D11 GPU 6단계 가속과 Cycles GPU 자동 활성화를 제공합니다:',
+    subtitle: 'v1.4.3은 Beta 헤어 카드 v2와 WebGPU 카드 XPBD 물리를 업그레이드하고 가이드 3D 겹침·끝단 꺾임을 제거했습니다:',
     items: [
       {
+        badge: '카드 BETA',
+        title: 'Realistic Hair Cards v2(Beta) 입체 레이어·땋은 매듭·앞머리 개선',
+        desc: '웨이브 중/내층 입체 볼륨, 사선 땋은 머리·8마디 브레이드 매듭·자연스러운 앞머리를 복원하고 관통률을 낮췄습니다(최대 9.94%, Beta 유지).',
+      },
+      {
+        badge: '물리',
+        title: 'WebGPU 카드 매크로 가이드 XPBD 리핏 및 실사 카드 UI 간소화',
+        desc: '최대 128개 매크로 가이드로 재바인딩해 고정 라이닝 정점을 0으로 줄이고(이웃 연동 78%–86%), Web 카드 UI를 실사 다층 카드에 집중했습니다.',
+      },
+      {
         badge: '가이드',
-        title: '가이드 커브 전면 개편 및 Maya XGen Classic 품질 향상',
-        desc: '호 길이 정규화·CPU/GPU 오차 정렬·BVH 오버플로 재실행을 통합하고, XGen Ptex 미세 조각·포니테일 뭉침·두피 관통·>45° 급꺾임을 해소했으며 땋은 머리 다지점 샘플링을 보완했습니다.',
+        title: '가이드 및 Maya XGen 3D 겹침·끝단 고리·이탈 궤적 제거',
+        desc: 'C++ 솔버부터 Python/Web XGen 내보내기까지 3D 장구간 겹침, 150°–180° 끝단 되꺾임, 안면 침투선 및 정수리 부유 아크를 정리했습니다.',
       },
       {
-        badge: 'GPU',
-        title: '네이티브 D3D11 GPU 6단계 가속 및 Cycles GPU 자동 활성화',
-        desc: '언더코트 모근 매칭과 발사 탐색을 D3D11 컴퓨트 셰이더로 확장하고(BVH4 단일 업로드 재사용), Blender에서 GPU/CPU 통계를 표시하며 Cycles GPU를 자동 선택합니다.',
-      },
-      {
-        badge: 'MAYA',
-        title: 'v1.4.1 Maya 4가지 배율 모드 및 크래시 방지 기능 유지',
-        desc: '전 플랫폼 Maya 4가지 내보내기 배율, 실시간 cm 높이 미리보기 및 Interactive/Classic 면적 기준 OOM 방지를 그대로 제공합니다.',
-      },
-      {
-        badge: '문서',
-        title: 'README 개편 및 CLI XGen 가이드/CV 예산 옵션 추가',
-        desc: '영/중 README 배지와 빠른 시작 가이드를 정돈하고 독립 CLI Classic XGen 내보내기에 선택적 가이드/CV 수 제한을 추가했습니다.',
+        badge: '코어',
+        title: 'v1.4.2 D3D11 GPU 6단계 가속 및 Maya 4가지 배율 유지',
+        desc: '네이티브 D3D11 GPU 가속, Cycles GPU 자동 활성화, Maya 4가지 배율 및 4개 언어 인터페이스를 그대로 제공합니다.',
       },
     ],
     noticeLabel: '안내',
@@ -304,22 +304,22 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 端已升级至 v1.4.2：引导线全链路与 Maya XGen Classic 导发质量大幅升级（零 Ptex 碎片/零穿头皮/多站点编发抽样）',
+    summary: 'Web 端已升级至 v1.4.3：发片流程（Beta）立体层次与 XPBD 宏引导线物理升级，并清零引导线三维重叠与发梢回勾',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web updated to v1.4.2: Guide curve pipeline & Maya XGen Classic guide quality overhaul (zero Ptex fragments/penetrations, multi-station braid sampling)',
+    summary: 'Web updated to v1.4.3: Beta Hair Cards v2 layering & XPBD macro-guide motion upgrade, plus zero 3D guide overlaps & tip fishhooks',
     closeAria: 'Dismiss web update notice',
   },
   ja: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web 版を v1.4.2 へ更新：ガイドカーブ全工程と Maya XGen Classic ガイド品質を大幅強化（Ptex 断片・貫通ゼロ＆編み込み多地点抽出）',
+    summary: 'Web 版を v1.4.3 へ更新：Beta ヘアカード v2 の立体レイヤー＆XPBD 物理刷新、ガイド 3D 重複・毛先フック解消',
     closeAria: 'Web 更新通知を閉じる',
   },
   ko: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'Web v1.4.2 업데이트: 가이드 커브 파이프라인 및 Maya XGen Classic 가이드 품질 전면 개선(Ptex 조각·관통 0 및 땋은 머리 다지점 샘플링)',
+    summary: 'Web v1.4.3 업데이트: Beta 헤어 카드 v2 입체 레이어·XPBD 매크로 가이드 물리 업그레이드 및 가이드 3D 겹침·끝단 고리 제거',
     closeAria: '웹 업데이트 알림 닫기',
   },
 };
