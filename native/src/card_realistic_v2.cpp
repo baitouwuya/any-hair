@@ -196,8 +196,9 @@ std::vector<Clump> clumps_for(const TileSpec &t, U32 key, int count) {
         const float span_lo = dense ? .15f : body ? .18f : hero ? .20f : .18f;
         const float span_hi = 1.f - span_lo;
         const float root_x = std::clamp(std::lerp(span_lo, span_hi, slot) + jitter, .14f, .86f);
-        // Gentle convergence or soft organic fork toward tips (avoid harsh triangular spearheads)
-        const float center_pull = dense ? .12f : body ? .18f : hero ? .24f : .08f;
+        // Each sub-lock converges to its own point. The geometric sweep
+        // supplies the larger taper of the parent blade.
+        const float center_pull = dense ? .18f : body ? .32f : hero ? .24f : .08f;
         const float tip_jitter = (noise(k + 2u) - .5f) * (stray ? .24f : .15f);
         const float tip_x = std::clamp(std::lerp(root_x, .5f, center_pull) + tip_jitter, .14f, .86f);
         const float base_w = dense ? (.52f / float(count) + .050f)
@@ -429,7 +430,7 @@ void dilate(CardV2Storage &s, const TileSpec &t, int stride, const std::vector<s
                     p0[dst + c] = std::uint8_t(std::clamp(v + .5f, 0.f, 255.f));
                 }
             }
-            // Plane 1: Normal+Flow — keep edge bleed for 3px, then relax cleanly to flat (128,128,255,64)
+            // Keep normal and flow bleed for three pixels, then return to the flat default.
             if (!s.pixels[1].empty()) {
                 auto *p1 = s.pixels[1].data();
                 if (d <= normal_hold) {
@@ -460,7 +461,9 @@ void dilate(CardV2Storage &s, const TileSpec &t, int stride, const std::vector<s
     }
 }
 
-void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
+// The coverage planner samples the same fiber rasterizer at sparse V stations.
+// It needs neither full-resolution planes nor any of the RGB dilation work.
+void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i, std::span<float> profile = {}, int bins = 0) {
     const auto t = tile_spec(o, i);
     const bool dense = t.bundle == Bundle::dense;
     const bool body = t.bundle == Bundle::body;
@@ -489,10 +492,20 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
     const float ref_px = float(uw) / 240.f;
     const float slope_scale = (float(uw) / float(o.atlas_width)) / (float(vh) / float(o.atlas_height));
 
-    std::vector<std::uint8_t> occupied(static_cast<std::size_t>(w) * h, 0);
+    const bool sampling = !profile.empty();
+    const int scanlines = sampling ? int(profile.size()) / bins : h;
+    std::vector<std::uint8_t> occupied(sampling ? 0 : static_cast<std::size_t>(w) * h, 0);
+    // Normalize each tile separately so changing the mix of lock densities
+    // cannot change the groom's pigment. Keep straight, linear values until
+    // the covered mean is known. Opacity-only and data-only passes skip this.
+    const bool albedo = !sampling && !s.pixels[0].empty();
+    std::vector<float> modulation(albedo ? occupied.size() : 0, -INFINITY);
+    double energy = 0., square = 0., coverage = 0.;
     std::vector<Pixel> row(static_cast<std::size_t>(w));
+    std::vector<float> weights(bins);
 
-    for (int y = 0; y < h; ++y) {
+    for (int scan = 0; scan < scanlines; ++scan) {
+        const int y = sampling ? t.gy + int(std::lround(float(scan * vh) / (scanlines - 1))) : scan;
         const float v = sat(float(y - t.gy) / float(vh)); // Low V is root in append_card_v2_grid.
         std::fill(row.begin(), row.end(), Pixel{});
 
@@ -501,14 +514,14 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
         const float root_ao = std::lerp(.70f, 1.f, smooth(v / .24f));
         const float tip_soften = 1.f - .08f * smooth((v - .76f) / .24f);
         const float macro_root_pinch = std::lerp(dense ? .90f : body ? .84f : .76f, 1.f, smooth(v / .14f));
-        const float pinch_strength = dense ? .46f : body ? .52f : hero ? .58f : .35f;
+        const float pinch_strength = dense ? .68f : body ? .84f : hero ? .58f : .35f;
 
         for (const auto &f : fibers) {
             if (v < f.start || v > f.end)
                 continue;
             const auto &cl = clumps[std::size_t(f.clump)];
             const float lead = smooth((v - f.start) / (dense ? .055f : .075f));
-            const float tail_span = f.undercoat ? .16f : (dense ? .095f : body ? .105f : .115f);
+            const float tail_span = f.undercoat ? .095f : (dense || body ? .042f : .115f);
             const float trail = smooth((f.end - v) / tail_span);
             const float fade = lead * trail;
             if (fade <= 1e-4f)
@@ -521,7 +534,7 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
             const float dcl_cx = (cl.tip_x - cl.root_x) * (6.f * v * (1.f - v)) +
                                  cl.sway_amp * sway_env * tau * cl.sway_freq * std::cos(cl_arg);
 
-            // Clump width envelope: gentle graceful taper (not sharp triangular shark-teeth!)
+            // Keep the derivative in the tangent map consistent with the taper.
             const float tip_u = sat((v - cl.pinch_v) / std::max(.05f, cl.end - cl.pinch_v));
             const float clump_taper = (1.f - pinch_strength * smooth(tip_u)) * macro_root_pinch;
             const float dtaper_dv = tip_u > 0.f && tip_u < 1.f
@@ -547,7 +560,7 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
                                       : std::max(.68f, f.radius * float(uw)) *
                                             std::lerp(1.f, f.undercoat ? .42f : .48f, tip_thin) *
                                             std::lerp(.65f, 1.f, lead);
-            const float feather = f.undercoat ? std::max(1.2f, raw_r * .55f) : std::max(.85f, .85f * ref_px);
+            const float feather = f.undercoat ? std::max(.95f, raw_r * .40f) : std::max(.76f, .65f * ref_px);
             const int lo = std::max(t.gx, int(std::floor(center - raw_r - feather)));
             const int hi = std::min(w - 1 - t.gx, int(std::ceil(center + raw_r + feather)));
 
@@ -580,7 +593,7 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
                 const auto n = across * bevel + Vec3f{0.f, 0.f, std::sqrt(std::max(.05f, 1.f - bevel * bevel))};
                 const float z_depth = std::clamp(.08f + .76f * f.depth + .16f * cyl, 0.f, 1.f);
 
-                // True back-to-front Porter-Duff "over" compositing!
+                // Back-to-front Porter-Duff over.
                 auto &p = row[std::size_t(x)];
                 const float inv_op = 1.f - opacity;
                 p.premul_tone = opacity * tone + inv_op * p.premul_tone;
@@ -612,8 +625,19 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
             const float side_wave = .92f + .08f * std::sin(tau * (.43f * v + .17f * float(i)) +
                                                               .9f * std::sin(tau * v));
             const float side_width = side_base * side_wave;
-            const float cov = sat(p.alpha * (stray ? 1.f : smooth(edge_dist / side_width)));
+            const float coverage_alpha = dense || body ? std::lerp(p.alpha, smooth(p.alpha), .65f) : p.alpha;
+            const float cov = sat(coverage_alpha * (stray ? 1.f : smooth(edge_dist / side_width)));
             const auto alpha = unorm(root_alpha * cov);
+            if (sampling) {
+                if (x >= t.gx && x <= t.gx + uw) {
+                    // Box-filter the physical fiber coverage across each optical bin.
+                    const int u = int(std::lround(u_tile * (bins - 1)));
+                    profile[scan * bins + u] += opaque ? 1.f : cov > .02f ? alpha / 255.f : 0.f;
+                    if (!scan)
+                        weights[u] += 1.f;
+                }
+                continue;
+            }
             const auto off = std::size_t((y + t.y0) * int(o.atlas_width) + t.x0 + x) * 4u;
 
             if (cov > .02f) {
@@ -621,27 +645,86 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i) {
                 // the laterally feathered cov: doing so brightens edge RGB and bends
                 // normal/flow/depth data at every card border.
                 const float inv_a = 1.f / std::max(p.alpha, 1e-5f);
-                const auto tone = unorm(std::clamp(p.premul_tone * inv_a, .26f, 1.f));
-                const auto n = unit(Vec3f{p.premul_nx * inv_a, p.premul_ny * inv_a,
-                                          std::max(.08f, p.premul_nz * inv_a)});
+                // The fine highlights of individual filaments disappear at
+                // mip levels used for portrait shots. Carry their bundles at
+                // two larger scales too. A common advected coordinate keeps
+                // the groove, its two normal flanks and its depth registered.
+                float groove = 0.f, flank = 0.f;
+                if (dense || body || hero) {
+                    const float phase = tau * noise(key + 83u);
+                    const float u =
+                        u_tile + .026f * std::sin(5.f * v + phase) + .012f * std::sin(14.f * u_tile + 4.f * v + phase);
+                    for (int band = 0; band < 2; ++band) {
+                        const float f = (band ? 13.f : 4.f) + 2.f * noise(key + 54u + band);
+                        const float a = tau * f * u + phase + .52f * std::sin(17.f * u - 4.f * v);
+                        const float valley = .5f + .5f * std::cos(a);
+                        const float w = band ? .40f : .60f;
+                        groove += w * valley * valley * valley;
+                        flank -= w * std::sin(a) * valley;
+                    }
+                }
+                // Use a broad occlusion lobe so it survives the mip used at
+                // portrait distance. It follows the same moving fibre edge
+                // as coverage, but leaves the silhouette and opacity intact.
+                const float border = (body || hero || dense) ? 1.f - smooth(edge_dist / (.32f * side_wave)) : 0.f;
+                if (albedo) {
+                    const float tone = p.premul_tone * inv_a - .59f * groove - (dense ? .12f : .24f) * border;
+                    modulation[std::size_t(y) * w + x] = tone;
+                    energy += double(alpha) * tone;
+                    square += double(alpha) * tone * tone;
+                    coverage += alpha;
+                }
+                const auto n = unit(Vec3f{p.premul_nx * inv_a + .93f * flank + .23f * border * (2.f * u_tile - 1.f),
+                                          p.premul_ny * inv_a, std::max(.08f, p.premul_nz * inv_a)});
                 const float flow = p.premul_flow * inv_a;
-                const float depth_val = sat(p.premul_depth * inv_a);
-                write_pixel(s, off, 0, {tone, tone, tone, opaque ? std::uint8_t(255) : alpha});
+                const float depth_val = sat(p.premul_depth * inv_a - .51f * groove - .14f * border);
+                write_pixel(s, off, 0, {255, 255, 255, opaque ? std::uint8_t(255) : alpha});
                 write_pixel(s, off, 1,
                             {unorm(.5f + .5f * n.x), unorm(.5f + .5f * n.y), unorm(.5f + .5f * n.z), unorm(flow)});
                 write_pixel(s, off, 2, {unorm(p.id), unorm(v), unorm(depth_val), alpha});
                 occupied[std::size_t(y) * w + x] = alpha >= 16 ? 1 : 0;
             } else {
-                write_pixel(s, off, 0, {184, 184, 184, opaque ? std::uint8_t(255) : std::uint8_t(0)});
+                write_pixel(s, off, 0, {255, 255, 255, opaque ? std::uint8_t(255) : std::uint8_t(0)});
                 write_pixel(s, off, 1, {128, 128, 255, 64});
                 write_pixel(s, off, 2, {0, unorm(v), 0, 0});
                 occupied[std::size_t(y) * w + x] = 0;
             }
         }
     }
-    dilate(s, t, int(o.atlas_width), occupied);
+    if (sampling) {
+        for (int j = 0; j < scanlines; ++j)
+            for (int x = 0; x < bins; ++x)
+                profile[j * bins + x] /= std::max(1.f, weights[x]);
+    } else {
+        if (coverage > 0.) {
+            const float mean = float(energy / coverage);
+            const float sigma = std::sqrt(std::max(1.e-6f, float(square / coverage) - mean * mean));
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const float tone = modulation[std::size_t(y) * w + x];
+                    if (!std::isfinite(tone)) continue;
+                    // Keep the original fibre ordering. A soft shoulder leaves
+                    // room for specular ridges without clipping the grooves.
+                    const float z = (tone - mean) / sigma;
+                    const float linear = .916f + (z > 0.f ? .074f : .693f) *
+                        std::tanh(z * (z > 0.f ? 1.4f : .76f));
+                    const auto encoded = unorm(1.055f * std::pow(linear, 1.f / 2.4f) - .055f);
+                    const auto off = (std::size_t(y + t.y0) * o.atlas_width + t.x0 + x) * 4;
+                    std::fill_n(s.pixels[0].data() + off, 3, encoded);
+                }
+        }
+        dilate(s, t, int(o.atlas_width), occupied);
+    }
 }
 } // namespace
+
+std::vector<float> realistic_opacity_profiles(const CardV2Options &o, int columns, int rows) {
+    std::vector<float> profiles(o.tile_count * columns * rows);
+    CardV2Storage scratch;
+    for (U32 i = 0; i < o.tile_count; ++i)
+        paint_tile(o, scratch, i, std::span(profiles).subspan(i * columns * rows, columns * rows), columns);
+    return profiles;
+}
 
 std::vector<AhCardsV2TileRect> make_realistic_tiles_v2(const CardV2Options &o) {
     std::vector<AhCardsV2TileRect> result;
@@ -1368,7 +1451,8 @@ struct MotionBuild {
             const auto stations = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
             for (const auto &station : stations.subspan(guide.emergence_index)) {
                 const auto p = position(station);
-                if (p.z < -2.9f && std::abs(p.y) > 1.1f)
+                if ((p.z < -2.9f && std::abs(p.y) > 1.1f) ||
+                    (guide.group_kind == AH_CARD_MOTION_TAIL && guide.throat_index >= 0))
                     tail_side[p.y > 0.f] = true;
             }
         }
@@ -1382,11 +1466,15 @@ struct MotionBuild {
                 const auto p = position(station);
                 return station.braid_section >= 0 && side * p.y > .54f && p.z < -.65f;
             });
-            if (braid_side[side > 0] && tip.z < -.73f &&
+            // An ordered collar already owns an explicit incoming route.
+            // Its first optical station is the neck, including on short tails
+            // that never cross the long-hair detection threshold.
+            const bool explicit_tail = guide.group_kind == AH_CARD_MOTION_TAIL && guide.throat_index >= 0;
+            if (!explicit_tail && braid_side[side > 0] && tip.z < -.73f &&
                 (follows_plait || guide.feature_role == AH_CARD_V2_FEATURE_BRAID || (tip.x < -.28f && side * tip.y > .68f && side * departure.y > .72f))) {
                 guide.group_kind = AH_CARD_MOTION_BRAID;
                 guide.throat_index = int(guide.emergence_index);
-            } else if (tail_side[side > 0] && ((tip.z < -1.4f && side * tip.y > .86f && tip.x < .52f) ||
+            } else if (!explicit_tail && tail_side[side > 0] && ((tip.z < -1.4f && side * tip.y > .86f && tip.x < .52f) ||
                                                (tip.z < -2.7f && side * tip.y > .40f))) {
                 float best = std::numeric_limits<float>::infinity();
                 for (U32 i = guide.emergence_index; i + 3 < stations.size(); ++i) {
@@ -1395,7 +1483,10 @@ struct MotionBuild {
                         continue;
                     const float score = std::abs(side * p.y - 1.21f) + .50f * std::abs(p.z - .53f);
                     if (score < best) {
-                        guide.throat_index = int(i);
+                        // Bind the entrance of the inferred throat segment.
+                        // The closest station can already be on the free
+                        // descending side. Never step behind emergence.
+                        guide.throat_index = int(i > guide.emergence_index ? i-1 : i);
                         best = score;
                     }
                 }
@@ -3333,42 +3424,24 @@ void finish_realistic_motion(const CardV2Context &ctx, CardV2Geometry &out, std:
     const auto &source = ctx.analysis.source;
     const auto &frame = source.frame;
     const auto &cranial = source.cranial;
-    const auto tip_canon = [&](const AhCardsMotionGuide &g) {
-        const auto &pt = out.motion_points[g.first_point + g.point_count - 1];
+    const auto position = [&](const AhCardsMotionGuide &g, U32 k) {
+        const auto &pt = out.motion_points[g.first_point + k];
         return (frame.canonical_position({pt.position[0], pt.position[1], pt.position[2]}) -
                 cranial.head_center) * (1.f / cranial.skull_radius);
     };
-    std::map<FaceId, std::pair<Vec3f, int>> plait_sums;
-    for (U32 id = 0; id < out.motion_guides.size(); ++id) {
-        if (plaits[id] >= 0) {
-            auto &acc = plait_sums[plaits[id]];
-            acc.first = acc.first + tip_canon(out.motion_guides[id]);
-            acc.second += 1;
-        }
-    }
-    std::vector<std::pair<FaceId, Vec3f>> plait_centers;
-    plait_centers.reserve(plait_sums.size());
-    for (const auto &[pid, acc] : plait_sums)
-        plait_centers.push_back({pid, acc.first * (1.f / float(std::max(1, acc.second)))});
-
-    // Collect rendered canonical sample points of every measured hanging plait
-    // so any coverage/fill card sitting directly on a hanging plait joins that
-    // plait's cage instead of staying LOOSE and pinning the braid via cross-carrier links.
-    struct PlaitSample {
-        FaceId pid;
-        Vec3f p;
-    };
-    std::vector<PlaitSample> plait_samples;
+    // Use only measured, visible lobe segments as donors. A single close
+    // tip or a shared hidden route cannot transfer ownership to another rope.
+    struct Segment { Vec3f a, delta; float inverse_length_sq; };
+    std::map<FaceId, std::vector<Segment>> tracks;
     for (U32 id = 0; id < out.motion_guides.size(); ++id) {
         if (plaits[id] < 0)
             continue;
         const auto &g = out.motion_guides[id];
-        for (U32 k = g.emergence_index; k < g.point_count; ++k) {
-            const auto &pt = out.motion_points[g.first_point + k];
-            plait_samples.push_back(
-                {plaits[id],
-                 (frame.canonical_position({pt.position[0], pt.position[1], pt.position[2]}) - cranial.head_center) *
-                     (1.f / cranial.skull_radius)});
+        for (U32 k = g.emergence_index + 1; k < g.point_count; ++k) {
+            const auto a = position(g, k - 1), delta = position(g, k) - a;
+            const float length_sq = dot(delta, delta);
+            if (length_sq > 1e-12f)
+                tracks[plaits[id]].push_back({a, delta, 1.f / length_sq});
         }
     }
 
@@ -3376,26 +3449,28 @@ void finish_realistic_motion(const CardV2Context &ctx, CardV2Geometry &out, std:
     for (U32 id = 0; id < out.motion_guides.size(); ++id) {
         auto &g = out.motion_guides[id];
         FaceId plait_id = plaits[id];
-        if (plait_id < 0 && !plait_centers.empty()) {
-            const auto tip = tip_canon(g);
-            if (g.group_kind == AH_CARD_MOTION_BRAID) {
-                float best_d2 = std::numeric_limits<float>::infinity();
-                for (const auto &[pid, center] : plait_centers) {
-                    const float d2 = dot(tip - center, tip - center);
-                    if (d2 < best_d2) {
-                        best_d2 = d2;
-                        plait_id = pid;
+        const bool classified = g.group_kind == AH_CARD_MOTION_BRAID;
+        if (plait_id < 0 && !tracks.empty() && (classified || position(g, g.point_count - 1).z < -.73f)) {
+            float best = std::numeric_limits<float>::infinity();
+            const U32 count = g.point_count - g.emergence_index;
+            const U32 first = g.emergence_index + count / 3;
+            for (const auto &[pid, segments] : tracks) {
+                U32 near_count = 0;
+                float error = 0.f;
+                for (U32 k = first; k < g.point_count; ++k) {
+                    const auto p = position(g, k);
+                    float gap = std::numeric_limits<float>::infinity();
+                    for (const auto &s : segments) {
+                        const auto v = p - s.a;
+                        const auto d = v - s.delta * std::clamp(dot(v, s.delta) * s.inverse_length_sq, 0.f, 1.f);
+                        gap = std::min(gap, dot(d, d));
                     }
+                    error += gap;
+                    near_count += gap < .32f * .32f;
                 }
-            } else if (tip.z < -.73f && !plait_samples.empty()) {
-                float best_d2 = .52f * .52f;
-                for (const auto &ps : plait_samples) {
-                    const Vec3f diff = tip - ps.p;
-                    const float d2 = dot(diff, diff);
-                    if (d2 < best_d2) {
-                        best_d2 = d2;
-                        plait_id = ps.pid;
-                    }
+                if (error < best && (classified || (near_count >= 2 && 2 * near_count >= g.point_count - first))) {
+                    best = error;
+                    plait_id = pid;
                 }
             }
         }

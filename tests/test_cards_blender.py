@@ -124,6 +124,12 @@ def _sample_card_motion(rig, axis, advance=None):
         local = (vertices - rig.center) @ rotation
         yield vertices, local / rig.radius - rig.rest_vertices, rig.material.copy(), rig.metrics(vertices), local + rig.center
 
+def _motion_summary(gates):
+    summary = {key: max(g[key] for g in gates) for key in gates[0] if key != 'affected_motion_groups'}
+    summary['affected_motion_groups'] = sorted({group for g in gates for group in g['affected_motion_groups']})
+    return summary
+
+
 def _audit_card_motion(output, styles, tags, render):
     from test_cards_contract import crown_ray_coverage
     from any_hair.core.card_setup import read_card_motion
@@ -142,7 +148,7 @@ def _audit_card_motion(output, styles, tags, render):
             motion = read_card_motion(cards.data)
             rig = bind_cards_blender(cards)
             vertices, deltas, materials, gates, local = zip(*_sample_card_motion(rig, motion['front_axis']))
-            maxima = {key: max(g[key] for g in gates) for key in gates[0]}
+            maxima = _motion_summary(gates)
             temporal = _temporal_metrics(deltas, materials)
             peak = max(range(len(gates)), key=lambda i: gates[i]['max_dynamic_displacement'])
             coverage = dict(rest=crown_ray_coverage(local[0], motion['triangles'], rig.center,
@@ -290,6 +296,26 @@ def _assert_v2_quad_mesh(test, mesh, budget, *, style="REALISTIC", expected_tile
     return card_count
 
 
+def _assert_volumetric_locks(test, mesh, count):
+    """Measure the final open sections, one vote per physical lock."""
+    from any_hair.core.card_setup import read_card_motion
+
+    test.assertLessEqual(len(mesh.loop_triangles), 30000)
+    motion = read_card_motion(mesh)
+    rows = motion["rows"]
+    start = np.flatnonzero(np.r_[True, np.diff(rows["card_id"]) != 0])
+    test.assertEqual(len(start), count)
+    np.testing.assert_array_equal(rows["card_id"][start], np.arange(count))
+    test.assertEqual(set(rows["layer_id"][start]), {0, 1, 2, 3})
+    curved = rows["vertex_count"][start] == 3
+    test.assertGreaterEqual(float(curved.mean()), .80)
+    spans = np.split(rows, start[1:])
+    width = np.array([np.median(r["rest_width"]) for r in spans])
+    bow = [np.median(r["rest_thickness"] / r["rest_width"]) for r, ridge in zip(spans, curved) if ridge]
+    test.assertGreater(float(np.median(width)), .125 * float(motion["skull_radius"]))
+    test.assertGreater(float(np.median(bow)), .035)
+
+
 class HairCardsBlenderTests(unittest.TestCase):
     def setUp(self) -> None:
         _reset_scene()
@@ -384,7 +410,7 @@ class HairCardsBlenderTests(unittest.TestCase):
         s.source_mesh = src
         s.output_mode = "CARDS"
         s.card_style = "REALISTIC"
-        s.card_triangle_budget = 32000
+        s.card_triangle_budget = 30000
         s.card_alpha_mode = "MASK"
         s.card_alpha_cutoff = 0.42
         s.card_color_mode = "SOURCE_TINT"
@@ -405,8 +431,8 @@ class HairCardsBlenderTests(unittest.TestCase):
         self.assertEqual(cards.get("any_hair_native_curve_count"), 0)
         self.assertEqual(cards.get("any_hair_material_mode"), "ALPHA")
         mesh = cards.data
-        card_count = _assert_v2_quad_mesh(self, mesh, 32000, style="REALISTIC", expected_tiles=16)
-        self.assertGreaterEqual(card_count, 450)
+        card_count = _assert_v2_quad_mesh(self, mesh, 30000, style="REALISTIC", expected_tiles=16)
+        _assert_volumetric_locks(self, mesh, card_count)
         self.assertGreater(len(mesh.loop_triangles), 24000)
         self.assertIn("UVMap", mesh.uv_layers)
         self.assertIn("source_color", mesh.color_attributes)
@@ -516,7 +542,7 @@ class HairCardsBlenderTests(unittest.TestCase):
 
     def _assert_motion_gates(self, rig, kind, deltas, materials, gates):
         for frame, values in enumerate(gates):
-            for key in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris'):
+            for key in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris', 'violating_edge_count'):
                 self.assertEqual(values[key], 0, (frame, key, values))
             for key, limit in (('max_neighbor_detachment', .06), ('rendered_root_drift', 1e-6),
                                ('layer_separation', .025), ('throat_drift', .005),
@@ -538,7 +564,7 @@ class HairCardsBlenderTests(unittest.TestCase):
         )
 
         for fixture, kind in ((EX04_GLB, 0), (EX07_GLB, 1), (EX08_GLB, 2)):
-            with self.subTest(fixture=fixture.parent.name):
+            with self.subTest(fixture=fixture.name):
                 _reset_scene()
                 source = _import_glb(fixture)
                 result = run_cards_pipeline(bpy.context, source, None, GroomConfig(),
@@ -546,6 +572,13 @@ class HairCardsBlenderTests(unittest.TestCase):
                 cards = bpy.data.objects[result.object_name]
                 rig = bind_realistic_cards_blender(cards)
                 motion = read_card_motion(cards.data)
+                effective = rig.guides['motion_group_id'][rig.rows['guide_id']]
+                np.testing.assert_array_equal(rig.rows['motion_group_id'], effective)
+                self.assertGreater(len(rig.layer_pairs), 0, 'Expected physical cross-card layer correspondences')
+                a, b = rig.layer_pairs.T
+                self.assertTrue(np.all(rig.rows['card_id'][a] != rig.rows['card_id'][b]))
+                self.assertTrue(np.all(rig.rows['layer_id'][a] != rig.rows['layer_id'][b]))
+                np.testing.assert_array_equal(effective[a], effective[b])
                 np.testing.assert_allclose(rig.vertices(), motion['rest_vertices'], atol=2e-7)
                 if kind:
                     group = rig.guides['motion_group_id'][rig.guides['group_kind'] == kind]
@@ -563,7 +596,7 @@ class HairCardsBlenderTests(unittest.TestCase):
                     # Split-part realistic hairstyles intentionally keep an open parting valley
                     # (contracted in test_realistic_crown_banks_and_whorl), so a few grid rays
                     # aligned with the parting slit may pass through while all non-part crown stays sealed.
-                    self.assertGreaterEqual(min(coverage), 0.985, (fixture.parent.name, coverage))
+                    self.assertGreaterEqual(min(coverage), 0.985, (fixture.name, coverage))
 
                 assert_crown(rig.vertices())
                 self.assertEqual(cards.get('any_hair_geometry_solver'), 'native_stage02_realistic_mh_strip_v2')
@@ -577,16 +610,26 @@ class HairCardsBlenderTests(unittest.TestCase):
                 mass_key = ('whole_mass_swing', 'tail_mass_swing', 'braid_mass_swing')[kind]
                 advance = lambda rotation: update_realistic_cards_blender(cards, rig, rotation)
                 _, deltas, materials, gates, local = zip(*_sample_card_motion(rig, motion['front_axis'], advance))
+                summary = _motion_summary(gates)
+                print('REALISTIC_V2_MOTION', fixture.name, json.dumps(dict(
+                    peak_strain=summary['max_edge_strain'], violating_edges=summary['violating_edge_count'],
+                    affected_motion_groups=summary['affected_motion_groups'], layer_pairs=len(rig.layer_pairs),
+                    reassigned_guides=int(np.count_nonzero(
+                        rig.guides['motion_group_id'] != motion['guides']['motion_group_id'])),
+                    peak_layer_separation_R=summary['layer_separation'] / rig.radius,
+                    peak_area_weighted_swing_R=summary['area_weighted_swing'] / rig.radius,
+                    peak_vertex_rms_R=summary['vertex_rms'] / rig.radius,
+                    peak_bundle_rms_R=summary[mass_key] / rig.radius)), flush=True)
                 self._assert_motion_gates(rig, kind, deltas, materials, gates)
                 peak_frame = max(range(len(gates)), key=lambda i: gates[i][displacement_key])
                 peak, peak_pose = gates[peak_frame][displacement_key], local[peak_frame]
-                self.assertGreaterEqual(peak, min_displacement, (fixture.parent.name, displacement_key))
+                self.assertGreaterEqual(peak, min_displacement, (fixture.name, displacement_key))
                 self.assertGreaterEqual(max(g[mass_key] for g in gates), min_displacement,
-                                        (fixture.parent.name, mass_key))
+                                        (fixture.name, mass_key))
                 assert_crown(peak_pose)
                 np.testing.assert_allclose(np.linalg.norm(peak_pose[ends] - peak_pose[starts], axis=1),
                                            widths, rtol=2e-5, atol=2e-7)
-                print('REALISTIC_V2_SWING', fixture.parent.name, round(peak / rig.radius, 4), flush=True)
+                print('REALISTIC_V2_SWING', fixture.name, round(peak / rig.radius, 4), flush=True)
                 np.testing.assert_allclose(bind_realistic_cards_blender(cards).vertices(),
                                            motion['rest_vertices'], atol=2e-7)
 
@@ -608,14 +651,19 @@ class HairCardsBlenderTests(unittest.TestCase):
                 self.assertEqual(res.atlas_size, (2048, 2048))
                 self.assertEqual(res.stats["metadata"]["native_curve_count"], 0)
                 self.assertEqual(res.stats["metadata"]["source_triangle_count"], 0)
-                self.assertGreaterEqual(res.card_count, 450)
-                base, body, breakup, lining = res.layer_counts
-                self.assertGreater(base, 80)
-                self.assertGreater(body, 150)
-                self.assertGreater(breakup, 80)
-                self.assertGreater(lining, 30)
+                self.assertTrue(all(n > 0 for n in res.layer_counts), res.layer_counts)
+                breakup = res.layer_counts[2]
                 mesh = bpy.data.objects[res.object_name].data
                 _assert_v2_quad_mesh(self, mesh, 32000, style="REALISTIC", expected_tiles=16)
+                # Count actual open accent strips in the delivered mesh.
+                # Extra quads on a few wide cards cannot buy this coverage.
+                layers = np.empty(len(mesh.polygons), dtype=np.int32)
+                ids = np.empty_like(layers)
+                mesh.attributes["card_layer"].data.foreach_get("value", layers)
+                mesh.attributes["card_id"].data.foreach_get("value", ids)
+                accents = np.unique(ids[layers == native_bridge.AH_CARD_LAYER_BREAKUP])
+                self.assertEqual(len(accents), breakup)
+                _assert_volumetric_locks(self, mesh, res.card_count)
 
     def test_anime_vrm_mmd_stage02_blades(self) -> None:
         from unittest import mock

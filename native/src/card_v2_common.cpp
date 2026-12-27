@@ -183,7 +183,8 @@ std::vector<CardV2Sample> sample_card_v2_rail(const CardV2Context &ctx, const St
 }
 
 bool append_card_v2_grid(const CardV2Context &ctx, std::span<const CardV2Row> rows, std::uint32_t columns,
-                         AhCardsV2CardRange range, CardV2Geometry &out) {
+                         AhCardsV2CardRange range, CardV2Geometry &out, CardGridStage stage) {
+    const bool complete = stage == CardGridStage::complete;
     const bool closed = range.is_closed_tube != 0;
     if (rows.size() < 2 || (closed ? columns != 4 : columns < 2 || columns > 3) || range.tile_index >= ctx.tiles.size())
         throw SolveError(MTG_INTERNAL_ERROR, "Invalid Cards v2 grid dimensions or tile");
@@ -208,7 +209,7 @@ bool append_card_v2_grid(const CardV2Context &ctx, std::span<const CardV2Row> ro
         for (std::uint32_t j = 0; j < columns; ++j) {
             const auto p = rows[i].position[j];
             center = center + p * (1.f / float(columns));
-            const auto pos = frame.world_position(p);
+            const auto pos = complete ? frame.world_position(p) : Vec3f{};
             auto &v = vertices[i * columns + j];
             v = {{float(pos.x), float(pos.y), float(pos.z)}, {},
                  {rows[i].color[0], rows[i].color[1], rows[i].color[2], 1.f}};
@@ -240,37 +241,39 @@ bool append_card_v2_grid(const CardV2Context &ctx, std::span<const CardV2Row> ro
         quads.push_back({{last, last + 1, last + 2, last + 3}, {{{.5f, 1}, {1, .96f}, {.5f, .92f}, {0, .96f}}}});
     }
 
-    std::vector<Vec3f> normals(vertex_count);
-    const auto point = [&](std::uint32_t i) { return rows[i / columns].position[i % columns]; };
-    const auto world_point = [&](std::uint32_t i) {
-        const auto &p = vertices[i].position;
-        return Vec3d{p[0], p[1], p[2]};
-    };
-    for (const auto &quad : quads) {
-        for (std::size_t t = 0; t < quad_triangles.size(); t += 3) {
-            const auto v0 = quad.vertices[quad_triangles[t]];
-            const auto v1 = quad.vertices[quad_triangles[t + 1]];
-            const auto v2 = quad.vertices[quad_triangles[t + 2]];
-            const auto normal = cross(point(v1) - point(v0), point(v2) - point(v0));
-            const auto a = world_point(v0), b = world_point(v1), c = world_point(v2);
-            const double nx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
-            const double ny = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
-            const double nz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-            const auto expected = frame.world_direction(normal);
-            if (!(nx * expected.x + ny * expected.y + nz * expected.z > 0))
-                return reject();
-            for (auto vertex : {v0, v1, v2})
-                normals[vertex] = normals[vertex] + normal;
+    if (complete) {
+        std::vector<Vec3f> normals(vertex_count);
+        const auto point = [&](std::uint32_t i) { return rows[i / columns].position[i % columns]; };
+        const auto world_point = [&](std::uint32_t i) {
+            const auto &p = vertices[i].position;
+            return Vec3d{p[0], p[1], p[2]};
+        };
+        for (const auto &quad : quads) {
+            for (std::size_t t = 0; t < quad_triangles.size(); t += 3) {
+                const auto v0 = quad.vertices[quad_triangles[t]];
+                const auto v1 = quad.vertices[quad_triangles[t + 1]];
+                const auto v2 = quad.vertices[quad_triangles[t + 2]];
+                const auto normal = cross(point(v1) - point(v0), point(v2) - point(v0));
+                const auto a = world_point(v0), b = world_point(v1), c = world_point(v2);
+                const double nx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+                const double ny = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+                const double nz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                const auto expected = frame.world_direction(normal);
+                if (!(nx * expected.x + ny * expected.y + nz * expected.z > 0))
+                    return reject();
+                for (auto vertex : {v0, v1, v2})
+                    normals[vertex] = normals[vertex] + normal;
+            }
         }
-    }
-    for (std::uint32_t i = 0; i < vertex_count; ++i) {
-        if (!(length(normals[i]) > 1e-18f))
-            return reject();
-        const auto n = frame.world_direction(unit(normals[i]));
-        auto &v = vertices[i];
-        v.normal[0] = n.x;
-        v.normal[1] = n.y;
-        v.normal[2] = n.z;
+        for (std::uint32_t i = 0; i < vertex_count; ++i) {
+            if (!(length(normals[i]) > 1e-18f))
+                return reject();
+            const auto n = frame.world_direction(unit(normals[i]));
+            auto &v = vertices[i];
+            v.normal[0] = n.x;
+            v.normal[1] = n.y;
+            v.normal[2] = n.z;
+        }
     }
 
     range.first_vertex = std::uint32_t(out.vertices.size());
@@ -342,6 +345,35 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
         if (!std::ranges::all_of(std::span(out.indices).subspan(card.first_index, card.index_count), contains) ||
             !std::ranges::all_of(std::span(out.quad_indices).subspan(card.first_quad_index, card.quad_index_count), contains))
             broken();
+        if (!anime) {
+            // Motion uses the final mesh and a full pin-to-tip arc. Atlas V
+            // may intentionally cover a shorter interval on recessed courses.
+            if (guide.point_count < 2 || guide.first_point > out.motion_points.size() ||
+                guide.point_count > out.motion_points.size() - guide.first_point ||
+                guide.emergence_index >= guide.point_count - 1 ||
+                guide.structural_lock_id != card.structural_lock_id)
+                broken();
+            const auto rod = std::span(out.motion_points).subspan(guide.first_point, guide.point_count);
+            if (rod.front().scalp_arc_u != 0.f || rod.back().scalp_arc_u != 1.f)
+                broken();
+            for (std::size_t k = 1; k < rod.size(); ++k)
+                if (!(rod[k].scalp_arc_u > rod[k - 1].scalp_arc_u))
+                    broken();
+            float previous = -1.f;
+            for (auto i = first_motion_row; i < motion_row; ++i) {
+                const auto &r = out.motion_rows[i];
+                if (r.guide_id != root_row.guide_id || r.motion_group_id != guide.motion_group_id ||
+                    r.layer_id != card.layer_role || r.vertex_count < 2 || r.vertex_count > 3 ||
+                    r.segment < guide.emergence_index || r.segment >= rod.size() - 1 ||
+                    !(r.fraction >= 0.f && r.fraction <= 1.f && r.scalp_arc_u > previous) ||
+                    !(r.rest_width > 0.f && r.rest_thickness >= 0.f))
+                    broken();
+                const float u = std::lerp(rod[r.segment].scalp_arc_u, rod[r.segment + 1].scalp_arc_u, r.fraction);
+                if (std::abs(r.scalp_arc_u - u) > 1e-6f)
+                    broken();
+                previous = r.scalp_arc_u;
+            }
+        }
         if (anime && !scalp) {
             if (!(card.flags & AH_CARD_V2_RANGE_LOFT_CAPS) || !card.is_closed_tube ||
                 first_motion_row >= out.motion_rows.size())

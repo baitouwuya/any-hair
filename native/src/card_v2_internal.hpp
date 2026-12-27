@@ -39,10 +39,6 @@ struct CardV2Geometry {
     std::vector<AhCardsMotionGuide> motion_guides;
     std::vector<AhCardsMotionPoint> motion_points;
     std::vector<AhCardsMotionRow> motion_rows;
-    // Card ids emitted by the exterior completer are kept fixed during the
-    // cleanup pass so its newly covered source surface cannot be pushed back
-    // into an already-covered optical layer.
-    std::vector<std::uint32_t> coverage_rescue_cards;
     AhCardsMotionRig motion{};
     std::uint32_t flags{};
 };
@@ -135,9 +131,11 @@ bool append_anime_blade_v2(const CardV2Context&, std::span<const CardV2Row>,
                           AhCardsV2CardRange, CardV2Geometry&);
 
 // Append quads, their two-triangle equivalents and both corner UV streams.
-// A geometrically collapsed row/face returns false and marks the output.
+// Deferred grids reserve vertex slots and colors. Their owner must publish
+// positions and normals after settling, before geometry validation.
+enum class CardGridStage { complete, defer_geometry };
 bool append_card_v2_grid(const CardV2Context&, std::span<const CardV2Row>, std::uint32_t columns,
-    AhCardsV2CardRange, CardV2Geometry&);
+    AhCardsV2CardRange, CardV2Geometry&, CardGridStage = CardGridStage::complete);
 
 } // namespace mtg
 #endif
