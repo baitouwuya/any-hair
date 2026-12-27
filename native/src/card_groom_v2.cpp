@@ -10322,7 +10322,7 @@ struct BundlePlanner {
             view.wall.assign((2 * view.half + 1) * view.height, {INFINITY, INFINITY});
             for (int x = -view.half; x <= view.half; ++x) {
                 const float y = float(x) / view.scale;
-                std::array<float, view.height> lip{};
+                std::array<float, BrowView::height> lip{};
                 float high = -INFINITY;
                 for (int j = 22; j < view.height; ++j) {
                     const Vec3f target{.92f, y, float(j) / view.scale};
