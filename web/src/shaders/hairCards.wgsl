@@ -13,6 +13,7 @@ struct CardsUniforms {
   midColor: vec4<f32>,
   tipColor: vec4<f32>,
 };
+// info = guide, fractional station, hold, mode (0 broad, 1 local, 2 gathered).
 struct SkinBind { info: vec4<f32>, restOffset: vec4<f32> };
 struct GuidePoseStation { displacement: vec4<f32>, swing: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: CardsUniforms;
@@ -20,6 +21,7 @@ struct GuidePoseStation { displacement: vec4<f32>, swing: vec4<f32> };
 @group(0) @binding(2) var albedoAtlas: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read> xpbdSkinBinds: array<SkinBind>;
 @group(0) @binding(4) var<storage, read> guidePoseBuf: array<GuidePoseStation>;
+@group(0) @binding(5) var<storage, read> lockResponse: array<f32>;
 // Separate group: the depth attachment must never be bound for sampling in the caster pass.
 @group(1) @binding(0) var normalFlowAtlas: texture_2d<f32>;
 @group(1) @binding(1) var attrAtlas: texture_2d<f32>;
@@ -48,33 +50,57 @@ fn quatRotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
   return v + q.w * t + cross(q.xyz, t);
 }
 
-// The strand solver emits head-relative poses. Apply H once, even for unbound vertices.
-fn skin(v: Vertex, projection: mat4x4<f32>) -> Varying {
-  var p = v.p;
-  let identity = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  var rotation = identity;
-  let sb = xpbdSkinBinds[v.index];
-  let hold = clamp(sb.info.z, 0.0, 1.0);
-  if (sb.info.x >= 0.0 && sb.info.x < u.look.w && hold < 1.0) {
-    let base = u32(sb.info.x) * 17u;
-    let knot = clamp(sb.info.y, 0.0, 15.0);
-    let lo = min(14u, u32(floor(knot)));
+// A whole material row has one station, hold and rotation. Blend the
+// rotation first: mixing two rotated positions would shrink the ribbon.
+const IDENTITY = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+struct CardMotion { delta: vec3<f32>, rotation: vec4<f32> };
+
+fn cardMotion(sb: SkinBind, response: f32) -> CardMotion {
+  let weight = response * (1.0 - clamp(sb.info.z, 0.0, 1.0));
+  if (weight == 0.0) { return CardMotion(vec3<f32>(0.0), IDENTITY); }
+  let base = u32(sb.info.x) * 17u;
+  let knot = clamp(sb.info.y, 0.0, 15.0);
+  var displacement: vec3<f32>;
+  var swing = guidePoseBuf[base + 16u].swing;
+  if (sb.info.w > 1.5) {
+    // A gathered cross section can be much wider than a knot interval.
+    // Use a cubic Bezier with zero displacement at the collar, half
+    // the first third's travel for a gentle departure, and the live
+    // tassel as its endpoint. The broad director filters local kinks.
+    let t = knot / 15.0;
+    let s = 1.0 - t;
+    let upper = guidePoseBuf[base + 5u].displacement.xyz;
+    let lower = guidePoseBuf[base + 10u].displacement.xyz;
+    let tip = guidePoseBuf[base + 15u];
+    displacement = 1.5 * s * s * t * upper + 3.0 * s * t * t * lower + t * t * t * tip.displacement.xyz;
+    let end = select(tip.swing, -tip.swing, dot(swing, tip.swing) < 0.0);
+    swing = normalize(s * s * IDENTITY + 2.0 * s * t * swing + t * t * end);
+  } else {
+    let lo = min(14u, u32(knot));
     let f = knot - f32(lo);
     let a = guidePoseBuf[base + lo];
     let b = guidePoseBuf[base + lo + 1u];
-    var swing = guidePoseBuf[base + 16u].swing;
+    displacement = mix(a.displacement.xyz, b.displacement.xyz, f);
     if (sb.info.w > 0.5) {
       swing = normalize(mix(a.swing, select(b.swing, -b.swing, dot(a.swing, b.swing) < 0.0), f));
     }
-    let offset = sb.restOffset.xyz;
-    let nearOffset = offset * min(1.0, 0.090 * u.camera.w / max(length(offset), 1e-8));
-    let displacement = mix(a.displacement.xyz, b.displacement.xyz, f);
-    p += (displacement + quatRotate(swing, nearOffset) - nearOffset) * (1.0 - hold);
-    rotation = normalize(mix(select(swing, -swing, swing.w < 0.0), identity, hold));
   }
-  let world = u.head * vec4<f32>(p, 1.0);
-  let n = u.head * vec4<f32>(quatRotate(rotation, v.n), 0.0);
-  let t = u.head * vec4<f32>(quatRotate(rotation, v.t.xyz), 0.0);
+  let q = normalize(mix(IDENTITY, select(swing, -swing, swing.w < 0.0), weight));
+  let offset = sb.restOffset.xyz;
+  let delta = weight * displacement + (quatRotate(q, offset) - offset);
+  return CardMotion(delta, q);
+}
+
+// The strand solver emits head-relative poses. Apply H once, even for unbound vertices.
+fn skin(v: Vertex, projection: mat4x4<f32>) -> Varying {
+  let sb = xpbdSkinBinds[v.index];
+  var motion = CardMotion(vec3<f32>(0.0), IDENTITY);
+  if (sb.info.x >= 0.0 && sb.info.x < u.look.w) {
+    motion = cardMotion(sb, lockResponse[u32(sb.info.x)]);
+  }
+  let world = u.head * vec4<f32>(v.p + motion.delta, 1.0);
+  let n = u.head * vec4<f32>(quatRotate(motion.rotation, v.n), 0.0);
+  let t = u.head * vec4<f32>(quatRotate(motion.rotation, v.t.xyz), 0.0);
   return Varying(projection * world, world.xyz, n.xyz, t.xyz, v.t.w, v.uv, v.color);
 }
 
@@ -265,4 +291,65 @@ fn shade(v: Varying, front: bool, tex: vec4<f32>) -> vec3<f32> {
   let alpha = tex.a * v.color.a;
   if (alpha >= 0.98 || alpha < 1.0 / 255.0) { discard; }
   return vec4<f32>(shade(v, front, tex) * alpha, alpha);
+}
+
+// One workgroup per guide, including all its layers. The compute and draw
+// bindings alias the response buffer in separate passes. The vertex buffer
+// is the same 64-byte record used by vs_cards, with position in its first xyz.
+@group(0) @binding(6) var<storage, read_write> responseOut: array<f32>;
+@group(0) @binding(7) var<storage, read> lockTriangles: array<u32>;
+@group(0) @binding(8) var<storage, read> restVertices: array<vec4<f32>>;
+var<workgroup> peak: atomic<u32>;
+var<workgroup> demand: f32;
+
+fn triangleDemand(i: u32, response: f32) -> f32 {
+  let a = lockTriangles[i];
+  let b = lockTriangles[i + 1u];
+  let c = lockTriangles[i + 2u];
+  let ma = cardMotion(xpbdSkinBinds[a], response);
+  let mb = cardMotion(xpbdSkinBinds[b], response);
+  let mc = cardMotion(xpbdSkinBinds[c], response);
+  let ab = restVertices[4u * b].xyz - restVertices[4u * a].xyz;
+  let ac = restVertices[4u * c].xyz - restVertices[4u * a].xyz;
+  let x = ab + (mb.delta - ma.delta);
+  let y = ac + (mc.delta - ma.delta);
+  let face = cross(ab, ac);
+  let areaSq = dot(face, face);
+  if (areaSq == 0.0) { return 0.0; }
+  let lengths = vec3<f32>(length(ab), length(ac), length(ac - ab));
+  let strain = abs(vec3<f32>(length(x), length(y), length(y - x)) / lengths - 1.0);
+  // Test orientation against the transported rest normal, not a fixed world axis.
+  let qb = select(mb.rotation, -mb.rotation, dot(ma.rotation, mb.rotation) < 0.0);
+  let qc = select(mc.rotation, -mc.rotation, dot(ma.rotation, mc.rotation) < 0.0);
+  let q = normalize(ma.rotation + qb + qc);
+  let det = dot(cross(x, y), quatRotate(q, face)) / areaSq;
+  // Overlapping lobes expose gaps well before a single strip would fold.
+  // The entire rope shares this stricter bound and one response.
+  let limit = select(0.32, 0.10, xpbdSkinBinds[a].info.w > 1.5);
+  return max(max(strain.x, max(strain.y, strain.z)) / limit, (1.0 - det) / 0.8);
+}
+
+@compute @workgroup_size(32)
+fn limit_cards(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let guide = group.x;
+  let end = lockTriangles[guide + 1u];
+  var response = 1.0;
+  for (var attempt = 0u; attempt < 5u; attempt++) {
+    if (lane == 0u) { atomicStore(&peak, 0u); }
+    workgroupBarrier();
+    var worst = 0.0;
+    for (var i = lockTriangles[guide] + 3u * lane; i < end; i += 96u) {
+      worst = max(worst, triangleDemand(i, response));
+    }
+    // Unsigned bit order is float order for non-negative values.
+    atomicMax(&peak, bitcast<u32>(worst));
+    workgroupBarrier();
+    if (lane == 0u) { demand = bitcast<f32>(atomicLoad(&peak)); }
+    let load = workgroupUniformLoad(&demand);
+    // Ease in before the ceiling and recheck the actual nonlinear rotation.
+    if (load <= select(1.0, 0.75, attempt == 0u)) { break; }
+    response /= 1.0 + (load - 0.75);
+    if (attempt == 4u) { response = 0.0; }
+  }
+  if (lane == 0u) { responseOut[guide] = response; }
 }

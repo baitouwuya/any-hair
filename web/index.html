@@ -319,10 +319,6 @@
                   <label for="inp-cards-normal"><span data-i18n="cards.normal">法线强度 Normal</span> <output id="val-cards-normal">1.00</output></label>
                   <input id="inp-cards-normal" type="range" min="0" max="2" step="0.01" value="1" />
                 </div>
-                <div id="cards-opaque" class="hidden">
-                  <div class="tile-head"><span class="tile-label" data-i18n="cards.opaque">不透明材质</span><span class="tag-gpu">Opaque</span></div>
-                  <p data-i18n="cards.opaqueHint">使用几何轮廓，在着色面板调整颜色与粗糙度。</p>
-                </div>
               </div>
             </div>
           </div>
@@ -640,22 +636,13 @@
             </div>
             <div id="cards-settings" class="bento-tile cards-only solver-col-left">
               <p class="cards-beta" data-i18n="cards.beta">Beta · 发片与贴图支持 GLB / PNG 导出</p>
-              <div class="field-2col">
-                <div class="field compact">
-                  <label for="sel-cards-style" data-i18n="cards.style">发片风格</label>
-                  <select id="sel-cards-style">
-                    <option value="2" data-i18n="cards.realistic">写实分层发片</option>
-                    <option value="1" data-i18n="cards.anime">二次元实体管</option>
-                  </select>
-                </div>
-                <div class="field compact" id="cards-atlas-field">
-                  <label for="sel-cards-atlas" data-i18n="cards.atlasSize">贴图集分辨率</label>
-                  <select id="sel-cards-atlas">
-                    <option value="512">512 × 512</option>
-                    <option value="1024" selected>1024 × 1024</option>
-                    <option value="2048">2048 × 2048</option>
-                  </select>
-                </div>
+              <div class="field compact" id="cards-atlas-field">
+                <label for="sel-cards-atlas" data-i18n="cards.atlasSize">贴图集分辨率</label>
+                <select id="sel-cards-atlas">
+                  <option value="512">512 × 512</option>
+                  <option value="1024" selected>1024 × 1024</option>
+                  <option value="2048">2048 × 2048</option>
+                </select>
               </div>
               <div class="field compact">
                 <label for="inp-cards-budget"><span data-i18n="cards.budget">三角面预算</span> <output id="val-cards-budget">15,000</output></label>

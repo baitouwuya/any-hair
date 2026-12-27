@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { crc32, inflateSync } from 'node:zlib';
 import { encodeCardsAtlasPng, exportCardsAtlasPng, exportCardsGlb } from '../src/cardsGltfExport.ts';
-import { Texture, Vector3 } from 'three';
+import { cardTriangleRanges, refitCardsMotionToMacroGuides } from '../src/cardsMotion.ts';
+import { Matrix4, Quaternion, Texture, Vector3 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { formatAppError, getLang, setLang, SUPPORTED_LANGS, t as i18nT } from '../src/i18n.ts';
 import { loadMeshFromArrayBuffer, prepareColliders, prepareMeshForSolver, rotateMeshUpAxis, selectMeshPart } from '../src/meshLoader.ts';
@@ -1101,7 +1102,7 @@ test('Cards Bento keeps one set of shared shader and motion controls, with finis
   const sections = new Map(Array.from(html.matchAll(/<section [^>]*data-module="([^"]+)"[^>]*>([\s\S]*?)<\/section>/g),
     ([, name, contents]) => [name, contents]));
   for (const [name, ids] of Object.entries({
-    solver: ['sel-groom-mode', 'sel-cards-style', 'sel-cards-atlas', 'inp-cards-budget', 'btn-solve'],
+    solver: ['sel-groom-mode', 'sel-cards-atlas', 'inp-cards-budget', 'btn-solve'],
     finish: ['cards-look', 'sel-cards-alpha', 'inp-cards-cutoff', 'inp-cards-normal'],
     shader: ['sel-shader', 'chk-show-hair', 'chk-show-scalp', 'inp-light', 'inp-roughness', 'inp-shadow'],
     xpbd: ['chk-xpbd', 'btn-head-shake', 'btn-xpbd-reset', 'inp-inertia', 'inp-stiffness', 'inp-damping', 'inp-wind'],
@@ -1112,7 +1113,7 @@ test('Cards Bento keeps one set of shared shader and motion controls, with finis
       assert.equal(html.split(`id="${id}"`).length, 2, `${id} must be unique`);
     }
   }
-  assert.doesNotMatch(html, /id="(?:chk-show-cards|inp-cards-roughness)"/);
+  assert.doesNotMatch(html, /id="(?:chk-show-cards|inp-cards-roughness|sel-cards-style|cards-opaque)"/);
   assert.match(sections.get('finish'), /<option value="a2c"[^>]*selected/);
   for (const name of ['finish', 'shader', 'export']) {
     assert.match(sections.get(name), /\bcards-only\b/);
@@ -1193,8 +1194,306 @@ test('Language dropdown supports zh, en, ja, ko with full DOM and i18n coverage'
   assert.match(formatAppError('solve', 'out of memory'), /메모리/);
 });
 
+test('refitCardsMotionToMacroGuides clusters layered card guides and binds lining cards tightly', () => {
+  // Build 2 overlapping layered cards (long + upper shingle) + 1 unbound lining card nearby.
+  const positions = [];
+  const indices = [];
+  const binds = [];
+  const makeCard = (xOff, zStart, zEnd, origGuide, bound) => {
+    const baseV = positions.length / 3;
+    const rows = 8;
+    for (let r = 0; r < rows; r++) {
+      const t = r / (rows - 1);
+      const z = zStart + (zEnd - zStart) * t;
+      const y = -0.02 * Math.sin(t * Math.PI);
+      positions.push(xOff - 0.008, y, z, xOff + 0.008, y, z);
+      const knot = 1 + t * 14;
+      for (let c = 0; c < 2; c++) {
+        if (bound) binds.push(origGuide, knot, r === 0 ? 1 : 0, 1, c ? 0.008 : -0.008, 0, 0, 0);
+        else binds.push(-1, 0, 1, 0, 0, 0, 0, 0);
+      }
+      if (r > 0) {
+        const a = baseV + (r - 1) * 2, b = a + 1, c0 = baseV + r * 2, d = c0 + 1;
+        indices.push(a, c0, b, b, c0, d);
+      }
+    }
+  };
+  makeCard(0.0, 0.1, -0.3, 0, true);     // long outer card
+  makeCard(0.004, 0.1, -0.1, 1, true);   // overlapping upper shingle
+  makeCard(-0.004, 0.1, -0.25, -1, false); // previously unbound lining card
+  const xpbdGuides = new Float32Array(2 * 16 * 8);
+  for (let g = 0; g < 2; g++) {
+    const zEnd = g === 0 ? -0.3 : -0.1;
+    for (let k = 0; k < 16; k++) {
+      const t = k / 15;
+      const z = 0.1 + (zEnd - 0.1) * t;
+      xpbdGuides.set([g * 0.004, 0, z, k <= 1 ? 0 : 1000, k < 15 ? 0.025 : 0, Math.max(0, k - 1) * 0.025, k <= 1 ? 1 : 0.01, 0], (g * 16 + k) * 8);
+    }
+  }
+  const vCount = positions.length / 3;
+  const raw = {
+    positions: new Float32Array(positions),
+    normals: new Float32Array(vCount * 3),
+    tangents: new Float32Array(vCount * 4),
+    uvs: new Float32Array(vCount * 2),
+    colors: new Float32Array(vCount * 4),
+    indices: new Uint32Array(indices),
+    atlasPlanes: [],
+    frame: { origin: [0, 0, 0], scale: 1, frontAxis: 3 },
+    metersPerWorldUnit: 1,
+    groomMmWorld: 0.001,
+    xpbdGuideCount: 2,
+    xpbdGuides,
+    xpbdSkinBinds: new Float32Array(binds),
+    collider: { headCenter: [0, 0, 0.05], skullRadius: 0.095, headRadii: [0.09, 0.09, 0.1],
+      neckCenterXY: [0, 0], neckZBottom: -0.15, neckZTop: -0.05, neckBottomRadiiXY: [0.05, 0.05], neckTopRadiiXY: [0.05, 0.05] },
+    stats: { vertexCount: vCount, indexCount: indices.length, cardCount: 3, tileCount: 1, outputFlags: 0,
+      styleMode: 2, materialMode: 2, triangleBudget: 5000, stage02Ms: 1, backendMs: 1, atlasMs: 1, wasmMode: 'wasm64' },
+  };
+  const refit = refitCardsMotionToMacroGuides(raw);
+  assert.equal(refit.xpbdGuideCount, 1, 'overlapping layered cards should share one cohesive macro guide');
+  assert.equal(refit.xpbdGuides.length, 16 * 8);
+  assert.equal(refit.xpbdSkinBinds.length, vCount * 8);
+  let boundCount = 0;
+  let maxOff = 0;
+  for (let i = 0; i < vCount; i++) {
+    const o = i * 8;
+    assert.equal(refit.xpbdSkinBinds[o], 0);
+    if (refit.xpbdSkinBinds[o + 3] > 0.5) boundCount++;
+    const d = Math.hypot(refit.xpbdSkinBinds[o + 4], refit.xpbdSkinBinds[o + 5], refit.xpbdSkinBinds[o + 6]);
+    if (d > maxOff) maxOff = d;
+  }
+  assert.equal(boundCount, vCount, 'lining card vertices must be bound to the macro guide');
+  assert.ok(maxOff < 0.025, `expected tight card-to-guide offset (<25mm), got ${(maxOff * 1000).toFixed(1)}mm`);
+});
+
+// Three rails packed column-first. The slanted cross-section and returning
+// tip make closest-point projection disagree both within and between rows.
+function foldedCards(origins, scale = 1) {
+  const centers = [[0, 0], [0.004, -0.012], [0.032, -0.08], [0.058, -0.09], [0.022, -0.03]];
+  const positions = [], indices = [], binds = [], uvs = [];
+  const guides = new Float32Array(origins.length * 128);
+  for (const [g, x] of origins.entries()) {
+    const base = positions.length / 3;
+    for (let k = 0; k < 16; k++) {
+      guides.set([x * scale, 0, (1 - k) * scale * .01, k > 1 ? 100 : 0, k < 15 ? .01 * scale : 0,
+        Math.max(0, k - 1) * scale * .01, k <= 1 ? 1 : .01, 0], g * 128 + k * 8);
+    }
+    for (let col = 0; col < 3; col++) {
+      for (const [r, [y, z]] of centers.entries()) {
+        const side = col - 1;
+        positions.push((x + side * .012) * scale, (y + side * .006) * scale, (z + side * .008) * scale);
+        binds.push(g, 1 + r * 3.5, [1, .5, 0, 0, 0][r], 1, 0, 0, 0, 0);
+        uvs.push(col / 2, r / 4);
+        if (col && r) {
+          const i = base + col * 5 + r;
+          indices.push(i - 6, i - 1, i, i - 6, i, i - 5);
+        }
+      }
+    }
+  }
+  const vertexCount = positions.length / 3;
+  return { ...makeCardsFixture(), positions: new Float32Array(positions), indices: new Uint32Array(indices),
+    normals: new Float32Array(3 * vertexCount), tangents: new Float32Array(4 * vertexCount),
+    colors: new Float32Array(4 * vertexCount), uvs: new Float32Array(uvs),
+    stats: { vertexCount, styleMode: 2, materialMode: 2 }, frame: { frontAxis: 4, origin: [0, 0, 0] },
+    groomMmWorld: scale * .001, metersPerWorldUnit: 1 / scale, collider: null,
+    xpbdGuideCount: origins.length, xpbdGuides: guides, xpbdSkinBinds: new Float32Array(binds) };
+}
+
+test('folded card rows retain a single monotone address, authored hold and exact rest offsets at any scale', () => {
+  for (const scale of [1, 100]) {
+    const raw = foldedCards([0, .004], scale);
+    const original = raw.xpbdSkinBinds.slice();
+    const { xpbdGuideCount, xpbdGuides: g, xpbdSkinBinds: b } = refitCardsMotionToMacroGuides(raw);
+    assert.equal(xpbdGuideCount, 1);
+    assert.deepEqual(raw.xpbdSkinBinds, original);
+    for (const first of [0, 15]) {
+      let previous = -1;
+      for (let row = 0; row < 5; ++row) {
+        const k = b[8 * (first + row) + 1];
+        assert.ok(k > previous);
+        previous = k;
+        const lo = Math.min(14, Math.floor(k));
+        const center = new Vector3().fromArray(g, 8 * lo).lerp(new Vector3().fromArray(g, 8 * (lo + 1)), k - lo);
+        for (const col of [0, 5, 10]) {
+          const v = first + row + col;
+          assert.deepEqual([...b.slice(8 * v, 8 * v + 4)], [0, k, original[8 * v + 2], 1]);
+          const rest = new Vector3().fromArray(b, 8 * v + 4).add(center);
+          assert.ok(rest.distanceTo(new Vector3().fromArray(raw.positions, 3 * v)) < scale * 1e-7);
+        }
+      }
+      assert.equal(b[first * 8 + 1], 1);
+      assert.equal(previous, 15);
+    }
+  }
+});
+
+test('lining uses shared UV rows, leaves remote patches rigid, and never enters another lock’s triangle range', () => {
+  const raw = foldedCards([0, .004, .3]);
+  for (let i = 15; i < 45; i++) raw.xpbdSkinBinds.set([0, 0, 1, 0], i * 8);
+  const cards = refitCardsMotionToMacroGuides(raw);
+  const b = cards.xpbdSkinBinds;
+  for (let i = 15; i < 30; ++i) {
+    assert.deepEqual([...b.slice(8 * i, 8 * i + 4)], [0, b[8 * (i % 5) + 1], Number(i % 5 === 0), 1]);
+    assert.deepEqual([...b.slice(8 * (i + 15), 8 * (i + 15) + 4)], [-1, 0, 1, 0]);
+  }
+  assert.deepEqual([...cardTriangleRanges(cards)], [2, 98, ...raw.indices.slice(0, 96)]);
+});
+
+test('independent guides survive the old 128 cap and only exchange reciprocal free stations inside a workgroup', () => {
+  const raw = foldedCards(Array.from({ length: 130 }, (_, i) => .025 * i));
+  const { xpbdGuides: g, xpbdGuideCount, xpbdSkinBinds: b } = refitCardsMotionToMacroGuides(raw);
+  assert.equal(xpbdGuideCount, 130);
+  const groups = new Set();
+  for (let i = 0; i < g.length / 8; ++i) {
+    const mate = g[8 * i + 7] - 1;
+    if (mate < 0) continue;
+    assert.ok(g[8 * i + 3] > 0 && g[8 * mate + 3] > 0);
+    assert.equal(g[mate * 8 + 7], i + 1);
+    assert.notEqual(i >> 4, mate >> 4);
+    assert.equal(i >> 9, mate >> 9);
+    groups.add(i >> 9);
+  }
+  assert.equal(groups.size, 5);
+  assert.equal(new Set(Array.from({ length: 130 }, (_, i) => b[15 * i * 8])).size, 130);
+});
+
+// Column-first strips with slanted rows. Each strip starts with a native
+// hard pin, including shingles whose apparent root is halfway down a plait.
+function gatheredCards(paths, scale = 1, frontAxis = 1) {
+  const cards = foldedCards(paths.map(() => 0), scale);
+  const radius = .095 * scale;
+  const headCenter = [.3 * scale, -.2 * scale, .1 * scale];
+  cards.collider = { skullRadius: radius, headCenter };
+  cards.frame.frontAxis = frontAxis;
+  for (const [i, path] of paths.entries()) {
+    const position = (t, rail = 0) => {
+      const [x, y, z] = path(t);
+      const local = frontAxis === 4 ? [y, -x, z] : [x, y, z];
+      return local.map((value, a) => headCenter[a] + radius * (value + rail * [.05, .02, .03][a]));
+    };
+    const pin = i % 2 ? 9 : 2;
+    for (let k = 0; k < 16; k++) {
+      cards.xpbdGuides.set([...position((k - pin) / (15 - pin)), k <= pin ? 0 : 100], (i * 16 + k) * 8);
+    }
+    for (let v = 0; v < 15; ++v) {
+      const t = (v % 5) / 4;
+      cards.positions.set(position(t, Math.floor(v / 5) - 1), (i * 15 + v) * 3);
+      cards.xpbdSkinBinds[(i * 15 + v) * 8 + 1] = pin + (15 - pin) * t;
+    }
+  }
+  return cards;
+}
+
+test('overlapping plait lobes follow one collar by height and leave the incoming bun fixed', () => {
+  const paths = Array.from({ length: 9 }, (_, i) =>
+    t => [-1.2, .95 + .09 * Math.cos(Math.PI * (i + t)), .3 - .4 * i - .8 * t]);
+  paths.push(t => [-1, .8, .4 + .6 * t]); // incoming bun
+  paths.push(t => [.9, .8, .6 - 1.5 * t]); // loose temple curl
+  for (const [scale, front] of [[1, 1], [100, 4]]) {
+    const raw = gatheredCards(paths, scale, front);
+    const original = raw.xpbdSkinBinds.slice();
+    const cards = refitCardsMotionToMacroGuides(raw);
+    const { xpbdSkinBinds: b, xpbdGuides: g } = cards;
+    const rope = b[0];
+    assert.deepEqual(raw.xpbdSkinBinds, original);
+    assert.equal(cards.xpbdGuideCount, 2);
+    assert.equal(b[9 * 120], -1);
+    assert.notEqual(b[10 * 120], rope);
+    assert.equal(b[10 * 120 + 2], 1);
+    for (let k = 0; k < 16; ++k) {
+      const o = (rope * 16 + k) * 8;
+      assert.equal(g[o + 3] === 0, k === 0);
+      assert.equal(g[o + 7], 0, 'no cohesion mates outside the plait');
+      if (k) assert.ok(g[o + 2] < g[o - 6]);
+    }
+    assert.ok(g[rope * 128 + 126] < .001, 'the tassel uses long-strand restoration');
+    for (let i = 0; i < 9; ++i) {
+      const start = i * 120;
+      assert.equal(original[start + 2], 1);
+      assert.equal(b[start + 2] === 1, i === 0, 'no hard pin at a shingle start');
+      if (i) {
+        const overlap = start - 120 + 2 * 8;
+        assert.ok(Math.abs(b[start + 1] - b[overlap + 1]) < 1e-5);
+        assert.ok(Math.abs(b[start + 2] - b[overlap + 2]) < 1e-5);
+      }
+      for (let row = 0; row < 5; ++row) {
+        const o = start + row * 8, k = b[o + 1], lo = Math.min(14, Math.floor(k));
+        const j = (rope * 16 + lo) * 8;
+        const rest = new Vector3().fromArray(g, j).lerp(new Vector3().fromArray(g, j + 8), k - lo);
+        for (const rail of [0, 5, 10]) {
+          const v = o / 8 + rail;
+          assert.deepEqual([...b.slice(v * 8, v * 8 + 4)], [rope, k, b[o + 2], 2]);
+          const p = new Vector3().fromArray(b, v * 8 + 4).add(rest);
+          assert.ok(p.distanceTo(new Vector3().fromArray(raw.positions, v * 3)) < scale * 1e-7);
+        }
+      }
+    }
+    assert.equal(b[8 * (8 * 15 + 4) + 1], 15);
+    const ranges = cardTriangleRanges(cards);
+    assert.equal(ranges[rope + 1] - ranges[rope], 9 * 48);
+  }
+});
+
+test('twin ties have independent ropes, downstream followers and no false bundle on a loose fan', () => {
+  const paths = [-1, 1].flatMap(sign => [
+    ...Array.from({ length: 7 }, (_, i) => t => [-.7 - t, sign * (1.05 + t * (1 + .14 * i)), .7 - 4.8 * t]),
+    t => [-1.3, sign * (1.9 + .4 * t), -1.4 - 2.4 * t],
+  ]);
+  const cards = refitCardsMotionToMacroGuides(gatheredCards(paths));
+  assert.equal(cards.xpbdGuideCount, 2);
+  const b = cards.xpbdSkinBinds;
+  assert.notEqual(b[0], b[8 * 120]);
+  for (let i = 0; i < 16; ++i) {
+    const o = i * 120;
+    assert.equal(b[o], b[i < 8 ? 0 : 8 * 120]);
+    assert.equal(b[o + 2], i % 8 === 7 ? 0 : 1);
+  }
+  const fan = Array.from({ length: 16 }, (_, i) => t =>
+    [-.3 - .1 * i - .4 * t, .85 + .08 * i + .5 * t, .4 - .09 * i - 3 * t]);
+  const loose = refitCardsMotionToMacroGuides(gatheredCards(fan));
+  for (let i = 0; i < fan.length; ++i) {
+    assert.deepEqual([...loose.xpbdSkinBinds.slice(i * 120 + 2, i * 120 + 4)], [1, 1]);
+  }
+});
+
+test('Cards limits the live pose once before both passes and applies exactly the solver head transform', async t => {
+  const { renderer, resources, solverGroups, draw } = await motionPreview(t);
+  const cards = refitCardsMotionToMacroGuides(foldedCards([0, .004, .06], 100));
+  assert.equal(await renderer.setCards(cards), true);
+  const gpu = renderer.cardsGpu;
+  assert.deepEqual(new Float32Array(solverGroups[0].entries[1].resource.buffer.data), cards.xpbdGuides);
+  assert.deepEqual(gpu.limiter.group.entries.map(e => e.resource.buffer),
+    [gpu.skinBindBuf, gpu.rig.poseBuffer, gpu.response, gpu.limiter.ranges, gpu.vertex]);
+  assert.equal(gpu.bindGroup.entries[5].resource.buffer, gpu.response);
+  assert.deepEqual(new Uint32Array(gpu.limiter.ranges.data), cardTriangleRanges(cards));
+  assert.ok(gpu.vertex.usage & GPUBufferUsage.STORAGE);
+  renderer.triggerHeadShake();
+  renderer.shakeTime = 1.75;
+  assert.deepEqual(draw(100), ['step', 1, 'pose', 1, 'limit_cards', 2, 'shadow', 'render', 'submit']);
+  const uniform = new Float32Array(solverGroups[0].entries[0].resource.buffer.data);
+  const head = new Matrix4().fromArray(renderer.cardsUbo, 32);
+  const pivot = new Vector3().fromArray(uniform, 8);
+  const q = new Quaternion().fromArray(uniform, 20);
+  const move = new Vector3().fromArray(uniform, 28);
+  assert.ok(Math.abs(q.w) < .999 && move.length() > 0);
+  assert.equal(renderer.cardsUbo[51], 100);
+  assert.equal(renderer.cardsUbo[51], uniform[15]);
+  assert.equal(renderer.cardsUbo[67], 2);
+  const p = new Vector3().fromArray(cards.positions, 6);
+  const expected = p.clone().sub(pivot).applyQuaternion(q).add(pivot).add(move);
+  assert.ok(expected.distanceTo(p.applyMatrix4(head)) < 1e-5);
+  assert.deepEqual(draw(110, true), ['render', 'submit']);
+  renderer.resetXpbd();
+  assert.deepEqual([...renderer.headMatrixRaw], new Matrix4().elements);
+  renderer.dispose();
+  assert.ok(resources.every(r => r.destroyed === 1));
+});
+
 test('camera zoom bounds scale with model size instead of locking millimeter-scale OBJs at distance 50', async t => {
   const { renderer } = await motionPreview(t);
+  // Reproduce archived user OBJ bounds (~500 units wide, baseCamDistance ~1244).
   renderer.frameBounds([-250.76, -210.06, -289.56], [239.90, 316.70, 246.52], 4);
   const base = renderer.baseCamDistance;
   assert.ok(base > 1000, `expected mm-scale baseCamDistance > 1000, got ${base}`);
@@ -1204,6 +1503,7 @@ test('camera zoom bounds scale with model size instead of locking millimeter-sca
   assert.ok(zoomedOut > zoomedIn, 'zooming back out must increase distance freely');
   assert.equal(renderer.clampZoom(base * 0.01), base * 0.035);
   assert.equal(renderer.clampZoom(base * 50), base * 20);
+  // Also verify tiny sub-meter assets stay proportionally zoomable.
   renderer.frameBounds([-0.005, -0.005, -0.005], [0.005, 0.005, 0.005], 4);
   const tinyBase = renderer.baseCamDistance;
   assert.ok(tinyBase < 0.05);

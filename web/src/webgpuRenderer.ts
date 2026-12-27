@@ -4,6 +4,7 @@ import {
   type GuideRig, type GuideSolver, type GuideSpace, type HeadMotionSample, type PackedGuides, type PackedSkin,
 } from '@baitouwuya/webgpu-xpbd';
 import { Matrix4, Quaternion, Vector3 } from 'three';
+import { cardTriangleRanges } from './cardsMotion.ts';
 import type { GpuDeviceSnapshot } from './diagnostics';
 import { pickLang } from './i18n';
 import backdropWgsl from './shaders/backdrop.wgsl?raw';
@@ -407,6 +408,8 @@ export interface CardsLookDev {
 }
 
 interface CardsGpu extends MotionGpu {
+  response: GPUBuffer;
+  limiter: { ranges: GPUBuffer; group: GPUBindGroup } | null;
   vertex: GPUBuffer;
   index: GPUBuffer;
   sortedIndex: GPUBuffer;
@@ -463,6 +466,7 @@ export class WebGPUGroomRenderer {
   private cardsCorePipeline!: GPURenderPipeline;
   private cardsFringePipeline!: GPURenderPipeline;
   private cardsBgl!: GPUBindGroupLayout;
+  private cardsLimitPipeline!: GPUComputePipeline;
   private cardsUniformBuf!: GPUBuffer;
   private cardsSampler!: GPUSampler;
   private readonly cardsUbo = new Float32Array(84);
@@ -1068,7 +1072,16 @@ export class WebGPUGroomRenderer {
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
     ] });
+    const limitsLayout = this.device.createBindGroupLayout({ entries: [3, 4, 6, 7, 8].map((binding): GPUBindGroupLayoutEntry => ({
+      binding, visibility: GPUShaderStage.COMPUTE,
+      buffer: { type: binding === 6 ? 'storage' : 'read-only-storage' },
+    })) });
+    this.cardsLimitPipeline = this.device.createComputePipeline({
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [limitsLayout] }),
+      compute: { module: cardsModule, entryPoint: 'limit_cards' },
+    });
     this.cardsShadingBgl = this.device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
@@ -1429,6 +1442,8 @@ export class WebGPUGroomRenderer {
     if (!gpu) return;
     this.cardsGpu = null;
     this.destroyMotion(gpu);
+    gpu.response.destroy();
+    gpu.limiter?.ranges.destroy();
     gpu.vertex.destroy();
     gpu.index.destroy();
     gpu.sortedIndex.destroy();
@@ -1526,10 +1541,30 @@ export class WebGPUGroomRenderer {
           : cards.metersPerWorldUnit > 0 ? 1 / cards.metersPerWorldUnit : 1,
       };
       const motion = this.stageMotion(cards, collider ? { ...frame, collider } : frame, stage);
+      const rangesData = cardTriangleRanges(cards);
+      if (rangesData && (Math.max(vertices.byteLength, rangesData.byteLength) > maxStorageBufferBindingSize ||
+          xpbdGuideCount > maxComputeWorkgroupsPerDimension)) {
+        throw new Error('Cards motion exceeds WebGPU storage or dispatch limits.');
+      }
+      const vertex = upload(vertices, GPUBufferUsage.VERTEX | (rangesData ? GPUBufferUsage.STORAGE : 0));
+      const response = upload(new Float32Array(xpbdGuideCount).fill(1), GPUBufferUsage.STORAGE);
+      let limiter: CardsGpu['limiter'] = null;
+      if (rangesData) {
+        const ranges = upload(rangesData, GPUBufferUsage.STORAGE);
+        const group = device.createBindGroup({ layout: this.cardsLimitPipeline.getBindGroupLayout(0), entries: [
+          { binding: 3, resource: { buffer: motion.skinBindBuf } },
+          { binding: 4, resource: { buffer: motion.rig.poseBuffer } },
+          { binding: 6, resource: { buffer: response } },
+          { binding: 7, resource: { buffer: ranges } },
+          { binding: 8, resource: { buffer: vertex } },
+        ] });
+        limiter = { ranges, group };
+      }
       const bindGroup = device.createBindGroup({ layout: this.cardsBgl, entries: [
         { binding: 0, resource: { buffer: this.cardsUniformBuf } }, { binding: 1, resource: this.cardsSampler },
         { binding: 2, resource: albedo }, { binding: 3, resource: { buffer: motion.skinBindBuf } },
         { binding: 4, resource: { buffer: motion.rig.poseBuffer } },
+        { binding: 5, resource: { buffer: response } },
       ] });
       const shadingGroup = device.createBindGroup({ layout: this.cardsShadingBgl, entries: [
         { binding: 0, resource: normal }, { binding: 1, resource: attr }, { binding: 2, resource: this.shadowTextureView },
@@ -1547,7 +1582,7 @@ export class WebGPUGroomRenderer {
       const fitted = !head && collider ? fittedScalp(collider) : null;
       const scalp = head ?? fitted;
       next = { ...motion, ...frame, boundsCenter, boundsRadius, referenceColor,
-        vertex: upload(vertices, GPUBufferUsage.VERTEX), index: upload(indices, GPUBufferUsage.INDEX),
+        vertex, response, limiter, index: upload(indices, GPUBufferUsage.INDEX),
         sortedIndex: upload(indices, GPUBufferUsage.INDEX), textures, bindGroup, shadingGroup,
         scalp: scalp ? this.uploadMeshGpu(scalp.positions, scalp.indices, referenceColor, fitted?.normals, upload) : null,
         indices, centers, order: new Uint32Array(triangles),
@@ -2189,6 +2224,9 @@ export class WebGPUGroomRenderer {
     if (frame.active) this.activeUntil = Math.max(this.activeUntil, now + 200);
     if (!frame.advanced) return;
     if (this.groomGpu) this.encodeFinish(enc, this.groomGpu, false);
+    if (this.cardsGpu?.limiter) {
+      this.encodeCompute(enc, this.cardsLimitPipeline, this.cardsGpu.limiter.group, g.rig.guideCount);
+    }
     // Strands cache the expensive raster/AO for 40 ms. Card shadows follow every pose.
     if (this.cardsGpu || frame.settled || now - this.lastSimShadowMs >= 40) {
       this.shadowDirty = true;

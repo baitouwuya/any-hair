@@ -1,6 +1,7 @@
 import { exportGroomAlembic, exportScalpObj, triggerDownload } from './alembicExport';
 import { initRuntimeDiagnostics, recordLog } from './diagnostics';
 import { exportCardsAtlasPng, exportCardsGlb } from './cardsGltfExport';
+import { refitCardsMotionToMacroGuides } from './cardsMotion';
 import { exportXGenBundleZip, resolveXGenScaleCm, xgenHeightWorld, type XGenScaleMode } from './xgenExport';
 import { initFeedbackModal, type FeedbackCategory } from './feedbackModal';
 import { applyDomTranslations, formatAppError, formatTriCount, getLang, isLang, onLangChange, pickLang, setLang, t, type AppErrorKind, type AppErrorOptions, type I18nKey } from './i18n';
@@ -122,7 +123,6 @@ async function bootstrap() {
   const btnExportCardsGlb = $<HTMLButtonElement>('btn-export-cards-glb');
   const btnExportCardsAtlas = $<HTMLButtonElement>('btn-export-cards-atlas');
   const exportCardsPlane = $<HTMLSelectElement>('sel-export-cards-plane');
-  const cardsStyle = $<HTMLSelectElement>('sel-cards-style');
   const cardsAtlas = $<HTMLSelectElement>('sel-cards-atlas');
   const cardsBudget = $<HTMLInputElement>('inp-cards-budget');
   const cardsAlpha = $<HTMLSelectElement>('sel-cards-alpha');
@@ -618,7 +618,7 @@ async function bootstrap() {
     const first = Array.from(exportCardsPlane.options).find(o => !o.disabled);
     if (first && (!exportCardsPlane.value || exportCardsPlane.selectedOptions[0]?.disabled)) exportCardsPlane.value = first.value;
     exportCardsPlane.disabled = btnExportCardsAtlas.disabled = !first;
-    $('cards-atlas-export').classList.toggle('hidden', currentCards ? !first : cardsStyle.value === '1');
+    $('cards-atlas-export').classList.toggle('hidden', Boolean(currentCards && !first));
     if (currentCards) {
       $('sum-export').textContent = `${cardCountLabel(currentCards.stats.cardCount)} · GLB`;
     } else if (currentGroom) {
@@ -669,7 +669,8 @@ async function bootstrap() {
       stopProgressTimers();
       setStatus(t('cards.upload'), false, 96, 5);
       try {
-        if (!await renderer.setCards(next, () => solving && data.id === reqId, pendingCardsHead)) return;
+        const preview = refitCardsMotionToMacroGuides(next);
+        if (!await renderer.setCards(preview, () => solving && data.id === reqId, pendingCardsHead)) return;
       } catch (err) {
         if (solving && data.id === reqId) failSolve(err, false);
         return;
@@ -878,11 +879,12 @@ async function bootstrap() {
 
   const readCardsSolveParams = (): CardsSolveParams => {
     const { frontAxis, partingMode, seed, flowPrecision, threadMode, volumeLoft, headClearanceMm } = readSolveParams();
-    const anime = cardsStyle.value === '1';
     const atlasSize = Number(cardsAtlas.value);
-    return { frontAxis, partingMode, seed, flowPrecision, threadMode, volumeLoft, headClearanceMm,
-      styleMode: anime ? 1 : 2, materialMode: anime ? 1 : 2, triangleBudget: cardsBudget.valueAsNumber,
-      atlasWidth: anime ? 0 : atlasSize, atlasHeight: anime ? 0 : atlasSize, cardFlags: anime ? 8 : 0 };
+    return {
+      frontAxis, partingMode, seed, flowPrecision, threadMode, volumeLoft, headClearanceMm,
+      styleMode: 2, materialMode: 2, triangleBudget: cardsBudget.valueAsNumber,
+      atlasWidth: atlasSize, atlasHeight: atlasSize, cardFlags: 0,
+    };
   };
 
   const readCardsLook = (): CardsLookDev => ({
@@ -897,21 +899,20 @@ async function bootstrap() {
     // Pending solver changes must not mislabel, or change the export of, a live result.
     const alphaAtlas = currentCards
       ? currentCards.stats.materialMode === 2 && currentCards.atlasPlanes.some(p => p.semantic === 0x201)
-      : cardsStyle.value !== '1';
+      : true;
     const normalAtlas = currentCards ? currentCards.atlasPlanes.some(p => p.semantic === 0x202) : alphaAtlas;
-    $('cards-atlas-field').classList.toggle('hidden', cardsStyle.value === '1');
     $('cards-alpha-field').classList.toggle('hidden', !alphaAtlas);
     $('cards-cutoff-field').classList.toggle('hidden', !alphaAtlas || look.alphaMode === 'blend');
     $('cards-normal-field').classList.toggle('hidden', !normalAtlas);
-    $('cards-opaque').classList.toggle('hidden', alphaAtlas);
     $('val-cards-cutoff').textContent = look.alphaCutoff.toFixed(2);
     $('val-cards-normal').textContent = look.normalStrength.toFixed(2);
     renderer.setCardsLookDev(look);
     if (isCards()) {
       const normal = `N ${look.normalStrength.toFixed(1)}`;
       const mode = look.alphaMode === 'a2c' ? 'A2C' : 'Mask';
-      $('sum-finish').textContent = !alphaAtlas ? `${t('cards.tubes')} · ${normal}`
-        : look.alphaMode === 'blend' ? `Blend · ${normal}` : `${mode} · ${look.alphaCutoff.toFixed(2)}`;
+      $('sum-finish').textContent = look.alphaMode === 'blend'
+        ? `Blend · ${normal}`
+        : `${mode} · ${look.alphaCutoff.toFixed(2)}`;
     }
   };
 
@@ -1733,7 +1734,6 @@ async function bootstrap() {
     setStatus(null);
     updateHud(renderer.currentFps, lastIdle, true);
   });
-  cardsStyle.addEventListener('change', () => { syncCardsLook(); syncExportSummary(); markSolverSettingsPending(); });
   cardsAtlas.addEventListener('change', markSolverSettingsPending);
   cardsBudget.addEventListener('input', () => { syncCardsBudget(); markSolverSettingsPending(); });
   for (const button of cardPresets) {

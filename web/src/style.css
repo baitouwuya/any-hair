@@ -1094,15 +1094,14 @@ html, body, #app {
 }
 #app[data-groom-mode="cards"] #bottom-solver-module .field.compact,
 #cards-look .field, .cards-export .field { margin-bottom: 0; }
-#cards-settings .field-2col:has(#cards-atlas-field.hidden) { grid-template-columns: minmax(0, 1fr); }
 #cards-settings .preset-row { margin-top: 4px; }
-#cards-settings .cards-beta, #cards-opaque p {
+#cards-settings .cards-beta {
   margin: 0;
-  color: var(--ink-mid);
+  color: var(--accent);
   font-size: 11px;
+  font-weight: 600;
   line-height: 1.45;
 }
-#cards-settings .cards-beta { color: var(--accent); font-weight: 600; }
 #cards-settings output, #cards-look output { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 700; }
 #cards-look .field + .field:not(.hidden) { padding-top: 7px; border-top: 1px solid rgba(255, 255, 255, 0.48); }
 #app[data-groom-mode="cards"] .layer-grid {
