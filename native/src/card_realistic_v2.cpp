@@ -83,7 +83,7 @@ struct TileSpec {
     U32 roles, density;
     float rank; // Within the density band, dense to sparse.
 };
-TileSpec tile_spec(const CardV2Options &o, U32 i) {
+TileSpec tile_spec(const CardV2Options &o, U32 i, bool profile = false) {
     const U32 n = o.tile_count;
     if (!n || n > AH_CARDS_V2_MAX_TILES || i >= n)
         throw SolveError(MTG_INTERNAL_ERROR, "Invalid realistic tile domain");
@@ -99,8 +99,10 @@ TileSpec tile_spec(const CardV2Options &o, U32 i) {
     const int y0 = int(row * o.atlas_height / rows);
     const int y1 = int((row + 1u) * o.atlas_height / rows);
     const int tw = x1 - x0, th = y1 - y0;
-    const int gx = std::clamp(tw / 32, 2, 8);
-    const int gy = std::clamp(th / 64, 3, 10);
+    // Keep the section quadrature independent of export padding. The
+    // published charts reserve a wider filter footprint on both axes.
+    const int gx = profile ? std::clamp(tw / 32, 2, 8) : std::clamp(tw / 16, 3, 24);
+    const int gy = profile ? std::clamp(th / 64, 3, 10) : std::clamp(th / 42, 4, 32);
     TileSpec t{x0,
                x1,
                y0,
@@ -131,15 +133,15 @@ TileSpec tile_spec(const CardV2Options &o, U32 i) {
     } else if (i >= dense) {
         t.bundle = Bundle::body;
         t.density = AH_CARD_V2_DENSITY_MEDIUM;
-        t.roles = AH_CARD_V2_TILE_BODY;
+        // The outer layer includes structural shingles as well as wisps.
+        // A shingle with no backing needs a continuous lock under its fibres.
+        t.roles = AH_CARD_V2_TILE_BODY | AH_CARD_V2_TILE_BREAKUP;
         first = dense;
         end = hero_start;
     }
     if (n <= 2u && i == 0u)
         t.roles |= AH_CARD_V2_TILE_BODY;
-    if (n == 1u)
-        t.roles |= AH_CARD_V2_TILE_BREAKUP;
-    if (n == 3u && t.bundle == Bundle::body)
+    if (n <= 2u && i == 0u)
         t.roles |= AH_CARD_V2_TILE_BREAKUP;
     t.rank = end - first > 1u ? float(i - first) / float(end - first - 1u) : .5f;
     return t;
@@ -148,36 +150,36 @@ TileSpec tile_spec(const CardV2Options &o, U32 i) {
 constexpr float atlas_root_fade = .060f;
 constexpr float dense_feather_start = .72f;
 
+// A scalar coordinate and its derivative with respect to local V. Carrying
+// both through the sweep keeps the packed tangent on the painted strand,
+// including the opening of the root, the bend and the final compression.
+struct Sweep {
+    float u, du;
+    Sweep operator+(Sweep b) const { return {u + b.u, du + b.du}; }
+    Sweep operator-(Sweep b) const { return {u - b.u, du - b.du}; }
+    Sweep operator*(Sweep b) const { return {u * b.u, du * b.u + u * b.du}; }
+    Sweep operator*(float a) const { return {u * a, du * a}; }
+};
+
+Sweep ease_along(float v, float start, float end) {
+    const float t = sat((v - start) / (end - start));
+    return {smooth(t), 6.f * t * (1.f - t) / (end - start)};
+}
+
 struct Clump {
-    float root_x;     // Sub-clump anchor in [0.12..0.88]
-    float tip_x;      // Converged pointed tip position in [0.12..0.88]
-    float width;      // Sub-clump half-width in normalized tile U
-    float sway_amp;   // Organic S-wave sway amplitude
-    float sway_freq;  // Organic S-wave frequency (cycles along lock)
-    float sway_phase; // Phase offset
-    float start;      // Root emergence V
-    float end;        // Pointed tip termination V
-    float pinch_v;    // V where fibers begin converging into the pointed tip
-    float depth_bias; // Subtle back-to-front clump ordering
+    float anchor, apex, width;
+    float bow, twist; // Common lock sweep plus a smaller differential bend.
+    float start, end, pinch;
+    float relief;
 };
 
 struct Fiber {
     int clump;
-    float local_u;      // Position inside clump [-1..1]
-    float cross_drift;  // Gentle cross-clump weaving drift for organic breakup
-    float wave_amp;     // Micro strand wave amplitude
-    float wave_freq;    // Micro strand wave frequency
-    float wave_phase;   // Micro strand phase
-    float frizz_amp;    // Fine high-frequency organic texture
-    float frizz_freq;
-    float start;        // Fiber root V
-    float end;          // Fiber tip V
-    float radius;       // Core half-width in normalized U (or ref pixels for stray)
-    float id;           // Stable unique strand ID in (0..1)
-    float shade;        // Per-strand melanin / value variation
-    float depth;        // Depth layer [0..1], sorted back-to-front
-    bool undercoat;     // Soft deeper base-fill ribbon inside dense/body clumps
-    bool crossing;      // Delicate crossover strand bridging sub-clumps
+    float lane, rib, bow, twist, drift;
+    std::array<float, 5> ripple;
+    float start, end, radius;
+    float id, shade, depth;
+    bool loose;
 };
 
 std::vector<Clump> clumps_for(const TileSpec &t, U32 key, int count) {
@@ -185,49 +187,58 @@ std::vector<Clump> clumps_for(const TileSpec &t, U32 key, int count) {
     const bool body = t.bundle == Bundle::body;
     const bool hero = t.bundle == Bundle::hero;
     const bool stray = t.bundle == Bundle::stray;
+    const float sign = (hash32(key ^ 0x51u) & 1u) ? 1.f : -1.f;
+    const float skew = 2.f * t.rank - 1.f;
+    const float span = dense ? std::lerp(.947f, .909f, t.rank)
+                       : body ? std::lerp(.787f, .725f, t.rank)
+                       : hero ? std::lerp(.728f, .62f, t.rank)
+                              : std::lerp(.73f, .55f, t.rank);
+    const float sweep = sign * (dense ? .020f : body ? .045f : hero ? .105f : .115f);
+    const float bend = std::lerp(-1.6f, 1.6f, noise(key + 23u));
+    const float aim = dense ? .05f : body ? .11f : hero ? .185f : .21f;
+    const float tip = .5f + aim * (.82f * skew - .32f * sign);
+    const int leader = std::clamp(int(tip * count), 1, count - 2);
     std::vector<Clump> out;
     out.reserve(std::size_t(count));
-    const float global_sway_sign = (hash32(key ^ 0x51u) & 1u) ? 1.f : -1.f;
-    const float global_phase = tau * noise(key ^ 0x93u);
+    // Allocate unequal lanes. The leading lock carries the point, with
+    // narrower, shorter neighbours breaking away on either side.
+    float total = 0.f;
     for (int c = 0; c < count; ++c) {
+        Clump cl{};
+        cl.width = std::lerp(.72f, 1.23f, noise(key + U32(c) + 107u));
+        if (c == leader)
+            cl.width *= stray ? 1.85f : hero ? 1.55f : 1.18f;
+        total += cl.width;
+        out.push_back(cl);
+    }
+    float left = 0.f;
+    for (int c = 0; c < count; ++c) {
+        auto &cl = out[c];
         const U32 k = hash32(key ^ U32(c * 97 + 211));
-        const float slot = (float(c) + .5f) / float(count);
-        const float jitter = (noise(k + 1u) - .5f) * (dense ? .08f : body ? .11f : .14f);
-        const float span_lo = dense ? .15f : body ? .18f : hero ? .20f : .18f;
-        const float span_hi = 1.f - span_lo;
-        const float root_x = std::clamp(std::lerp(span_lo, span_hi, slot) + jitter, .14f, .86f);
-        // Each sub-lock converges to its own point. The geometric sweep
-        // supplies the larger taper of the parent blade.
-        const float center_pull = dense ? .18f : body ? .32f : hero ? .24f : .08f;
-        const float tip_jitter = (noise(k + 2u) - .5f) * (stray ? .24f : .15f);
-        const float tip_x = std::clamp(std::lerp(root_x, .5f, center_pull) + tip_jitter, .14f, .86f);
-        const float base_w = dense ? (.52f / float(count) + .050f)
-                             : body ? (.40f / float(count) + .030f)
-                             : hero ? (.26f / float(count) + .020f)
-                                    : .11f;
-        const float width = base_w * std::lerp(.86f, 1.20f, noise(k + 3u));
-        const float sway_amp = global_sway_sign *
-                               (dense ? std::lerp(.012f, .028f, noise(k + 4u))
-                                      : body ? std::lerp(.020f, .044f, noise(k + 4u))
-                                      : hero ? std::lerp(.028f, .058f, noise(k + 4u))
-                                             : std::lerp(.042f, .085f, noise(k + 4u)));
-        const float sway_freq = std::lerp(.65f, 1.30f, noise(k + 5u));
-        const float sway_phase = global_phase + (noise(k + 6u) - .5f) * 1.15f;
-        // Staggered organic tip lengths: outer clumps slightly shorter for graceful feathered silhouette
-        // without erasing curled hair ends.
-        const float edge_dist = std::abs(2.f * slot - 1.f);
-        const float end_max = dense ? .992f : body ? .988f : hero ? .982f : .976f;
-        const float end_drop = (dense ? .055f : body ? .095f : hero ? .13f : .10f) * edge_dist * edge_dist +
-                               (dense ? .045f : .075f) * noise(k + 7u);
-        const float end = std::clamp(end_max - end_drop, .78f, .994f);
-        const float pinch_v = dense ? std::lerp(.70f, .84f, noise(k + 8u))
-                              : body ? std::lerp(.64f, .78f, noise(k + 8u))
-                              : hero ? std::lerp(.56f, .72f, noise(k + 8u))
-                                     : .76f;
-        const float start = (dense ? .001f : .004f) + (dense ? .014f : .026f) * edge_dist * edge_dist +
-                            (dense ? .008f : .016f) * noise(k + 9u);
-        out.push_back({root_x, tip_x, width, sway_amp, sway_freq, sway_phase, start, end, pinch_v,
-                       noise(k + 10u)});
+        const float share = cl.width / total;
+        const float slot = left + .5f * share;
+        left += share;
+        const float edge = std::abs(2.f * slot - 1.f);
+        const bool outer = c == 0 || c == count - 1;
+        const float spread = dense ? .57f : body ? .42f : hero ? .27f : .68f;
+        cl.anchor = .5f + (slot - .5f) * span;
+        cl.apex = tip + (cl.anchor - .5f) * (spread + .17f * skew) +
+                  (noise(k + 2u) - .5f) * (stray ? .23f : .126f);
+        cl.width = .5f * share * (dense ? span * 1.02f : body ? span * .97f
+                                 : hero ? span * std::lerp(.72f, .94f, noise(k + 3u))
+                                        : std::lerp(.183f, .163f, t.rank));
+        const float freedom = (dense || body) && outer ? .26f : stray ? 1.20f : 1.f;
+        cl.bow = sweep * (std::lerp(.36f, .85f, noise(key + 5u)) +
+                          (noise(k + 4u) - .5f) * 1.10f * freedom);
+        cl.twist = sweep * (bend + (noise(k + 6u) - .5f) * 2.15f * freedom);
+        cl.start = (dense ? .002f : .004f) + (dense ? .021f : body ? .037f : .048f) *
+                   (.54f * edge * edge + .74f * noise(k + 9u));
+        const float drop = (dense ? .042f : body ? .065f : .119f) * edge +
+                           (dense || body ? .093f : .122f) * noise(k + 7u);
+        cl.end = c == leader ? .998f : .985f - drop;
+        const float onset = dense ? dense_feather_start : body ? .677f : hero ? .54f : .60f;
+        cl.pinch = std::min(cl.end - .115f, onset + .088f * noise(k + 8u));
+        cl.relief = noise(k + 10u);
     }
     return out;
 }
@@ -237,96 +248,52 @@ std::vector<Fiber> fibers_for(const TileSpec &t, U32 key, std::span<const Clump>
     const bool body = t.bundle == Bundle::body;
     const bool hero = t.bundle == Bundle::hero;
     const bool stray = t.bundle == Bundle::stray;
-    const int groups = int(clumps.size());
+    const float extent = std::accumulate(clumps.begin(), clumps.end(), 0.f,
+                                         [](float sum, const Clump &cl) { return sum + cl.width; });
     std::vector<Fiber> result;
-    result.reserve(std::size_t(count) + 64u);
-
-    // Soft deeper undercoat strands on dense foundation and inner core of body clumps
-    // so roots/crowns never look moth-eaten while outer edges and hero/stray tiers stay airy.
-    if (dense || body) {
-        for (int c = 0; c < groups; ++c) {
-            const auto &cl = clumps[std::size_t(c)];
-            const int fill_per_clump = dense ? (10 + int(hash32(key ^ U32(c * 173 + 907)) % 5u))
-                                             : (5 + int(hash32(key ^ U32(c * 173 + 907)) % 3u));
-            for (int j = 0; j < fill_per_clump; ++j) {
-                const U32 k = hash32(key ^ U32(c * 131 + j * 17 + 901));
-                const float u_lin = ((float(j) + .20f + .60f * noise(k)) / float(fill_per_clump)) * 2.f - 1.f;
-                const float local_u = u_lin * (dense ? .86f : .68f);
-                const float edge2 = local_u * local_u;
-                const float start = std::clamp(cl.start + (dense ? .018f : .028f) * edge2 + .015f * noise(k + 1u), 0.f, .10f);
-                const float end = std::clamp(cl.end - (dense ? .14f : .18f) * edge2 - .08f * noise(k + 2u), .58f, cl.end - .04f);
-                const float rad = (dense ? .068f : .050f) * cl.width * std::lerp(.82f, 1.18f, noise(k + 3u));
-                result.push_back({c,
-                                  local_u,
-                                  0.f,
-                                  .005f * noise(k + 4u),
-                                  std::lerp(.8f, 1.5f, noise(k + 5u)),
-                                  tau * noise(k + 6u),
-                                  .002f * noise(k + 7u),
-                                  std::lerp(2.5f, 4.5f, noise(k + 8u)),
-                                  start,
-                                  end,
-                                  rad,
-                                  noise(k + 9u),
-                                  std::lerp(-.20f, -.05f, noise(k + 10u)),
-                                  std::lerp(.04f, .20f, noise(k + 11u)),
-                                  true,
-                                  false});
-            }
+    result.reserve(std::size_t(count));
+    float width = 0.f;
+    for (int c = 0; c < int(clumps.size()); ++c) {
+        const auto &cl = clumps[std::size_t(c)];
+        width += cl.width;
+        const int lanes = int(std::lround(count * width / extent)) - int(result.size());
+        const int ribs = std::max(1, (lanes + 5) / 10);
+        for (int j = 0; j < lanes; ++j) {
+            const U32 i = U32(result.size());
+            const U32 k = hash32(key + i * 37u + 19u);
+            // A handful of adjacent hairs travel together before separating.
+            const float station = (float(j) + .16f + .68f * noise(k + 1u)) / float(lanes);
+            const float packet = station * ribs;
+            const U32 tuft = hash32(key + U32(191 * c + int(packet)) * 31u);
+            Fiber f{};
+            f.clump = c;
+            f.rib = 2.f * (packet - std::floor(packet)) - 1.f;
+            f.lane = 2.f * station - 1.f - .13f * f.rib / ribs;
+            const float edge = f.lane * f.lane;
+            f.loose = noise(k + 2u) < (dense ? .045f : body ? .086f : hero ? .116f : .17f);
+            const float drift = f.loose ? (dense ? .065f : body ? .104f : .16f) : cl.width * (stray ? .63f : .24f);
+            f.bow = drift * ((noise(tuft) - .5f) * 1.3f + (noise(k + 3u) - .5f));
+            f.twist = drift * (noise(k + 4u) - .5f) * 2.6f;
+            f.drift = f.loose ? (noise(k + 5u) - .5f) * .17f : 0.f;
+            const float ripple = f.loose ? .015f : dense ? .0045f : stray ? .010f : .0075f;
+            for (U32 n = 0; n < f.ripple.size(); ++n)
+                f.ripple[n] = ripple * (noise(k + 17u + n) - .5f);
+            f.start = cl.start + (dense ? .021f : body ? .038f : .050f) *
+                                  (.56f * edge + .32f * noise(tuft + 1u) + .67f * noise(k + 6u));
+            const float clip = (dense ? .071f : body ? .09f : .115f) * edge +
+                               (stray ? .105f : .066f) * noise(k + 7u);
+            f.end = j == lanes / 2 ? cl.end : std::min(.998f, cl.end - clip + (f.loose ? .048f : 0.f));
+            // Radii in reference texels at 240 interior pixels. Preserve a
+            // resolved core at low resolution without fattening the silhouette.
+            f.radius = std::lerp(.62f, 1.21f, noise(k + 8u)) * (f.loose ? .81f : 1.f);
+            // Coprime stride permutes the nonzero byte IDs, decorrelating
+            // adjacent strands without collisions or a lateral colour ramp.
+            f.id = float(1u + (i * 149u + key % 255u) % 255u) / 255.f;
+            f.shade = std::lerp(-.17f, .13f, noise(k + 9u)) + .14f * (noise(tuft + 2u) - .5f);
+            f.depth = .18f * cl.relief + .62f * noise(k + 10u) + (f.loose ? .2f : 0.f);
+            result.push_back(f);
         }
     }
-
-    for (int i = 0; i < count; ++i) {
-        const U32 k = hash32(key + U32(i * 37 + 19));
-        const int c = i % groups;
-        const auto &cl = clumps[std::size_t(c)];
-        const int rank_in_c = i / groups;
-        const int per_c = std::max(1, (count + groups - 1) / groups);
-        const float lane = (float(rank_in_c) + .16f + .68f * noise(k + 1u)) / float(per_c);
-        const float u_raw = lane * 2.f - 1.f;
-        const float local_u = std::copysign(std::pow(std::abs(u_raw), .90f), u_raw) * (stray ? .78f : 1.06f);
-        const float edge2 = std::min(1.f, local_u * local_u);
-        const bool crossing = !stray && (noise(k + 14u) < (dense ? .07f : body ? .12f : .16f));
-        const float cross_drift = crossing ? ((noise(k + 15u) - .5f) * (dense ? .20f : .28f)) : 0.f;
-        const float wave_amp = (dense ? .007f : body ? .013f : hero ? .020f : .042f) *
-                               std::lerp(.42f, 1.15f, noise(k + 2u));
-        const float wave_freq = std::lerp(.85f, 2.15f, noise(k + 3u));
-        const float wave_phase = tau * noise(k + 4u);
-        const float frizz_amp = (dense ? .0022f : body ? .0038f : hero ? .0055f : .009f) * noise(k + 5u);
-        const float frizz_freq = std::lerp(3.2f, 6.8f, noise(k + 6u));
-        // Staggered feathered roots (no horizontal ruler cutoff) and rich tapered tips!
-        const float start = std::clamp(cl.start + (dense ? .020f : .032f) * edge2 + (dense ? .018f : .032f) * noise(k + 7u),
-                                       0.f, .12f);
-        const float long_wisp = noise(k + 13u) > .78f ? .06f : 0.f;
-        const float end = std::clamp(cl.end - (dense ? .085f : body ? .115f : hero ? .135f : .075f) * edge2 -
-                                         (stray ? .09f : .10f) * noise(k + 8u) + long_wisp,
-                                     start + .46f, .995f);
-        const float r_jit = noise(k + 9u);
-        // Silky individual hair fibers with lush body coverage and airy feathered breakup on hero/stray.
-        const float radius = stray ? std::lerp(.95f, 1.55f, r_jit)
-                                   : (dense ? .0064f : body ? .0048f : .0042f) * std::lerp(.70f, 1.32f, r_jit);
-        const int id_idx = i / 2 + (i % 2) * ((count + 1) / 2);
-        const float depth = crossing ? std::lerp(.76f, .99f, noise(k + 11u))
-                                     : std::clamp(.20f + .66f * noise(k + 11u) + .14f * cl.depth_bias, .16f, .98f);
-        const float shade = std::lerp(-.15f, .11f, noise(k + 12u)) + (crossing ? .04f : 0.f);
-        result.push_back({c,
-                          local_u,
-                          cross_drift,
-                          wave_amp,
-                          wave_freq,
-                          wave_phase,
-                          frizz_amp,
-                          frizz_freq,
-                          start,
-                          end,
-                          radius,
-                          (float(id_idx) + .5f) / float(count),
-                          shade,
-                          depth,
-                          false,
-                          crossing});
-    }
-    // Sort back-to-front so foreground strands cleanly layer over background strands.
     std::stable_sort(result.begin(), result.end(), [](const Fiber &a, const Fiber &b) {
         return a.depth < b.depth;
     });
@@ -335,15 +302,27 @@ std::vector<Fiber> fibers_for(const TileSpec &t, U32 key, std::span<const Clump>
 
 using Rgba = std::array<std::uint8_t, 4>;
 struct Pixel {
-    float alpha{};
-    float premul_tone{};
-    float premul_nx{};
-    float premul_ny{};
-    float premul_nz{};
-    float premul_flow{};
-    float premul_depth{};
-    float id{};
-    float id_weight{};
+    float alpha{}, tone{}, bevel{}, slope{}, depth{}, id{}, weight{};
+
+    // Straight attributes are premultiplied only during compositing. Keep
+    // the ID of the largest surviving contribution, never an averaged ID.
+    void over(float a, float pigment, float normal, float tangent, float height, float fiber,
+              float emergence, float taper) {
+        // Some courses start inside the tile (V ~ .115-.19). Keep the
+        // occlusion and reduced specular response past the launch, with
+        // each fibre emerging on its own clock and no extra alpha seam.
+        const float inv = 1.f - a;
+        alpha = a + inv * alpha;
+        tone = a * (pigment - .255f * (1.f - emergence) - .052f * taper) + inv * tone;
+        bevel = a * normal * (.68f + .32f * emergence) + inv * bevel;
+        slope = a * tangent + inv * slope;
+        depth = a * height * (.30f + .70f * emergence) * (1.f - .19f * taper) + inv * depth;
+        weight *= inv;
+        if (a >= weight) {
+            weight = a;
+            id = fiber;
+        }
+    }
 };
 
 void write_pixel(CardV2Storage &s, std::size_t off, int plane, Rgba value) {
@@ -351,344 +330,403 @@ void write_pixel(CardV2Storage &s, std::size_t off, int plane, Rgba value) {
         std::copy(value.begin(), value.end(), s.pixels[plane].data() + off);
 }
 
-// Distance-limited edge dilation:
-// - Plane 0 (Albedo RGB): dilate outward to prevent dark halos during mipmapping/filtering.
-// - Plane 1 (Normal+Flow): dilate 3px near strand edges, then smoothly relax to neutral flat
-//   tangent normal (128, 128, 255) & vertical flow so empty atlas regions stay clean & mipmap-safe!
-// - Plane 2 (Data ID/V/Depth): dilate RGB 4px around strands.
+// Exact tile-local Euclidean nearest covered texel. First find the closest
+// site on each scanline, then the lower envelope of squared-distance
+// parabolas down each column. No colour target, propagation across tiles,
+// or overwriting of faint but nonzero strands.
 void dilate(CardV2Storage &s, const TileSpec &t, int stride, const std::vector<std::uint8_t> &occupied) {
     const int w = t.x1 - t.x0, h = t.y1 - t.y0;
     const auto offset = [&](int x, int y) { return (std::size_t(t.y0 + y) * stride + t.x0 + x) * 4u; };
-    const int kInf = 1000000;
-    std::vector<int> dist(std::size_t(w) * h, kInf);
-    std::vector<int> src_x(std::size_t(w) * h, -1);
-    std::vector<int> src_y(std::size_t(w) * h, -1);
-
+    std::vector<std::int16_t> nearest(occupied.size());
     for (int y = 0; y < h; ++y) {
+        int left = -1, right = -1;
+        const int row = y * w;
         for (int x = 0; x < w; ++x) {
-            const std::size_t idx = std::size_t(y) * w + x;
-            if (occupied[idx]) {
-                dist[idx] = 0;
-                src_x[idx] = x;
-                src_y[idx] = y;
-            }
+            if (occupied[row + x])
+                left = x;
+            nearest[row + x] = std::int16_t(left);
         }
-    }
-    // 2-pass Chamfer L1 distance transform (fast O(w*h), exact isotropic edge bleed)
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const std::size_t idx = std::size_t(y) * w + x;
-            if (dist[idx] == 0)
-                continue;
-            if (x > 0 && dist[idx - 1] + 1 < dist[idx]) {
-                dist[idx] = dist[idx - 1] + 1;
-                src_x[idx] = src_x[idx - 1];
-                src_y[idx] = src_y[idx - 1];
-            }
-            if (y > 0 && dist[idx - w] + 1 < dist[idx]) {
-                dist[idx] = dist[idx - w] + 1;
-                src_x[idx] = src_x[idx - w];
-                src_y[idx] = src_y[idx - w];
-            }
-        }
-    }
-    for (int y = h - 1; y >= 0; --y) {
         for (int x = w - 1; x >= 0; --x) {
-            const std::size_t idx = std::size_t(y) * w + x;
-            if (dist[idx] == 0)
-                continue;
-            if (x + 1 < w && dist[idx + 1] + 1 < dist[idx]) {
-                dist[idx] = dist[idx + 1] + 1;
-                src_x[idx] = src_x[idx + 1];
-                src_y[idx] = src_y[idx + 1];
-            }
-            if (y + 1 < h && dist[idx + w] + 1 < dist[idx]) {
-                dist[idx] = dist[idx + w] + 1;
-                src_x[idx] = src_x[idx + w];
-                src_y[idx] = src_y[idx + w];
-            }
+            if (occupied[row + x])
+                right = x;
+            auto &site = nearest[row + x];
+            if (right >= 0 && (site < 0 || right - x < x - site))
+                site = std::int16_t(right);
         }
     }
 
-    const int max_albedo_pad = std::max(8, w / 8);
-    const int normal_hold = 3;
-    const int normal_fade = 6;
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const std::size_t idx = std::size_t(y) * w + x;
-            const int d = dist[idx];
-            if (d == 0 || src_x[idx] < 0)
+    struct Site {
+        int x, y, cost, first;
+    };
+    std::vector<Site> hull;
+    hull.reserve(std::size_t(h));
+    for (int x = 0; x < w; ++x) {
+        hull.clear();
+        for (int y = 0; y < h; ++y) {
+            const int u = nearest[y * w + x];
+            if (u < 0)
                 continue;
-            const auto src = offset(src_x[idx], src_y[idx]);
-            const auto dst = offset(x, y);
-            // Plane 0: Albedo RGB dilation (keep transparent pixels warm/mid-gray beyond pad, never black)
+            const int cost = (u - x) * (u - x) + y * y;
+            int first = 0;
+            while (!hull.empty()) {
+                const auto &p = hull.back();
+                first = cost > p.cost ? (cost - p.cost) / (2 * (y - p.y)) + 1 : 0;
+                if (first > p.first)
+                    break;
+                hull.pop_back();
+            }
+            hull.push_back({u, y, cost, first});
+        }
+        if (hull.empty())
+            continue;
+        std::size_t k = 0;
+        for (int y = 0; y < h; ++y) {
+            if (occupied[y * w + x])
+                continue;
+            while (k + 1 < hull.size() && hull[k + 1].first <= y)
+                ++k;
+            const auto &p = hull[k];
+            const auto src = offset(p.x, p.y), dst = offset(x, y);
             if (!s.pixels[0].empty()) {
-                auto *p0 = s.pixels[0].data();
-                const float fade = d <= 4 ? 0.f : sat(float(d - 4) / float(max_albedo_pad));
-                for (int c = 0; c < 3; ++c) {
-                    const float v = std::lerp(float(p0[src + c]), 184.f, fade * .35f);
-                    p0[dst + c] = std::uint8_t(std::clamp(v + .5f, 0.f, 255.f));
-                }
+                auto *rgb = s.pixels[0].data();
+                std::copy_n(rgb + src, 3, rgb + dst);
             }
-            // Keep normal and flow bleed for three pixels, then return to the flat default.
+            if (!s.pixels[2].empty()) {
+                auto *attr = s.pixels[2].data();
+                // G is the receiving texel's V, A is its actual occupancy.
+                attr[dst] = attr[src];
+                attr[dst + 2] = attr[src + 2];
+            }
             if (!s.pixels[1].empty()) {
-                auto *p1 = s.pixels[1].data();
-                if (d <= normal_hold) {
-                    std::copy_n(p1 + src, 4, p1 + dst);
-                } else if (d < normal_hold + normal_fade) {
-                    const float t_relax = smooth(float(d - normal_hold) / float(normal_fade));
-                    const float nx = std::lerp(float(p1[src + 0]) / 255.f * 2.f - 1.f, 0.f, t_relax);
-                    const float ny = std::lerp(float(p1[src + 1]) / 255.f * 2.f - 1.f, 0.f, t_relax);
-                    const float nz = std::lerp(float(p1[src + 2]) / 255.f * 2.f - 1.f, 1.f, t_relax);
-                    const auto n = unit(Vec3f{nx, ny, std::max(.1f, nz)});
-                    p1[dst + 0] = unorm(.5f + .5f * n.x);
-                    p1[dst + 1] = unorm(.5f + .5f * n.y);
-                    p1[dst + 2] = unorm(.5f + .5f * n.z);
-                    p1[dst + 3] = unorm(std::lerp(float(p1[src + 3]) / 255.f, .25f, t_relax));
-                } else {
-                    p1[dst + 0] = 128;
-                    p1[dst + 1] = 128;
-                    p1[dst + 2] = 255;
-                    p1[dst + 3] = 64; // atan2(1, 0) / (2*pi) = 0.25
+                auto *normal = s.pixels[1].data();
+                const int d2 = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y);
+                if (d2 <= 9) {
+                    std::copy_n(normal + src, 4, normal + dst);
+                } else if (d2 < 100) {
+                    // Relax distant bevels to +N. Empty pixels were
+                    // initialised to a flat normal with flow along +V.
+                    const float a = 1.f - smooth((std::sqrt(float(d2)) - 3.f) / 7.f);
+                    const float nx = a * (normal[src] * (2.f / 255.f) - 1.f);
+                    const float ny = a * (normal[src + 1] * (2.f / 255.f) - 1.f);
+                    normal[dst] = unorm(.5f + .5f * nx);
+                    normal[dst + 1] = unorm(.5f + .5f * ny);
+                    normal[dst + 2] = unorm(.5f + .5f * std::sqrt(std::max(0.f, 1.f - nx * nx - ny * ny)));
+                    normal[dst + 3] = unorm(std::lerp(.25f, normal[src + 3] / 255.f, a));
                 }
-            }
-            // Plane 2: Data RGB edge bleed (preserve alpha = 0)
-            if (!s.pixels[2].empty() && d <= 6) {
-                auto *p2 = s.pixels[2].data();
-                std::copy_n(p2 + src, 3, p2 + dst);
             }
         }
     }
 }
 
-// The coverage planner samples the same fiber rasterizer at sparse V stations.
-// It needs neither full-resolution planes nor any of the RGB dilation work.
-void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i, std::span<float> profile = {}, int bins = 0) {
-    const auto t = tile_spec(o, i);
+// A lock carries its own broad colour gradient in the vertex stream.
+// For the fibres, remap local transverse ranks through a soft shoulder.
+// The two narrow tails keep glints and grooves legible without painting
+// near-black occlusion into the undercoat. Alpha stays straight throughout.
+struct Pigment {
+    static constexpr int levels = 512;
+    std::vector<float> tone;
+
+    void encode(CardV2Storage &s, const TileSpec &t, int stride) const {
+        const int width = t.x1 - t.x0;
+        std::vector<int> bins(width);
+        for (int y = t.y0; y < t.y1; ++y) {
+            auto *row = s.pixels[0].data() + (std::size_t(y) * stride + t.x0) * 4;
+            const auto *values = tone.data() + (y - t.y0) * width;
+            std::array<unsigned, levels> histogram{};
+            unsigned total = 0;
+            for (int x = 0; x < width; ++x) {
+                const unsigned alpha = row[4 * x + 3];
+                if (!alpha)
+                    continue;
+                // Coverage-normalized prefilter. A missing fibre contributes
+                // neither black nor a sample from an adjacent tile.
+                const int l = std::max(0, x - 1), r = std::min(width - 1, x + 1);
+                const float a = row[4 * l + 3], b = row[4 * r + 3];
+                const float v = (a * values[l] + 3.f * alpha * values[x] + b * values[r]) /
+                                (a + 3.f * alpha + b);
+                bins[x] = int(sat(v) * (levels - 1) + .5f);
+                histogram[bins[x]] += alpha;
+                total += alpha;
+            }
+            if (!total)
+                continue;
+            unsigned below = 0;
+            for (int i = 0; i < levels; ++i) {
+                const auto mass = histogram[i];
+                if (!mass)
+                    continue;
+                const float u = (below + .5f * mass) / total;
+                const float shine = smooth((u - .870f) / .016f);
+                const float groove = smooth((.130f - u) / .016f);
+                const float linear = .786f + .048f * (u - .5f) + .151f * shine - .200f * groove;
+                histogram[i] = unorm(1.055f * std::pow(linear, 1.f / 2.4f) - .055f);
+                below += mass;
+            }
+            for (int x = 0; x < width; ++x) {
+                if (!row[4 * x + 3])
+                    continue;
+                auto value = std::uint8_t(histogram[bins[x]]);
+                if (t.bundle == Bundle::body) {
+                    // The solved shoulder U selects a monotone attenuation.
+                    // Keep coverage and chroma independent of the shadow.
+                    const float u = float(x - t.gx) / float(width - 2 * t.gx - 1);
+                    const float v = float(y - t.y0 - t.gy) / float(t.y1 - t.y0 - 2 * t.gy - 1);
+                    const float d = std::min(u, 1.f - u);
+                    const float ramp = smooth((.342f - d) / .161f) * smooth((d - .102f) / .065f);
+                    const float mask = smooth((v - .066f) / .055f) * smooth((.84f - v) / .052f) *
+                                       smooth((row[4 * x + 3] / 255.f - .78f) / .18f);
+                    const float linear = std::pow((value / 255.f + .055f) / 1.055f, 2.4f);
+                    // Direct glints come from the foremost filaments. Attenuate
+                    // their diffuse bed without crushing the bright tail.
+                    const float gain = 1.f + (.063f - .34f * ramp) * mask * smooth((.92f - linear) / .08f);
+                    value = unorm(1.055f * std::pow(std::min(.989f, linear * gain), 1.f / 2.4f) - .055f);
+                }
+                std::fill_n(row + 4 * x, 3, value);
+            }
+        }
+    }
+};
+
+struct LockSection {
+    Sweep center, radius, gather;
+};
+
+// Fill the recessed layer between neighbouring ridges. The braided and
+// coiled courses share BASE and BODY tiles and crop into this continuous
+// core. Release it before the individual points separate at the hem.
+void paint_undercoat(std::span<Pixel> row, std::span<const Clump> clumps, std::span<const LockSection> sections,
+                     int gx, int uw, float v, bool dense, bool sampling) {
+    // The buried layer releases later than the visible locks. At the
+    // end of the braid crop (V=.76) its outer shoulders still overlap.
+    const auto release = ease_along(v, .73f, .92f);
+    const Sweep half_core = Sweep{.26f, 0.f} - release * .26f;
+    for (int c = 0; c < int(clumps.size()); ++c) {
+        const auto &cl = clumps[c];
+        const auto &section = sections[c];
+        const float fade = smooth((std::max(.85f, cl.end - .025f) - v) / (dense ? .106f : .115f));
+        if (fade <= 0.f || v <= cl.start)
+            continue;
+        const float center = section.center.u;
+        const float emergence = smooth((v - cl.start) / .234f);
+        const auto reach = [&](int neighbor, float sign) {
+            const Sweep limit = neighbor < 0 || neighbor >= int(clumps.size())
+                                    ? half_core + (Sweep{.5f, 0.f} - section.center) * sign
+                                    : (sections[neighbor].center - section.center) * (.54f * sign);
+            return limit.u > section.radius.u ? limit : section.radius;
+        };
+        const Sweep left = reach(c - 1, -1.f), right = reach(c + 1, 1.f);
+        const int lo = std::max(gx, gx + int(std::ceil((center - left.u) * uw)));
+        const int hi = std::min(gx + uw, gx + int(std::floor((center + right.u) * uw)));
+        for (int x = lo; x <= hi; ++x) {
+            const float d = float(x - gx) / float(uw) - center;
+            const auto &wing = d < 0.f ? left : right;
+            const float lateral = d / wing.u;
+            const float cavity = lateral * lateral;
+            const float lead = smooth((v - cl.start - .015f * cavity) / (dense ? .050f : .068f));
+            const float a = (dense ? .975f : .86f) * lead * fade * smooth((1.f - std::abs(lateral)) / .075f);
+            auto &p = row[x];
+            if (sampling)
+                p.alpha = a + (1.f - a) * p.alpha;
+            else
+                p.over(a, .37f - .15f * cavity, .34f * lateral, section.center.du + wing.du * lateral,
+                       .35f - .16f * cavity, cl.relief, emergence, 1.f - fade);
+        }
+    }
+}
+
+// The coverage planner measures the fibres and clumps before the sealing
+// pass. The thin recessed bed must never displace an actual supporting lock.
+void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i, std::span<float> profile = {}, int bins = 0, bool coverage = false) {
+    const auto t = tile_spec(o, i, coverage || !profile.empty());
     const bool dense = t.bundle == Bundle::dense;
     const bool body = t.bundle == Bundle::body;
     const bool hero = t.bundle == Bundle::hero;
     const bool stray = t.bundle == Bundle::stray;
     const U32 key = hash32(o.seed ^ (i * 0x9e3779b9u));
-
-    // Keep the atlas tiers clearly ordered (dense > body > hero > stray) while
-    // giving roots, body locks, and curled tips enough solid hair body so silhouettes
-    // never look moth-eaten or patchy.
-    const int high = dense ? 235 : body ? 155 : hero ? 68 : 9;
-    const int low = dense ? 195 : body ? 115 : hero ? 44 : 5;
+    const int high = dense ? 210 : body ? 153 : hero ? 91 : 36;
+    const int low = dense ? 177 : body ? 121 : hero ? 66 : 31;
     const int count = int(std::lround(std::lerp(float(high), float(low), t.rank)));
-    // Deliberate archetype variety across tiles (2-4 layered silky locks with wispy gaps)
-    const int groups = dense ? (2 + int(i % 3u))
-                       : body ? (2 + int(i % 3u))
-                       : hero ? (2 + int(i % 2u))
-                              : std::min(count, 4);
+    const int groups = dense ? 5 + int(i % 3u) : body ? 4 + int(i % 3u) : 3 + int(i % 2u);
     const auto clumps = clumps_for(t, key, groups);
     const auto fibers = fibers_for(t, key, clumps, count);
+    std::vector<LockSection> sections(clumps.size());
 
     const int w = t.x1 - t.x0, h = t.y1 - t.y0;
-    const int uw = std::max(1, w - 2 * t.gx - 1), vh = std::max(1, h - 2 * t.gy - 1);
+    const int uw = w - 2 * t.gx - 1, vh = h - 2 * t.gy - 1;
     const bool opaque = o.material == AH_CARD_MATERIAL_OPAQUE_GRADIENT;
-    // Reference scale normalized to a 256px-wide tile at 2048x2048 atlas.
-    const float ref_px = float(uw) / 240.f;
+    const float ref_px = float(uw) / 239.f;
+    // At very small sizes several subpixel hairs integrate into a single
+    // sample. A fixed pixel floor there would turn the wisps into a sheet.
+    const float min_radius = std::clamp(.86f * ref_px, .135f, .41f);
     const float slope_scale = (float(uw) / float(o.atlas_width)) / (float(vh) / float(o.atlas_height));
-
     const bool sampling = !profile.empty();
     const int scanlines = sampling ? int(profile.size()) / bins : h;
-    std::vector<std::uint8_t> occupied(sampling ? 0 : static_cast<std::size_t>(w) * h, 0);
-    // Normalize each tile separately so changing the mix of lock densities
-    // cannot change the groom's pigment. Keep straight, linear values until
-    // the covered mean is known. Opacity-only and data-only passes skip this.
+    std::vector<std::uint8_t> occupied(sampling ? 0 : std::size_t(w) * h);
     const bool albedo = !sampling && !s.pixels[0].empty();
-    std::vector<float> modulation(albedo ? occupied.size() : 0, -INFINITY);
-    double energy = 0., square = 0., coverage = 0.;
+    Pigment pigment;
+    if (albedo)
+        pigment.tone.resize(occupied.size());
     std::vector<Pixel> row(static_cast<std::size_t>(w));
     std::vector<float> weights(bins);
 
     for (int scan = 0; scan < scanlines; ++scan) {
-        const int y = sampling ? t.gy + int(std::lround(float(scan * vh) / (scanlines - 1))) : scan;
-        const float v = sat(float(y - t.gy) / float(vh)); // Low V is root in append_card_v2_grid.
+        const int y = sampling ? t.gy + int(std::lround(float(scan * vh) / std::max(1, scanlines - 1))) : scan;
+        const float v = sat(float(y - t.gy) / float(vh));
         std::fill(row.begin(), row.end(), Pixel{});
 
-        // Smooth feathered root fade-in without erasing crown/temple coverage!
-        const float root_alpha = smooth(v / (dense ? .045f : body ? .068f : .090f));
-        const float root_ao = std::lerp(.70f, 1.f, smooth(v / .24f));
-        const float tip_soften = 1.f - .08f * smooth((v - .76f) / .24f);
-        const float macro_root_pinch = std::lerp(dense ? .90f : body ? .84f : .76f, 1.f, smooth(v / .14f));
-        const float pinch_strength = dense ? .68f : body ? .84f : hero ? .58f : .35f;
+        // Two non-periodic bends with pinned endpoints. Move each whole
+        // sub-lock first, then gather its constituent fibres into its apex.
+        const Sweep arch{4.f * v * (1.f - v), 4.f - 8.f * v};
+        const Sweep turn = arch * Sweep{2.f * v - 1.f, 2.f};
+        const Sweep open = ease_along(v, 0.f, .215f);
+        const float root_width = dense ? .91f : body ? .85f : .71f;
+        const Sweep spread = Sweep{root_width, 0.f} + open * (1.f - root_width);
+        for (int c = 0; c < groups; ++c) {
+            const auto &cl = clumps[c];
+            const auto gather = ease_along(v, cl.pinch, cl.end);
+            const float onset = dense ? .58f : body ? .54f : .35f;
+            const auto pull = ease_along(v, onset + .055f * cl.relief, std::max(.96f, cl.end));
+            auto &section = sections[c];
+            section.center = Sweep{cl.anchor, 0.f} + arch * cl.bow + turn * cl.twist +
+                             pull * (cl.apex - cl.anchor);
+            section.radius = spread * (Sweep{1.f, 0.f} - gather * .97f) * cl.width;
+            section.gather = gather;
+        }
 
+        if (dense || body) {
+            // A continuous bed under the moving clumps. Composite it first
+            // so a filled interstice also has pigment, depth and tangent.
+            const float bed = coverage ? smooth((v - .036f) / .064f) * smooth((.878f - v) / .064f)
+                                       : smooth((v - .026f) / .064f) * smooth((.892f - v) / .064f);
+            for (int x = 0; !sampling && x <= uw && bed > 0.f; ++x) {
+                const float u = float(x) / uw;
+                const float a = bed * smooth((LockInterior::half + (coverage ? .065f : .078f) - std::abs(u - .5f)) / .047f);
+                if (a <= 0.f)
+                    continue;
+                row[t.gx + x].over(a, .32f, 0.f, 0.f, .235f, .5f, smooth(v / .22f), 0.f);
+            }
+            paint_undercoat(row, clumps, sections, t.gx, uw, v, dense, sampling);
+        }
+
+        const int segment = std::min(3, int(4.f * v));
+        const Sweep phase = ease_along(v, .25f * segment, .25f * (segment + 1));
+        const Sweep drift = ease_along(v, .08f, .91f);
         for (const auto &f : fibers) {
-            if (v < f.start || v > f.end)
+            if (v <= f.start || v >= f.end)
                 continue;
-            const auto &cl = clumps[std::size_t(f.clump)];
-            const float lead = smooth((v - f.start) / (dense ? .055f : .075f));
-            const float tail_span = f.undercoat ? .095f : (dense || body ? .042f : .115f);
-            const float trail = smooth((f.end - v) / tail_span);
-            const float fade = lead * trail;
-            if (fade <= 1e-4f)
-                continue;
-
-            // Clump centerline + organic S-sway
-            const float sway_env = smooth(v / .22f);
-            const float cl_arg = tau * cl.sway_freq * v + cl.sway_phase;
-            const float cl_cx = std::lerp(cl.root_x, cl.tip_x, smooth(v)) + cl.sway_amp * sway_env * std::sin(cl_arg);
-            const float dcl_cx = (cl.tip_x - cl.root_x) * (6.f * v * (1.f - v)) +
-                                 cl.sway_amp * sway_env * tau * cl.sway_freq * std::cos(cl_arg);
-
-            // Keep the derivative in the tangent map consistent with the taper.
-            const float tip_u = sat((v - cl.pinch_v) / std::max(.05f, cl.end - cl.pinch_v));
-            const float clump_taper = (1.f - pinch_strength * smooth(tip_u)) * macro_root_pinch;
-            const float dtaper_dv = tip_u > 0.f && tip_u < 1.f
-                                        ? -pinch_strength * (6.f * tip_u * (1.f - tip_u)) / std::max(.05f, cl.end - cl.pinch_v)
-                                        : 0.f;
-
-            // Fiber offset inside clump + gentle cross-weave + organic waves
-            const float drift_t = smooth((v - .12f) / .76f);
-            const float wave_arg = tau * f.wave_freq * v + f.wave_phase;
-            const float frizz_arg = tau * f.frizz_freq * v + f.wave_phase * 1.7f;
-            const float strand_u = cl_cx + f.local_u * cl.width * clump_taper + f.cross_drift * drift_t +
-                                   f.wave_amp * sway_env * std::sin(wave_arg) +
-                                   f.frizz_amp * sway_env * std::sin(frizz_arg);
-            const float du = dcl_cx + f.local_u * cl.width * dtaper_dv +
-                             f.wave_amp * sway_env * tau * f.wave_freq * std::cos(wave_arg) +
-                             f.frizz_amp * sway_env * tau * f.frizz_freq * std::cos(frizz_arg);
-
-            const float center = float(t.gx) + float(uw) * std::clamp(strand_u, .025f, .975f);
-
-            // Smooth tip thickness taper (stays crisp & solid enough for MASK 0.5 without erasing curled ends!)
-            const float tip_thin = smooth((v - (f.end - .20f)) / .20f);
-            const float raw_r = stray ? std::max(.70f, f.radius * ref_px) * std::lerp(1.f, .48f, tip_thin)
-                                      : std::max(.68f, f.radius * float(uw)) *
-                                            std::lerp(1.f, f.undercoat ? .42f : .48f, tip_thin) *
-                                            std::lerp(.65f, 1.f, lead);
-            const float feather = f.undercoat ? std::max(.95f, raw_r * .40f) : std::max(.76f, .65f * ref_px);
-            const int lo = std::max(t.gx, int(std::floor(center - raw_r - feather)));
-            const int hi = std::min(w - 1 - t.gx, int(std::ceil(center + raw_r + feather)));
-
-            // Precompute fiber lighting & macro clump curvature normal
-            const float depth_ao = std::lerp(.54f, 1.f, f.depth);
-            const float clump_groove = 1.f - .09f * std::clamp(f.local_u * f.local_u, 0.f, 1.f);
-            const float base_tone = std::clamp(root_ao * tip_soften * depth_ao * clump_groove + f.shade, .32f, 1.f);
-            const float macro_bevel = std::clamp(f.local_u * (dense ? .30f : .24f), -.35f, .35f);
-            const float slope = du * slope_scale;
-            const auto across = unit(Vec3f{1.f, -slope, 0.f});
-            const float flow = std::atan2(1.f, slope) / tau;
-
+            const auto &cl = clumps[f.clump];
+            const auto &section = sections[f.clump];
+            const float lead = smooth((v - f.start) / (dense ? .030f : body ? .041f : .053f));
+            const float emergence = smooth((v - f.start) / .224f);
+            const float trail = smooth((f.end - v) / (f.loose ? .068f : .035f));
+            const float thin = smooth((f.end - v) / (f.loose ? .22f : .165f));
+            const Sweep ripple = Sweep{f.ripple[segment], 0.f} +
+                                 phase * (f.ripple[segment + 1] - f.ripple[segment]);
+            // The planner samples the conservative fibre envelope. In the
+            // finished bed, keep the long bow and let neighbouring strands
+            // follow the clump instead of crossing at every ripple.
+            const bool groomed = !sampling && !coverage && !stray && !f.loose;
+            const Sweep offset = arch * f.bow + turn * (f.twist * (groomed ? .66f : 1.f)) +
+                                 ripple * (groomed ? .32f : 1.f);
+            const Sweep gather = section.gather;
+            const Sweep path = section.center + section.radius * f.lane +
+                               offset * (Sweep{1.f, 0.f} - gather * (f.loose ? .28f : .97f)) + drift * f.drift;
+            const float center = float(t.gx) + float(uw) * path.u;
+            const float fill = !sampling && !coverage && !stray ? 1.f + .18f * lead * thin : 1.f;
+            const float radius = fill * std::max(min_radius, f.radius * ref_px) * (.51f + .49f * lead) *
+                                 (.16f + .84f * thin);
+            const float opacity = (f.loose ? .89f : .985f) * lead * trail;
+            const int lo = std::max(t.gx, int(std::ceil(center - radius - .5f)));
+            const int hi = std::min(t.gx + uw, int(std::floor(center + radius + .5f)));
+            // The macro cylinder is registered to the fibre's actual position
+            // in the moving sub-lock, not to a fixed periodic texture.
+            const float lateral = std::clamp((path.u - section.center.u) / std::max(.008f, section.radius.u), -1.f, 1.f);
+            const float cavity = lateral * lateral * (f.loose ? .35f : 1.f);
+            const float macro = f.loose ? .12f * lateral : .255f * lateral + .056f * f.rib;
+            const float groove = .39f * cavity + .14f * f.rib * f.rib;
+            const float height = .65f + .20f * f.depth + .08f * cl.relief - groove;
+            const float value = .61f + .17f * f.depth + .095f * cl.relief - groove + f.shade;
             for (int x = lo; x <= hi; ++x) {
+                // Exact 1D box coverage and centroid of the visible part of
+                // the cross-section. No extra halo around subpixel hairs.
                 const float d = float(x) - center;
-                const float ad = std::abs(d);
-                if (ad >= raw_r + feather)
+                const float l = std::max(d - .5f, -radius), r = std::min(d + .5f, radius);
+                const float a = opacity * (r - l);
+                if (a <= 0.f)
                     continue;
-                // Smooth anti-aliased core + soft feather edge (zero subpixel flickering)
-                const float edge_cov = ad <= raw_r ? 1.f : smooth(1.f - (ad - raw_r) / feather);
-                const float opacity = (f.undercoat ? (dense ? .86f : .62f) : .96f) * fade * edge_cov;
-                if (opacity <= 1e-4f)
+                auto &p = row[x];
+                if (sampling) {
+                    p.alpha = a + (1.f - a) * p.alpha;
                     continue;
-
-                const float u_lat = std::clamp(d / std::max(1e-4f, raw_r + .35f * feather), -1.f, 1.f);
-                const float cyl = std::sqrt(std::max(0.f, 1.f - u_lat * u_lat));
-                // Cylindrical strand shading: silky bright center ridge, soft normal bevel (no wood-grain ridges!)
-                const float tone = std::clamp(base_tone * (.88f + .14f * cyl), .34f, 1.f);
-                const float micro_bevel = u_lat * (f.undercoat ? .22f : (.38f + .10f * f.depth));
-                const float bevel = std::clamp(macro_bevel * .65f + micro_bevel, -.72f, .72f);
-                const auto n = across * bevel + Vec3f{0.f, 0.f, std::sqrt(std::max(.05f, 1.f - bevel * bevel))};
-                const float z_depth = std::clamp(.08f + .76f * f.depth + .16f * cyl, 0.f, 1.f);
-
-                // Back-to-front Porter-Duff over.
-                auto &p = row[std::size_t(x)];
-                const float inv_op = 1.f - opacity;
-                p.premul_tone = opacity * tone + inv_op * p.premul_tone;
-                p.premul_nx = opacity * n.x + inv_op * p.premul_nx;
-                p.premul_ny = opacity * n.y + inv_op * p.premul_ny;
-                p.premul_nz = opacity * n.z + inv_op * p.premul_nz;
-                p.premul_flow = opacity * flow + inv_op * p.premul_flow;
-                p.premul_depth = opacity * z_depth + inv_op * p.premul_depth;
-                p.alpha = opacity + inv_op * p.alpha;
-                if (!f.undercoat && opacity * (.45f + .55f * f.depth) >= p.id_weight * .65f) {
-                    p.id = f.id;
-                    p.id_weight = opacity * (.45f + .55f * f.depth);
-                } else if (p.id_weight == 0.f) {
-                    p.id = f.id;
-                    p.id_weight = opacity * .25f;
                 }
+                const float cross = .5f * (l + r) / radius;
+                const float cylinder = std::sqrt(std::max(0.f, 1.f - cross * cross));
+                const float ridge = cylinder - .75f;
+                const float bevel = std::clamp(macro + .19f * cross, -.52f, .52f);
+                p.over(a, value + .135f * ridge, bevel, path.du, height + .21f * ridge, f.id, emergence, 1.f - thin);
             }
         }
 
+        const float side = dense ? .047f : body ? .077f : .062f;
         for (int x = 0; x < w; ++x) {
-            const auto &p = row[std::size_t(x)];
-            // Soft wispy lateral falloff near card U edges so cards NEVER show straight polygon borders!
-            const float u_tile = sat(float(x - t.gx) / float(uw));
-            const float edge_dist = std::min(u_tile, 1.f - u_tile);
-            // Organic, asymmetric side envelopes hide card borders without turning the
-            // atlas into a rectangular mask.  The width changes gently along V so the
-            // feather never reads as a straight vertical cut.
-            const float side_base = dense ? .075f : body ? .105f : hero ? .125f : .15f;
-            const float side_wave = .92f + .08f * std::sin(tau * (.43f * v + .17f * float(i)) +
-                                                              .9f * std::sin(tau * v));
-            const float side_width = side_base * side_wave;
-            const float coverage_alpha = dense || body ? std::lerp(p.alpha, smooth(p.alpha), .65f) : p.alpha;
-            const float cov = sat(coverage_alpha * (stray ? 1.f : smooth(edge_dist / side_width)));
-            const auto alpha = unorm(root_alpha * cov);
+            const auto &p = row[x];
+            const float u = sat(float(x - t.gx) / float(uw));
+            const float edge = smooth(std::min(u, 1.f - u) / side);
+            // Reserve a solid return inside the dense foundation. Sample
+            // the same opacity when the planner builds its coverage table.
+            using C = CavitySwatch;
+            // Preserve the planning quadrature of the narrow structural return.
+            const bool matte = i == 0 && u >= (sampling || coverage ? .414f : C::left) &&
+                               u <= C::right && v >= C::start && v <= C::end;
+            float opacity = p.alpha * edge;
+            // Model a fractional second fibre at the edge of a dense
+            // bed. Transparent gutters and opaque interiors stay exact.
+            if (!coverage && !sampling && (dense || body))
+                opacity += .55f * opacity * (1.f - opacity);
+            const auto alpha = unorm(matte ? 1.f - smooth((v - C::fade) / (C::end - C::fade)) : opacity);
             if (sampling) {
                 if (x >= t.gx && x <= t.gx + uw) {
-                    // Box-filter the physical fiber coverage across each optical bin.
-                    const int u = int(std::lround(u_tile * (bins - 1)));
-                    profile[scan * bins + u] += opaque ? 1.f : cov > .02f ? alpha / 255.f : 0.f;
+                    const int bin = int(std::lround(u * (bins - 1)));
+                    profile[scan * bins + bin] += opaque ? 1.f : alpha / 255.f;
                     if (!scan)
-                        weights[u] += 1.f;
+                        weights[bin] += 1.f;
                 }
                 continue;
             }
-            const auto off = std::size_t((y + t.y0) * int(o.atlas_width) + t.x0 + x) * 4u;
-
-            if (cov > .02f) {
-                // p.alpha is the accumulated fiber coverage.  Do not unpremultiply by
-                // the laterally feathered cov: doing so brightens edge RGB and bends
-                // normal/flow/depth data at every card border.
-                const float inv_a = 1.f / std::max(p.alpha, 1e-5f);
-                // The fine highlights of individual filaments disappear at
-                // mip levels used for portrait shots. Carry their bundles at
-                // two larger scales too. A common advected coordinate keeps
-                // the groove, its two normal flanks and its depth registered.
-                float groove = 0.f, flank = 0.f;
-                if (dense || body || hero) {
-                    const float phase = tau * noise(key + 83u);
-                    const float u =
-                        u_tile + .026f * std::sin(5.f * v + phase) + .012f * std::sin(14.f * u_tile + 4.f * v + phase);
-                    for (int band = 0; band < 2; ++band) {
-                        const float f = (band ? 13.f : 4.f) + 2.f * noise(key + 54u + band);
-                        const float a = tau * f * u + phase + .52f * std::sin(17.f * u - 4.f * v);
-                        const float valley = .5f + .5f * std::cos(a);
-                        const float w = band ? .40f : .60f;
-                        groove += w * valley * valley * valley;
-                        flank -= w * std::sin(a) * valley;
-                    }
-                }
-                // Use a broad occlusion lobe so it survives the mip used at
-                // portrait distance. It follows the same moving fibre edge
-                // as coverage, but leaves the silhouette and opacity intact.
-                const float border = (body || hero || dense) ? 1.f - smooth(edge_dist / (.32f * side_wave)) : 0.f;
-                if (albedo) {
-                    const float tone = p.premul_tone * inv_a - .59f * groove - (dense ? .12f : .24f) * border;
-                    modulation[std::size_t(y) * w + x] = tone;
-                    energy += double(alpha) * tone;
-                    square += double(alpha) * tone * tone;
-                    coverage += alpha;
-                }
-                const auto n = unit(Vec3f{p.premul_nx * inv_a + .93f * flank + .23f * border * (2.f * u_tile - 1.f),
-                                          p.premul_ny * inv_a, std::max(.08f, p.premul_nz * inv_a)});
-                const float flow = p.premul_flow * inv_a;
-                const float depth_val = sat(p.premul_depth * inv_a - .51f * groove - .14f * border);
-                write_pixel(s, off, 0, {255, 255, 255, opaque ? std::uint8_t(255) : alpha});
-                write_pixel(s, off, 1,
-                            {unorm(.5f + .5f * n.x), unorm(.5f + .5f * n.y), unorm(.5f + .5f * n.z), unorm(flow)});
-                write_pixel(s, off, 2, {unorm(p.id), unorm(v), unorm(depth_val), alpha});
-                occupied[std::size_t(y) * w + x] = alpha >= 16 ? 1 : 0;
-            } else {
-                write_pixel(s, off, 0, {255, 255, 255, opaque ? std::uint8_t(255) : std::uint8_t(0)});
+            const auto off = (std::size_t(y + t.y0) * o.atlas_width + t.x0 + x) * 4;
+            write_pixel(s, off, 0, {0, 0, 0, opaque ? std::uint8_t(255) : alpha});
+            if (!alpha) {
                 write_pixel(s, off, 1, {128, 128, 255, 64});
                 write_pixel(s, off, 2, {0, unorm(v), 0, 0});
-                occupied[std::size_t(y) * w + x] = 0;
+                continue;
             }
+            const auto index = std::size_t(y) * w + x;
+            occupied[index] = 1;
+            const float inv = 1.f / std::max(p.alpha, 1.e-7f);
+            if (albedo)
+                pigment.tone[index] = p.tone * inv;
+            if (!s.pixels[1].empty()) {
+                // Project both bevels onto the transverse axis of the
+                // composited flow. The decoded normal is perpendicular to
+                // (slope, 1, 0), even where differently angled fibres meet.
+                const float slope = p.slope * inv * slope_scale;
+                // At overlaps the visible height also changes between
+                // cylinders. Blend its transverse difference into the
+                // analytic bevel, weighted by both neighbours' coverage.
+                // A live texel always has neighbours inside the tile gutter.
+                const auto &left = row[x - 1], &right = row[x + 1];
+                const float delta = left.depth * right.alpha - right.depth * left.alpha;
+                const float bevel = std::clamp(p.bevel * inv * (1.f - .20f * left.alpha * right.alpha) +
+                                                   .18f * delta, -.48f, .48f);
+                const float nx = bevel / std::sqrt(1.f + slope * slope);
+                const float nz = std::sqrt(std::max(0.f, 1.f - bevel * bevel));
+                write_pixel(s, off, 1, {unorm(.5f + .5f * nx), unorm(.5f - .5f * nx * slope),
+                                        unorm(.5f + .5f * nz), unorm(std::atan2(1.f, slope) / tau)});
+            }
+            // Keep coherent relief along the lock while compressing the
+            // depth-driven roughness contrast of individual cylinders.
+            const float depth = std::lerp(.65f, p.depth * inv, .48f);
+            write_pixel(s, off, 2, {unorm(p.id), unorm(v), unorm(depth), alpha});
         }
     }
     if (sampling) {
@@ -696,24 +734,56 @@ void paint_tile(const CardV2Options &o, CardV2Storage &s, U32 i, std::span<float
             for (int x = 0; x < bins; ++x)
                 profile[j * bins + x] /= std::max(1.f, weights[x]);
     } else {
-        if (coverage > 0.) {
-            const float mean = float(energy / coverage);
-            const float sigma = std::sqrt(std::max(1.e-6f, float(square / coverage) - mean * mean));
-            for (int y = 0; y < h; ++y)
-                for (int x = 0; x < w; ++x) {
-                    const float tone = modulation[std::size_t(y) * w + x];
-                    if (!std::isfinite(tone)) continue;
-                    // Keep the original fibre ordering. A soft shoulder leaves
-                    // room for specular ridges without clipping the grooves.
-                    const float z = (tone - mean) / sigma;
-                    const float linear = .916f + (z > 0.f ? .074f : .693f) *
-                        std::tanh(z * (z > 0.f ? 1.4f : .76f));
-                    const auto encoded = unorm(1.055f * std::pow(linear, 1.f / 2.4f) - .055f);
-                    const auto off = (std::size_t(y + t.y0) * o.atlas_width + t.x0 + x) * 4;
-                    std::fill_n(s.pixels[0].data() + off, 3, encoded);
+        pigment.encode(s, t, int(o.atlas_width));
+        dilate(s, t, int(o.atlas_width), occupied);
+        if (i == 0) {
+            // The inner bank has its own fibre field. Aperiodic phase drift
+            // along V breaks up glints without adding repeated lane borders.
+            // Evaluate after rank normalization to keep the shadow in linear light.
+            using C = CavitySwatch;
+            for (int y = int(std::ceil(C::start * vh)); y <= int(C::end * vh); ++y)
+                for (int x = int(std::ceil((coverage ? .414f : C::left) * uw)); x <= int(C::right * uw); ++x) {
+                    const float v = float(y) / vh;
+                    const auto alpha = unorm(opaque ? 1.f : 1.f - smooth((v - C::fade) / (C::end - C::fade)));
+                    const auto off = (std::size_t(t.y0 + t.gy + y) * o.atlas_width + t.x0 + t.gx + x) * 4;
+                    const bool inner = x * 2 < uw;
+                    const float phase = (float(x) / uw - C::left) * std::min(111.f, float(uw));
+                    const float t = (v - C::start) / (C::end - C::start);
+                    const float warp = phase + .67f * std::sin(5.6f * t + .17f * phase) + .34f * std::sin(11.f * t);
+                    const float a = 2.13f * warp + 1.1f * std::sin(.47f * warp + t);
+                    const float b = 1.37f * warp - 1.7f * t + .36f * std::sin(.71f * phase);
+                    const float hair = .61f * std::sin(a) + .39f * std::sin(b);
+                    const float bevel = (.62f * std::cos(a) + .38f * std::cos(b)) * (inner ? .13f : .09f);
+                    const float roll = smooth((v - C::fade + .020f) / .032f);
+                    const float light = (.108f + .26f * smooth((t - .27f) / .62f)) * (1.f + .12f * hair);
+                    const auto tint = unorm(inner ? 1.055f * std::pow(light, 1.f / 2.4f) - .055f
+                                                  : std::lerp(.891f, .62f, roll) + .023f * hair);
+                    write_pixel(s, off, 0, {tint, tint, tint, alpha});
+                    write_pixel(s, off, 1, {unorm(.5f + .5f * bevel), 128,
+                                            unorm(.5f + .5f * std::sqrt(1.f - bevel * bevel)), 64});
+                    write_pixel(s, off, 2, {unorm(.5f + .3f * hair), unorm(v),
+                                            unorm(inner ? 0.f : .50f * (1.f - roll)),
+                                            unorm(inner ? 0.f : (alpha / 255.f) * (1.f - roll))});
                 }
         }
-        dilate(s, t, int(o.atlas_width), occupied);
+        // Extrude all channels from the same edge texel, including alpha.
+        // Copy after dilation and the return swatch, with no tile wrap.
+        for (auto &plane : s.pixels) {
+            if (plane.empty())
+                continue;
+            for (int y = 0; y < h; ++y) {
+                const int sy = std::clamp(y, t.gy, t.gy + vh);
+                for (int x = 0; x < w; ++x) {
+                    const int sx = std::clamp(x, t.gx, t.gx + uw);
+                    if (x == sx && y == sy)
+                        continue;
+                    const auto offset = [&](int col, int row) {
+                        return 4 * (std::size_t(row + t.y0) * o.atlas_width + col + t.x0);
+                    };
+                    std::copy_n(plane.data() + offset(sx, sy), 4, plane.data() + offset(x, y));
+                }
+            }
+        }
     }
 }
 } // namespace
@@ -726,11 +796,11 @@ std::vector<float> realistic_opacity_profiles(const CardV2Options &o, int column
     return profiles;
 }
 
-std::vector<AhCardsV2TileRect> make_realistic_tiles_v2(const CardV2Options &o) {
+std::vector<AhCardsV2TileRect> make_realistic_tiles_v2(const CardV2Options &o, bool coverage) {
     std::vector<AhCardsV2TileRect> result;
     result.reserve(o.tile_count);
     for (U32 i = 0; i < o.tile_count; ++i) {
-        const auto t = tile_spec(o, i);
+        const auto t = tile_spec(o, i, coverage);
         result.push_back({(float(t.x0 + t.gx) + .5f) / float(o.atlas_width),
                           (float(t.y0 + t.gy) + .5f) / float(o.atlas_height),
                           (float(t.x1 - t.gx) - .5f) / float(o.atlas_width),
@@ -739,7 +809,7 @@ std::vector<AhCardsV2TileRect> make_realistic_tiles_v2(const CardV2Options &o) {
     return result;
 }
 
-void bake_realistic_atlas_v2(const CardV2Options &o, CardV2Storage &s) {
+void bake_realistic_atlas_v2(const CardV2Options &o, CardV2Storage &s, bool coverage) {
     constexpr U32 semantic[]{AH_CARD_V2_ALBEDO_ALPHA_SRGB, AH_CARD_V2_NORMAL_FLOW_LINEAR,
                              AH_CARD_V2_ATTR_ID_DEPTH_LINEAR};
     const std::size_t bytes = std::size_t(o.atlas_width) * o.atlas_height * 4;
@@ -751,7 +821,7 @@ void bake_realistic_atlas_v2(const CardV2Options &o, CardV2Storage &s) {
         }
     if (o.atlas_plane_mask)
         for (U32 i = 0; i < o.tile_count; ++i)
-            paint_tile(o, s, i);
+            paint_tile(o, s, i, {}, 0, coverage);
 }
 
 namespace {
@@ -3409,10 +3479,92 @@ std::vector<PlaitAxis> measured_plait_axes(const StructuralAnalysis &analysis, c
     return axes;
 }
 
+RealisticSections::RealisticSections(const SourceAnalysis &src, float plane) : levels(2 * mid + 1) {
+    const auto &mesh = src.mesh;
+    const float inv = 1.f / src.cranial.skull_radius;
+    // A half-open edge convention counts a shared vertex exactly once.
+    // Intersect triangles, including long facets without a vertex near
+    // the section plane. Do not connect disjoint locks with a convex hull.
+    for (const auto &tri : mesh.triangles) {
+        const auto point = [&](int i) { return (mesh.vertices[tri[i]] - src.cranial.head_center) * inv; };
+        Vec3f a = point(0), b = point(1), c = point(2);
+        if (a.z > b.z)
+            std::swap(a, b);
+        if (b.z > c.z)
+            std::swap(b, c);
+        if (a.z > b.z)
+            std::swap(a, b);
+        if (c.z <= -2.f || a.z >= 2.f || a.z == c.z)
+            continue;
+        const int end = int(std::ceil(std::min(2.f, c.z) * scale));
+        for (int i = int(std::ceil(std::max(-2.f, a.z) * scale)); i < end; ++i) {
+            const float z = float(i) / scale;
+            const auto section = [z](Vec3f u, Vec3f v) { return u + (v - u) * ((z - u.z) / (v.z - u.z)); };
+            auto l = section(a, c), r = z < b.z ? section(a, b) : section(b, c);
+            // Clip the actual 3D segment. A far wall behind a slit in the
+            // fringe cannot support either of its two foreground lips.
+            if (plane != 0.f) {
+                const bool left = (l.x - plane) * plane >= 0.f, right = (r.x - plane) * plane >= 0.f;
+                if (!left && !right)
+                    continue;
+                if (left != right) {
+                    const auto edge = l + (r - l) * ((plane - l.x) / (r.x - l.x));
+                    (left ? r : l) = edge;
+                }
+            }
+            if (l.y > r.y)
+                std::swap(l, r);
+            levels[i + mid].push_back({l, r});
+        }
+    }
+    for (auto &row : levels) {
+        std::ranges::sort(row, [](const Interval &a, const Interval &b) { return a.lo.y < b.lo.y; });
+        std::size_t n = 0;
+        for (const auto &span : row) {
+            if (!n || span.lo.y > row[n - 1].hi.y + .002f)
+                row[n++] = span;
+            else if (span.hi.y > row[n - 1].hi.y)
+                row[n - 1].hi = span.hi;
+        }
+        row.resize(n);
+    }
+}
+
+std::span<const RealisticSections::Interval> RealisticSections::at(float z) const {
+    if (std::abs(z) >= 2.f)
+        return {};
+    return levels[mid + int(std::round(z * scale))];
+}
+
 // Hero and halo share one public layer. Resolve the private atlas bands
 // here so the groom backend never has to duplicate tile layout arithmetic.
 U32 realistic_breakup_tile(const CardV2Context &ctx, U32 lock, bool stray) {
     return choose_tile(ctx, AH_CARD_LAYER_BREAKUP, stray ? Tier::stray : Tier::hero, hash32(lock ^ ctx.options.seed));
+}
+
+// A supporting arch must stay opaque on both banks. Taper comes from the
+// measured geometry. Keep the sparse atlas fringe for the outer fine course.
+void map_sculpted_course(const CardV2Context &ctx, const AhCardsV2CardRange &card, CardV2Geometry &out) {
+    const auto &tile = ctx.tiles[card.tile_index];
+    const bool fine = card.layer_role == AH_CARD_LAYER_BREAKUP;
+    const bool body = card.layer_role == AH_CARD_LAYER_BODY;
+    const bool sculpted = ctx.solve.parting_mode == MTG_PART_AUTO && ctx.options.triangle_budget >= 16000;
+    const float margin = fine ? .025f : sculpted ? (body ? .181f : .19f) : (body ? .115f : .17f);
+    const float begin = fine ? .048f : LockInterior::begin;
+    const float end = fine                   ? .986f
+                      : body                 ? (sculpted ? .768f : .845f)
+                      : card.tile_index == 0 ? CavitySwatch::start - .012f
+                                             : .705f;
+    const auto remap = [&](auto &uv, U32 first, U32 count) {
+        for (U32 i = first; i < first + count; ++i) {
+            auto &u = uv[2 * i];
+            auto &v = uv[2 * i + 1];
+            u = std::lerp(tile.u0, tile.u1, std::lerp(margin, 1.f - margin, (u - tile.u0) / (tile.u1 - tile.u0)));
+            v = std::lerp(tile.v0, tile.v1, std::lerp(begin, end, (v - tile.v0) / (tile.v1 - tile.v0)));
+        }
+    };
+    remap(out.index_uv, card.first_index, card.index_count);
+    remap(out.quad_index_uv, card.first_quad_index, card.quad_index_count);
 }
 
 void finish_realistic_motion(const CardV2Context &ctx, CardV2Geometry &out, std::span<const FaceId> plaits) {

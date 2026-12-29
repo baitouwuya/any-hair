@@ -1347,8 +1347,8 @@ void prepare_groom(StructuralSolve &result, const MeshView &mesh, const SolveOpt
     result.stats.trace_emit_ms = elapsed(stage);
 }
 
-// A null witness sink is the full Head Hair pipeline. Only legacy Cards v1
-// needs the measured sidecar and its different shaft-radius policy.
+// Cards v1 also requests measured sections. Recording them must not change
+// the rooted population that determines ABI 101 guide IDs.
 GroomDraft refine_draft(StructuralSolve &structure, const SolveOptions &o, CardWitnesses *witnesses,
                         double &crown_flow_ms, bool keep_field = false, bool head_groom = false) {
     auto &[a, f, field, traces] = structure.analysis;
@@ -1375,12 +1375,10 @@ GroomDraft refine_draft(StructuralSolve &structure, const SolveOptions &o, CardW
     root_groom(a, f, field, o, draft);
     // Bound every rooted fallback before refinement and its spline tube
     // certification, not just the final world-space display buffers.
-    if (!witnesses) {
-        for (const auto &curve : draft.curves) {
-            const float ceiling = shaft_ceiling(a, o, curve);
-            for (auto &point : std::span(draft.points).subspan(curve.points.first, curve.points.count))
-                point.radius = std::min(point.radius, ceiling);
-        }
+    for (const auto &curve : draft.curves) {
+        const float ceiling = shaft_ceiling(a, o, curve);
+        for (auto &point : std::span(draft.points).subspan(curve.points.first, curve.points.count))
+            point.radius = std::min(point.radius, ceiling);
     }
     profile.root_groom_ms = lap();
     crown_flow_ms = refine_rooted_curves(a, f, field, o, draft, head_groom);
@@ -1392,11 +1390,45 @@ GroomDraft refine_draft(StructuralSolve &structure, const SolveOptions &o, CardW
     return draft;
 }
 
+struct HeadBinding {
+    motion_detail::MacroReduction reduction{};
+    std::vector<motion_detail::DriverMatch> drivers;
+};
+
+// Cards v1 stores indices into the public ABI 101 guide prefix. Bind after
+// rooting, with the same basin labels, reduction and fallback as the groom.
+HeadBinding bind_head_guides(const SourceAnalysis &a, const FlowAndFeatures &f, const SolveOptions &o,
+                             GroomDraft &draft, MtgSolveStats &stats) {
+    HeadBinding binding;
+    if (a.strips.empty()) {
+        const auto macro_start = Clock::now();
+        validate_head_layout(a, draft);
+        // Solve-local labels follow the guide compaction. They never enter the ABI.
+        std::vector<int> basins(draft.curves.size(), -1);
+        if (!f.tail_ties.empty())
+            tail_detail::trace_tail_basins(a, f, o, draft, basins);
+        binding.reduction = motion_detail::reduce_macro_guides(a, f, o, draft, &basins);
+        validate_head_layout(a, draft);
+        binding.drivers = motion_detail::classify_drivers(a, draft, basins);
+        for (std::size_t i = 0; i < draft.curves.size(); ++i) {
+            const auto &c = draft.curves[i];
+            if (unsigned(c.lock_id) >= o.max_macro_locks || c.lock_id != draft.curves[c.guide_curve_index].lock_id)
+                throw SolveError(MTG_INTERNAL_ERROR, "Head groom has an invalid motion lock");
+            if (binding.reduction.after < binding.reduction.before &&
+                binding.drivers[i] == motion_detail::DriverMatch::incompatible)
+                throw SolveError(MTG_INTERNAL_ERROR, "Macro binding crossed a driver domain");
+        }
+        draft.postpass.macro_guides_ms = elapsed(macro_start);
+        stats.postpass_ms += draft.postpass.macro_guides_ms;
+    }
+    return binding;
+}
+
 template <bool Cards, class Finish>
 void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finish finish,
                   const ExplicitScalpInput *scalp = nullptr, const MtgNeuralFlowPriorV1 *prior = nullptr) {
     auto o = validate_options(config);
-    o.allow_strips = !Cards && !scalp && !prior;
+    o.allow_strips = !scalp && !prior;
     const auto mesh = validate_mesh(source);
     const auto validated_prior = validate_flow_prior(prior, source->triangle_count);
     const std::uint64_t renders = o.render_budget();
@@ -1417,17 +1449,18 @@ void solve_draft(const MtgInputMesh *source, const MtgSolveConfig *config, Finis
         const auto comb_ms = refine_rooted_curves(a, f, field, o, draft);
         draft.postpass.rooted_refinement_ms = elapsed(clearance);
         structure.stats.postpass_ms = elapsed(start);
-        finish(mesh, a, f, o, draft, CardWitnesses{}, structure.stats, 0., 0., comb_ms, a.strips.size(), 0);
+        finish(mesh, a, f, o, draft, CardWitnesses{}, HeadBinding{}, structure.stats, 0., 0., comb_ms, a.strips.size(), 0);
         return;
     }
-    prepare_groom(structure, mesh, o, false, validated_prior ? &*validated_prior : nullptr, !Cards);
+    prepare_groom(structure, mesh, o, false, validated_prior ? &*validated_prior : nullptr, true);
     const auto &traces = structure.analysis.traces;
     const auto path_count = traces.paths.size();
     const auto refill_count = traces.refill_paths;
     double crown_flow_ms{};
     CardWitnesses card_witnesses;
-    auto draft = refine_draft(structure, o, Cards ? &card_witnesses : nullptr, crown_flow_ms, false, !Cards);
-    finish(mesh, structure.analysis.source, structure.analysis.flow, o, draft, card_witnesses,
+    auto draft = refine_draft(structure, o, Cards ? &card_witnesses : nullptr, crown_flow_ms, false, true);
+    const auto binding = bind_head_guides(structure.analysis.source, structure.analysis.flow, o, draft, structure.stats);
+    finish(mesh, structure.analysis.source, structure.analysis.flow, o, draft, card_witnesses, binding,
            structure.stats, structure.dijkstra_ms, structure.tracing_ms, crown_flow_ms, path_count, refill_count);
 }
 
@@ -1507,31 +1540,10 @@ void solve(const MtgInputMesh *source, const MtgSolveConfig *config, const MtgSc
         invalid("Destination must be an empty native result");
     const auto explicit_scalp = validate_scalp_input(scalp);
     solve_draft<false>(source, config, [&](const MeshView &mesh, const SourceAnalysis &a,
-        const FlowAndFeatures &f, const SolveOptions &o, GroomDraft &draft, const CardWitnesses &,
-        MtgSolveStats &stats, double dijkstra_ms, double tracing_ms, double crown_flow_ms,
+        const FlowAndFeatures &f, const SolveOptions &o, const GroomDraft &draft, const CardWitnesses &,
+        const HeadBinding &binding, MtgSolveStats &stats, double dijkstra_ms, double tracing_ms, double crown_flow_ms,
         std::size_t path_count, std::uint32_t refill_count) {
-        motion_detail::MacroReduction reduction{};
-        std::vector<motion_detail::DriverMatch> drivers;
-        if (a.strips.empty()) {
-            const auto macro_start = Clock::now();
-            validate_head_layout(a, draft);
-            // Solve-local labels follow the guide compaction. They never enter the ABI.
-            std::vector<int> basins(draft.curves.size(), -1);
-            if (!f.tail_ties.empty())
-                tail_detail::trace_tail_basins(a, f, o, draft, basins);
-            reduction = motion_detail::reduce_macro_guides(a, f, o, draft, &basins);
-            validate_head_layout(a, draft);
-            drivers = motion_detail::classify_drivers(a, draft, basins);
-            for (std::size_t i = 0; i < draft.curves.size(); ++i) {
-                const auto &c = draft.curves[i];
-                if (unsigned(c.lock_id) >= o.max_macro_locks || c.lock_id != draft.curves[c.guide_curve_index].lock_id)
-                    throw SolveError(MTG_INTERNAL_ERROR, "Head groom has an invalid motion lock");
-                if (reduction.after < reduction.before && drivers[i] == motion_detail::DriverMatch::incompatible)
-                    throw SolveError(MTG_INTERNAL_ERROR, "Macro binding crossed a driver domain");
-            }
-            draft.postpass.macro_guides_ms = elapsed(macro_start);
-            stats.postpass_ms += draft.postpass.macro_guides_ms;
-        }
+        const auto &[reduction, drivers] = binding;
         const auto stage = Clock::now();
         auto storage = std::make_unique<GroomStorage>(pack_groom(mesh, a, f, o, draft, stats, drivers));
         FeatureCounts features;
@@ -1599,7 +1611,7 @@ void solve_cards(const MtgInputMesh *source, const MtgSolveConfig *config,
     const auto cards = validate_card_options(card_config);
     solve_draft<true>(source, config, [&](const MeshView &mesh, const SourceAnalysis &a,
         const FlowAndFeatures &f, const SolveOptions &o, const GroomDraft &draft, const CardWitnesses &witnesses,
-        MtgSolveStats &, double, double, double, std::size_t, std::uint32_t) {
+        const HeadBinding &, MtgSolveStats &, double, double, double, std::size_t, std::uint32_t) {
         auto storage = std::make_unique<CardStorage>();
         fit_cards(mesh, a, f, o, draft, witnesses, cards, *storage);
         const auto &frame = a.frame;
@@ -1675,6 +1687,7 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     auto o = validate_options(config, false);
     const auto mesh = validate_mesh(source);
     const bool anime = cards.style == AH_CARD_STYLE_ANIME_VROID_TUBE;
+    const bool blades = anime && cards.material == AH_CARD_MATERIAL_OPAQUE_GRADIENT;
     // V2 ignores the caller's strand/CV/lock limits. Keep the full guide
     // cap, all four volume layers and the regular Head Hair precision passes.
     if (!anime)
@@ -1683,12 +1696,14 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     SolveRangePool range_pool;
 #endif
     auto structure = analyze_structure(*source, mesh, config, o, scalp ? &*scalp : nullptr);
-    if (anime) {
-        prepare_structure_field(structure, mesh, o, true, nullptr);
-        extend_card_flow_potential(structure.analysis);
-    } else {
+    // The layered solver traces cheeks and outgoing plaits from rooted
+    // structural lanes. It needs their attachment routes, not render fibers.
+    if (!anime || blades)
         prepare_groom(structure, mesh, o, true);
-    }
+    else
+        prepare_structure_field(structure, mesh, o, true, nullptr);
+    if (anime)
+        extend_card_flow_potential(structure.analysis);
     const auto stage02_ms = elapsed(stage02_start);
 
     const auto backend_start = Clock::now();
@@ -1696,11 +1711,15 @@ void solve_cards_v2(const MtgInputMesh *source, const MtgSolveConfig *config,
     storage->tiles = make_card_v2_tiles(cards);
     const CardV2Context ctx{mesh, structure.analysis, structure.locks, o, cards, storage->tiles};
     auto &geometry = storage->geometry;
-    if (anime) {
+    if (blades) {
+        // Opaque VRoid layers use closed lofts and share their motion guides.
+        build_anime_cards_v2(ctx, geometry);
+        validate_card_v2_geometry(ctx, geometry);
+    } else if (anime) {
         const auto graph = wlr::build_evidence(ctx.analysis, o);
         auto solution = wlr::fit_ribbons(ctx.analysis, graph);
-        wlr::solve_coverage(ctx.analysis, graph, cards.triangle_budget, solution,
-                            cards.material == AH_CARD_MATERIAL_OPAQUE_GRADIENT);
+        // Alpha-atlas locks retain their fitted ribbons and interior curtain.
+        wlr::solve_coverage(ctx.analysis, graph, cards.triangle_budget, solution, /*opaque=*/false);
         emit_wlr_cards(ctx, solution, geometry);
         validate_card_v2_geometry(ctx, geometry);
         validate_wlr_geometry(ctx, geometry, solution);

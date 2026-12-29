@@ -1070,23 +1070,34 @@ class _SectionDistance:
         self.active = np.abs(self.coeff) > 0.
         degree = np.bincount(self.indices[self.active], minlength=len(rest))
         self.relaxation = np.minimum(1., 1.4 / np.maximum(1, np.max(degree[self.indices], axis=(1, 2))))
+        self.scatter = self.indices[self.active]
+        self.link = np.nonzero(self.active)[0]
 
     def delta(self, x):
-        return np.sum(self.coeff[..., None] * x[self.indices], axis=(1, 2))
+        return np.einsum('ijk,ijkl->il', self.coeff, np.take(x, self.indices, axis=0))
 
-    def solve(self, x, inv_mass, h):
-        if not len(self.lam):
-            return
-        direction = self.delta(x)
-        distance = np.linalg.norm(direction, axis=1)
+    def solve(self, x, inv_mass, h, iterations):
+        """Relax a section until its residual fits the interpolated cage."""
         weights = inv_mass[self.indices]
         alpha = self.compliance / h**2
         denominator = np.sum(weights * self.coeff**2, axis=(1, 2)) + alpha
-        dl = -(distance - self.rest + alpha * self.lam) / denominator * self.relaxation
-        self.lam += dl
-        normal = direction / np.maximum(distance[:, None], 1e-12)
-        correction = (weights * self.coeff * dl[:, None, None])[..., None] * normal[:, None, None, :]
-        np.add.at(x, self.indices[self.active], correction[self.active])
+        scale = -self.relaxation / denominator
+        mobility = (weights * self.coeff)[self.active]
+        for _ in range(iterations):
+            direction = self.delta(x)
+            distance = np.sqrt(np.einsum('ij,ij->i', direction, direction))
+            error = distance - self.rest
+            dl = (error + alpha * self.lam) * scale
+            self.lam += dl
+            impulse = direction * (dl / np.maximum(distance, 1e-12))[:, None]
+            # Gather only nonzero interpolation weights. Scatter by particle
+            # with one segmented sum per axis, including shared lobe joints.
+            for dst, src in zip(x.T, impulse.T, strict=True):
+                dst += np.bincount(self.scatter, mobility * src[self.link], minlength=len(x))
+            # Work in skull radii. Keep headroom for the subsequent collision
+            # step, but do not spend 24 sweeps on an already settled section.
+            if np.max(np.abs(error)) < .020:
+                break
 
 
 class _CardBundleChain:
@@ -1494,6 +1505,97 @@ class _DiscreteLockSpringBone:
             rig.material[rope['rows']] = qr
 
 
+class _RibbonContacts:
+    """Rest-space vertex/triangle witnesses between the lining and outer shingles."""
+
+    def __init__(self, rig):
+        from mathutils.bvhtree import BVHTree
+
+        v, triangles, rows = rig.rest_vertices, rig.tris, rig.rows
+        # The layer numbers are roles, not a depth sort. BASE and LINING
+        # support BODY, HERO and BREAKUP. A braid can return over itself, so
+        # retain the measured side of each face, including on a turned lobe.
+        inner = np.isin(rows['layer_id'][rig.vertex_row], (0, 3))
+        hits = []
+        for side in (True, False):
+            faces = triangles[inner[triangles[:, 0]] == side]
+            if not len(faces):
+                continue
+            tree = BVHTree.FromPolygons(v.tolist(), faces.tolist(), all_triangles=True)
+            for vertex in np.flatnonzero(inner != side):
+                _, _, face, _ = tree.find_nearest(v[vertex], .10)
+                if face is not None:
+                    hits.append((vertex, *faces[face]))
+        ids = np.asarray(hits, dtype=np.intp).reshape(-1, 4)
+        p, a, b, c = v[ids.T]
+        ab, ac, ap = b - a, c - a, p - a
+        n = np.cross(ab, ac)
+        area = np.linalg.norm(n, axis=1)
+        normal = n / area[:, None]
+        gap = np.einsum('ij,ij->i', normal, ap)
+        u = np.einsum('ij,ij->i', normal, np.cross(ap, ac)) / area
+        w = np.einsum('ij,ij->i', normal, np.cross(ab, ap)) / area
+        weights = np.column_stack((1. - u - w, u, w))
+        # A witness must lie on the finite shingle. Ignore existing contacts
+        # and edge-on continuations instead of repelling two infinite planes.
+        valid = (weights.min(axis=1) >= -1e-5) & (np.abs(gap) > 1e-5)
+        self.ids = ids[valid]
+        self.rows = rig.vertex_row[self.ids]
+        self.weights = np.column_stack((np.ones(len(self.ids)), -weights[valid]))
+        self.side = np.sign(gap[valid])
+        thickness = rows['rest_thickness'].astype(float) / rig.radius
+        coating = .5 * (thickness[self.rows[:, 0]] +
+                         np.sum(weights[valid] * thickness[self.rows[:, 1:]], axis=1))
+        self.floor = np.minimum(np.abs(gap[valid]) * .85, np.maximum(coating, .001))
+        self.mobile = ~rig.anchored_rows
+
+    def couple(self, profiles, limits, plaits):
+        """Condense the overlap springs to the translating XPBD backbones."""
+        count = len(profiles)
+        owner = np.full(len(self.mobile), -1, dtype=np.intp)
+        travel = np.zeros(len(owner))
+        for i, (rows, weight, _) in enumerate(profiles):
+            if i not in plaits:
+                owner[rows] = i
+                travel[rows] = limits[i, 0] * weight
+        a, b = self.rows[:, :2].T
+        i, j = owner[a], owner[b]
+        linked = (i != j) & (i >= 0) & (j >= 0)
+        # Short contacts at a parting shouldn't synchronize distant tips.
+        # A sustained shingle in the free length has a much larger moment.
+        lever = np.minimum(travel[a], -np.sum(self.weights[:, 1:] * travel[self.rows[:, 1:]], axis=1))
+        stiffness = np.zeros((count, count))
+        np.add.at(stiffness, (i[linked], j[linked]), lever[linked]**2)
+        stiffness += stiffness.T
+        # A long free tail has more rotational inertia than a short fringe.
+        inertia = 1. + .02 * np.bincount(owner[owner >= 0], travel[owner >= 0]**2, minlength=count)
+        # Implicit symmetric coupling preserves a common swing exactly. Solve
+        # once for unit responses so there is no matrix solve at frame time.
+        return np.linalg.solve(np.diag(inertia + stiffness.sum(axis=1)) - stiffness, np.diag(inertia))
+
+    def signed_gap(self, vertices):
+        p, a, b, c = vertices[self.ids.T]
+        n = np.cross(b - a, c - a)
+        n *= (self.side / np.maximum(np.linalg.norm(n, axis=1), 1e-15))[:, None]
+        return np.einsum('ij,ij->i', p - a, n), n
+
+    def project(self, centers, vertices, budget):
+        """Jacobi contact impulse on whole sections, never individual wings."""
+        gap, normal = self.signed_gap(vertices)
+        active = np.flatnonzero(gap < self.floor)
+        if not len(active):
+            return
+        rows = self.rows[active]
+        w = self.weights[active] * self.mobile[rows]
+        impulse = (self.floor[active] - gap[active]) / np.maximum(np.sum(w * w, axis=1), .25)
+        force = (impulse[:, None] * normal[active])[:, None, :] * w[:, :, None]
+        update = np.zeros_like(centers)
+        np.add.at(update, rows, force)
+        degree = np.bincount(rows.ravel(), np.abs(w).ravel(), minlength=len(centers))
+        update /= np.maximum(degree, 1.)[:, None]
+        centers += update * np.minimum(1., budget / np.maximum(np.linalg.norm(update, axis=1), 1e-12))[:, None]
+
+
 class RealisticCardDynamics:
     """Fixed-substep guide XPBD and row-rigid material transport for Cards v2.
 
@@ -1527,6 +1629,9 @@ class RealisticCardDynamics:
         if (not len(g) or self.ends[-1] != len(points) or np.any(g['point_count'] < 2) or
                 not np.array_equal(self.starts, expected)):
             raise ValueError('Invalid guide point partition')
+        if (np.any(g['emergence_index'] >= g['point_count']) or
+                np.any(g['throat_index'] < -1) or np.any(g['throat_index'] >= g['point_count'])):
+            raise ValueError('Invalid Cards v2 emergence or throat address')
         row_ends = r['first_vertex'].astype(np.intp) + r['vertex_count']
         final_row = np.r_[r['card_id'][1:] != r['card_id'][:-1], True]
         # A welded tip ends its blade, which may cover only part of a guide.
@@ -1550,9 +1655,10 @@ class RealisticCardDynamics:
         self.offset = self.rest_vertices - self.row_center[self.vertex_row]
         emergence = self.starts + g['emergence_index']
         knots = points['scalp_arc_u'].astype(np.float64)
-        self.inv_mass = (index > emergence[point_rows]).astype(np.float64)
+        self.head_radii = np.array(motion['head_radii']) / self.radius
         layer0_cards = len(np.unique(r['card_id'][r['layer_id'] == 0]))
         use_discrete = (len(g) <= 256 and len(g) == layer0_cards) if discrete_locks is None else bool(discrete_locks)
+        self.ribbons = not use_discrete and np.all(r['vertex_count'] == 3)
         g, self.path_neighbors = couple_card_guides(self.rest, points['tangent'], g, 1.,
                                                     hanging_only=not use_discrete)
         self.guides = g
@@ -1585,10 +1691,19 @@ class RealisticCardDynamics:
         # section links hold the flare immediately downstream of the tie.
         ties = (g['group_kind'] == 1) & (throat >= 0)
         self.collar_points = self.starts[ties] + throat[ties]
-        throat_prefix = np.full(len(g), -1, dtype=np.intp)
-        throat_prefix[ties] = self.collar_points
-        self.inv_mass[index <= throat_prefix[point_rows]] = 0.
-        release = np.maximum(emergence, throat_prefix)
+        release = np.maximum(emergence, self.starts + throat)
+        if self.ribbons:
+            # A shingle can first become visible far down a hidden approach.
+            # Release that approach at the scalp, retaining its actual root
+            # and every authored collar. Otherwise a second, floating mount
+            # holds the outside of the lock while the underlying length swings.
+            floating = ((g['group_kind'] == 0) & (throat < 0) &
+                        (self.rest[emergence, 2] < -.20) & (emergence > self.starts + 1))
+            approach = (index <= emergence[point_rows]) & (np.linalg.norm(self.rest / self.head_radii, axis=1) <= 1.12)
+            scalp = np.maximum.reduceat(np.where(approach, index, 0), self.starts)
+            release[floating] = np.maximum(self.starts, scalp)[floating]
+        self.inv_mass = (index > release[point_rows]).astype(np.float64)
+        self.pinned_points = np.flatnonzero(self.inv_mass == 0.)
         # Position recovery is local to the mount. Free lengths only see the
         # rod constraints, collisions, aerodynamic drag and inertial forces.
         release_u = knots[release][point_rows]
@@ -1599,7 +1714,6 @@ class RealisticCardDynamics:
         # curvature. Transfer bend through a coarser material rod: a set of
         # finite cross-section rotations with an integrated, inextensible axis.
         self._bind_material_rods(points, knots, release, free_u, throat, use_discrete)
-        self.head_radii = np.array(motion['head_radii']) / self.radius
         self.neck_center = (motion['neck_center_xy'] - self.center[:2]) / self.radius
         self.neck_top = motion['neck_top_radii_xy'] / self.radius
         self.neck_bottom = motion['neck_bottom_radii_xy'] / self.radius
@@ -1620,6 +1734,7 @@ class RealisticCardDynamics:
         self.edge_pairs = np.unique(np.sort(self.tris[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
         self.edge_length = np.linalg.norm(np.diff(self.rest_vertices[self.edge_pairs], axis=1)[:, 0], axis=1)
         self.edge_rows = self.vertex_row[self.edge_pairs]
+        self.tri_rows = self.vertex_row[self.tris]
         self.edge_groups = r['motion_group_id'][self.edge_rows[:, 0]]
         if np.any(self.edge_groups != r['motion_group_id'][self.edge_rows[:, 1]]):
             raise ValueError('Invalid cross-group rendered edge')
@@ -1652,6 +1767,15 @@ class RealisticCardDynamics:
             raise ValueError('Degenerate Cards v2 rest triangle')
         self.vertex_area = np.bincount(self.tris.ravel(), np.repeat(np.sqrt(self.rest_area_squared) / 6., 3),
                                        minlength=len(self.rest_vertices))
+        self.quad_faces = np.empty((0, 2), dtype=np.intp)
+        if self.ribbons:
+            # Native strips publish the two triangles of each quad together.
+            # A welded apex or a loft does not obey this layout.
+            self.quad_faces = np.arange(len(self.tris)).reshape(-1, 2)
+            self.rail_head_floor = np.minimum(1., np.linalg.norm(self.rest_vertices / self.head_radii, axis=1))
+            self.rail_neck_floor = self._neck_distance(self.rest_vertices)[0].clip(max=1.)
+        self.rest_folds = self._folds(self.rest_tri_n)
+        self.contacts = _RibbonContacts(self) if self.ribbons else None
         self._fit_bundle_profiles(use_discrete)
         self.springbone = _DiscreteLockSpringBone(self) if use_discrete else None
         if self.springbone is not None:
@@ -1816,16 +1940,26 @@ class RealisticCardDynamics:
         from heapq import heapify, heappop, heappush
 
         edge_rows = self.edge_rows
-        tri_rows = self.vertex_row[self.tris]
+        tri_rows = self.tri_rows
         tri = self.rest_vertices[self.tris]
         # Because each row translates rigidly, the triangle altitude bounds
         # the signed area change between its two rows, even at a folded tip.
         same = tri_rows == np.roll(tri_rows, -1, axis=1)
         base = np.linalg.norm(np.roll(tri, -1, axis=1) - tri, axis=2)
         height = np.sqrt(self.rest_area_squared) / np.maximum(np.max(np.where(same, base, 0.), axis=1), 1e-12)
+        turn_room = .52 * height
+        if self.ribbons:
+            # A rigid translation of one section by d turns either incident
+            # triangle through at most asin(|d| / altitude). Split the remaining
+            # dihedral angle between both triangles, including short diagonals.
+            normal = self.rest_tri_n / np.sqrt(self.rest_area_squared[:, None])
+            a, b = self.quad_faces.T
+            cosine = np.einsum('ij,ij->i', normal[a], normal[b]).clip(0., 1.)
+            reserve = np.sin(.5 * np.arcsin(cosine))
+            turn_room = np.minimum(turn_room, height * np.repeat(.88 * reserve, 2))
         pairs = np.concatenate((edge_rows, tri_rows[:, [0, 1]], tri_rows[:, [1, 2]],
                                 tri_rows[:, [2, 0]], self.layer_pairs, self.neighbor_pairs))
-        limits = np.concatenate((.193 * self.edge_length, np.tile(.52 * height, 3),
+        limits = np.concatenate((.193 * self.edge_length, np.tile(turn_room, 3),
                                  np.full(len(self.layer_pairs), .018), np.full(len(self.neighbor_pairs), .047)))
         # Reserve a small rest-space budget for the local guide detail. A
         # narrow or folded rail has less clearance than the average card.
@@ -1833,10 +1967,16 @@ class RealisticCardDynamics:
         budget = np.full(len(self.rows), np.inf)
         np.minimum.at(budget, edge_rows.ravel(), np.repeat(.011 * self.edge_length, 2))
         np.minimum.at(budget, tri_rows.ravel(), np.repeat(.085 * height, 3))
+        if self.ribbons:
+            np.minimum.at(budget, tri_rows.ravel(), np.repeat(.04 * turn_room, 3))
         offset = np.maximum.reduceat(np.linalg.norm(self.offset, axis=1), self.rows['first_vertex'])
         capacity = self.detail_displacement + 2. * self.detail_angle * offset
         budget = np.minimum(budget, capacity * 100.)
         self.detail_weight = self.row_release_blend * budget / np.hypot(budget, capacity)
+        if self.ribbons:
+            # Share the available translation/turn budget with contact repair.
+            self.contact_budget = np.minimum(.65 * budget, .0009)
+            self.detail_weight *= .35
         adjacency = [[] for _ in self.rows]
         # Tail links bound translations. For a plait, undo the common
         # rotation of either row. The remaining change is bounded by the
@@ -1847,11 +1987,11 @@ class RealisticCardDynamics:
         self.swing_scale = None
         if not discrete:
             pair_kind = kind[pairs[:, 0]]
-            if not self.bundles:
+            if not self.bundles or self.ribbons:
                 # Hanging hair swings farther across the fall than along it.
                 # Bound the squared length change of each edge in the same
                 # ellipsoid used for skinning, including the quadratic term.
-                self.swing_scale = np.array([1., 1., .55])
+                self.swing_scale = np.array([1., 1., 0. if self.ribbons else .55])
                 a, b = self.edge_pairs.T
                 chord = self.rest_vertices[a] - self.rest_vertices[b]
                 lever = np.linalg.norm(chord * self.swing_scale, axis=1)
@@ -1860,7 +2000,9 @@ class RealisticCardDynamics:
                 # Compression can be more restrictive for nearly axial links.
                 room = (1. - .807**2) * self.edge_length**2
                 compress = room / np.maximum(2. * lever, 1e-12)
-                link_limits[:len(chord)] = np.maximum(.193 * self.edge_length, np.minimum(stretch, compress))
+                horizontal = np.maximum(.193 * self.edge_length, np.minimum(stretch, compress))
+                translating = pair_kind[:len(chord)] != 2
+                link_limits[:len(chord)] = np.where(translating, horizontal, link_limits[:len(chord)])
             # A loose sheet translates as a common carrier, without the
             # angular lever of a bundle. Reserve 0.002R for independent
             # detail at the two ends of each cross-card link.
@@ -1869,7 +2011,7 @@ class RealisticCardDynamics:
                 loose = pair_kind[-links:] == 0
                 slack = np.r_[np.full(len(self.layer_pairs), .023), np.full(len(self.neighbor_pairs), .057)]
                 link_limits[-links:] = np.where(loose, slack, link_limits[-links:])
-            link_limits[pair_kind == 1] *= .87
+            link_limits[pair_kind == 1] *= .96 if self.ribbons else .87
             relative = np.zeros_like(self.row_center)
             for i, (rows, pivot) in enumerate(zip(self.bundle_rows, self.bend_pivots, strict=True)):
                 if kind[rows[0]] == 2:
@@ -1909,6 +2051,21 @@ class RealisticCardDynamics:
             if a != b:
                 adjacency[a].append((b, limit))
                 adjacency[b].append((a, limit))
+        if self.ribbons:
+            # Neighboring loose clumps share the same XPBD carrier even if
+            # they have different guide domains. Bound their differential
+            # travel at overlapping surfaces, not just along individual rods.
+            domain = self.rows['motion_group_id']
+            contact = self.contacts
+            a = contact.rows[:, 0]
+            b = contact.rows[np.arange(len(a)), np.argmin(contact.weights, axis=1)]
+            coherent = ((kind[a] == 0) & (kind[b] == 0)) | ((kind[a] == 1) & (domain[a] == domain[b]))
+            a, b = a[coherent], b[coherent]
+            delta = self.row_center[a] - self.row_center[b]
+            slack = .22 * np.abs(delta[:, 2]) + .06 * np.linalg.norm(delta[:, :2], axis=1)
+            for i, j, limit in zip(a, b, slack, strict=True):
+                adjacency[i].append((j, limit))
+                adjacency[j].append((i, limit))
         profiles = [(rows, weight, extent) for rows, (weight, extent) in
                     zip(self.bundle_rows, self.bundle_profile, strict=True)]
         kinds = [self.guides['group_kind'][members[0]] for members in self.bundles]
@@ -1924,9 +2081,15 @@ class RealisticCardDynamics:
             self.carrier_limit[kinds == 0] *= .82
             # Long ribbons distribute the bend from the tied throat to the tip.
             self.carrier_limit[kinds == 1] *= 1.12
-        gains = (3.35, 1.1, 2.62) if discrete else (5.8, 1.32, 5.3)
+        gains = (3.35, 1.1, 2.62) if discrete else (5.8, 1.65 if self.ribbons else 1.32, 5.3)
         self.carrier_gain = np.array(gains)[kinds, None]
-        self.carrier_response = np.array([13. if discrete else 14., 8., 11.])[kinds, None]
+        response = 10. if self.ribbons else (13. if discrete else 14.)
+        # Multiple lofts can share a loose guide. The long lever to a welded
+        # tip amplifies reversals at the shoulder. Give that carrier the
+        # damped response of a hanging bundle, keeping its travel and gain.
+        if not discrete and np.all(np.isin(self.rows['vertex_count'], (1, 4))):
+            response = 8.
+        self.carrier_response = np.array([response, 8., 11.])[kinds, None]
         if not discrete:
             # The critically damped step acceleration scales as travel * omega².
             # Blend the local response into an acceleration-limited pendulum
@@ -1943,7 +2106,21 @@ class RealisticCardDynamics:
                     limit = .55 * (self.row_center[a, 2] - self.row_center[b, 2])
                     adjacency[a].append((b, limit))
                     adjacency[b].append((a, limit))
-        self.plait_angle_limit = .54
+        self.plait_angle_limit = .57 if self.ribbons else .54
+        if self.ribbons:
+            # Evaluate the swing in physical shell space. A shared depth has
+            # the same lever even on overlapping cards with different lengths
+            # and hidden routes. The edge graph below propagates exceptions at
+            # mounts, narrow turns and the inner collision surface.
+            clearance = self._ribbon_clearance()
+            for i, (rows, weight, _) in enumerate(profiles):
+                if kinds[i] == 2:
+                    continue
+                depth = np.maximum(-self.row_center[rows, 2] - .14, 0.)
+                travel = .255 * depth + .010 * _smoothstep(clearance[rows] / .42)
+                travel = np.minimum(travel, clearance[rows])
+                weight[:] = np.minimum(1., travel / self.carrier_limit[i, 0])
+                weight[self.anchored_rows[rows]] = 0.
         for i, (rows, weight, _) in enumerate(profiles):
             amplitude = self.plait_angle_limit if i in self.plait_bends else self.carrier_limit[i, 0]
             values = np.zeros(len(self.rows))
@@ -1961,6 +2138,10 @@ class RealisticCardDynamics:
                         heappush(queue, (candidate, b))
             weight[:] = values[rows] / amplitude
 
+        if self.ribbons:
+            self.coupling = self.contacts.couple(profiles, self.carrier_limit, self.plait_bends)
+            if self.loose_carrier is not None:
+                self._bind_ribbon_turn(turn_room, offset)
         self.bends = []
         if not discrete:
             for i, pivot in enumerate(self.bend_pivots):
@@ -1968,6 +2149,32 @@ class RealisticCardDynamics:
                 if i not in self.plait_bends:
                     self.bends.append((i, self._bend_profile(rows, pivot, weight * self.carrier_limit[i, 0],
                                                              pairs, limits, offset)))
+
+    def _bind_ribbon_turn(self, turn_room, offset):
+        """Fit the free transverse rotation left after transporting the strip."""
+        rows, weight, _ = self.carrier_profiles[-1]
+        travel = np.zeros(len(self.rows))
+        travel[rows] = weight * self.carrier_limit[-1, 0]
+        # The worst horizontal swing aligns with an edge's horizontal
+        # projection. Split the residual length budget between its two ends.
+        a, b = self.edge_pairs.T
+        d = self.rest_vertices[a] - self.rest_vertices[b]
+        change = np.abs(np.diff(travel[self.edge_rows], axis=1)[:, 0])
+        longest = np.hypot(np.linalg.norm(d[:, :2], axis=1) + change, d[:, 2])
+        reserve = .5 * np.maximum(1.17 * self.edge_length - longest, 0.)
+        room = np.full(len(self.rows), np.inf)
+        np.minimum.at(room, self.edge_rows.ravel(), np.repeat(reserve, 2))
+        np.minimum.at(room, self.tri_rows.ravel(), np.repeat(.08 * turn_room, 3))
+        # Transport the width direction through the same depth gradient as
+        # the center. Rotate all three columns together to retain their camber.
+        rails = self.rest_vertices.reshape(-1, 3, 3)
+        span = rails[rows, 2] - rails[rows, 0]
+        side = span / np.maximum(np.linalg.norm(span, axis=1, keepdims=True), 1e-12)
+        slope = np.minimum(.255, travel[rows] / np.maximum(.1, -.14 - self.row_center[rows, 2]))
+        # Limit the response at bind time. Clipping the angle each frame
+        # introduces a kink in angular velocity at a change of direction.
+        limit = np.minimum(.028, .5 * room[rows] / np.maximum(offset[rows], 1e-12))
+        self.wing_gradient = side * np.clip(-.5 * slope * side[:, 2], -limit, limit)[:, None]
 
     def _bend_profile(self, rows, pivot, travel, pairs, limits, offset):
         """One continuous rest-depth rotation field for all lobes of a rope."""
@@ -2120,6 +2327,8 @@ class RealisticCardDynamics:
             self.springbone.reset()
             self.skin_center_filter = np.repeat(self.row_center[None], 4, axis=0)
             self.skin_rotation_filter = np.repeat(self.material[None], 4, axis=0)
+            self.domain_scale_filter = np.ones((2, len(self.guides)))
+        self.group_safety_scale = {}
         self.frame_flips = 0
 
     def _neck_distance(self, local):
@@ -2130,6 +2339,37 @@ class RealisticCardDynamics:
         radius = self.neck_bottom + t * (self.neck_top - self.neck_bottom)
         radial = (local[:, :2] - self.neck_center) / radius
         return np.sqrt(np.sum(radial**2, axis=1) + 1e-12), radius
+
+    def _ribbon_clearance(self):
+        """Conservative lateral travel to the two proxies, on all three rails."""
+        v = self.rest_vertices
+        gap = (np.linalg.norm(v / self.head_radii, axis=1) - 1.) * self.head_radii.min()
+        if self.neck_enabled:
+            distance, radii = self._neck_distance(v)
+            side = (distance - 1.) * radii.min(axis=1)
+            cap = np.maximum(self.neck_z[0] - v[:, 2], v[:, 2] - self.neck_z[1])
+            gap = np.minimum(gap, np.maximum(side, cap))
+        return np.maximum(0., np.minimum.reduceat(gap, self.rows['first_vertex']) - .004)
+
+    def _project_colliders(self, wings):
+        """Lift a whole cross section by its most constrained rendered rail."""
+        vertices = self.skin_centers[self.vertex_row] + wings
+        distance = np.linalg.norm(vertices / self.head_radii, axis=1)
+        push = self.rail_head_floor - distance
+        correction = vertices * (np.maximum(push, 0.) / np.maximum(distance, 1e-12))[:, None]
+        if self.neck_enabled:
+            neck, _ = self._neck_distance(vertices)
+            inside = (vertices[:, 2] >= self.neck_z[0]) & (vertices[:, 2] <= self.neck_z[1])
+            amount = np.where(inside, np.maximum(self.rail_neck_floor - neck, 0.), 0.)
+            correction[:, :2] += (vertices[:, :2] - self.neck_center) * (amount / neck)[:, None]
+        magnitude = np.einsum('ij,ij->i', correction, correction).reshape(-1, 3)
+        active = np.flatnonzero((magnitude.max(axis=1) > 0.) & ~self.anchored_rows)
+        rail = self.rows['first_vertex'][active] + magnitude[active].argmax(axis=1)
+        self.skin_centers[active] += correction[rail]
+
+    def _folds(self, normal):
+        a, b = self.quad_faces.T
+        return np.einsum('ij,ij->i', normal[a], normal[b]) <= 0.
 
     def _collide(self, x, rotation, translation):
         # A smooth penalty in collider space retains authored clearance. The
@@ -2189,8 +2429,8 @@ class RealisticCardDynamics:
                 x[a] -= w[a, None] * change
                 x[b] += w[b, None] * change
             for kind, cage in self.cages.items():
-                for _ in range(24 if kind == 2 else 3):
-                    cage.solve(x, w, h)
+                if len(cage.lam):
+                    cage.solve(x, w, h, 24 if kind == 2 else 3)
             self._collide(x, rotation, translation)
         self.velocity = (x - x0) / h
         self.x = x
@@ -2235,6 +2475,8 @@ class RealisticCardDynamics:
             # it before integrating the compliant response, so the response
             # itself stays inside the bound by convex integration.
             drive = _soft_bound(self.carrier_gain * drive, self.carrier_limit)
+            if self.ribbons:
+                drive = self.carrier_limit * (self.coupling @ (drive / self.carrier_limit))
             decay = np.exp(-self.carrier_response * h)
             old_response = self.backbone_response
             self.backbone = (drive + decay * (self.backbone - drive
@@ -2271,6 +2513,12 @@ class RealisticCardDynamics:
                 if self.swing_scale is not None:
                     offset = offset * self.swing_scale
                 self.skin_centers[rows] += weight[:, None] * offset
+        if self.ribbons and self.loose_carrier is not None:
+            rows = self.loose_carrier[0]
+            direction = self.backbone[-1] / self.carrier_limit[-1]
+            axis = np.cross(self.wing_gradient, direction)
+            turn = _unit(np.column_stack((np.ones(len(axis)), axis)))
+            self.material[rows] = _compose_quaternion(turn, self.material[rows])
         self._bend_sections()
 
     def _limit_discrete_skin(self):
@@ -2308,7 +2556,11 @@ class RealisticCardDynamics:
                                     / self.edge_length[gathered] - 1.)
         peak = np.zeros(len(self.guides))
         np.maximum.at(peak, edge_domain, demand)
-        scale *= (1. + (peak / .30) ** 8) ** (-.125)
+        raw_factor = (1. + (peak / .26) ** 6) ** (-1. / 6.)
+        for stage in range(len(self.domain_scale_filter)):
+            self.domain_scale_filter[stage] += alpha * (raw_factor - self.domain_scale_filter[stage])
+            raw_factor = self.domain_scale_filter[stage]
+        scale *= raw_factor
         weight = scale[domain, None]
         self.skin_centers = self.row_center + weight * (centers - self.row_center)
         self.material = _unit(q_id + weight * (material - q_id))
@@ -2319,67 +2571,154 @@ class RealisticCardDynamics:
         self.skin_centers[fixed] = self.row_center[fixed]
         self.material[fixed] = (1., 0., 0., 0.)
         wings = _rotate_quaternion(self.material[self.vertex_row], self.offset)
+        if self.contacts is not None:
+            self.contacts.project(self.skin_centers, self.skin_centers[self.vertex_row] + wings,
+                                  self.contact_budget)
+            self._project_colliders(wings)
         a, b = self.edge_pairs.T
-        # A short diagonal can be the limiting edge even on an inextensible
-        # centerline. Accumulate simultaneous corrections on its two sections.
-        for _ in range(6):
+        layer_rest = (np.linalg.norm(self.row_center[self.layer_pairs[:, 0]] -
+                                     self.row_center[self.layer_pairs[:, 1]], axis=1)
+                      if len(self.layer_pairs) else np.empty(0))
+        # A short diagonal or paired layer/neighbor constraint can reach its
+        # limit locally; relax those local row pairs smoothly before any
+        # group-wide safety fallback so an entire braid never snaps by 0.8x.
+        for _ in range(10):
+            changed = False
+            if len(self.layer_pairs):
+                li, lj = self.layer_pairs.T
+                diff = self.skin_centers[li] - self.skin_centers[lj]
+                dist = np.linalg.norm(diff, axis=1)
+                bad_l = np.flatnonzero(np.abs(dist - layer_rest) > .0215)
+                if len(bad_l):
+                    changed = True
+                    ii, jj = li[bad_l], lj[bad_l]
+                    mov = (~fixed[ii]).astype(float) + (~fixed[jj])
+                    cur, rst = dist[bad_l], layer_rest[bad_l]
+                    goal = np.clip(cur, np.maximum(0., rst - .0215), rst + .0215)
+                    corr = diff[bad_l] * ((cur - goal) / np.maximum(cur * mov, 1e-14))[:, None]
+                    delta = np.zeros_like(self.skin_centers)
+                    np.add.at(delta, ii, -corr)
+                    np.add.at(delta, jj, corr)
+                    deg = np.bincount(np.r_[ii, jj], minlength=len(delta))
+                    upd = (deg > 0) & ~fixed
+                    self.skin_centers[upd] += delta[upd] / deg[upd, None]
+            if len(self.neighbor_pairs):
+                ni, nj = self.neighbor_pairs.T
+                diff = self.skin_centers[ni] - self.skin_centers[nj]
+                dist = np.linalg.norm(diff, axis=1)
+                bad_n = np.flatnonzero(dist - self.neighbor_rest_length > .054)
+                if len(bad_n):
+                    changed = True
+                    ii, jj = ni[bad_n], nj[bad_n]
+                    mov = (~fixed[ii]).astype(float) + (~fixed[jj])
+                    cur = dist[bad_n]
+                    goal = self.neighbor_rest_length[bad_n] + .054
+                    corr = diff[bad_n] * ((cur - goal) / np.maximum(cur * mov, 1e-14))[:, None]
+                    delta = np.zeros_like(self.skin_centers)
+                    np.add.at(delta, ii, -corr)
+                    np.add.at(delta, jj, corr)
+                    deg = np.bincount(np.r_[ii, jj], minlength=len(delta))
+                    upd = (deg > 0) & ~fixed
+                    self.skin_centers[upd] += delta[upd] / deg[upd, None]
             local = self.skin_centers[self.vertex_row] + wings
             length = np.linalg.norm(local[b] - local[a], axis=1)
-            bad = np.flatnonzero(abs(length - self.edge_length) > .198 * self.edge_length)
-            if not len(bad):
+            bad = np.flatnonzero(abs(length - self.edge_length) > .192 * self.edge_length)
+            if len(bad):
+                changed = True
+                i, j = self.edge_rows[bad].T
+                movable = (~fixed[i]).astype(float) + (~fixed[j])
+                current, rest = length[bad], self.edge_length[bad]
+                goal = np.clip(current, .809 * rest, 1.191 * rest)
+                correction = (local[b[bad]] - local[a[bad]]) * (
+                    (current - goal) / np.maximum(current * movable, 1e-14))[:, None]
+                delta = np.zeros_like(self.skin_centers)
+                np.add.at(delta, i, correction)
+                np.add.at(delta, j, -correction)
+                degree = np.bincount(np.r_[i, j], minlength=len(delta))
+                update = (degree > 0) & ~fixed
+                self.skin_centers[update] += delta[update] / degree[update, None]
+            if not changed:
                 break
-            i, j = self.edge_rows[bad].T
-            movable = (~fixed[i]).astype(float) + (~fixed[j])
-            current, rest = length[bad], self.edge_length[bad]
-            goal = np.clip(current, .803 * rest, 1.197 * rest)
-            correction = (local[b[bad]] - local[a[bad]]) * (
-                (current - goal) / np.maximum(current * movable, 1e-14))[:, None]
-            delta = np.zeros_like(self.skin_centers)
-            np.add.at(delta, i, correction)
-            np.add.at(delta, j, -correction)
-            degree = np.bincount(np.r_[i, j], minlength=len(delta))
-            update = (degree > 0) & ~fixed
-            self.skin_centers[update] += delta[update] / degree[update, None]
 
         # Certify both the mesh-space result and Blender's float32 storage.
-        # If projections conflict, backtrack only the affected effective
-        # domains. All edges and pair constraints are internal to a domain.
+        # Keep quaternion rotations on their 4-pole filtered C3 trajectory during
+        # gentle center-only recovery so rotational jerk stays near zero.
         groups = self.rows['motion_group_id']
-        for attempt in range(10):
+        if self.group_safety_scale:
+            for gid in list(self.group_safety_scale):
+                s = min(1., self.group_safety_scale[gid] + .022)
+                if s >= .9999:
+                    del self.group_safety_scale[gid]
+                else:
+                    self.group_safety_scale[gid] = s
+                    g_rows = (groups == gid) & ~fixed
+                    self.skin_centers[g_rows] = self.row_center[g_rows] + s * (self.skin_centers[g_rows] - self.row_center[g_rows])
+        applied_scale = dict(self.group_safety_scale)
+        for attempt in range(28):
             local = self.skin_centers[self.vertex_row] + wings
             mesh = (local @ self.rotation.T + self.translation) * self.radius + self.center
             stored = ((mesh.astype(np.float32) - self.center) / self.radius - self.translation) @ self.rotation
             if not np.isfinite(stored).all():
                 raise ValueError('Non-finite Cards v2 rendered pose')
-            strain, sign = self._shape_errors(local)
-            stored_strain, stored_sign = self._shape_errors(stored)
-            failing = np.concatenate((
+            reference = self._material_normals()
+            strain, sign, folds = self._shape_errors(local, reference)
+            stored_strain, stored_sign, stored_folds = self._shape_errors(stored, reference)
+            new_folds = (folds | stored_folds) & ~self.rest_folds
+            failing = np.unique(np.concatenate((
+                groups[self.vertex_row[self.tris[self.quad_faces[new_folds, 0], 0]]],
                 self.edge_groups[np.maximum(strain, stored_strain) > .1999],
                 groups[self.vertex_row[self.tris[np.minimum(sign, stored_sign) <= 0., 0]]],
                 groups[self.layer_pairs[self._layer_error(self.skin_centers) > .0249, 0]],
                 groups[self.neighbor_pairs[self._neighbor_detachment(self.skin_centers) > .0599, 0]],
-            ))
+            )))
             if not len(failing):
-                return
-            rows = np.isin(groups, failing)
-            scale = .8 if attempt < 8 else 0.
+                self.group_safety_scale = applied_scale
+                return mesh
+            rows = np.isin(groups, failing) & ~fixed
+            scale = .97 if attempt < 18 else (.92 if attempt < 25 else 0.)
+            for gid in failing:
+                applied_scale[int(gid)] = applied_scale.get(int(gid), 1.) * scale
             self.skin_centers[rows] = self.row_center[rows] + scale * (self.skin_centers[rows] - self.row_center[rows])
-            q = self.material[rows]
-            q = np.where(q[:, :1] < 0., -q, q)
-            self.material[rows] = _unit(scale * q + (1. - scale) * np.array([1., 0., 0., 0.]))
-            wings = _rotate_quaternion(self.material[self.vertex_row], self.offset)
+            if attempt >= 18:
+                q = self.material[rows]
+                q = np.where(q[:, :1] < 0., -q, q)
+                self.material[rows] = _unit(scale * q + (1. - scale) * np.array([1., 0., 0., 0.]))
+                wings = _rotate_quaternion(self.material[self.vertex_row], self.offset)
+            for _ in range(2):
+                loc = self.skin_centers[self.vertex_row] + wings
+                ln = np.linalg.norm(loc[b] - loc[a], axis=1)
+                bd = np.flatnonzero(abs(ln - self.edge_length) > .194 * self.edge_length)
+                if not len(bd):
+                    break
+                ii, jj = self.edge_rows[bd].T
+                mv = (~fixed[ii]).astype(float) + (~fixed[jj])
+                cur, rst = ln[bd], self.edge_length[bd]
+                gl = np.clip(cur, .808 * rst, 1.192 * rst)
+                cr = (loc[b[bd]] - loc[a[bd]]) * ((cur - gl) / np.maximum(cur * mv, 1e-14))[:, None]
+                dl = np.zeros_like(self.skin_centers)
+                np.add.at(dl, ii, cr)
+                np.add.at(dl, jj, -cr)
+                dg = np.bincount(np.r_[ii, jj], minlength=len(dl))
+                up = (dg > 0) & ~fixed
+                self.skin_centers[up] += dl[up] / dg[up, None]
         raise ValueError('Cannot represent a valid Cards v2 pose at mesh precision')
 
-    def _shape_errors(self, x):
-        delta = np.diff(x[self.edge_pairs], axis=1)[:, 0]
-        strain = np.abs(np.linalg.norm(delta, axis=1) / self.edge_length - 1.)
-        tri = x[self.tris]
-        face = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        q = self.material[self.vertex_row[self.tris]]
-        q = np.where(np.sum(q * q[:, :1], axis=2, keepdims=True) < 0., -q, q)
-        expected = _rotate_quaternion(_unit(q.sum(axis=1)), self.rest_tri_n)
-        orientation = np.sum(face * expected, axis=1) / self.rest_area_squared
-        return strain, orientation
+    def _material_normals(self):
+        # The strip has repeated row triples on adjacent columns. Gather the
+        # three lifts directly without allocating a per-corner quaternion field.
+        a, b, c = np.take(self.material, self.tri_rows.T, axis=0)
+        b[np.einsum('ij,ij->i', a, b) < 0.] *= -1.
+        c[np.einsum('ij,ij->i', a, c) < 0.] *= -1.
+        return _rotate_quaternion(_unit(a + b + c), self.rest_tri_n)
+
+    def _shape_errors(self, x, reference):
+        a, b = self.edge_pairs.T
+        delta = np.take(x, b, axis=0) - np.take(x, a, axis=0)
+        strain = np.abs(np.sqrt(np.einsum('ij,ij->i', delta, delta)) / self.edge_length - 1.)
+        a, b, c = np.take(x, self.tris.T, axis=0)
+        face = np.cross(b - a, c - a)
+        orientation = np.einsum('ij,ij->i', face, reference) / self.rest_area_squared
+        return strain, orientation, self._folds(face)
 
     def step(self, rotation=None, translation=None):
         """Advance one frame in mesh space. Rotate about the fitted skull center.
@@ -2415,12 +2754,12 @@ class RealisticCardDynamics:
             self.springbone.apply_skin(rotation, target)
             self._limit_discrete_skin()
         self.rotation, self.translation = rotation, target
-        self._project_rendered_skin()
+        mesh = self._project_rendered_skin()
         self.frame_flips = int(np.count_nonzero(np.abs(np.sum(self.material * previous_material, axis=1)) < .12))
         self.head_quaternion = qb
         self.head_angular_tangent = angular_tangent
         self.head_translation_tangent = linear_tangent
-        return self.vertices()
+        return mesh
 
     def vertices(self):
         q = self.material[self.vertex_row]
@@ -2436,7 +2775,7 @@ class RealisticCardDynamics:
     def metrics(self, vertices):
         x = (vertices - self.center) / self.radius
         local = (x - self.translation) @ self.rotation
-        strain, orientation = self._shape_errors(local)
+        strain, orientation, folds = self._shape_errors(local, self._material_normals())
         inverted = np.count_nonzero(orientation <= 0.)
         first = self.rows['first_vertex'].astype(np.intp)
         centers = np.add.reduceat(x, first, axis=0) / self.rows['vertex_count'][:, None]
@@ -2452,7 +2791,20 @@ class RealisticCardDynamics:
             moved = displacement[self.vertex_kind == kind]
             return float(np.sqrt(np.mean(moved**2))) if len(moved) else 0.
 
-        return dict(unbound_verts=len(x) - len(self.vertex_row), cross_group_binds=self.cross_group_binds,
+        target = self.rest[self.pinned_points] @ self.rotation.T + self.translation
+        drift = np.linalg.norm(self.x[self.pinned_points] - target, axis=1)
+        gap = self.contacts.signed_gap(local)[0] if self.contacts is not None else np.empty(0)
+        head = neck = 0.
+        if self.ribbons:
+            head = (self.rail_head_floor - np.linalg.norm(local / self.head_radii, axis=1)).max(initial=0.)
+            if self.neck_enabled:
+                inside = (local[:, 2] >= self.neck_z[0]) & (local[:, 2] <= self.neck_z[1])
+                neck = (self.rail_neck_floor[inside] - self._neck_distance(local[inside])[0]).max(initial=0.)
+        return dict(folded_quads=int(folds.sum()), new_folded_quads=int(np.count_nonzero(folds & ~self.rest_folds)),
+                    layer_witness_count=len(gap), layer_order_reversals=int(np.count_nonzero(gap < 0.)),
+                    pinned_point_drift=float(drift.max(initial=0.) * self.radius),
+                    head_clearance_loss=float(head), neck_clearance_loss=float(neck),
+                    unbound_verts=len(x) - len(self.vertex_row), cross_group_binds=self.cross_group_binds,
                     max_dynamic_displacement=float(displacement.max()),
                     tail_dynamic_displacement=float(displacement[self.vertex_kind == 1].max(initial=0.)),
                     braid_dynamic_displacement=float(displacement[self.vertex_kind == 2].max(initial=0.)),

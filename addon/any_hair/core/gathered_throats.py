@@ -461,7 +461,9 @@ def couple_card_guides(points, tangents, guides, radius, *, hanging_only=False):
         required = max(2, (len(stations) + 1) // 2)
         sustained = {other: float(np.mean(gaps)) for other, gaps in tracks.items() if len(gaps) >= required}
         neighbors.append(sustained)
-        if kind[row] != 0:
+        # A native throat is an address on this path, even when a producer
+        # has left the guide unclassified. Never move it to a nearby donor.
+        if kind[row] != 0 or guides['throat_index'][row] >= 0:
             continue
         bundles = [other for other in sustained if kind[other] > 0 and
                    sustained[other] < (.19 if kind[other] == 2 else .14) and
@@ -470,9 +472,8 @@ def couple_card_guides(points, tangents, guides, radius, *, hanging_only=False):
             other = min(bundles, key=lambda j: (sustained[j], j))
             effective['group_kind'][row] = kind[other]
             effective['motion_group_id'][row] = groups[other]
-            # A follower has no inherited tail pin. Only a measured crossing
-            # in card_section_cages can establish a collar on its own path.
-            effective['throat_index'][row] = (guides['emergence_index'][row] if kind[other] == 2 else -1)
+            # Inherit the domain only. A follower's emergence can be halfway
+            # down a rope and is not evidence of a new tie.
     domain = effective['motion_group_id']
     for i, matches in enumerate(neighbors):
         neighbors[i] = {j: gap for j, gap in matches.items() if domain[i] == domain[j]}
@@ -529,26 +530,25 @@ def card_section_cages(points, guides, skull_radius, head_center, front_axis):
     collar_records = [collar for collar in collar_records if collar.side and collar.center[2] > -.38]
     labels, measured = label_collars(normalized, np.zeros(len(guides), np.int32), collar_records)
     throat = guides['throat_index'].astype(np.intp).copy()
-    # The native guide provides an outgoing station. Where multiple lanes
-    # actually cross a common collar, refine the section to that measured plane.
+    # Classify *missing* ties only. Height and downstream tests distinguish
+    # followers from a measured crossing, never invalidate a native address.
     for group in np.unique(groups[kind == 1]):
         members = np.flatnonzero(groups == group)
-        departure = starts[members] + guides['emergence_index'][members]
-        candidate = starts[members] + np.maximum(throat[members], 0)
-        throat[members[(throat[members] < 0) | (canonical[candidate, 2] < -.38) |
-                       (canonical[departure, 2] < -.38)]] = -1
         votes = np.bincount(labels[members])
         if len(votes) > 1 and votes[1:].max() >= 3:
             label = 1 + votes[1:].argmax()
-            found = members[labels[members] == label]
-            throat[found] = np.maximum(guides['emergence_index'][found], measured[found])
             collar = collar_records[label - 1]
-            # A guide whose shell entry is already downstream of the measured
-            # tie (even if its hidden scalp prefix crossed the tie) follows the
-            # bundle. Its first render station is not a tie.
-            departures = canonical[starts[members] + guides['emergence_index'][members]]
+            found = members[(labels[members] == label) & (throat[members] < 0)]
+            departures = canonical[starts[found] + guides['emergence_index'][found]]
             downstream = (departures - collar.center) @ collar.normal
-            throat[members[(downstream > .16) | (departures[:, 2] < -.38)]] = -1
+            found = found[(downstream <= .16) & (departures[:, 2] >= -.38)]
+            throat[found] = np.maximum(guides['emergence_index'][found], measured[found])
+        if not np.any(throat[members] >= 0):
+            # Legacy, follower-only group. Use one existing proximal mount,
+            # leaving every distal fragment free to follow the common section.
+            entry = starts[members] + guides['emergence_index'][members]
+            primary = members[np.argmax(canonical[entry, 2])]
+            throat[primary] = guides['emergence_index'][primary]
 
     sections = {1: [], 2: []}
     for group in np.unique(groups[kind > 0]):

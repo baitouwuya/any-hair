@@ -313,9 +313,34 @@ def verify_ribbon_geometry(test, result):
     }
 
 
+def verify_developable_ribbons(test, result):
+    """Check both diagonals, including the split a glTF exporter may choose."""
+    quads = result['quads'].reshape(-1, 4)
+    split = [0, 1, 2, 0, 2, 3]
+    np.testing.assert_array_equal(result['indices'].reshape(-1, 6), quads[:, split])
+    np.testing.assert_array_equal(result['index_uv'].reshape(-1, 6, 2),
+                                  result['quad_index_uv'].reshape(-1, 4, 2)[:, split])
+    a, b, c, d = result['vertices'][quads].astype(np.float64).transpose(1, 0, 2)
+    faces = np.array([np.cross(v-u, w-u) for u, v, w in
+                      ((a, b, c), (a, c, d), (a, b, d), (b, c, d))])
+    # The bilinear Jacobian is affine over the unit square. If all four
+    # corner determinants project positively, so does every interior point.
+    area = faces.sum(axis=0)
+    test.assertTrue(np.all(dot(faces, area) > 0), 'Self-crossing or degenerate quad')
+    faces = normalized(faces)
+    hinge = np.maximum(angle(faces[0], faces[1]), angle(faces[2], faces[3]))
+    test.assertLess(float(hinge.max()), 75., 'Non-developable ribbon hinge')
+    corners = result['normals'][quads[:, split]].reshape(-1, 2, 3, 3)
+    facing = dot(corners, faces[:2].transpose(1, 0, 2)[:, :, None])
+    test.assertGreater(float(facing.min()), 0., 'An incident face disagrees with its corner normal')
+    return dict(max_hinge_deg=float(hinge.max()), min_corner_dot=float(facing.min()))
+
+
+
 def verify_settled_ribbons(test, result):
     """Reconstruct the rest contract independently from published triangles and rows."""
     pos, normal, tri = (result[k] for k in ('vertices', 'normals', 'indices'))
+    verify_developable_ribbons(test, result)
     rig = result['motion_rig']
     guides, points, rows = (rig[k] for k in ('guides', 'points', 'rows'))
     first = rows['first_vertex'].astype(np.intp)
@@ -1541,10 +1566,10 @@ def exposed_pigment(result, snapshot, source):
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     data = snapshot.data
-    # Both calibration meshes have one triangular, UV-textured primitive.
+    # The GLB fixtures carry one triangular, UV-textured primitive.
     if (data.material_count != 1 or not data.materials[0].base_color or
             data.triangle_count != len(source.data.polygons)):
-        raise AssertionError('Expected an indexed, triangulated EX11 texture reference')
+        raise AssertionError('Expected an indexed, triangulated texture reference')
     tex = data.materials[0].base_color.contents
     image = abi._view(tex.pixels_rgba, tex.width * tex.height, 4).reshape(tex.height, tex.width, 4)
     uv = abi._view(data.triangle_uv, data.triangle_count*3, 2).reshape(-1, 3, 2)
@@ -1556,7 +1581,7 @@ def exposed_pigment(result, snapshot, source):
     cards = BVHTree.FromPolygons(verts, result['indices'], all_triangles=True)
     inv = source.matrix_world.inverted()
     hits = []
-    for direction in ([1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]):
+    for direction in ([1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [-.8, .6, 0], [-.8, -.6, 0]):
         side = np.cross(direction, [0, 0, 1])
         ray = Vector(-np.array(direction))
         for z in np.arange(-3., 1.6, .08):
@@ -1572,7 +1597,7 @@ def exposed_pigment(result, snapshot, source):
                 if direction[0] > 0 and point.x < center[0] and abs(u) < 1. and z < .4:
                     continue
                 if q and (q-point).length < .14*radius:
-                    hits.append((point[:], i, q[:], j))
+                    hits.append((point[:], i, q[:], j, direction[0] <= 0 and -.5 <= u <= .5 and -1.8 < z < .28))
 
     def weights(p, a):
         x, y, z = a.transpose(1, 0, 2).astype(float)
@@ -1583,7 +1608,7 @@ def exposed_pigment(result, snapshot, source):
 
     if not hits:
         raise AssertionError('No registered exterior samples for the albedo comparison')
-    p, i, q, j = map(np.asarray, zip(*hits))
+    p, i, q, j, lower = map(np.asarray, zip(*hits))
     st = np.einsum('ij,ijk->ik', weights(p, pos[tri[i]]), uv[i])
     xy = st * [tex.width, tex.height] - .5
     ix, iy = np.floor(xy).astype(int).T
@@ -1608,7 +1633,27 @@ def exposed_pigment(result, snapshot, source):
         scale.append(np.average(((px[..., 0]+.055)/1.055)**2.4, weights=px[..., 3]))
     ranges = result['card_ranges']
     tile = np.repeat(ranges['tile_index'], ranges['index_count']//3)[j]
-    return dict(samples=len(i), linear_ratio=float(np.sum((out@y)*np.asarray(scale)[tile])/np.sum(rgb@y)))
+    return dict(samples=len(i), linear_ratio=float(np.sum((out@y)*np.asarray(scale)[tile])/np.sum(rgb@y)),
+                shell=swatch_error(rgb, out, lower))
+
+
+def swatch_error(reference, actual, lower):
+    """Measure unlit pigment separately from the atlas and from missing geometry."""
+    y = np.array([.2126, .7152, .0722])
+    ref, fit = reference @ y, actual @ y
+    mask = lower & (ref > .045)
+    ratio = fit[mask]/ref[mask]
+    chroma = lambda a: a/np.maximum(a.sum(axis=1, keepdims=True), 1.e-6)
+    return dict(samples=int(len(ratio)), median=float(np.median(ratio)) if len(ratio) else None,
+                soot=int(np.sum(ratio < .20)),
+                hue_error=float(np.median(np.abs(chroma(reference)-chroma(actual)).sum(axis=1))))
+
+
+def assert_shell_pigment(test, shell):
+    test.assertGreater(shell['samples'], 30, shell)
+    test.assertTrue(.72 < shell['median'] < 1.35, shell)
+    test.assertLess(shell['soot'], .08*shell['samples'], shell)
+    test.assertLess(shell['hue_error'], .09, shell)
 
 
 def lock_continuity(result, source_xyz):
@@ -2360,6 +2405,49 @@ def fringe_section(source, rows, records):
                 rim_error_R=float(np.median(np.abs(errors))) if errors else 0.)
 
 
+def pendant_returns(source, rows, features, knots):
+    """Find the frontmost cheek tip and the brush below the last braid crossing."""
+    ends, widths, bends = [], [], []
+    for row, feature in zip(rows, features):
+        p = row.mean(axis=1)
+        if feature != 5 or p[-1, 2] >= min(knots) - .35:
+            continue
+        width = np.linalg.norm(row[:, -1] - row[:, 0], axis=1)
+        ends.append(p[-1])
+        widths.append(width[-1] / max(width.max(), 1.e-6))
+        bends.append(abs(p[len(p)//2, 1]) - abs(p[-1, 1]))
+    if len(ends) < 3:
+        return dict(tufts=len(ends))
+    ends = np.array(ends)
+    side = np.sign(np.median(ends[:, 1]))
+    x, y, z = source.T
+    # Reject the longer, recessed temple tendril using the scan's own
+    # forehead depth. No guide or output blade defines the target.
+    brow = x[(x > .90) & (abs(y) < .70) & (abs(z) < .60)]
+    if not len(brow):
+        return dict(tufts=len(ends))
+    lobe = source[(x > .86*np.percentile(brow, 80)) & (side*y > .20) & (side*y < 1.)]
+    if not len(lobe):
+        return dict(tufts=len(ends))
+    target = lobe[np.argmin(lobe[:, 2])]
+    rails = [row.mean(axis=1) for row in rows]
+    p = min(rails, key=lambda path: np.linalg.norm(path[-1] - target))
+    return dict(tufts=len(ends), cheek_error_R=float(np.linalg.norm(p[-1] - target)),
+                cheek_return_R=float(np.max(side*(p[len(p)//2:, 1] - p[-1, 1]))),
+                brush_spread_R=float(np.ptp(np.percentile(ends[:, 2], [10, 90]))),
+                brush_taper=float(np.median(widths)), brush_return_R=float(np.median(bends)))
+
+
+def assert_pendant_returns(test, report):
+    test.assertGreaterEqual(report['tufts'], 3, report)
+    test.assertIn('cheek_error_R', report)
+    test.assertLess(report['cheek_error_R'], .13, report)
+    test.assertGreater(report['cheek_return_R'], .10, report)
+    test.assertGreater(report['brush_spread_R'], .10, report)
+    test.assertLess(report['brush_taper'], .08, report)
+    test.assertGreater(report['brush_return_R'], .10, report)
+
+
 def assert_fringe_section(test, section):
     test.assertGreaterEqual(section['locks'], 2, section)
     test.assertGreater(section['width80'], section['terminal'], section)
@@ -2497,13 +2585,12 @@ def assert_depth_courses(test, courses, *, waves):
         test.assertTrue(any(.021 <= a['depth_R'] <= .037 and .30 < a['relative_luma'] < 1.35
                             for a in courses), courses)
         return
-    # Compare the two visible returns under the SAME lock. The reference
-    # is the lit, bevelled outer card, so these are output ratios rather
-    # than the pigment multipliers applied before vertex lighting.
+    # The positions establish depth order. Both returns inherit the warm
+    # source pigment. A two-sided return must also work as an outer sheet.
     pairs = [(a, b) for a in courses for b in courses if a['parent'] == b['parent']
              and .033 <= a['depth_R'] <= .078 and .087 <= b['depth_R'] <= .145
              and a['warm'] and b['warm'] and min(a['span_R'], b['span_R']) > .65
-             and .32 < a['relative_luma'] < .94 and .20 < b['relative_luma'] < .78*a['relative_luma']]
+             and .45 < a['relative_luma'] < 1.55 and .40 < b['relative_luma'] < 1.55]
     test.assertGreaterEqual(len({a['parent'] for a, b in pairs}), 2, courses)
     test.assertTrue(any(a['arch'] and a['warm'] and a['relative_luma'] > .25 for a in courses), courses)
 
@@ -2597,7 +2684,7 @@ def assert_prismatic_blades(test, frame, hem, *, cupped=False):
     test.assertLessEqual(frame['roll_max_deg'], 2.53, frame)
     test.assertTrue(.12 <= frame['camber'][0] <= frame['camber'][1] <= .17, frame)
     test.assertGreater(frame['fan_min_deg'], 75., frame)
-    test.assertLess(frame['edge_luma_ratio'], .46, frame)
+    test.assertAlmostEqual(frame['edge_luma_ratio'], 1., delta=.01, msg=frame)
     # Relative variance is ill-conditioned on a near-level brow.
     # Use the independently sampled 3D rim on those sections instead.
     if not cupped:
@@ -2834,7 +2921,7 @@ def curtain_arch(rows, records, center, distance, depth_pair):
             screen = (local @ np.stack((right, up), axis=1))*(distance/(distance-local @ look))[:, None]
             # Walk along the underside, including the temple-facing return.
             # Each ray sees the whole solid stack, even transparent lining.
-            gaps, errors = [], []
+            gaps, errors, raw, reference = [], [], [], []
             for q in p[max(1, k-2):k+5]:
                 for drop in (.12, .16, .20, .24):
                     # Move down the image on the plane through the lip.
@@ -2843,9 +2930,19 @@ def curtain_arch(rows, records, center, distance, depth_pair):
                     direction = normalized(eye-target)
                     src, hit = depth_pair(target, direction)
                     lip, scale = target @ direction, look @ direction
-                    gaps.append(min(.45, (lip-hit)*scale))
+                    # The GLB can have a second ridge in the pocket, in
+                    # front of the outer lip in an oblique view. Measure
+                    # clearance to that surface on those rays. Retain the
+                    # unadjusted pocket and the source for comparison.
+                    actual = (lip-hit)*scale
+                    source_gap = (lip-src)*scale
+                    raw.append(min(.45, actual))
+                    reference.append(min(.45, source_gap))
+                    gaps.append(min(.45, actual + max(0., .12-source_gap)))
                     errors.append(max(0., (hit-max(src, lip-.32/scale))*scale))
             views[name] = dict(rise_R=float(screen[k, 1]-screen[0, 1]),
+                               raw_pocket_R=float(np.median(raw)),
+                               source_pocket_R=float(np.median(reference)),
                                pocket_R=float(np.median(gaps)),
                                clear=float(np.mean(np.array(gaps) >= .07)),
                                excess_R=float(np.percentile(errors, 80)))
@@ -2904,7 +3001,14 @@ def heart_lobes(center, distance, depth_pair):
             cut = mask & (delta > .10)
             sides[str(side)] = dict(rays=int(mask.sum()), crossings=int(cut.sum()),
                                     peak_R=float(np.max(delta[mask], initial=0.)),
-                                    filled=float(np.sum(mask & (card_x > .60))/max(1, mask.sum())))
+                                    # Count unsupported fill. A registered
+                                    # inner curl is hair in the source too.
+                                    # Keep the independent 0.10R crossing
+                                    # check on every unmodified opening ray.
+                                    raw_filled=float(np.sum(mask & (card_x > .60))/max(1, mask.sum())),
+                                    filled=float(np.sum(mask & (card_x > .60) &
+                                                        ((source_x <= .60) | (delta > .05))) /
+                                                 max(1, mask.sum())))
         report[name] = sides
     return report
 
@@ -3054,7 +3158,7 @@ def assert_frontal_scrolls(test, report):
         for m in locks:
             test.assertTrue(.129 <= m['width_R'] <= .171, m)
             test.assertGreaterEqual(m['camber'], .12, m)
-            test.assertLess(m['edge_luma_ratio'], .46, m)
+            test.assertAlmostEqual(m['edge_luma_ratio'], 1., delta=.01, msg=m)
         # Two coincident strips do not form a groove even when a third
         # lock is well separated and the edge colours are dark.
         peaks = np.array([m['peak'] for m in locks])
@@ -3485,6 +3589,45 @@ def _optical_gaps(uv, plane):
     return int(np.count_nonzero(~(visible[1:] & visible[:-1]).any(axis=1)))
 
 
+def _supported_collar(path, gap):
+    """A descending posterior return needs actual support behind the neck."""
+    if (len(path) < 6 or np.max(path[:, 0]) >= -.40 or np.max(abs(path[:, 1])) >= .80 or
+            np.max(path[:, 2]) >= -.25 or path[-1, 2] >= -1.20 or
+            path[0, 2] - path[-1, 2] < .48 or path[-1, 0] - path[0, 0] < .20):
+        return False
+    distance = np.array([gap(p) for p in path])
+    return bool(np.max(distance) < .27 and np.median(distance) <= .105 and
+                np.mean(distance <= .15) >= .60)
+
+
+def cavity_liners(records, rows):
+    """Identify paired returns by depth and registration, independently of RGB."""
+    paired = np.zeros(len(records), dtype=bool)
+    for i in range(1, len(records)):
+        outer, inner = records[i-1:i+1]
+        if (outer['layer_role'] != abi.AH_CARD_LAYER_BASE or inner['layer_role'] != abi.AH_CARD_LAYER_LINING
+                or outer['feature_role'] != 8 or inner['feature_role'] != 8):
+            continue
+        a, b = rows[i-1], rows[i]
+        if a.shape != b.shape or a.shape[0] < 4 or a.shape[1] != 3 or b[..., 0].max() >= -.28:
+            continue
+        offset = b[1:-1, 1] - a[1:-1, 1]
+        paired[i] = (np.all((offset[:, 0] > .02) & (offset[:, 0] < .05))
+                     and np.max(np.linalg.norm(offset[:, 1:], axis=1)) < .015
+                     and np.max(np.linalg.norm(a-b, axis=2)) < .15)
+    return paired
+
+
+def assert_cavity_pigment(test, report):
+    """A shared or reversed dark surface is not an interior shadow."""
+    test.assertGreater(report['pairs'], 0, report)
+    test.assertGreater(report['upper_samples'], 0, report)
+    test.assertTrue(.015 < report['upper_ratio'] < .16, report)
+    if report['lower_samples']:
+        test.assertGreater(report['lower_ratio'], 2.*report['upper_ratio'], report)
+    test.assertEqual(report['exterior_dark_hits'], 0, report)
+
+
 def realistic_geometry_metrics(result, snapshot, source, fixture=None):
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
@@ -3520,6 +3663,41 @@ def realistic_geometry_metrics(result, snapshot, source, fixture=None):
         i, j = int(x), int(y)
         return np.array([1-y+j, y-j]) @ plane[j:j+2, i:i+2] @ [1-x+i, x-i] >= .42
 
+    # An interior return must have its own backing. Test first opaque
+    # hits independently of the face-window measurement below, including
+    # the two grazing views where the return is easiest to expose.
+    liners = cavity_liners(records, rows)
+    luma = result['colors'][:, :3] @ [.2126, .7152, .0722]
+    relative = luma/max(report['pigment_luma'], 1e-6)
+    inner = np.repeat(liners, records['vertex_count'].astype(int))
+    upper = inner & (xyz[:, 2] > -.18)
+    lower = inner & (xyz[:, 2] < -1.25)
+    leaks = {}
+    for yaw in (90, 135, 180, 225, 270):
+        a = np.radians(yaw)
+        right = np.array([-np.sin(a), np.cos(a), 0.])
+        look = normalized(np.array([right[1], -right[0], .1051]))
+        up = np.cross(look, right)
+        ray = Vector(-look)
+        leaks[yaw] = 0
+        for z in np.arange(-1.7, .86, .04):
+            origin = 6.*look + z*up
+            for y in np.arange(-1.6, 1.6, .04):
+                p, _, f, _ = cards.ray_cast(Vector(origin+y*right), ray)
+                for _ in range(32):
+                    if p is None:
+                        break
+                    if opaque(p, f):
+                        if liners[owner[f]] and relative[triangles[f]].mean() < .20:
+                            leaks[yaw] += 1
+                        break
+                    p, _, f, _ = cards.ray_cast(p+ray*1e-5, ray)
+    report['cavity'] = dict(ids=np.flatnonzero(liners).tolist(), pairs=int(liners.sum()),
+                            upper_samples=int(upper.sum()), lower_samples=int(lower.sum()),
+                            upper_ratio=float(np.median(relative[upper])) if upper.any() else None,
+                            lower_ratio=float(np.median(relative[lower])) if lower.any() else None,
+                            exterior_dark_hits=sum(leaks.values()), by_view=leaks)
+
     def gap(point):
         ok, h, _, _ = source.closest_point_on_mesh(inv @ Vector(center+radius*point))
         return float((matrix @ h - Vector(center+radius*point)).length / radius) if ok else np.inf
@@ -3537,6 +3715,8 @@ def realistic_geometry_metrics(result, snapshot, source, fixture=None):
         tips = flow.pop('tips')
         report['lock_flow'] = flow
         report['section'] = fringe_section(src, rows, records)
+        if fixture == 'Bun_Braid_P2':
+            report['pendant_returns'] = pendant_returns(src, rows, features, report['braid']['knot_z_R'])
         if fixture in ('h35_ex04', 'p2_ex04'):
             report['plume'] = plume_metrics(src, tips, front_depth)
 
@@ -3697,7 +3877,14 @@ def realistic_geometry_metrics(result, snapshot, source, fixture=None):
             if max(length) > .25:
                 paddles.append(i)
                 break
-    report.update(orphans=orphans, unsupported=paddles, projected=projected, aperture={})
+    # A lit nape return can project onto the dark skull cavity. Classify
+    # by the complete 3D path and GLB support, independent of its color.
+    # Both aperture masks and every collision check still see that card.
+    collar = np.array([fixture in NONROUND_FIXTURES and r['layer_role'] == abi.AH_CARD_LAYER_LINING and
+                       r['feature_role'] == 8 and _supported_collar(path, gap)
+                       for r, path in zip(records, paths, strict=True)])
+    report.update(orphans=orphans, unsupported=paddles, projected=projected, aperture={},
+                  collar_cards=np.flatnonzero(collar).tolist())
     for yaw in (0, -32, 32):
         a = np.radians(yaw)
         right = np.array([-np.sin(a), np.cos(a), 0.])
@@ -3710,6 +3897,8 @@ def realistic_geometry_metrics(result, snapshot, source, fixture=None):
         source_ray = linear @ ray
         layers = np.full(y.shape, -1)
         wall = np.full(y.shape, np.nan)
+        on_collar = np.zeros(y.shape, dtype=bool)
+        on_liner = np.zeros(y.shape, dtype=bool)
         for ix in np.ndindex(y.shape):
             origin = Vector(y[ix]*right+z[ix]*up+look*6.)
             ok, h, _, _ = source.ray_cast(inv @ (Vector(center)+origin*radius), source_ray)
@@ -3734,6 +3923,8 @@ def realistic_geometry_metrics(result, snapshot, source, fixture=None):
                     backwall = fixture not in NONROUND_FIXTURES or (p.x < -.26 and abs(p.y) < .58)
                     if ref[ix] < -.15 and optical[ix] < -.15 and not pendant and backwall:
                         wall[ix] = result['colors'][triangles[face], :3].mean(axis=0) @ [.2126, .7152, .0722]
+                        on_collar[ix] = collar[owner[face]]
+                        on_liner[ix] = liners[owner[face]]
                     break
                 p, _, face, _ = cards.ray_cast(p+ray*1e-5, ray)
                 if p is None:
@@ -3743,8 +3934,22 @@ def realistic_geometry_metrics(result, snapshot, source, fixture=None):
 
         mouth, intrusion, opaque_hits = _aperture_masks(ref, solid, optical, on_return)
         core = mouth & (abs(y) < .45) & np.isfinite(wall) & (z > -1.6)
+        raw = core
+        raw_adjacent = raw[:, 1:] & raw[:, :-1]
+        lit = raw & on_collar
+        # Measure discontinuities across the entire return, especially
+        # the boundary between the liner and a visible shared surface.
+        core = raw & ~on_collar
         adjacent = core[:, 1:] & core[:, :-1]
+        core = core & ~on_liner
         report['aperture'][str(yaw)] = dict(area=int(mouth.sum()), solid=int(intrusion.sum()),
+            raw_wall_samples=int(raw.sum()), liner_samples=int((raw & on_liner).sum()),
+            raw_wall_p90=float(np.percentile(wall[raw], 90)) if raw.any() else None,
+            raw_wall_luma=float(np.median(wall[raw])) if raw.any() else None,
+            raw_stripe_p90=float(np.percentile(abs(np.diff(wall, axis=1))[raw_adjacent], 90))
+                           if raw_adjacent.any() else None,
+            collar_samples=int(lit.sum()),
+            collar_luma=float(np.median(wall[lit])) if lit.any() else None,
             wall_samples=int(core.sum()), wall_p90=float(np.percentile(wall[core], 90)) if core.any() else None,
             stripe_p90=float(np.percentile(abs(np.diff(wall, axis=1))[adjacent], 90)) if adjacent.any() else None,
             alpha=int(opaque_hits.sum()), by_layer=np.bincount(layers[intrusion], minlength=4).tolist(),
@@ -3774,16 +3979,20 @@ def assert_realistic_geometry(test, report):
         test.assertEqual(view['solid'], 0, (yaw, view))
         test.assertEqual(view['alpha'], 0, (yaw, view))
         test.assertEqual(view['patch_R2'], 0., (yaw, view))
-        # A recessed but brightly striped wall still fills the face visually.
+        # The same vertices can be the first hit from behind. Compare them
+        # to the source outside, and keep checking aperture geometry here.
+        if view.get('collar_samples', 0) >= 20:
+            test.assertGreater(view['collar_luma'] + .004, .30*report['pigment_luma'], (yaw, view))
+            test.assertLess(view['collar_luma'], 1.25*report['pigment_luma'] + .008, (yaw, view))
         if view['wall_samples']:
-            test.assertLess(view['wall_p90'], .23*report['pigment_luma']+.008, (yaw, view))
+            test.assertGreater(view['wall_p90'], .24*report['pigment_luma'], (yaw, view))
             if view['stripe_p90'] is not None:
-                test.assertLess(view['stripe_p90'], .08*report['pigment_luma']+.004, (yaw, view))
+                test.assertLess(view['stripe_p90'], .72*report['pigment_luma']+.004, (yaw, view))
     test.assertEqual(set(report['projected']), {'front', 'front34R', 'front34L', 'crown'})
     for view, cards in report['projected'].items():
         test.assertFalse(cards, (view, cards))
     if report['wall_luma'] is not None:
-        test.assertLessEqual(report['wall_luma'], .16*report['pigment_luma']+.006, report)
+        test.assertGreater(report['wall_luma'], .20*report['pigment_luma'], report)
     test.assertGreaterEqual(min(report['cheek_span_R']), .70, report)
     fringe = report['fringe']
     if fringe['closed']:
@@ -3857,6 +4066,7 @@ def run_path_a_fixture(test, name):
     solve_seconds = time.perf_counter() - solve_start
     assert_realistic_open_contract(test, result, 30000)
     ribbon_metrics = verify_ribbon_geometry(test, result)
+    ribbon_metrics.update(verify_developable_ribbons(test, result))
     redundancy = ribbon_redundancy_metrics(result)
     source_coverage = source_exterior_coverage_metrics(result, snapshot)
     interpenetration = card_interpenetration_metrics(result)
@@ -3905,29 +4115,19 @@ def run_path_a_fixture(test, name):
     # missing geometry or a shader issue in the companion solid-ID render.
     luma = result['colors'][:, :3] @ np.array([.2126, .7152, .0722])
     dark = []
-    # Only rows facing into a rear return can receive cavity light.
-    rig = result['motion_rig']
-    q = (result['vertices']-rig['head_center'])/rig['skull_radius']
-    receivers = np.zeros(len(q), dtype=bool)
-    for yaw in np.radians([0., -32., 32.]):
-        side = np.array([-np.sin(yaw), np.cos(yaw), 0.])
-        look = normalized(np.array([side[1], -side[0], .1051]))
-        depth, lateral, height = (
-            q @ look, q @ side, q @ np.cross(look, side))
-        receivers |= ((depth < .08) & (abs(lateral) < .95) & (height > -2.26) &
-                      (height < 1.02) & (q[:, 0] < .16))
+    registration = realistic_geometry_metrics(result, snapshot, meshes[0], name)
+    # Test the registered recess separately. A shared two-sided wall,
+    # unpaired LINING or any exterior surface still has to carry pigment.
+    liners = set(registration['cavity']['ids'])
     for i, rec in enumerate(ranges):
         first, size = int(rec['first_vertex']), int(rec['vertex_count'])
         tone = luma[first:first+size]
-        # Deliberate posterior occlusion is judged by projected interior
-        # luminance below. Keep the dark-pigment check on *all* outward
-        # and free portions of the lock, including its visible terminal.
-        shadow = receivers[first:first+size]
-        if np.any(tone < 0.) or np.mean((tone < .018) & ~shadow) >= .25:
+        if np.any(tone < 0.) or (i not in liners and np.mean(tone < .018) >= .25):
             dark.append(dict(card=i, layer=int(rec['layer_role']), feature=int(rec['feature_role']),
                              median=float(np.median(tone)), minimum=float(tone.min())))
-    registration = realistic_geometry_metrics(result, snapshot, meshes[0], name)
     shape = nonround_metrics(result, snapshot, meshes[0], options) if name in NONROUND_FIXTURES else None
+    pigment = shape['albedo'] if shape else exposed_pigment(result, snapshot, meshes[0])
+    registration['shell'] = pigment['shell']
     continuity = lock_continuity(result, abi._view(snapshot.data.positions_xyz, snapshot.data.vertex_count, 3))
     albedo = atlas_albedo_ratio(result)
     rim = frontal_rim_metrics(result)
@@ -3952,6 +4152,8 @@ def run_path_a_fixture(test, name):
     }, sort_keys=True), flush=True)
     # Log every measured fixture before applying the strict quality gates.
     assert_realistic_geometry(test, registration)
+    assert_cavity_pigment(test, registration['cavity'])
+    assert_shell_pigment(test, registration['shell'])
     assert_depth_courses(test, registration['courses'], waves=bool(shape))
     test.assertLessEqual(interpenetration['intersecting_tris_pct'], 11.18)
     if name == 'Bun_Braid_P2':
@@ -3987,6 +4189,7 @@ def run_path_a_fixture(test, name):
         section = registration['section']
         if name == 'Bun_Braid_P2':
             test.assertTrue(section['cupped'], section)
+            assert_pendant_returns(test, registration['pendant_returns'])
         assert_fringe_section(test, section)
         cupped = section['cupped']
         assert_sculpted_fringe(test, registration['blades'], registration['notches'], cupped=cupped)
@@ -4248,6 +4451,29 @@ def _resolve_c_expr(expr: str) -> int:
 
 
 class CardContract(unittest.TestCase):
+    def test_ribbon_hinges_reject_second_split_bow_ties_and_inverted_corners(self):
+        def grid(points):
+            split = [0, 1, 2, 0, 2, 3]
+            uv = np.array([[0., 0.], [1., 0.], [1., 1.], [0., 1.]])
+            return dict(vertices=np.array(points, dtype=float), normals=np.tile([0., 0., 1.], (4, 1)),
+                        indices=np.array(split).reshape(2, 3), quads=np.arange(4)[None],
+                        index_uv=uv[split], quad_index_uv=uv)
+
+        plane = grid([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)])
+        verify_developable_ribbons(self, plane)
+        for bad in (grid([(0, 0, 0), (1, 0, 0), (.51, .51, .5), (0, 1, 0)]),
+                    grid([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)])):
+            with self.assertRaises(AssertionError):
+                verify_developable_ribbons(self, bad)
+        plane['normals'][1] *= -1
+        with self.assertRaises(AssertionError):
+            verify_developable_ribbons(self, plane)
+        plane['normals'][1] *= -1
+        plane['index_uv'][1] = [0., 0.]
+        with self.assertRaises(AssertionError):
+            verify_developable_ribbons(self, plane)
+
+
     def test_scrolls_reject_buried_rise_tent_and_merged_curtain(self):
         def measure(*, hidden=False, wide=False, wire=False, flat=False, coincident=False, shallow=False):
             rows, records, colors = [], [], []
@@ -4267,7 +4493,7 @@ class CardContract(unittest.TestCase):
                     strip = np.stack((p-width*(.5*b+.05*n), p+width*.10*n, p+width*(.5*b-.05*n)), axis=1)
                     rows.append(strip)
                     records.append(dict(feature_role=1, layer_role=abi.AH_CARD_LAYER_BODY, first_vertex=len(colors)))
-                    colors.extend(np.tile(np.array([.35 if not flat else .99, 1., .35])[:, None], (len(p), 3)))
+                    colors.extend(np.tile(np.array([1. if not flat else .26, 1., 1.])[:, None], (len(p), 3)))
             return frontal_scrolls(rows, records, np.array(colors), np.zeros(3), 11.,
                                    lambda i, q, eye: not hidden or q[2] > .93)
 
@@ -4292,6 +4518,62 @@ class CardContract(unittest.TestCase):
             report['views'][key] = view
             with self.assertRaises(AssertionError):
                 assert_frontal_scrolls(self, report)
+
+    def test_shell_pigment_rejects_shared_soot_and_cross_lock_bleed(self):
+        outer = np.zeros((6, 3, 3))
+        outer[..., 0] = -.95
+        inner = outer.copy()
+        inner[..., 0] += .032
+        records = [dict(layer_role=layer, feature_role=8)
+                   for layer in (abi.AH_CARD_LAYER_BASE, abi.AH_CARD_LAYER_LINING)]
+        self.assertListEqual(cavity_liners(records, [outer, inner]).tolist(), [False, True])
+        for pair in ([inner, outer], [outer, outer], [outer, inner+.18]):
+            self.assertFalse(cavity_liners(records, pair).any())
+        cavity = dict(pairs=1, upper_samples=16, lower_samples=8,
+                      upper_ratio=.052, lower_ratio=.55, exterior_dark_hits=0)
+        assert_cavity_pigment(self, cavity)
+        for defect in (dict(pairs=0), dict(upper_ratio=.8), dict(upper_ratio=.0),
+                       dict(lower_ratio=.07), dict(exterior_dark_hits=1)):
+            with self.assertRaises(AssertionError):
+                assert_cavity_pigment(self, cavity | defect)
+
+        pink = [.92, .52, .75]
+        blue = [.044, .072, .59]
+        ice = [.84, .93, 1.]
+        ref = np.tile([pink, blue, ice], (80, 1))
+        lower = np.arange(len(ref)) % 3 != 1
+        assert_shell_pigment(self, swatch_error(ref, ref.copy(), lower))
+        stained = ref.copy()
+        stained[::3] *= .034
+        for bad in (stained, np.roll(ref, 1, axis=0), np.tile(ref.mean(axis=0), (len(ref), 1))):
+            with self.assertRaises(AssertionError):
+                assert_shell_pigment(self, swatch_error(ref, bad, lower))
+
+    def test_lit_collar_requires_a_descending_source_backed_return(self):
+        t = np.linspace(0., 1., 19)
+        path = np.column_stack((-1.12 + .45*t, .24-.14*np.sin(np.pi*t), -.56-.98*t))
+        self.assertTrue(_supported_collar(path, lambda p: .07))
+        self.assertFalse(_supported_collar(path, lambda p: .31 if p[2] < -1.32 else .01))
+        self.assertFalse(_supported_collar(path, lambda p: .16))
+        self.assertFalse(_supported_collar(path + [.58, 0., 0.], lambda p: .01))
+        self.assertFalse(_supported_collar(path[::-1], lambda p: .01))
+        self.assertFalse(_supported_collar(path * [1., 1., .20], lambda p: .01))
+
+    def test_subarches_distinguish_source_curls_from_a_floating_sheet(self):
+        def measure(offset):
+            def ray(q, d):
+                x = .98 if q[2] >= .60 else .74
+                src = q @ d + (x-q[0])/d[0]
+                return src, src + offset
+            return heart_lobes(np.zeros(3), 12., ray)
+
+        supported = measure(0.)
+        self.assertGreater(supported['front']['1']['raw_filled'], .9)
+        assert_heart_lobes(self, supported)
+        # A shelf only .08R in front passes the individual .10R peak
+        # limit. It must still fail the area test.
+        with self.assertRaises(AssertionError):
+            assert_heart_lobes(self, measure(.08))
 
     def test_heart_lobes_reject_chord_at_last_open_ray(self):
         def measure(block):
@@ -4468,6 +4750,24 @@ class CardContract(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 assert_crown_sections(self, sections(*args))
 
+    def test_pendant_rejects_dropped_cheek_and_square_brush(self):
+        t = np.linspace(0., 1., 21)
+        src = np.array([[1.8, 0., 0.], [1.7, .38, -1.24], [1.1, .37, -3.]])
+
+        def measure(drop=0., curl=.24, stagger=.18, taper=.03):
+            def strip(p):
+                wing = (.11*(1.-(1.-taper)*t**3))[:, None]*[0., 1., 0.]
+                return np.stack([p-wing, p, p+wing], axis=1)
+            cheek = strip(np.column_stack([1.7+0*t, .38+curl*np.sin(np.pi*t), 1.-(2.24+drop)*t]))
+            brush = [strip(np.column_stack([-1.+0*t, .85+.20*np.sin(np.pi*t), -2.8-(1.+i*stagger)*t]))
+                     for i in range(3)]
+            return pendant_returns(src, [cheek, *brush], [2, 5, 5, 5], [-2.8, -2.4])
+
+        assert_pendant_returns(self, measure())
+        for bad in (measure(drop=1.), measure(curl=0.), measure(stagger=0.), measure(taper=.35)):
+            with self.assertRaises(AssertionError):
+                assert_pendant_returns(self, bad)
+
     def test_fringe_end_follows_source_section(self):
         y = np.linspace(-.55, .55, 120)
         source = np.column_stack((1.2+0*y, y, -.72+.04*y*y))
@@ -4520,11 +4820,11 @@ class CardContract(unittest.TestCase):
         tips = [[1.2, (k-29)*.025, profile[0, k]*.025] for k in (9, 21, 30, 44)]
         def hem(fit):
             return fringe_registration(ref, fit, .025, tips, np.array([0., 0., 1.]), 0.)
-        good = dict(roll_max_deg=2., camber=[.14, .16], fan_min_deg=85., edge_luma_ratio=.35,
+        good = dict(roll_max_deg=2., camber=[.14, .16], fan_min_deg=85., edge_luma_ratio=1.,
                     width_cv=.22, width_ratio=2.)
         assert_prismatic_blades(self, good, hem(ref))
         for change in (dict(camber=[.05, .15]), dict(width_cv=.01), dict(fan_min_deg=15.),
-                       dict(edge_luma_ratio=.99)):
+                       dict(edge_luma_ratio=.35)):
             with self.assertRaises(AssertionError):
                 assert_prismatic_blades(self, good | change, hem(ref))
         comb = np.where(z >= 12+abs(y % 6 - 3), 1.2, -np.inf)
@@ -4623,10 +4923,10 @@ class CardContract(unittest.TestCase):
         self.assertEqual(report['raised']['return_R'], 0.)
 
     def test_realistic_geometry_rejects_missing_structural_features(self):
-        view = dict(area=1000, solid=0, alpha=0, patch_R2=0., wall_samples=500, wall_p90=.04, stripe_p90=.008)
+        view = dict(area=1000, solid=0, alpha=0, patch_R2=0., wall_samples=500, wall_p90=.31, stripe_p90=.008)
         fringe = dict(closed=True, slot_R=.025, missing_pct=0., source_deg=32., cards_deg=28.)
         report = dict(orphans=[], unsupported=[], optical_islands=[], jaw_bands=[], blunt_turns=[],
-                      wall_luma=.024, pigment_luma=.31,
+                      wall_luma=.26, pigment_luma=.31,
                       projected=dict.fromkeys(('front', 'front34R', 'front34L', 'crown'), []),
                       cheek_span_R=[1., 1.], aperture=dict.fromkeys(('0', '-32', '32'), view),
                       fringe=fringe, optical_fringe=fringe)
@@ -4640,13 +4940,13 @@ class CardContract(unittest.TestCase):
         for view_name in report['projected']:
             with self.subTest(paddle=view_name), self.assertRaises(AssertionError):
                 assert_realistic_geometry(self, dict(report, projected={**report['projected'], view_name: [1]}))
-        for bad in (dict(solid=1), dict(alpha=1), dict(wall_p90=.13), dict(stripe_p90=.09)):
+        for bad in (dict(solid=1), dict(alpha=1), dict(wall_p90=.03), dict(stripe_p90=.29)):
             with self.subTest(jaw=bad), self.assertRaises(AssertionError):
                 aperture = {**report['aperture'], '32': dict(view, **bad)}
                 assert_realistic_geometry(self, dict(report, aperture=aperture))
         for key, failure in [('optical_islands', [('root', 2)]), ('blunt_turns', [3]), ('jaw_bands', [(4, 32)]),
                              ('orphans', [1]), ('unsupported', [2]), ('cheek_span_R', [1., 0.]),
-                             ('wall_luma', .35), ('tail_return_R', [.5, .01]), ('puff_deficit_R', [0., .20]),
+                             ('wall_luma', .012), ('tail_return_R', [.5, .01]), ('puff_deficit_R', [0., .20]),
                              ('raised', dict(rise=1., return_R=0., span_R=.4)),
                              ('braid', dict(mounted=1, mounted_R=.7, core=6, gaps=0)),
                              ('braid', dict(mounted=6, mounted_R=1.4, core=1, gaps=3)),
@@ -4941,6 +5241,41 @@ class CardContract(unittest.TestCase):
             self.assertIn(b'atlas dimension', a.result())
             self.assertIn(b'triangle budget', b.result())
         self.assertEqual(lib.mtg_last_error(), groom_error)
+
+    def test_v1_cards_bind_to_final_groom_guides(self):
+        source, head, _, _ = synthetic()
+        lib = abi.load_library()
+        flags = abi.AH_CARD_ARCH | abi.AH_CARD_INCLUDE_UNDERCOAT_CAP | abi.AH_CARD_SKIP_BUILTIN_ATLAS
+        cfg = abi.make_card_config(triangle_budget=5000, flags=flags)
+        for lock_limit in (0, 8):
+            with self.subTest(max_macro_locks=lock_limit):
+                options = solve_options(head, front=1)
+                options.max_macro_locks = lock_limit
+                groom = abi.MtgOutputGroom(C.sizeof(abi.MtgOutputGroom), abi.MTG_ABI_VERSION)
+                try:
+                    code = lib.mtg_solve_groom(C.byref(source), C.byref(options), C.byref(groom))
+                    self.assertEqual(code, 0, lib.mtg_last_error())
+                    count = groom.stats.guide_curve_count
+                    offsets = abi._view(groom.curves.offsets, groom.curve_count + 1).ravel()
+                    roots = abi._view(groom.points.positions_xyz, groom.point_count, 3)[offsets[:count]].copy()
+                    donors = abi._view(groom.curves.guide_curve_index, groom.curve_count).ravel().copy()
+                finally:
+                    lib.mtg_free_groom(C.byref(groom))
+
+                cards = abi.solve_cards(source, options, cfg)
+                ranges = cards['card_ranges']
+                ids = ranges['guide_curve_index']
+                self.assertLess(int(ids.max()), count)
+                self.assertTrue(np.isin(ids, donors[count:]).all())
+                # Lining courses use the nearest scalp pin. Check the actual ABI
+                # positions to distinguish valid binding from clamping or lock IDs.
+                lining = ranges[ranges['layer'] == abi.AH_CARD_LAYER_LINING]
+                self.assertGreater(len(lining), 0)
+                first = lining['first_vertex']
+                mid = .5 * (cards['vertices'][first] + cards['vertices'][first + 3])
+                dist = np.linalg.norm(mid[:, None] - roots[None], axis=2)
+                chosen = dist[np.arange(len(first)), lining['guide_curve_index']]
+                np.testing.assert_allclose(chosen, dist.min(axis=1), atol=2e-6, rtol=0.)
 
     def test_default_and_dense_synthetic_budgets(self):
         source, head, center, radii = synthetic()

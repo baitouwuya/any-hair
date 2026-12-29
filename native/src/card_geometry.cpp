@@ -290,9 +290,13 @@ std::optional<SurfaceHit> lateral_witness(const FitContext &ctx, const Section &
     if (std::abs(dot(delta, s.lateral)) > (.56f * ctx.mm + .18f * std::abs(offset)) ||
         std::abs(dot(delta, s.tangent)) > 1.8f * ctx.mm)
         return {};
-    const auto &flow = ctx.flow.flow[h->ref.face];
-    if (flow.coherence > .65f && std::abs(dot(s.tangent, flow.tangent_axis)) < .36f)
-        return {};
+    // Authored strips supply their own longitudinal chart and never
+    // construct the volume solver's face flow. Use their measured tangent.
+    if (!ctx.flow.flow.empty()) {
+        const auto &flow = ctx.flow.flow[h->ref.face];
+        if (flow.coherence > .65f && std::abs(dot(s.tangent, flow.tangent_axis)) < .36f)
+            return {};
+    }
     const float probe = 1.25f * ctx.mm;
     const auto top = ray_cast(a.mesh, a.exterior_bvh, h->position + h->normal * probe,
                               h->normal * -1.f, 1.6f * probe);
@@ -500,10 +504,12 @@ void extend_emergence(const FitContext &ctx, const Candidate &candidate, std::ve
         if (solid_gap(a, center) < ctx.clearance || crosses_cavity(a, last.center, center))
             break;
         direction = transport_section(direction, last.hit.normal, hit->normal);
-        const auto &flow = ctx.flow.flow[hit->ref.face];
-        const float alignment = dot(flow.tangent_axis, direction);
-        if (flow.coherence > .35f && std::abs(alignment) > .60f)
-            direction = unit(direction + flow.tangent_axis * std::copysign(.16f, alignment));
+        if (!ctx.flow.flow.empty()) {
+            const auto &flow = ctx.flow.flow[hit->ref.face];
+            const float alignment = dot(flow.tangent_axis, direction);
+            if (flow.coherence > .35f && std::abs(alignment) > .60f)
+                direction = unit(direction + flow.tangent_axis * std::copysign(.16f, alignment));
+        }
         last = {center, *hit, last.arc - length(center - last.center)};
         prefix.push_back(last);
     }
@@ -568,7 +574,9 @@ std::vector<Section> make_sections(const FitContext &ctx, const Candidate &candi
         plume = ctx.witnesses[candidate.route];
     Vec3f root_normal{};
     float pin_bank = 0.f;
-    if (curve.pin.triangle >= 0) {
+    // Strip root patches carry barycentric pins but no smooth scalp
+    // normals. In that case the measured surface drives the first section.
+    if (curve.pin.triangle >= 0 && !ctx.a.scalp.vertex_normals.empty()) {
         const auto &scalp = ctx.a.scalp;
         const auto &t = scalp.mesh.triangles[curve.pin.triangle];
         root_normal = unit(scalp.vertex_normals[t[0]] * curve.pin.barycentric.x +
@@ -1139,7 +1147,7 @@ void fit_lining_tile(const FitContext &ctx, const Candidate &lining, LiningTile 
 
 std::vector<FittedCourse> fit_scalp_lining(const FitContext &ctx) {
     std::vector<FittedCourse> out;
-    if (!(ctx.cards.flags & AH_CARD_INCLUDE_UNDERCOAT_CAP))
+    if (!(ctx.cards.flags & AH_CARD_INCLUDE_UNDERCOAT_CAP) || !ctx.a.strips.empty())
         return out;
     const float lod = float(ctx.cards.triangle_budget - 5000) / 30000.f;
     const float pitch = std::lerp(21.f, 16.f, lod);
@@ -1383,7 +1391,9 @@ CandidateList cluster(const FitContext &ctx, Coverage &coverage) {
         const unsigned priority = 3u*fringe + 2u*cheek + 2u*structural + 2u*wisp + 2u*part_bank + undercoat;
         const unsigned flags = (undercoat ? AH_CARD_RANGE_UNDERCOAT : 0u) | (fringe ? AH_CARD_RANGE_FRINGE : 0u) |
             (cheek ? AH_CARD_RANGE_CHEEK : 0u) | (structural ? AH_CARD_RANGE_STRUCTURAL : 0u);
-        const auto route = c.kind == CurveKind::crown_bridge || c.kind == CurveKind::conformal_undercoat ? no_route : c.scalp_route;
+        // Strip fibers share a feature per authored strip, not a volume scalp route.
+        const auto route = !ctx.a.strips.empty() ? std::uint32_t(c.feature) :
+            c.kind == CurveKind::crown_bridge || c.kind == CurveKind::conformal_undercoat ? no_route : c.scalp_route;
         Candidate candidate{i, route, hash(ctx.cards.seed ^ i), layer, priority, flags, undercoat};
         const auto last = candidate.coverage.size() - 1;
         for (std::size_t j = 0; j <= last; ++j) {
@@ -1654,6 +1664,8 @@ void fit_cards(const MeshView &mesh, const SourceAnalysis &a, const FlowAndFeatu
     Coverage coverage(std::lerp(17.f, 10.f, lod) * mm);
     std::array<unsigned, layer_count + 1> tris_by_layer{};
     const auto emit = [&](const FittedCard &card, std::uint32_t guide, unsigned layer) {
+        if (guide >= draft.guide_curve_count)
+            throw SolveError(MTG_INTERNAL_ERROR, "Card does not reference a final groom guide");
         if (layer < layer_count)
             coverage.visit(card.coverage_samples, layer);
         const auto base = std::uint32_t(out.vertices.size());

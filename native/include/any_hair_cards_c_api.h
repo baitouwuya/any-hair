@@ -71,7 +71,7 @@ typedef struct AhCardRangeV1 {
     uint32_t vertex_count;
     uint32_t first_index;        /* index element offset, not triangle offset */
     uint32_t index_count;
-    uint32_t guide_curve_index;  /* rooted draft guide prefix, same solve inputs as ABI 101 */
+    uint32_t guide_curve_index;  /* final ABI 101 guide prefix for the same mesh and solve config */
     uint32_t tile_id;
     uint32_t layer;
     uint32_t flags;
@@ -138,6 +138,7 @@ MTG_API void MTG_CALL ah_free_cards_v1(AhOutputCardsV1* out_cards) AH_CARD_NOEXC
 #define AH_CARDS_V2_DEFAULT_ATLAS_SIZE 1024u
 
 enum {
+    /* Opaque gradient emits layered closed blades. Alpha atlas uses fitted ribbons. */
     AH_CARD_STYLE_ANIME_VROID_TUBE = 1,
     AH_CARD_STYLE_REALISTIC_MH_STRIP = 2,
 };

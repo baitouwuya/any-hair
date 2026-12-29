@@ -124,6 +124,72 @@ def _sample_card_motion(rig, axis, advance=None):
         local = (vertices - rig.center) @ rotation
         yield vertices, local / rig.radius - rig.rest_vertices, rig.material.copy(), rig.metrics(vertices), local + rig.center
 
+
+def _crossing_triangles(vertices, triangles, cards):
+    """Unique triangles at proper cross-card intersections, in skull radii."""
+    tree = BVHTree.FromPolygons(vertices.tolist(), triangles.tolist(), all_triangles=True)
+    a, b = np.asarray(tree.overlap(tree), dtype=np.intp).reshape(-1, 2).T
+    keep = (a < b) & (cards[a] != cards[b])
+    a, b = a[keep], b[keep]
+    p, q = vertices[triangles[a]], vertices[triangles[b]]
+
+    def normal(points):
+        return np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+
+    # The BVH can report tangencies. Intersect each triangle with the
+    # other's plane, then require a common interval on the line of contact.
+    n, m = normal(p), normal(q)
+    dp = np.einsum('ijk,ik->ij', p - q[:, :1], m)
+    dq = np.einsum('ijk,ik->ij', q - p[:, :1], n)
+    proper = ((dp.min(axis=1) < 0.) & (dp.max(axis=1) > 0.) &
+              (dq.min(axis=1) < 0.) & (dq.max(axis=1) > 0.))
+    line = np.cross(n[proper], m[proper])
+    length = np.linalg.norm(line, axis=1)
+
+    def interval(points, distance):
+        height = np.einsum('ijk,ik->ij', points[proper], line)
+        d = distance[proper]
+        other = np.roll(d, -1, axis=1)
+        crosses = (d < 0.) != (other < 0.)
+        t = np.divide(d, d - other, where=crosses, out=np.zeros_like(d))
+        hit = height + t * (np.roll(height, -1, axis=1) - height)
+        return np.where(crosses, hit, np.inf).min(axis=1), np.where(crosses, hit, -np.inf).max(axis=1)
+
+    lo, hi = interval(p, dp)
+    start, end = interval(q, dq)
+    overlap = np.minimum(hi, end) - np.maximum(lo, start) > 1e-6 * length
+    return np.unique(np.r_[a[proper][overlap], b[proper][overlap]])
+
+
+def _ribbon_tips(rows):
+    """Take one center-rail sample per card, independent of its length."""
+    last = np.r_[rows['card_id'][1:] != rows['card_id'][:-1], True]
+    return rows['first_vertex'][last] + 1
+
+
+def _ribbon_motion_metrics(rig, deltas):
+    """Measure the rendered mesh independently of guide/edge certification."""
+    rows, tris = rig.rows, rig.tris
+    cards = rows['card_id'][rig.vertex_row[tris[:, 0]]]
+    tips = _ribbon_tips(rows)
+    crossing, folds, new_folds, tip_rms = [], [], [], []
+    for frame, delta in enumerate(deltas):
+        vertices = rig.rest_vertices + delta
+        hit = _crossing_triangles(vertices, tris, cards)
+        crossing.append(100. * len(hit) / len(tris))
+        a, b, c = vertices[tris.T]
+        normal = np.cross(b - a, c - a)
+        folded = np.einsum('ij,ij->i', normal[::2], normal[1::2]) <= 0.
+        if frame == 0:
+            at_rest = folded
+        folds.append(int(folded.sum()))
+        new_folds.append(int(np.count_nonzero(folded & ~at_rest)))
+        tip_rms.append(float(np.sqrt(np.mean(np.sum(delta[tips] ** 2, axis=1)))))
+    return dict(rest_pct=crossing[0], peak_pct=max(crossing[1:]), mean_pct=float(np.mean(crossing[1:])),
+                rest_folds=folds[0], peak_folds=max(folds[1:]), new_folds=max(new_folds),
+                peak_tip_rms_R=max(tip_rms), tip_rms_R=tip_rms, crossing_pct=crossing, folded_quads=folds)
+
+
 def _motion_summary(gates):
     summary = {key: max(g[key] for g in gates) for key in gates[0] if key != 'affected_motion_groups'}
     summary['affected_motion_groups'] = sorted({group for g in gates for group in g['affected_motion_groups']})
@@ -162,6 +228,8 @@ def _audit_card_motion(output, styles, tags, render):
                         tolerance_world=tolerance, max_error_world=float(errors.max(initial=0.)))
             stats = dict(radius=rig.radius, triangles=result.triangle_count, cards=result.card_count,
                          crown_coverage=coverage, tip_alignment=tips, maxima=maxima, temporal=temporal, frames=gates)
+            if style == 'REALISTIC':
+                stats['surface'] = _ribbon_motion_metrics(rig, deltas)
             (folder / f'{tag}_metrics.json').write_text(json.dumps(stats, indent=2), encoding='utf-8')
             print('MOTION', style, tag, rig.radius, maxima,
                   {k: v for k, v in temporal.items() if not k.endswith('_by_frame')}, flush=True)
@@ -338,6 +406,34 @@ class HairCardsBlenderTests(unittest.TestCase):
         self.assertEqual(s.card_triangle_budget, 35000)
         bpy.ops.any_hair.apply_card_preset(preset="ULTRA")
         self.assertEqual(s.card_triangle_budget, 75000)
+
+    def test_v1_reuses_strip_guides_without_a_volume_scalp(self):
+        from any_hair.core import native_bridge as abi
+        from test_cards_contract import groom_fingerprint, solve_options
+        from test_hair_card_strands import bangs, swatch
+
+        for name in ('bangs', 'swatch'):
+            with self.subTest(chart=name):
+                _reset_scene()
+                if name == 'bangs':
+                    obj, head = bangs()
+                else:
+                    obj, *_ = swatch()
+                    head = None
+                graph = bpy.context.evaluated_depsgraph_get()
+                source = abi.MeshSnapshot(graph, obj)
+                barrier = abi.MeshSnapshot(graph, head) if head is not None else None
+                options = solve_options(barrier.data if barrier else None, front=4, strands=960)
+                count = groom_fingerprint(source.data, options)[-1]
+                for lining in (0, abi.AH_CARD_INCLUDE_UNDERCOAT_CAP):
+                    cfg = abi.make_card_config(triangle_budget=5000,
+                                               flags=abi.AH_CARD_ARCH | abi.AH_CARD_SKIP_BUILTIN_ATLAS | lining)
+                    result = abi.solve_cards(source, options, cfg)
+                    ranges = result['card_ranges']
+                    self.assertGreater(len(np.unique(ranges['guide_curve_index'])), 1)
+                    self.assertLess(int(ranges['guide_curve_index'].max()), count)
+                    self.assertNotIn(abi.AH_CARD_LAYER_LINING, ranges['layer'])
+                    self.assertTrue(np.isfinite(result['vertices']).all())
 
     def test_cards_v2_group_binding_and_far_origin(self):
         from any_hair.core.card_setup import read_card_motion
@@ -542,19 +638,108 @@ class HairCardsBlenderTests(unittest.TestCase):
 
     def _assert_motion_gates(self, rig, kind, deltas, materials, gates):
         for frame, values in enumerate(gates):
-            for key in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris', 'violating_edge_count'):
+            for key in ('unbound_verts', 'cross_group_binds', 'frame_flips', 'inverted_tris',
+                        'violating_edge_count', 'new_folded_quads'):
                 self.assertEqual(values[key], 0, (frame, key, values))
             for key, limit in (('max_neighbor_detachment', .06), ('rendered_root_drift', 1e-6),
+                               ('pinned_point_drift', 1e-6),
                                ('layer_separation', .025), ('throat_drift', .005),
                                ('braid_cross_section_drift', .05)):
                 self.assertLessEqual(values[key], limit * rig.radius, (frame, key, values))
             self.assertLessEqual(values['max_edge_strain'], .20, (frame, values))
+            if rig.ribbons:
+                self.assertLessEqual(values['layer_order_reversals'], .03 * values['layer_witness_count'])
+                self.assertLessEqual(max(values['head_clearance_loss'], values['neck_clearance_loss']), .002)
         self.assertGreaterEqual(max(values['whole_mass_swing'] for values in gates),
                                 (.14, .30, .20)[kind] * rig.radius)
         temporal = _temporal_metrics(deltas, materials)
         for key, limit in (('max_vertex_jerk', (.032, .052, .068)[kind]),
                            ('p99_vertex_jerk', (.018, .030, .032)[kind]), ('max_rot_jerk', .006)):
             self.assertLessEqual(temporal[key], limit, (key, temporal[key], limit))
+
+    def test_card_collar_support_and_followers(self):
+        from any_hair.core.gathered_throats import card_section_cages, couple_card_guides
+
+        fields = ('first_point', 'point_count', 'emergence_index', 'throat_index', 'group_kind', 'motion_group_id')
+        guides = np.array([(0, 6, 1, 2, 1, 7), (6, 6, 1, 3, 1, 7), (12, 6, 1, -1, 0, 8),
+                           (18, 6, 1, -1, 1, 9), (24, 6, 1, 1, 2, 10)],
+                          dtype=[(key, 'i4') for key in fields])
+        # Two native ties below the old height cutoff, a nearby loose
+        # follower, an isolated legacy tail, and a separate braid.
+        points = np.column_stack((np.repeat([0., .04, .08, 1., 2.], 6), np.zeros(30),
+                                  np.tile(np.linspace(-.35, -1.55, 6), 5)))
+        tangent = np.tile([0., 0., -1.], (len(points), 1))
+        effective, _ = couple_card_guides(points, tangent, guides, 1.)
+        throat, cages = card_section_cages(points, effective, 1., np.zeros(3), 1)
+        np.testing.assert_array_equal(effective['motion_group_id'], [7, 7, 7, 9, 10])
+        np.testing.assert_array_equal(throat, [2, 3, -1, 1, 1])
+        np.testing.assert_array_equal(guides['throat_index'], [2, 3, -1, -1, 1])
+        self.assertIn([2, 9], cages[1][0].tolist())
+
+    def test_card_crossing_counter(self):
+        # One proper cut, a coplanar duplicate and a point touch. A triangle
+        # incident on multiple pairs is still counted only once.
+        p = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+                      [.2, .1, -1.], [.2, .1, 1.], [.2, .8, 0.],
+                      [0., 0., 1.], [1., 0., 1.]])
+        triangles = np.array([[0, 1, 2], [3, 4, 5], [0, 1, 2], [0, 6, 7]])
+        np.testing.assert_array_equal(_crossing_triangles(p, triangles, np.arange(4)), [0, 1, 2])
+        self.assertEqual(len(_crossing_triangles(p, triangles, np.zeros(4))), 0)
+        self.assertEqual(len(_crossing_triangles(p, triangles[[0, 2, 3]], np.arange(3))), 0)
+
+    def test_card_signed_layer_clearance(self):
+        from types import SimpleNamespace
+        from any_hair.core.xpbd_conformal_adapter import _RibbonContacts
+
+        # Moving the outer card to the opposite side leaves its unsigned
+        # distance unchanged. Only the signed contact must reject that pose.
+        rest = np.array([(x, y, z) for x in (1.2, 1.21) for z in (0., -.15) for y in (-.05, 0., .05)])
+        faces = np.array([[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]])
+        rows = np.array([(role, .004) for role in (3, 3, 1, 1)],
+                        dtype=[('layer_id', 'i4'), ('rest_thickness', 'f8')])
+        rig = SimpleNamespace(rest_vertices=rest, tris=np.vstack((faces, faces + 6)), rows=rows,
+                              vertex_row=np.repeat(np.arange(4), 3), radius=1.,
+                              anchored_rows=np.array([True, True, False, False]))
+        contact = _RibbonContacts(rig)
+        centers = rest.reshape(-1, 3, 3).mean(axis=1)
+        offset = rest - centers[rig.vertex_row]
+        centers[2:, 0] -= .02
+        pose = centers[rig.vertex_row] + offset
+        self.assertGreater(len(contact.ids), 0)
+        np.testing.assert_allclose(contact.signed_gap(pose)[0], -.01, atol=1e-10)
+        contact.project(centers, pose, np.full(4, .025))
+        np.testing.assert_allclose(centers[:2, 0], 1.2)
+        np.testing.assert_allclose(contact.signed_gap(centers[rig.vertex_row] + offset)[0], .004, atol=1e-10)
+
+    def _assert_ribbon_motion(self, rig, motion, deltas):
+        original = motion['guides']
+        pinned = original['throat_index'] >= 0
+        for field in ('throat_index', 'motion_group_id', 'group_kind'):
+            np.testing.assert_array_equal(rig.guides[field][pinned], original[field][pinned])
+        addresses = rig.starts[pinned] + original['throat_index'][pinned]
+        np.testing.assert_array_equal(rig.inv_mass[addresses], np.zeros(len(addresses)))
+        tails = rig.guides[rig.guides['group_kind'] == 1]
+        np.testing.assert_array_equal(np.unique(tails['motion_group_id']),
+                                      np.unique(tails['motion_group_id'][tails['throat_index'] >= 0]))
+        self.assertGreater(len(rig.contacts.ids), 0)
+        surface = _ribbon_motion_metrics(rig, deltas)
+        print('REALISTIC_RIBBON_MOTION', {k: v for k, v in surface.items() if not isinstance(v, list)}, flush=True)
+        self.assertEqual(surface['new_folds'], 0)
+        self.assertGreater(surface['peak_tip_rms_R'], .16)
+        # Compare with the actual native rest surface. Budgets and tessellation
+        # can change the starting rate, independent of the motion solver.
+        self.assertLess(surface['peak_pct'] - surface['rest_pct'], 5.)
+        self.assertLess(surface['mean_pct'] - surface['rest_pct'], 4.)
+        # Gravity alone can produce a large rest-to-tip offset. Subtract the
+        # identical settling trajectory, including at the final neutral pose.
+        tips = _ribbon_tips(rig.rows)
+        rig.reset()
+        response = []
+        for delta in deltas[1:]:
+            idle = (rig.step()[tips] - rig.center) / rig.radius - rig.rest_vertices[tips]
+            response.append(float(np.sqrt(np.mean(np.sum((delta[tips] - idle) ** 2, axis=1)))))
+        self.assertGreater(max(response), .06, 'Tips must respond to the turn independently of settling')
+        self.assertGreater(response[-1], .01, 'Tips should still lag at the end of the reversal')
 
     def test_realistic_cards_motion_contract(self) -> None:
         from test_cards_contract import crown_ray_coverage
@@ -621,6 +806,7 @@ class HairCardsBlenderTests(unittest.TestCase):
                     peak_vertex_rms_R=summary['vertex_rms'] / rig.radius,
                     peak_bundle_rms_R=summary[mass_key] / rig.radius)), flush=True)
                 self._assert_motion_gates(rig, kind, deltas, materials, gates)
+                self._assert_ribbon_motion(rig, motion, deltas)
                 peak_frame = max(range(len(gates)), key=lambda i: gates[i][displacement_key])
                 peak, peak_pose = gates[peak_frame][displacement_key], local[peak_frame]
                 self.assertGreaterEqual(peak, min_displacement, (fixture.name, displacement_key))

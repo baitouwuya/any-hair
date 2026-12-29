@@ -3607,9 +3607,9 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
     const auto &eligible = locks.eligible;
     const auto budget = o.render_budget();
     GroomDraft draft;
-    // Realistic v2 retains the graph but passes no legacy witness sink.
-    // Both card paths use local feature IDs, never groom tracking anchors.
-    const bool groom = !card_witnesses && !f.retain_braid_graph;
+    // Realistic v2 uses local feature IDs. Cards v1 collects section data
+    // without changing ABI 101 plait membership or render-lane sampling.
+    const bool groom = !f.retain_braid_graph;
     draft.tracked_plaits = groom && !f.plait_by_face.empty();
     draft.scalp_routes = std::move(locks.scalp_routes);
     draft.guide_curve_count = std::uint32_t(representative.size());
@@ -3682,7 +3682,7 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
             (groom ? std::clamp(.5f * arc, .35f, 1.f) : 1.f) : 1.f;
         total += (lane.posterior ? 3.4 : std::clamp(.80f + .42f * arc, .92f, 1.46f)) * updo_boost * axial_weight * fill;
         cumulative.push_back(total);
-        if (!card_witnesses && !lane.posterior) {
+        if (!lane.posterior) {
             const auto &stations = plumes[index].stations;
             const auto depth_at = [&](std::size_t i) {
                 if (stations.empty())
@@ -3764,17 +3764,16 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
             const auto seed = hash32(o.seed ^ std::uint32_t(row));
             auto rand = [&](unsigned j) { return random01(seed + j); };
             const auto depth_profile = depth_profiles[lane_row];
-            const bool legacy_mix = guide || card_witnesses;
             const float section_depth = rand(11);
             const float plume_depth = depth_profile.reversed ? 1.f - section_depth : section_depth;
-            const float roll = !legacy_mix && !plume.empty() ? plume_depth : rand(0);
+            const float roll = !guide && !plume.empty() ? plume_depth : rand(0);
             // Thin measured sections reuse more of their reliable body and
             // canopy. Thick sections can support a distinct inner and outer
-            // layer. Guides and the legacy card witness path keep their mix.
+            // layer. Guides keep their original mix.
             const float loft = depth_profile.loft;
-            const float inner = legacy_mix ? .16f : std::lerp(.09f, .19f, loft);
-            const float body = legacy_mix ? .50f : std::lerp(.56f, .50f, loft);
-            const float canopy = legacy_mix ? .88f : std::lerp(.96f, .88f, loft);
+            const float inner = guide ? .16f : std::lerp(.09f, .19f, loft);
+            const float body = guide ? .50f : std::lerp(.56f, .50f, loft);
+            const float canopy = guide ? .88f : std::lerp(.96f, .88f, loft);
             c.layer = lane.posterior ? MTG_LAYER_UNDERCOAT : roll < inner ? MTG_LAYER_UNDERCOAT :
                 roll < body ? MTG_LAYER_BODY : roll < canopy ? MTG_LAYER_CANOPY : MTG_LAYER_HALO;
             c.density_key = rand(1);
@@ -3793,7 +3792,7 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
                 const auto &entry = sections[lane_row].front();
                 c.plume_width_axis = unit(entry.frame.offset(entry.lateral));
             }
-            const float depth = !legacy_mix && !plume.empty() ? std::lerp(.25f, .98f, plume_depth) :
+            const float depth = !guide && !plume.empty() ? std::lerp(.25f, .98f, plume_depth) :
                 lane.posterior ? .24f : std::min(.98f, .25f + .20f * c.layer + .14f * rand(4));
             const float width = (rand(5) * 2 - 1) * mm * (relief ? .35f : 1.f) *
                                 (type == FeatureKind::thin_wisp
@@ -3806,7 +3805,7 @@ GroomDraft synthesize_clumps(const StructuralAnalysis &analysis, const SolveOpti
             const bool shaped_tip = type == FeatureKind::bang || type == FeatureKind::cheek_petal || accent(type);
             float end = 1.f;
             const auto &tail = depth_profile.tail;
-            const bool free_plume = !legacy_mix && tail.locks && c.updo_region < 0;
+            const bool free_plume = !guide && tail.locks && c.updo_region < 0;
             float tip_width = width_u, tip_depth = section_depth;
             if (free_plume && tail.locks == 1) {
                 end = tail.end - tail.stagger * rand(8);

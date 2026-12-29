@@ -182,6 +182,182 @@ std::vector<CardV2Sample> sample_card_v2_rail(const CardV2Context &ctx, const St
     return samples;
 }
 
+void subdivide_ribbon(std::vector<CardV2Row> &rows, std::size_t count) {
+    if (rows.size() < 2)
+        throw SolveError(MTG_INTERNAL_ERROR, "A cut ribbon needs two distinct sections");
+    while (rows.size() < count) {
+        float longest = 0.f;
+        std::size_t split = 1;
+        for (std::size_t j = 1; j < rows.size(); ++j) {
+            const float span = length(rows[j].position[1] - rows[j - 1].position[1]);
+            if (span > longest) {
+                longest = span;
+                split = j;
+            }
+        }
+        CardV2Row row;
+        for (int k = 0; k < 3; ++k) {
+            row.position[k] = (rows[split - 1].position[k] + rows[split].position[k]) * .5f;
+            row.color[k] = .5f * (rows[split - 1].color[k] + rows[split].color[k]);
+        }
+        rows.insert(rows.begin() + split, row);
+    }
+}
+
+// Check both splits. A valid primary diagonal alone can still hide a bow tie
+// from a renderer which chooses the other diagonal. The four corner Jacobians
+// must share a hemisphere with the mean transported cross section.
+bool ribbon_cell_clear(Vec3f a, Vec3f b, Vec3f c, Vec3f d, float radius) {
+    const auto n = cross((b - a) + (c - d), (d - a) + (c - b));
+    const auto axis = unit(n);
+    const auto forward = [&](Vec3f v) { return dot(v, axis) > std::max(1.e-9f * radius * radius, .12f * length(v)); };
+    const auto ab = cross(b - a, c - a), cd = cross(c - a, d - a);
+    const auto da = cross(b - a, d - a), bc = cross(c - b, d - b);
+    // Keep some margin for world-space float rounding and glTF conversion.
+    return forward(ab) && forward(cd) && forward(da) && forward(bc) && dot(unit(ab), unit(cd)) > .30f &&
+           dot(unit(da), unit(bc)) > .30f;
+}
+
+bool project_ribbon_grid(std::span<CardV2Row> rows, unsigned columns, float radius) {
+    const auto n = rows.size();
+    // First solve the two hinge inequalities with the analytic derivative
+    // of dot(unit(cross(...)), unit(cross(...))). The minimum-norm correction
+    // is generally much smaller than changing the frame of an entire row.
+    // Area-weighted guards below also catch an antiparallel stationary point.
+    const auto hinge = [](Vec3f &a, Vec3f &b, Vec3f &c, Vec3f &d) {
+        const auto ab = b - a, ac = c - a, ad = d - a;
+        const auto x = cross(ab, ac), y = cross(ac, ad);
+        const float ax = length(x), ay = length(y);
+        if (!(ax > 0.f && ay > 0.f))
+            return;
+        const auto m = unit(x), n = unit(y);
+        const float cosine = dot(m, n);
+        if (cosine > .32f)
+            return;
+        const auto dx = (n - m * cosine) * (1.f / ax), dy = (m - n * cosine) * (1.f / ay);
+        const auto gb = cross(ac, dx), gd = cross(dy, ac);
+        const auto gc = cross(dx, ab) + cross(ad, dy);
+        const auto ga = (gb + gc + gd) * -1.f;
+        const float square = dot(ga, ga) + dot(gb, gb) + dot(gc, gc) + dot(gd, gd);
+        if (square <= 0.f)
+            return;
+        const float amount =
+            std::min((.36f - cosine) / square, .16f * std::min(length(ab), length(ad)) / std::sqrt(square));
+        a = a + ga * amount;
+        b = b + gb * amount;
+        c = c + gc * amount;
+        d = d + gd * amount;
+    };
+    for (int step = 0; step < 10; ++step) {
+        bool clear = true;
+        for (std::size_t i = 1; i < n; ++i) {
+            auto &a = rows[i - 1].position, &b = rows[i].position;
+            for (unsigned j = 1; j < columns; ++j) {
+                auto &p = a[j - 1], &q = a[j], &r = b[j], &s = b[j - 1];
+                if (ribbon_cell_clear(p, q, r, s, radius))
+                    continue;
+                clear = false;
+                hinge(p, q, r, s);
+                hinge(q, r, s, p);
+            }
+        }
+        if (clear)
+            break;
+    }
+
+    std::vector<Vec3f> center(n), axis(n), bevel(n);
+    std::vector<float> widths(n);
+    std::vector<unsigned char> bad(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto &v = rows[i].position;
+        const auto w = v[columns - 1] - v[0];
+        widths[i] = length(w);
+        axis[i] = unit(w);
+        center[i] = v[0] + w * .5f;
+        if (columns == 3) {
+            bevel[i] = v[1] - center[i];
+            center[i] = center[i] + bevel[i] * (1.f / 3.f);
+        }
+    }
+    // Locally project the generators of the ruled surface into a common
+    // plane. Do not low-pass the whole strip or move the root and tip.
+    for (int pass = 0; pass <= 32; ++pass) {
+        std::fill(bad.begin(), bad.end(), 0);
+        std::vector<Vec3f> fan(n * columns);
+        const auto visit = [&](auto fn) {
+            for (std::size_t i = 1; i < n; ++i) {
+                const auto &a = rows[i - 1].position, &b = rows[i].position;
+                for (unsigned j = 1; j < columns; ++j) {
+                    const auto k = (i - 1) * columns + j - 1;
+                    const auto x = a[j - 1], y = a[j], z = b[j], w = b[j - 1];
+                    fn(i, k, k + 1, k + columns + 1, unit(cross(y - x, z - x)));
+                    fn(i, k, k + columns + 1, k + columns, unit(cross(z - x, w - x)));
+                }
+            }
+        };
+        visit([&](auto, auto x, auto y, auto z, Vec3f normal) {
+            for (auto v : {x, y, z})
+                fan[v] = fan[v] + normal;
+        });
+        visit([&](auto i, auto x, auto y, auto z, Vec3f normal) {
+            for (auto v : {x, y, z})
+                if (dot(unit(fan[v]), normal) < .18f)
+                    bad[i - 1] = bad[i] = 1;
+        });
+        for (std::size_t i = 1; i < n; ++i) {
+            const auto &a = rows[i - 1].position, &b = rows[i].position;
+            for (unsigned j = 1; j < columns; ++j)
+                if (!ribbon_cell_clear(a[j - 1], a[j], b[j], b[j - 1], radius))
+                    bad[i - 1] = bad[i] = 1;
+        }
+        if (std::ranges::none_of(bad, [](auto bit) { return bit != 0; }))
+            return true;
+        if (pass == 32)
+            return false;
+        const auto previous = axis, path = center;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!bad[i] && (pass < 3 || (!(i && bad[i - 1]) && !(i + 1 < n && bad[i + 1]))))
+                continue;
+            const auto l = i ? i - 1 : i, r = std::min(i + 1, n - 1);
+            const auto t = unit(unit(path[r] - path[i]) + unit(path[i] - path[l]));
+            auto b = previous[i] * 2.f + previous[l] + previous[r];
+            b = b - t * (dot(b, t) * .88f);
+            if (length(b) > .01f)
+                axis[i] = unit(b);
+            // Residual twist scales with width divided by row pitch. A tight
+            // inside rail needs a smaller radius when rotation alone fails.
+            widths[i] *= pass < 2 ? .965f : (pass < 9 ? .92f : .99f);
+            const auto normal = unit(cross(axis[i], t));
+            bevel[i] = normal * (dot(bevel[i], normal) * (pass < 2 ? .83f : .48f));
+            if (pass >= 3 && i && i + 1 < n)
+                center[i] = path[i] * .76f + (path[l] + path[r]) * .12f;
+            const auto mid = center[i] - bevel[i] * (1.f / 3.f);
+            auto &v = rows[i].position;
+            v[0] = mid - axis[i] * (.5f * widths[i]);
+            v[columns - 1] = mid + axis[i] * (.5f * widths[i]);
+            if (columns == 3)
+                v[1] = mid + bevel[i];
+        }
+    }
+    return false;
+}
+
+// Reverse a connected course as one chart. Keep the original diagonal and
+// carry both corner UV streams with their vertices, including mirrored U.
+void reverse_ribbon_grid(CardV2Geometry &out, const AhCardsV2CardRange &card) {
+    const auto swap_corner = [](auto &index, auto &uv, unsigned a, unsigned b) {
+        std::swap(index[a], index[b]);
+        for (unsigned k : {0u, 1u})
+            std::swap(uv[2 * a + k], uv[2 * b + k]);
+    };
+    for (unsigned i = 0; i < card.quad_index_count / 4; ++i) {
+        const auto q = card.first_quad_index + i * 4, t = card.first_index + i * 6;
+        swap_corner(out.quad_indices, out.quad_index_uv, q + 1, q + 3);
+        swap_corner(out.indices, out.index_uv, t + 1, t + 5);
+        swap_corner(out.indices, out.index_uv, t + 2, t + 4);
+    }
+}
+
 bool append_card_v2_grid(const CardV2Context &ctx, std::span<const CardV2Row> rows, std::uint32_t columns,
                          AhCardsV2CardRange range, CardV2Geometry &out, CardGridStage stage) {
     const bool complete = stage == CardGridStage::complete;
@@ -443,6 +619,112 @@ void validate_card_v2_geometry(const CardV2Context &ctx, const CardV2Geometry &o
 }
 
 #ifdef MTG_BUILD_CARDS_V2
+// Reconstruct endpoint derivatives of the two cubic Hermite half arches.
+// The measured shoulder fixes the midpoint value. With normalized half-width,
+// H(.5) = (H(0)+H(1))/2 + (H'(0)-H'(1))/8. Use the local surface slope as
+// a prior when a shoulder was clipped or falls on a coarse planar facet.
+bool sculpted_grid_normals(const SourceAnalysis &s, std::span<const CardV2Row> rows,
+                           std::span<const SculptSection> samples, std::vector<Vec3f> &normals, SculptProfile profile) {
+    const size_t count = rows.size() * 3;
+    std::vector<Vec3f> world(count), fan(count);
+    std::vector<std::array<Vec3f, 6>> incident(count);
+    std::vector<unsigned> degree(count);
+    normals.resize(count);
+    for (size_t i = 0; i < count; ++i)
+        world[i] = s.frame.world_position(rows[i / 3].position[i % 3]);
+    const auto triangle = [&](size_t a, size_t b, size_t c) {
+        auto n = cross(world[b] - world[a], world[c] - world[a]);
+        if (length(n) <= 1.1e-10f)
+            return false;
+        n = unit(n);
+        for (auto k : {a, b, c}) {
+            fan[k] = fan[k] + n;
+            incident[k][degree[k]++] = n;
+        }
+        return true;
+    };
+    Vec3f lastT{}, lastB{}, lastN{};
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const size_t k = 3 * i;
+        if (i) {
+            for (size_t j = k - 3; j < k - 1; ++j) {
+                if (!ribbon_cell_clear(world[j], world[j + 1], world[j + 4], world[j + 3],
+                                       s.frame.world_length(s.cranial.skull_radius)) ||
+                    !triangle(j, j + 1, j + 4) || !triangle(j, j + 4, j + 3))
+                    return false;
+            }
+            Vec3f t = unit((world[k] - world[k - 3]) + (world[k + 1] - world[k - 2]) + (world[k + 2] - world[k - 1]));
+            if (i > 1 && dot(t, lastT) < .04f)
+                return false;
+            lastT = t;
+        }
+        auto b = unit(world[k + 2] - world[k]);
+        if (i && dot(b, lastB) < .05f)
+            return false;
+        lastB = b;
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto &v = rows[i].position;
+        const auto &q = samples[i];
+        auto chord = unit(v[2] - v[0]);
+        auto along = unit(rows[std::min(i + 1, rows.size() - 1)].position[1] - rows[i ? i - 1 : 0].position[1]);
+        auto normal = unit(cross(chord, along));
+        auto slope = [&](Vec3f n) { return std::clamp(-dot(n, chord) / std::max(.3f, dot(n, normal)), -1.f, 1.f); };
+        float center = std::clamp(slope(q[2].normal), -.24f, .24f) * q[2].confidence;
+        Vec3f rowN{};
+        for (int rail = 0; rail < 3; ++rail) {
+            float derivative = center;
+            if (rail != 1) {
+                int sign = rail - 1;
+                auto &edge = q[2 + 2 * sign];
+                auto &shoulder = q[2 + sign];
+                auto span = v[rail] - v[1];
+                float width = std::max(1.e-9f, std::abs(dot(span, chord)));
+                float drop = std::max(0.f, -dot(span, normal) / width);
+                float z = dot(edge.position - q[2].position, normal);
+                float fraction = z < -.002f ? dot(shoulder.position - q[2].position, normal) / z : .21f;
+                fraction = std::lerp(.21f, std::clamp(fraction, .10f, .44f), shoulder.confidence);
+                float hermite = 8.f * drop * (.5f - fraction) - sign * center;
+                float measured = -sign * slope(edge.normal);
+                derivative =
+                    -sign * std::clamp(std::lerp(hermite, measured, .26f * edge.confidence), .75f * drop, 1.18f);
+                if (profile == SculptProfile::prism)
+                    derivative = -sign * std::max(.94f, std::abs(derivative));
+            }
+            // The posterior lining is a continuous surface. Its nearest
+            // exterior witness belongs to a different, convex hair lock.
+            // Use the shared bowl tangent, never that lock's edge bevel.
+            if (profile == SculptProfile::recess)
+                derivative = 0.f;
+            Vec3f target = s.frame.world_direction(unit(cross(chord + normal * derivative, along)));
+            auto k = 3 * i + rail;
+            const auto axis = unit(fan[k]);
+            if (dot(axis, target) < .932f) {
+                auto lateral = unit(target - axis * dot(axis, target));
+                target = unit(axis * .932f + lateral * std::sqrt(1.f - .932f * .932f));
+            }
+            float weight = 1;
+            for (unsigned j = 0; j < degree[k]; ++j) {
+                const auto face = incident[k][j];
+                float a = dot(axis, face), b = dot(target, face);
+                if (a < .05f)
+                    return false;
+                if (b < .035f)
+                    weight = std::min(weight, (a - .035f) / (a - b));
+            }
+            normals[k] = unit(axis + (target - axis) * weight);
+            if (!(dot(normals[k], axis) > .931f))
+                return false;
+            rowN = rowN + normals[k];
+        }
+        rowN = unit(rowN);
+        if (i && dot(rowN, lastN) < .02f)
+            return false;
+        lastN = rowN;
+    }
+    return true;
+}
+
 namespace {
 // Blade root caps have their own planar UV island. Their six corners
 // follow the body triangles and precede the four triangles of the apex fan.
@@ -465,6 +747,81 @@ void map_ribbon_strip_arc(const AhCardsV2TileRect &tile, std::span<const float> 
     };
     map(out.index_uv, out.indices, card.first_index, card.index_count, true);
     map(out.quad_index_uv, out.quad_indices, card.first_quad_index, card.quad_index_count, false);
+}
+
+// Convexity alone does not imply an ordered edge when a shoulder narrows.
+// Fit the spine by isotonic regression, then intersect the two diagonal
+// constraints with a positive longitudinal step on each outer rail.
+void order_realistic_chart(std::span<RealisticUVRow> chart, const AhCardsV2TileRect &tile) {
+    const auto count = chart.size();
+    const float step = .10f * (tile.v1 - tile.v0) / (count - 1);
+    struct Block {
+        float sum;
+        std::size_t size;
+        float mean() const { return sum / size; }
+    };
+    std::vector<Block> blocks;
+    for (std::size_t j = 0; j < count; ++j) {
+        Block q{chart[j].v[1] - j * step, 1};
+        while (!blocks.empty() && blocks.back().mean() > q.mean()) {
+            q.sum += blocks.back().sum;
+            q.size += blocks.back().size;
+            blocks.pop_back();
+        }
+        blocks.push_back(q);
+    }
+    std::size_t cursor = 0;
+    for (const auto &b : blocks) {
+        const float base = std::clamp(b.mean(), tile.v0, tile.v1 - step * (count - 1));
+        for (std::size_t j = 0; j < b.size; ++j, ++cursor)
+            chart[cursor].v[1] = base + step * cursor;
+    }
+    for (int k : {0, 2}) {
+        const auto width = [&](std::size_t j) {
+            const float w = std::abs(chart[j].u[k] - chart[j].u[1]);
+            if (!(w > 0.f))
+                throw SolveError(MTG_INTERNAL_ERROR, "Collapsed shoulder in a registered ribbon UV chart");
+            return w;
+        };
+        const auto slope = [&](std::size_t j) { return (chart[j].v[k] - chart[j].v[1]) / width(j); };
+        const auto limit = [&](std::size_t j) {
+            return .93f * (chart[j + 1].v[1] - chart[j].v[1]) / std::max(width(j), width(j + 1));
+        };
+        // Zero offset from the spine is feasible at every row. First pull
+        // positive offsets back toward it, then advance negative offsets.
+        for (auto j = count - 1; j > 0; --j) {
+            auto &a = chart[j - 1].v;
+            const float upper = std::min(chart[j].v[k] - .5f * step, a[1] + (slope(j) + limit(j - 1)) * width(j - 1));
+            a[k] = std::min(a[k], std::max(upper, a[1]));
+        }
+        for (std::size_t j = 1; j < count; ++j) {
+            auto &b = chart[j].v;
+            const float lower = std::max(chart[j - 1].v[k] + .5f * step, b[1] + (slope(j - 1) - limit(j - 1)) * width(j));
+            b[k] = std::max(b[k], lower);
+        }
+    }
+}
+
+void map_realistic_tile(const AhCardsV2TileRect &from, const AhCardsV2TileRect &to, const AhCardsV2CardRange &card,
+                        CardV2Geometry &out) {
+    const auto map = [&](auto &uv, std::uint32_t first, std::uint32_t count) {
+        for (auto j = first; j < first + count; ++j) {
+            uv[2*j] = std::lerp(to.u0, to.u1, (uv[2*j] - from.u0) / (from.u1 - from.u0));
+            uv[2*j+1] = std::lerp(to.v0, to.v1, (uv[2*j+1] - from.v0) / (from.v1 - from.v0));
+        }
+    };
+    map(out.index_uv, card.first_index, card.index_count);
+    map(out.quad_index_uv, card.first_quad_index, card.quad_index_count);
+}
+
+// A settled shingle can turn out to carry the only coverage at a seam.
+// Change its material without changing its physical layer or its motion ID.
+void retile_realistic_strip(const CardV2Context &ctx, CardV2Geometry &out, AhCardsV2CardRange &card, std::uint32_t tile) {
+    if (card.is_closed_tube || tile >= ctx.tiles.size() || !(ctx.tiles[tile].role_flags & (1u << card.layer_role)))
+        throw SolveError(MTG_INTERNAL_ERROR, "Invalid coverage tile for open ribbon");
+    const auto &from = ctx.tiles[card.tile_index], &to = ctx.tiles[tile];
+    map_realistic_tile(from, to, card, out);
+    card.tile_index = tile;
 }
 
 namespace {
