@@ -123,7 +123,7 @@ interface MtgWasmModule extends Partial<CardsWasmApi> {
 const EXPECTED_WASM_ABI = 101; // MTG_ABI_VERSION in mesh_to_groom_c_api.h
 class WasmAbiMismatchError extends Error {}
 
-const WASM_BUILD_TAG = 'v1_4_3_20261227';
+const WASM_BUILD_TAG = 'v1_4_3_20261229_019f00f2c4';
 const DEFAULT_PREVIEW_BUDGET: PreviewBudget = { maxPoints: 1_800_000, maxPackedBytes: 384 * 1024 * 1024 };
 interface WasmAsset {
   readonly file: string;
