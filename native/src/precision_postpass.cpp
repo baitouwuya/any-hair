@@ -414,7 +414,26 @@ bool clears_inferred_or_authored(const SourceAnalysis &a, const LaunchChecks &ch
                 return true;
         }
     }
-    return a.explicit_head && open_head_exterior(a, center, extent);
+    if (!a.explicit_head)
+        return false;
+    if (open_head_exterior(a, center, extent))
+        return true;
+    // Beyond the local collar, a subset of an open head can still lie well
+    // inside the fitted ellipsoid. Require the full head and the original
+    // scalp island to agree on the same outward-facing foot. Both swept
+    // sheet tests remain mandatory, including across holes and boundaries.
+    if (!a.scalp.is_subset || !checks.head.active() || !checks.scalp.active())
+        return false;
+    const auto reach = authored_roof_reach * a.cranial.skull_radius - extent;
+    if (reach <= extent)
+        return false;
+    const auto skin = project_open_head(a, center, reach);
+    if (!skin || !open_head_normal_supported(a, *skin) ||
+        local_sheet_side(center, skin->position, skin->normal) <= std::max(extent, .9f * skin->distance))
+        return false;
+    const auto foot = project_explicit_scalp(a.scalp, center, skin->distance + checks.padding,
+        {checks.island, skin->normal, .90f, 0.f});
+    return foot && foot->signed_side > extent && length(foot->position - skin->position) <= checks.padding;
 }
 
 struct AuthoredContact {
@@ -1477,6 +1496,12 @@ void RootedRefinement::fit_and_comb() {
     // trigger the coarser fit without penalizing an under-budget groom.
     refine_diagnostics.prepare_ms = refine_elapsed(prepare_start);
     const auto pass1_start = PostpassClock::now();
+    if (a.scalp.is_explicit) {
+        // Optical gauge and scene scale differ on oversized heads. Sample
+        // a head diameter at the requested density, subject to the fit floor.
+        const auto intervals = float(std::clamp(o.points_per_curve, 4u, max_curve_controls) - 1);
+        fit_spacing = std::min(fit_spacing, std::max(3.5f * mm, 2.f * a.cranial.skull_radius / intervals));
+    }
     points = parallel_fit(fit_spacing);
     refine_diagnostics.fit_pass1_ms = refine_elapsed(pass1_start);
     refine_diagnostics.fit_pass1_points = points;
@@ -3440,6 +3465,31 @@ void RootedRefinement::align_families() {
     }
 }
 
+// A certified shell entry fixes the buried prefix, not the free tip.
+// Compare arms over physical arc lengths so a dense lip and a gradual
+// reversal are detected independently of the number of controls.
+unsigned frontal_return_end(const SourceAnalysis &a, const DraftCurve &curve,
+                            std::span<const DraftPoint> path, const ArcStations &arc) {
+    const auto end = unsigned(path.size() - 1);
+    const auto join = curve.scalp_gather_end;
+    const auto r = a.cranial.skull_radius;
+    const auto head = a.cranial.head_center;
+    const auto at = [&](unsigned i) { return path[i].sample.position; };
+    for (unsigned j = join + 1; j < end; ++j) {
+        const auto p = at(j);
+        if (p.z > at(j - 1).z || p.z >= at(j + 1).z || p.x < head.x + .2f * r || p.z >= head.z ||
+            arc.distance[j] - arc.distance[join] < .12f * r)
+            continue;
+        const auto before = arc.sample_at(path, std::max(arc.distance[join], arc.distance[j] - .35f * r));
+        const auto after = arc.sample_at(path, std::min(arc.distance.back(), arc.distance[j] + .35f * r));
+        const auto incoming = p - before.sample.position, outgoing = after.sample.position - p;
+        if (incoming.z < -.08f * r && outgoing.z > .025f * r &&
+            dot(unit(incoming), unit(outgoing)) < -.40f)
+            return j;
+    }
+    return end;
+}
+
 void RootedRefinement::reseat_and_pack(bool head_groom) {
     // Retain local coverage where a recessed shell patch falls between the
     // refined lanes. Move a few nearby filaments through that measured patch
@@ -3706,6 +3756,16 @@ void RootedRefinement::reseat_and_pack(bool head_groom) {
         const auto &extra = extras[i];
         auto span = extra.path.empty() ? fitted_path(i) : std::span<const DraftPoint>(extra.path);
         c.scalp_gather_end = extra.path.empty() ? fitted_join(i) : extra.join;
+        const auto feature = c.feature >= 0 ? f.features[c.feature].kind : FeatureKind::sheet;
+        if (head_groom && a.scalp.is_explicit && c.braid_bundle < 0 && c.updo_region < 0 &&
+            c.kind != CurveKind::conformal_undercoat && !raised_curve(f, c) &&
+            feature != FeatureKind::decorative_curl && feature != FeatureKind::drill) {
+            terminal.set(span);
+            const auto end = frontal_return_end(a, c, span, terminal);
+            if (end >= 3 && end + 1 < span.size() &&
+                trim_free_tip(span, terminal, c.scalp_gather_end, terminal.distance[end], mm, trimmed, true))
+                span = trimmed;
+        }
         if (head_groom && !a.explicit_head && !a.scalp.is_explicit) {
             const auto end = inferred_free_end(a, c, span);
             if (end + 1 < span.size()) {

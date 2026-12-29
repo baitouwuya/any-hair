@@ -754,6 +754,34 @@ class BlenderTests(unittest.TestCase):
                         self.assertEqual(context.scene.objects.get(groom.name), groom)
         self.assertEqual(states, [object_state(o) for o in authored])
 
+    def test_explicit_subset_density_refines_exterior_chords(self):
+        from dataclasses import replace
+
+        source, head, _, _, group, _, config = self._explicit_native_fixture()
+        pitch, surviving = [], []
+        for samples in (12, 28):
+            options = replace(config, strand_count=1200, points_per_strand=samples, parting_mode='CENTER')
+            with abi.solve(bpy.context, source, head, options, scalp_vertex_group=group) as out:
+                n, guides = out.curve_count, out.stats.guide_curve_count
+                stats = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+                surviving.append(n - guides)
+                self.assertEqual(n - guides + stats['rejected_render_curves'], options.strand_count)
+                self.assertGreater(n - guides, .99 * options.strand_count)
+                offsets = abi._view(out.curves.offsets, n + 1).ravel()
+                joins = abi._view(out.curves.scalp_gather_end, n).ravel()
+                xyz = abi._view(out.points.positions_xyz, out.point_count, 3)
+                self.assertTrue(np.all((joins > 0) & (joins < np.diff(offsets) - 1)))
+                # Count only shaft segments, excluding pins, gathers, guides
+                # and the artificial edge between consecutive packed curves.
+                rows = np.repeat(np.arange(n), np.diff(offsets) - 1)
+                left = np.arange(len(rows)) + rows
+                shaft = left[(rows >= guides) & (left >= offsets[rows] + joins[rows])]
+                lengths = np.linalg.norm(xyz[shaft + 1] - xyz[shaft], axis=1)
+                self.assertTrue(np.isfinite(lengths).all())
+                pitch.append(np.percentile(lengths, 90))
+        self.assertGreaterEqual(surviving[1], surviving[0])
+        self.assertLess(pitch[1], .95 * pitch[0], pitch)
+
     def test_explicit_bust_keeps_hanging_hair_off_the_neck(self):
         from dataclasses import replace
         from mathutils.bvhtree import BVHTree

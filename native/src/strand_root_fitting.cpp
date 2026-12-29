@@ -1568,6 +1568,24 @@ std::optional<ScalpPin> geodesic_detail::root_on_route(const SourceAnalysis &a, 
         if (grow_rooted(a, curve, *direct, *direct, {}, exterior, profile, fiber, true))
             return direct;
     }
+    // At the anterior rim the closest pin can be across an exposed gap.
+    // Search upstream along the measured rail on its own bank before using
+    // a graph detour. Keep the whole exterior and certify the new gather.
+    if (a.scalp.is_explicit && !profile.ascending_feature && heading.z < 0.f &&
+        front_relative.x > .20f * radius && front_relative.z < .64f * radius) {
+        const auto upstream = unit(front - exterior[std::min<std::size_t>(4, exterior.size() - 1)].sample.position);
+        for (const float lead : {.12f, .24f, .36f}) {
+            const auto seed = front + upstream * (lead * radius);
+            const auto pin = region_pin(a, seed, .26f * radius, {}, route.pin.triangle >= 0 ? &route.pin : nullptr);
+            if (!pin)
+                continue;
+            const auto root = scalp_pin_position(a.scalp, *pin);
+            if (a.parting.split() && a.parting.distance(root) * a.parting.distance(front) < 0.f)
+                continue;
+            if (grow_rooted(a, curve, *pin, *pin, {}, exterior, profile, fiber, true))
+                return pin;
+        }
+    }
     // A route may have been provisionally seeded on the neck. Do not
     // scatter that seed across the hairline or retry it as a narrow tie.
     if (route.core.size() < 2 || (a.scalp.is_explicit && !cranial_follicle(a, route.core.front())))
@@ -4160,11 +4178,34 @@ bool cranial_follicle(const SourceAnalysis &a, Vec3f root) {
     return !near_scalp(a.scalp, {root.x, root.y, root.z - .32f * r}, .04f * r);
 }
 
+// The scalp alone cannot support a visible traverse at the hairline. A
+// distant roof along the skin normal is valid on the crown, but below it
+// require local shell coverage, including between sparse launch controls.
+bool supported_front_launch(const SourceAnalysis &a, Vec3f from, Vec3f to) {
+    const auto h = a.cranial.head_center;
+    const float r = a.cranial.skull_radius;
+    const float front = h.x + .20f * r, crown = h.z + .45f * r;
+    if (std::max(from.x, to.x) <= front || std::min(from.z, to.z) >= crown)
+        return true;
+    const auto reach = std::min(.04f * r, a.frame.scene_mm(4.2f));
+    const auto count = std::max(1u, unsigned(std::ceil(length(to - from) / reach)));
+    for (unsigned i = 0; i < count; ++i) {
+        const auto p = mix(from, to, (i + .5f) / count);
+        if (p.x > front && p.z < crown && !has_exterior_within(a, p, reach))
+            return false;
+    }
+    return true;
+}
+
 // Clearance alone cannot certify a buried launch. Follow the actual prefix
 // rather than cutting a chord across the skull. An outward run must stay
 // near the bed, near the source, or inside a measured, closed lock.
 bool supported_lower_launch(const SourceAnalysis &a, std::span<const DraftPoint> prefix) {
     const float r = a.cranial.skull_radius;
+    if (a.scalp.is_explicit)
+        for (std::size_t i = 1; i < prefix.size(); ++i)
+            if (!supported_front_launch(a, prefix[i - 1].sample.position, prefix[i].sample.position))
+                return false;
     const float lower = a.cranial.head_center.z - .62f * r;
     const float gap = std::min(.16f * r, a.frame.canonical_mm(12.f));
     // A close nape launch cannot span the gap. Accumulate XY travel so

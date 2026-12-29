@@ -179,7 +179,7 @@ struct SolveOptions {
     float scalp_inset_ratio{0.022f};
     float head_clearance_mm{1.5f};
     float depth_step_mm{2.5f};
-    bool allow_strips{}; // Automatic strand solve only; never Cards output or authored scalp.
+    bool allow_strips{}; // Automatic groom and its Cards v1 consumers, never authored scalp.
     LinearRgb fallback_color{0.0033f, 0.0024f, 0.0027f};
 
     [[nodiscard]] std::uint32_t render_budget() const noexcept {
@@ -716,6 +716,7 @@ struct DraftPoint {
     float stream_u{}; // Full-span master arc station.
 };
 
+[[nodiscard]] bool supported_front_launch(const SourceAnalysis&, Vec3f from, Vec3f to);
 [[nodiscard]] bool authored_root_prefix_supported(
     const SourceAnalysis&, const ScalpPin&, std::span<const DraftPoint> prefix);
 

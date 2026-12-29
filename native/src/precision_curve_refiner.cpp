@@ -492,8 +492,11 @@ unsigned CurveRefiner::choose_stations(unsigned gather, float spacing, bool ribb
             const float pitch_cost = std::max(0.f, (chord * mm - spacing) / spacing);
             const bool misses_wall = curl && chord > 6.f &&
                 !exterior_point_supported(source, mix(pos(i), pos(j), .5f), mm, true);
+            // A one-control saving should not pay for skipping a full
+            // requested interval on an explicit scalp's exterior rail.
+            const float pitch_weight = source.scalp.is_explicit && exterior ? 4.f : .55f;
             const float weight = (tight_budget ? 22.f : 1.f) + .12f * deviation * deviation +
-                .55f * pitch_cost * pitch_cost + (misses_wall ? 42.f : 0.f);
+                pitch_weight * pitch_cost * pitch_cost + (misses_wall ? 42.f : 0.f);
             if (!i) {
                 edge.cost = weight;
                 edge.count = edge.prefix_count = 1;
@@ -2357,7 +2360,8 @@ unsigned CurveRefiner::finish_pass1(const DraftCurve &curve, float base_spacing,
         const bool curl = exterior && !ribbon && distal_lock_zone(source, p);
         const bool skips_shell = split && exterior && chord > 6.f * mm && deviation > .45f * mm &&
             !fit_span(p, q);
-        if (split && ((exterior && chord > 26.f * mm) || !barrier_clear(p, q) || skips_shell ||
+        const float max_pitch = source.scalp.is_explicit ? std::min(26.f * mm, 1.35f * base_spacing) : 26.f * mm;
+        if (split && ((exterior && chord > max_pitch) || !barrier_clear(p, q) || skips_shell ||
                       deviation > (ribbon ? .90f : curl ? 1.12f : 1.65f) * mm)) {
             sites.insert(sites.begin() + j, split);
             join += !exterior;

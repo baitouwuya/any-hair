@@ -820,7 +820,8 @@ bool grow_authored_loft(const SourceAnalysis &a, const FlowAndFeatures &f, const
         const auto point = target + axis * next_height;
         const auto previous = points.back().sample.position;
         const float chord = length(point - previous);
-        if (chord < 2.015f * mm || chord > 2.1f * spacing || crosses_cavity(a, previous, point) ||
+        if (chord < 2.015f * mm || chord > 2.1f * spacing || !supported_front_launch(a, previous, point) ||
+            crosses_cavity(a, previous, point) ||
             open_barrier_crossed(a, previous, point) ||
             (a.explicit_head && (!explicit_head_clear(a, point, radius) ||
                 (j > 1 && !explicit_head_clear(a, mix(previous, point, .5f), radius)))))
